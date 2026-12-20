@@ -42,6 +42,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import lab, meaning, notebook, record
+from . import privlog
 from .config import DATA_DIR, Settings
 from .lookup import keywords
 from .quickparse import normalize, numbers_in
@@ -311,6 +312,18 @@ def forget(about: str) -> Fact | None:
     return fact
 
 
+def said_to_forget(fact: str, since: str = "") -> bool:
+    """A fact they said to forget whose words were since deleted for good (forget.py keeps it as a keyed hash, so as
+    not to keep the words): it is refused when it comes again, word for word."""
+    hashed = {f["key"] for f in _state()["forgotten"] if isinstance(f, dict) and isinstance(f.get("key"), str)
+              and f.get("on", "") >= since}
+    if not hashed:
+        return False
+    from . import forget
+    key = forget._secret(create=False)
+    return key is not None and forget._h(key, forget._norm(tidy(fact))) in hashed
+
+
 def relevant(question: str, loosely: bool = False) -> list[Fact]:
     """The few facts that bear on this question, and what is linked to them, oldest first. loosely: they asked
     what it remembers, so the nearest are worth a look even when they aren't very near."""
@@ -504,17 +517,21 @@ def _ask_the_box(settings: Settings, talk: list[dict], known: list[Fact]) -> lis
 
 
 def box(settings: Settings, system: str, user: str, schema: dict, most: int = 1200, timeout_s: float = 300) -> dict:
-    """The box's answer to one question, in the shape asked for."""
-    body = {"model": settings.tiiny_model, "stream": False, "think": False, "format": schema,
-            "options": {"temperature": 0, "num_predict": most},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-    req = urllib.request.Request(settings.tiiny_url.rstrip("/") + "/api/chat", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
+    """The model's answer to one question, in the shape asked for: from the Tiiny box, or any model server that speaks
+    Ollama's or OpenAI's way (PUCK_MODEL_API, modelapi.py). The nightly memory and the big read ask through here; on an
+    OpenAI-style server they had asked Ollama's /api/chat, every night, and learned nothing (an audit, 2026-12-20)."""
+    from . import modelapi
+    api = modelapi.API.of(getattr(settings, "model_api", "ollama"), settings.tiiny_url, settings.tiiny_model)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if api.kind == "ollama":   # what the Tiiny box has always been sent, byte for byte
+        body = {"model": settings.tiiny_model, "stream": False, "think": False, "format": schema,
+                "options": {"temperature": 0, "num_predict": most}, "messages": messages}
+    else:
+        body = api.body(messages, stream=False, most=most, temperature=0, schema=schema)
+    req = urllib.request.Request(api.chat_url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout_s) as r:
         answer = json.load(r)
-    if answer.get("error"):
-        raise RuntimeError(str(answer["error"])[:300])
-    return json.loads(answer["message"]["content"])
+    return json.loads(api.answer(answer))
 
 
 _DIGITS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
@@ -599,7 +616,7 @@ def learn(day: date, settings: Settings, only_try: bool = False) -> list[str]:
         with _locked():
             _by_hand()
     talk = worth_reading(record.read(day))
-    gone = [f["text"] for f in _state()["forgotten"] if f.get("on", "") >= f"{day:%Y-%m-%d}"]
+    gone = [f["text"] for f in _state()["forgotten"] if f.get("on", "") >= f"{day:%Y-%m-%d}" and f.get("text")]
     new: list[str] = []
     for part in conversations(talk):
         known = read()[-100:]
@@ -607,7 +624,8 @@ def learn(day: date, settings: Settings, only_try: bool = False) -> list[str]:
             fact, lines = tidy(p["fact"]), p.get("lines") if isinstance(p.get("lines"), list) else []
             if why_not(fact, lines, part) and (bare := re.sub(r"\s*\([^()]*\)", "", fact)) != fact:
                 fact = bare   # often only the explanation it put in brackets is its own
-            why = why_not(fact, lines, part) or ("they said to forget it" if any(same(fact, g) for g in gone) else "")
+            why = why_not(fact, lines, part) or ("they said to forget it" if any(same(fact, g) for g in gone)
+                                                 or said_to_forget(fact, f"{day:%Y-%m-%d}") else "")
             if why:
                 log.info("%s: not kept (%s): %s", day, why, fact)
                 continue
@@ -713,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
     failed, learned = False, False
     for day in days:
         try:
-            turns = review.assemble(review.read_journal(day), day)
+            turns = review.without_forgotten(review.assemble(review.read_journal(day), day), day)
             review.attach_audio(turns, review.AUDIO_DIR / f"{day:%Y-%m-%d}" / "index.tsv")
             if written := record.write(day, turns.turns):
                 log.info("%s: %d exchanges -> %s", day, len(turns.turns), written)
@@ -796,4 +814,6 @@ def take_in_all() -> None:
 
 
 if __name__ == "__main__":
+    # Puck's own log as well (privlog): what the night did, with the words in it, and the journal without them.
+    privlog.setup(logging.Formatter("%(message)s"), stream="nightly")
     sys.exit(main())

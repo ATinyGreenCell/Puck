@@ -1,0 +1,308 @@
+#!/bin/bash
+# Puck on this machine, Linux or macOS:  tools/install [--pull-model] [--no-service] [--yes]
+#
+# What it does, in order (and says so as it goes):
+#   1. checks the machine can run Puck (python -m puck_server.hardware: memory, graphics cards, disk)
+#   2. sets up the server (uv sync)
+#   3. fetches the hearing, voice, voice-print and meaning models from their publishers' own releases (about 1 GB),
+#      each pinned to a release or commit and checked against its sha256 before it is kept
+#   4. finds your language model server -- Ollama, llama.cpp's llama-server, LM Studio, vLLM -- and writes it down;
+#      with --pull-model and Ollama, fetches the model (qwen3:30b-a3b, about 19 GB; PUCK_LOCAL_MODEL=... for another)
+#   5. writes your settings to ~/.config/puck/puck.env (yours alone), and the data folder ~/.local/share/puck
+#   6. starts Puck as a service of your own (systemd --user on Linux, launchd on macOS), unless --no-service;
+#      run again, it starts it again with what changed
+#
+# Needs: uv (https://docs.astral.sh/uv/), curl, tar, and a language model server. Nothing here needs the administrator.
+# Puck listens on the network this machine is on (port 8000), and only on a network it knows as home does it say
+# where it is or give a token to a device that isn't paired (tools/puck homenet). It is not reachable from
+# the internet unless this machine has a public address; to reach it from away, see server/README.md "Away from
+# home", and read its warning first.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+server="$here/server"
+models="$server/models"
+CONF=${PUCK_CONFIG:-$HOME/.config/puck}
+DATA=${PUCK_DATA_DIR:-$HOME/.local/share/puck}
+NOTEBOOK=${PUCK_NOTEBOOK_DIR:-$DATA/notebook}
+MODEL=${PUCK_LOCAL_MODEL:-qwen3:30b-a3b}
+pull= service=yes yes=
+for a in "$@"; do
+    case $a in
+        --pull-model) pull=yes;; --no-service) service=;; --yes) yes=yes;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0;;
+        *) echo "unknown: $a" >&2; exit 2;;
+    esac
+done
+say() { printf '\n== %s\n' "$*"; }
+command -v uv >/dev/null || { echo "Puck needs uv: https://docs.astral.sh/uv/getting-started/installation/"; exit 1; }
+command -v curl >/dev/null || { echo "Puck needs curl"; exit 1; }
+
+# Every path goes into the service's files quoted (spaces and apostrophes are fine), but these characters can't be
+# written there safely at all: a path with one is refused before anything is changed.
+unsafe() { case $1 in *'"'*|*'\'*|*'$'*|*'`'*|*$'\n'*) return 0;; esac; return 1; }
+for p in "$here" "$CONF" "$DATA" "$NOTEBOOK" "$HOME"; do
+    if unsafe "$p"; then
+        echo "Puck can't be set up in $p: a quote, backslash, dollar sign or backquote in a path can't go into the" >&2
+        echo "service's settings safely. Move it, or choose another place (PUCK_CONFIG, PUCK_DATA_DIR, PUCK_NOTEBOOK_DIR)." >&2
+        exit 1
+    fi
+done
+case $(uname -s) in Darwin) os=macos;; Linux) os=linux;; *) os=other;; esac
+
+say "the server"
+(cd "$server" && uv sync --quiet)
+
+say "can this machine run it?"
+(cd "$server" && uv run --quiet python -m puck_server.hardware) || {
+    echo "This machine is short of room for a ~35B model (above). Puck can still run with a smaller one, or with"
+    echo "the model on another computer (PUCK_MODEL_URL); it answers less well with a smaller model."
+    [ -n "$yes" ] || { read -rp "Go on anyway? [y/N] " ok; [ "$ok" = y ] || exit 1; }
+}
+
+say "models for hearing, speaking, voices and meaning (from their publishers' releases)"
+# Each file at a fixed release (GitHub) or commit (Hugging Face), with the sha256 its publisher gives for it (GitHub's
+# asset digest, Hugging Face's LFS id; Kokoro's release has none: hashed from its download, 2026-12-20). A file that
+# doesn't match is never kept: a publisher that changes one changes its hash, and the install stops.
+SHERPA=https://github.com/k2-fsa/sherpa-onnx/releases/download
+KOKORO=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+GEMMA=https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66
+parakeet=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
+SUMS="
+6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714  asr/$parakeet.tar.bz2
+6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb  kokoro-v1.0.int8.onnx
+bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices-v1.0.bin
+00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833  speaker/wespeaker_en_voxceleb_CAM++.onnx
+4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47  embeddinggemma-300m/tokenizer.json
+172efde319fe1542dc41f31be6154910b05b78f7a861c265c4600eec906bd6d8  embeddinggemma-300m/onnx/model_quantized.onnx
+705626e28e4c23c82ade34566b4197d97f534c12275fa406dfb71e9937d388c0  embeddinggemma-300m/onnx/model_quantized.onnx_data
+"
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+fetch() {   # fetch URL PATH (under models/): only when it isn't there and right yet, never half a file, never another
+    local url=$1 file="$models/$2" want got
+    want=$(printf '%s\n' "$SUMS" | awk -v p="$2" '$2 == p { print $1 }')
+    [ -n "$want" ] || { echo "  no sha256 for $2 here" >&2; exit 1; }
+    if [ -s "$file" ] && [ "$(sha256 "$file")" = "$want" ]; then echo "  have $(basename "$file")"; return 0; fi
+    mkdir -p "$(dirname "$file")"
+    echo "  fetching $(basename "$file")"
+    rm -f "$file.part"
+    if ! curl -fL --retry 3 --progress-bar -o "$file.part" "$url"; then
+        rm -f "$file.part"
+        echo "  couldn't fetch $url: run this again" >&2
+        exit 1
+    fi
+    got=$(sha256 "$file.part")
+    if [ "$got" != "$want" ]; then
+        rm -f "$file.part"
+        echo "  $(basename "$file") isn't the file Puck was made with (sha256 $got, not $want): deleted, nothing of" >&2
+        echo "  it used. Its publisher may have changed it, or it was damaged on the way: run this again." >&2
+        exit 1
+    fi
+    mv "$file.part" "$file"
+}
+if [ ! -s "$models/asr/$parakeet/tokens.txt" ]; then
+    fetch "$SHERPA/asr-models/$parakeet.tar.bz2" "asr/$parakeet.tar.bz2"
+    if ! tar -xjf "$models/asr/$parakeet.tar.bz2" -C "$models/asr" || [ ! -s "$models/asr/$parakeet/tokens.txt" ]; then
+        rm -rf "$models/asr/$parakeet" "$models/asr/$parakeet.tar.bz2"
+        echo "  the speech recognizer's archive wouldn't unpack (is the disk full?): deleted it; run this again" >&2
+        exit 1
+    fi
+    rm -f "$models/asr/$parakeet.tar.bz2"
+else echo "  have $parakeet"; fi
+fetch "$KOKORO/kokoro-v1.0.int8.onnx" kokoro-v1.0.int8.onnx
+fetch "$KOKORO/voices-v1.0.bin" voices-v1.0.bin
+fetch "$SHERPA/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx" "speaker/wespeaker_en_voxceleb_CAM++.onnx"
+# The meaning model: its tokenizer and the model, whose weights are a file of their own beside it (.onnx_data).
+for f in tokenizer.json onnx/model_quantized.onnx onnx/model_quantized.onnx_data; do
+    fetch "$GEMMA/$f" "embeddinggemma-300m/$f"
+done
+
+say "your language model server"
+api=ollama url=http://127.0.0.1:11434 found=
+# answers API URL: does a model server answer at that address? (as the brain makes it: a /v1 or /api on its end is off)
+answers() {
+    local base=${2%/}
+    base=${base%/api/chat}; base=${base%/v1/chat/completions}; base=${base%/api}; base=${base%/v1}
+    case $1 in openai) curl -fs --max-time 3 "$base/v1/models" >/dev/null;; *) curl -fs --max-time 3 "$base/api/tags" >/dev/null;; esac
+}
+if answers ollama "$url"; then found=yes; fi
+if [ -n "$found" ] || command -v ollama >/dev/null; then
+    echo "  Ollama: $url"
+    want=$MODEL
+    case $want in *:*) ;; *) want=$want:latest;; esac   # (Ollama's name for a model pulled without a tag)
+    if [ -n "$pull" ]; then ollama pull "$MODEL"
+    elif ! curl -fs --max-time 2 http://127.0.0.1:11434/api/tags | tr -d ' \n' | grep -Fq "\"name\":\"$want\""; then
+        echo "  $MODEL isn't pulled yet: \`ollama pull $MODEL\` (about 19 GB), or run this again with --pull-model"
+    fi
+else
+    for try in 8080 1234 8001; do
+        if got=$(curl -fs --max-time 2 "http://127.0.0.1:$try/v1/models"); then
+            api=openai url="http://127.0.0.1:$try" found=yes
+            first=$(printf '%s' "$got" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("data") or [{}]; print(d[0].get("id",""))' 2>/dev/null || true)
+            [ -n "$first" ] && [ -z "${PUCK_LOCAL_MODEL:-}" ] && MODEL=$first
+            echo "  an OpenAI-style server at $url, serving $MODEL"
+            break
+        fi
+    done
+    [ "$api" = ollama ] && echo "  none found: install Ollama (https://ollama.com) and run this again with --pull-model,"\
+        "or start llama-server / LM Studio / vLLM and run this again"
+fi
+if unsafe "$MODEL"; then
+    echo "  the model's name ($MODEL) has a character the settings can't hold: set PUCK_LOCAL_MODEL and run this again" >&2
+    exit 1
+fi
+
+say "your settings: $CONF/puck.env (yours alone)"
+mkdir -p "$CONF" "$DATA" "$NOTEBOOK"
+chmod 700 "$CONF" "$DATA" "$NOTEBOOK"   # (the notebook too, wherever it is: it is their lab notes)
+if [ ! -e "$CONF/puck.env" ]; then
+    umask 077
+    cat > "$CONF/puck.env" <<ENV
+# Puck's settings (server/README.md lists every one). Read by its service; change one, then restart Puck.
+PUCK_DATA_DIR="$DATA"
+PUCK_NOTEBOOK_DIR="$NOTEBOOK"
+PUCK_MODEL_API="$api"
+PUCK_MODEL_URL="$url"
+PUCK_LOCAL_MODEL="$MODEL"
+PUCK_STT_MODEL="parakeet"
+PUCK_VOICE_MODEL="kokoro-v1.0.int8.onnx"
+PUCK_PORT="8000"
+# Each exchange kept whole on this machine, for you alone (data/rich): off keeps none of it.
+PUCK_RICH_LOG="on"
+# Home networks (tools/puck homenet): PUCK_HOME_NET="always" takes every network as home (a desktop that
+# never moves), as Puck did before it knew any.
+PYTHONWARNINGS="ignore::SyntaxWarning"
+ENV
+    echo "  written"
+else
+    # Run again: the model server it was set up with may have gone (stopped, or another one started in its place).
+    # Never started again on a dead one without saying so.
+    rec=$(set +u; set -a; . "$CONF/puck.env" >/dev/null 2>&1
+          printf '%s\t%s\t%s' "${PUCK_MODEL_API:-ollama}" "${PUCK_MODEL_URL:-${PUCK_TIINY_URL:-}}" "${PUCK_LOCAL_MODEL:-${PUCK_TIINY_MODEL:-}}")
+    IFS=$'\t' read -r rec_api rec_url rec_model <<<"$rec" || true
+    setting() {   # setting NAME VALUE: that line of puck.env says VALUE now (added when it isn't there); the rest stays
+        ( umask 077; awk -v k="$1" -v v="\"$2\"" '$0 ~ "^"k"=" { print k "=" v; done = 1; next } { print }
+              END { if (!done) print k "=" v }' "$CONF/puck.env" > "$CONF/puck.env.new" )
+        mv "$CONF/puck.env.new" "$CONF/puck.env"
+    }
+    if [ -z "$rec_url" ] || answers "$rec_api" "$rec_url"; then
+        echo "  kept as it is"
+    elif [ -n "$found" ] && [ "$api $url" != "$rec_api $rec_url" ]; then
+        echo "  the model server in your settings, $rec_url, doesn't answer; $url does ($api, $MODEL)"
+        if [ -n "$yes" ] || { read -rp "  Use $url from now on? [Y/n] " ok && [ "${ok:-y}" != n ] && [ "${ok:-y}" != N ]; }; then
+            setting PUCK_MODEL_API "$api"; setting PUCK_MODEL_URL "$url"; setting PUCK_LOCAL_MODEL "$MODEL"
+            echo "  your settings use $url now"
+        else
+            echo "  kept as it is: Puck can't think until $rec_url answers" >&2
+        fi
+    else
+        echo "  WARNING: the model server in your settings, $rec_url, doesn't answer, and no other was found here:" >&2
+        echo "  Puck starts, but can't think until it does (or change PUCK_MODEL_URL in $CONF/puck.env)" >&2
+    fi
+fi
+
+if [ -z "$service" ]; then
+    say "not starting it (--no-service): cd \"$server\" && set -a && . \"$CONF/puck.env\" && set +a && uv run puck-server"
+    exit 0
+fi
+say "Puck as a service of your own"
+case $os in
+linux)
+    units=$HOME/.config/systemd/user
+    mkdir -p "$units"
+    pct() { printf '%s' "${1//%/%%}"; }            # a path in a unit file: % is systemd's, %% a percent sign
+    sq="'"
+    cmd() {   # the program in ExecStart, quoted (spaces); through sh when its path has an apostrophe, which systemd
+              # refuses in a program's own path and takes in an argument's ($$ is a $ to systemd)
+        case $1 in
+            *"$sq"*) printf '%s "%s"' "/bin/sh -c ${sq}exec \"\$\$0\" \"\$\$@\"${sq}" "$(pct "$1")";;
+            *) printf '"%s"' "$(pct "$1")";;
+        esac
+    }
+    unit() {   # unit NAME DESCRIPTION EXEC [oneshot]
+        cat > "$units/$1.service" <<UNIT
+[Unit]
+Description=$2
+StartLimitIntervalSec=0
+
+[Service]
+Type=${4:-simple}
+WorkingDirectory=$(pct "$server")
+EnvironmentFile=$(pct "$CONF/puck.env")
+ExecStart=$3
+$( [ -z "${4:-}" ] && printf 'Restart=always\nRestartSec=3\nLimitNOFILE=65536\n' )
+NoNewPrivileges=yes
+UMask=0077
+# Nothing Puck hears or says goes to swap, which may not be encrypted: a deleted word could outlive its deletion there.
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target
+UNIT
+    }
+    unit puck-server "Puck voice server" "$(cmd "$server/.venv/bin/puck-server")"
+    for job in review:review:03:30 voice:voiceprint:04:15 memory:memory:05:00; do
+        IFS=: read -r name module hour minute <<<"$job"
+        at=$hour:$minute
+        unit "puck-$name" "Puck's nightly $name" "$(cmd "$server/.venv/bin/python") -m puck_server.$module" oneshot
+        cat > "$units/puck-$name.timer" <<TIMER
+[Unit]
+Description=Puck's nightly $name, at $at
+
+[Timer]
+OnCalendar=*-*-* $at:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+TIMER
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable puck-server.service puck-review.timer puck-voice.timer puck-memory.timer
+    # (started again when it is already running: a run of this after an update is what puts the update to work)
+    systemctl --user restart puck-server.service
+    systemctl --user start puck-review.timer puck-voice.timer puck-memory.timer
+    echo "  running: systemctl --user status puck-server; its log: tools/puck-log (or data/log/<day>.jsonl)"
+    loginctl show-user "${USER:-$(id -un)}" -p Linger 2>/dev/null | grep -q yes ||
+        echo "  to keep it running when you are logged out: loginctl enable-linger ${USER:-$(id -un)}"
+    ;;
+macos)
+    agents=$HOME/Library/LaunchAgents
+    mkdir -p "$agents" "$DATA/launchd"
+    plist=$agents/net.puck.server.plist
+    # (sed, not ${s//&/...}: bash 5.2 reads & in a replacement as what was matched, and macOS has bash 3.2)
+    xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"; }
+    envs=$(grep -E '^[A-Z_]+=' "$CONF/puck.env" | while IFS='=' read -r k v; do
+        case $v in \"*\") v=${v#\"}; v=${v%\"};; \'*\') v=${v#\'}; v=${v%\'};; esac
+        printf '<key>%s</key><string>%s</string>' "$k" "$(xml "$v")"
+    done)
+    cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>net.puck.server</string>
+<key>ProgramArguments</key><array><string>$(xml "$server/.venv/bin/puck-server")</string></array>
+<key>WorkingDirectory</key><string>$(xml "$server")</string>
+<key>EnvironmentVariables</key><dict>$envs</dict>
+<key>Umask</key><integer>63</integer>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>StandardErrorPath</key><string>$(xml "$DATA/launchd/puck.err")</string>
+</dict></plist>
+PLIST
+    launchctl unload "$plist" 2>/dev/null || true
+    launchctl load "$plist"
+    echo "  running (launchd: net.puck.server). The nightly jobs aren't scheduled on macOS yet: run"
+    echo "  'python -m puck_server.review' and '... memory' from cron if you want the record and the report."
+    ;;
+*) echo "  not Linux or macOS: start it by hand (see --no-service)";;
+esac
+
+ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+[ -z "$ip" ] && ip=$(ipconfig getifaddr en0 2>/dev/null || true)
+say "done"
+echo "  Puck is at http://${ip:-<this machine>}:8000, on this network, which it now knows as home (the first one it runs"
+echo "  on: tools/puck homenet). It is not reachable from the internet unless this machine has a public"
+echo "  address. Everything it keeps stays in $DATA and $NOTEBOOK, readable by you alone."
+echo "  A Siri Shortcut's token: tools/puck ask add \"My iPhone\" (server/README.md)."
+echo "  The ready-made watch app, once installed (adb install puck-watch.apk), is told where Puck is with:"
+echo "    adb shell am broadcast -a net.puck.watch.SETUP -n net.puck.watch/.Setup --es home ${ip:-<this machine>}:8000"

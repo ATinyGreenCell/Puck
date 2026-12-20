@@ -12,14 +12,17 @@ import socket
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
 from aiohttp import WSMsgType, web
 
+from . import announce
+from . import ask as ask_mod
 from . import away as away_mod
-from . import bodies, commands, devicelog, dictation, lab, location, meant, memory, notebook, own, papers, personality, power, protocols, voiceprint, voices, wakecheck, weather
+from . import forget as forget_mod
+from . import bodies, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
 from .away import Away, Links
 from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings
@@ -53,6 +56,10 @@ KEPT_MARKS = ("own", "dictated", "quiet")
 # One Puck across its bodies (the puck, the watch): one conversation. PUCK_UNIFIED=0: one each.
 UNIFIED = os.environ.get("PUCK_UNIFIED", "1") != "0"
 UNIFIED_KEY = "puck"
+# How every prompt of a conversation begins besides the instructions (TiinyBrain._begin): where the puck is and
+# which body speaks. Kept on disk with it, so the first prompt after a restart begins as the last one did.
+PROMPT_LINES = ("where", "body")
+MAX_PROMPT_LINE = 1000
 MAX_CONVERSATIONS = 16    # as many as devices.json keeps: a device id comes from the client
 # Simulators' own conversations, counted apart: a "sim:" id is anyone's to make up, and the room it takes must
 # never be the real one's (sixteen of them pushed the day's conversation out, and the next save took it off disk).
@@ -326,8 +333,11 @@ def make_brain(settings: Settings):
     if choice != "tiiny":
         log.warning("PUCK_BRAIN=%r is neither 'tiiny' nor 'claude': using the Tiiny brain", settings.brain)
     box = (getattr(settings, "tiiny_url", "") or "").rstrip("/")
+    # The vault is the Tiiny box's own (its bridge's /tiiny/vault): any other model server has none, and asking it
+    # cost every search of their notes a failed request.
+    on_box = box and getattr(settings, "on_tiiny", False)
     return TiinyBrain(settings, Web() if settings.lookups else None,
-                      own.Own(vault_url=f"{box}/tiiny/vault" if box else None))
+                      own.Own(vault_url=f"{box}/tiiny/vault" if on_box else None))
 
 
 class Context:
@@ -732,6 +742,18 @@ class Context:
             self._tts_cache[text] = pcm
         return pcm
 
+    def likely_next(self) -> Conversation | None:
+        """The conversation the next real question will most likely come in: the one every body shares, or else
+        the newest that isn't a simulator's. The box reads it ahead when the server starts, so the first answer
+        after a restart doesn't wait for it to read the whole conversation again (2026-12-19)."""
+        mine = {d: c for d, c in self._conversations.items()
+                if not d.startswith("sim:") and c.idle_seconds() < CONVERSATION_TTL_S}
+        if not mine:
+            return None
+        if UNIFIED and UNIFIED_KEY in mine:
+            return mine[UNIFIED_KEY]
+        return min(mine.values(), key=lambda c: c.idle_seconds())
+
     def warm_brain(self, convo: Conversation | None = None) -> None:
         """Fire-and-forget: the brain reads what their next question's prompt will begin with, before it comes."""
         get_ready = getattr(self.brain, "get_ready", None)
@@ -776,6 +798,9 @@ class Context:
                 continue
             out[device] = Conversation(messages, idle_s=idle)
             out[device].forget_old()
+            for line in PROMPT_LINES:
+                if isinstance(value := c.get(line), str) and len(value) <= MAX_PROMPT_LINE:
+                    setattr(out[device], line, value)
         return out
 
     def save_conversation(self, device_id: str) -> None:
@@ -799,6 +824,7 @@ class Context:
             convo.forget_old_pages()  # most of what a day weighs, and no use once it is out of view
         try:
             text = json.dumps({d: {"at": time.time() - c.idle_seconds(),
+                                   **{line: getattr(c, line) for line in PROMPT_LINES if getattr(c, line, "")},
                                    "messages": [{"role": m.get("role", "user"), "content": text_of(m.get("content")),
                                                  **({"query": m["query"]} if m.get("query") else {}),
                                                  **{mark: True for mark in KEPT_MARKS if m.get(mark)},
@@ -828,6 +854,27 @@ class Context:
         self._saving = loop.run_in_executor(None, write)
         self._saving.add_done_callback(
             lambda _: self._save_again and loop.call_soon(self._write_conversations))
+
+    def write_conversations_now(self) -> None:
+        """At once, on this thread, and waited for: something was deleted (forget.py), and the next check reads the
+        file. The usual write (_write_conversations) happens in the background, whenever."""
+        text = json.dumps({d: {"at": time.time() - c.idle_seconds(),
+                               **{line: getattr(c, line) for line in PROMPT_LINES if getattr(c, line, "")},
+                               "messages": [{"role": m.get("role", "user"), "content": text_of(m.get("content")),
+                                             **({"query": m["query"]} if m.get("query") else {}),
+                                             **{mark: True for mark in KEPT_MARKS if m.get(mark)},
+                                             "at": round(m.get("at", time.time()), 1)}
+                                            for m in c.messages]}
+                           for d, c in self._conversations.items()
+                           if not d.startswith("sim:") and c.idle_seconds() < CONVERSATION_TTL_S})
+        tmp = CONVERSATIONS_FILE.with_suffix(".json.tmp")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with open(fd, "w", closefd=True) as f:
+            f.write(text)
+            f.flush()
+            os.fsync(fd)
+        os.replace(tmp, CONVERSATIONS_FILE)
 
     def forget_expired(self) -> None:
         """Let go of what was said more than a day ago (CONVERSATION_TTL_S), in memory and in the file:
@@ -999,6 +1046,44 @@ def _bearer(request: web.Request) -> str:
     return auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
 
 
+NOT_HOME = ("Puck is on a network it doesn't know as home: only paired devices get a token here "
+            "(tools/puck homenet --here, on Puck's machine, makes it home)")
+_SAID_UNPROVEN: set[str] = set()
+
+
+def _unproven(request: web.Request, away: Away, device: str) -> web.Response | None:
+    """None when a paired body's config check may have its own token. It proves it holds its key (X-Puck-Proof, an HMAC
+    with it of its nonce and Device-Id: Away.proof_ok), and off home it must: anyone can say its Device-Id, which is on
+    the air. At home a watch app that doesn't send one yet is let in, as before (said once a device); a wrong one
+    never is."""
+    proof = request.headers.get("X-Puck-Proof", "")
+    if proof:
+        if away.proof_ok(device, request.headers.get("X-Puck-Nonce", ""), proof):
+            return None
+        _warn_rarely("proof", "refused a config check from %s as %s: its proof of the key is wrong", request.remote, device)
+        return web.json_response({"error": "wrong proof"}, status=403)
+    if not _home_or_here(request):
+        _warn_rarely("no-proof", "refused a config check from %s as %s off home: no proof of its key", request.remote,
+                     device)
+        return web.json_response({"error": "not a home network",
+                                  "message": "off home a paired device proves it is itself (a newer watch app)"},
+                                 status=403)
+    if device not in _SAID_UNPROVEN and len(_SAID_UNPROVEN) < MAX_DEVICES:
+        _SAID_UNPROVEN.add(device)
+        log.info("%s is paired and sent no proof of its key (an older watch app): taken at home, refused off it", device)
+    return None
+
+
+def _home_or_here(request: web.Request) -> bool:
+    """On a home network (homenet.py, announce.Keeper sets ctx.at_home), or asked from this machine itself (devsim),
+    not through a proxy: where the shared token may be handed out and used."""
+    if getattr(request.app["ctx"], "at_home", True):
+        return True
+    proxied = any(h in request.headers for h in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded")) \
+        or any(h.lower().startswith("tailscale-") for h in request.headers)
+    return request.remote in ("127.0.0.1", "::1") and not proxied
+
+
 def _forwarded_for(request: web.Request) -> str:
     """Who is on the other end of a Funnel request (for the log and the pairing list only: it is
     whatever the proxy says, never a reason to trust anyone)."""
@@ -1045,6 +1130,16 @@ async def ota(request: web.Request) -> web.Response:
         refused = _away_refusal(request, away, device)
         if refused is not None:
             return refused
+    elif _paired_as(ctx, device) == device:
+        # A paired body gets its own token below. Its Device-Id is on the air, so off home it proves it holds its key.
+        if (refused := _unproven(request, away, device)) is not None:
+            return refused
+    elif not _home_or_here(request):
+        # Off home (homenet.py) the shared token isn't handed out: it opens a conversation with Puck, and a cafe's
+        # network is everybody's.
+        _warn_rarely("not-home", "refused a config check from %s (%s): not a home network, and it isn't paired",
+                     request.remote, device)
+        return web.json_response({"error": "not a home network", "message": NOT_HOME}, status=403)
     try:
         body = await request.json()
     except Exception:
@@ -1260,6 +1355,77 @@ def _require_local_debug(request: web.Request) -> None:
             text="local debug only: POST to http://127.0.0.1:<port>/... with the header X-Puck-Debug: 1\n")
 
 
+_ASKS: dict[str, list[float]] = {}
+
+
+async def ask_by_text(request: web.Request) -> web.Response:
+    """POST /puck/ask {"text": "..."} with "Authorization: Bearer <a Shortcut's token>" (ask.py): a typed question,
+    answered as the watch is, as JSON. From away where Tailscale reaches the away listener, or at home on this one;
+    only a token made on this machine for this door gets in (one overheard on the home Wi-Fi opens nothing from away),
+    and no more than 20 questions a minute for each. 503 "busy" while another answer goes on for too long."""
+    away = bool(request.app.get("away"))
+    name = ask_mod.who(request.headers.get("Authorization", ""), "away" if away else "home")
+    if name is None:
+        raise web.HTTPUnauthorized(text="a Shortcut's token for this address: tools/puck ask add NAME"
+                                        f"{'' if away else ' --home'}, on Puck's machine\n")
+    if not away and not _home_or_here(request):   # (a --home token travels in plain http: home only, as it says)
+        _warn_rarely("ask-not-home", "refused a Shortcut's question from %s off home", request.remote)
+        return web.json_response({"say": "I'm not on my home network, so I only answer through Tailscale here.",
+                                  "error": "not a home network"}, status=403)
+    now = time.monotonic()
+    recent = [t for t in _ASKS.get(name, []) if now - t < 60]
+    if len(recent) >= 20:
+        raise web.HTTPTooManyRequests(text="twenty a minute at most\n")
+    _ASKS[name] = recent + [now]
+    body = await _body(request)
+    text = body.get("text") if isinstance(body.get("text"), str) else ""
+    if not text.strip():
+        raise web.HTTPBadRequest(text='{"text": "what to ask"}\n')
+    def still_there() -> bool:   # (a Shortcut that gave up waiting is answered no more: aiohttp goes on otherwise)
+        return (t := request.transport) is not None and not t.is_closing()
+    try:
+        return web.json_response(await ask_mod.answer(request.app["ctx"], text, name, still_there))
+    except ask_mod.Busy as e:
+        return web.json_response({"say": str(e), "sentences": [str(e)], "busy": True}, status=503)
+    except ask_mod.Gone:
+        return web.Response(status=499, text="gone\n")   # (nobody is there to read it)
+
+
+async def forget_local(request: web.Request) -> web.Response:
+    """POST /puck/local/forget {"turns": [{"day": "2026-12-20", "at": "...", "heard": "...", "turn": "..."}],
+    "journal": true}: delete these exchanges for good (forget.py) here, where Puck's memory of the conversation is,
+    check every file, and answer with the receipt. This machine, and Puck's own user (the device token, which only it
+    can read), only. All of them, however many: one that isn't found is counted in the receipt ("not_found")."""
+    _require_local_debug(request)
+    if not away_mod.same(request.headers.get("Authorization", ""), f"Bearer {request.app['ctx'].settings.token}"):
+        raise web.HTTPForbidden(text="Puck's own user only: the Authorization header carries data/device_token\n")
+    body = await _body(request)
+    wanted = body.get("turns") if isinstance(body.get("turns"), list) else []
+    ctx: Context = request.app["ctx"]
+
+    def find() -> list:
+        gone, days = {}, {}
+        for t in wanted:
+            try:
+                day, at = date.fromisoformat(str(t["day"])), datetime.fromisoformat(str(t["at"]))
+                heard, turn = str(t["heard"]), str(t.get("turn") or "")
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if at.tzinfo is not None:
+                at = at.astimezone().replace(tzinfo=None)
+            if day not in days:
+                days[day] = forget_mod.exchanges(day)   # (each day read once)
+            for e in days[day]:
+                if (e.turn == turn) if (turn and e.turn) else (e.heard.strip() == heard.strip() and e.near(at)):
+                    gone[id(e)] = e
+        return list(gone.values())
+
+    gone = await asyncio.to_thread(find)
+    stripped = forget_mod.strip_conversations(gone, ctx)   # here, on the server's own thread
+    receipt = await asyncio.to_thread(forget_mod.forget, gone, body.get("journal") is not False, stripped, len(wanted))
+    return web.json_response(receipt)
+
+
 async def mark_flashed(request: web.Request) -> web.Response:
     """Local only: flash-puck.sh put these assets on this puck over USB (it can't report which
     assets it has), so they aren't sent again over Wi-Fi.
@@ -1460,7 +1626,7 @@ def _local_away(request: web.Request) -> Away:
 async def _body(request: web.Request) -> dict:
     try:
         body = await request.json()
-    except ValueError:
+    except (ValueError, LookupError, RecursionError):   # (not JSON, not in its charset, a charset nobody has, too deep)
         raise web.HTTPBadRequest(text="the body must be a JSON object\n")
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="the body must be a JSON object\n")
@@ -1736,6 +1902,10 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
                 _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
                 raise web.HTTPUnauthorized()
         elif away_mod.same(request.headers.get("Authorization", ""), f"Bearer {ctx.settings.token}"):
+            if not _home_or_here(request):   # (off home the shared token isn't handed out, nor taken: homenet.py)
+                _warn_rarely("voice-not-home", "rejected voice connections from %s: the shared token, off home",
+                             request.remote)
+                raise web.HTTPForbidden(text="not a home network: only paired devices connect here\n")
             own_key = False
         else:
             _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
@@ -1823,6 +1993,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_get("/puck/assets.bin", assets_download)
     app.router.add_post("/puck/debug/update", request_update)
     app.router.add_post("/puck/debug/flashed", mark_flashed)
+    app.router.add_post("/puck/local/forget", forget_local)
+    app.router.add_post("/puck/ask", ask_by_text)
     app.router.add_post("/puck/debug/reset-offer", reset_offer)
     app.router.add_post("/puck/debug/snapshot", request_snapshot)
     app.router.add_post("/puck/debug/tool", queue_tool)
@@ -1845,7 +2017,9 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
 
     async def on_startup(_app: web.Application) -> None:
         dictation.recover()   # a lab entry the server went down in the middle of
-        ctx.warm_brain()
+        # The conversation that goes on next, as its prompts will begin (the place and the body included): its
+        # first answer then finds the box has read it. An empty one, as before, began like no real prompt at all.
+        ctx.warm_brain(ctx.likely_next() if hasattr(ctx, "likely_next") else None)
         # The box's embedding model, so the first "search my notes" isn't the one that pays for
         # loading it (cold that took longer than Puck waits; warm it is about six seconds).
         if (mine := getattr(getattr(ctx, "brain", None), "own", None)) is not None:
@@ -1854,7 +2028,20 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         # The ways of asking that meant.py matches against, taken in behind the scenes: without this
         # the first guess of the day waits for a hundred of them.
         app["meant"] = asyncio.create_task(asyncio.to_thread(meant.prepare))
+        # The meaning model itself. What it knows is read from disk without it, so it used to load only when a
+        # new sentence came: the first command guess or notes search after a start waited for it (1.8 s, box).
+        app["meaning_model"] = asyncio.create_task(asyncio.to_thread(meaning.load))
         app["forgetting"] = asyncio.create_task(forget_ended_conversations())
+        # Where it is, for watches on the home network to find (mDNS; announce.py, PUCK_ANNOUNCE=off: not), and whether
+        # this network is home at all (homenet.py: off home, no announcement and no shared token), every minute.
+        settings = getattr(ctx, "settings", None)
+        if settings is not None and isinstance(getattr(settings, "public_host", None), str):
+            app["announcer"] = announce.Keeper(ctx, settings.port, settings.token,
+                                               fixed=settings.public_host if os.environ.get("PUCK_PUBLIC_HOST") else "")
+            try:
+                await app["announcer"].start()
+            except Exception:  # noqa: BLE001 -- never a reason not to start
+                log.exception("couldn't look at the network or announce Puck on it")
         if not getattr(ctx, "voice_ready", True):
             app["voice_loader"] = asyncio.create_task(_load_voice_until_ready(ctx))
         elif getattr(ctx, "pin_lines", None) is not None:
@@ -1888,6 +2075,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.on_shutdown.append(on_shutdown)
 
     async def on_cleanup(_app: web.Application) -> None:
+        if "announcer" in app:
+            await app["announcer"].stop()
         if "away_runner" in app:
             await app["away_runner"].cleanup()
         if getattr(ctx, "locator", None) is not None:
@@ -1934,6 +2123,7 @@ def build_away_app(ctx: Context) -> web.Application:
     app.router.add_get("/puck/firmware.bin", firmware_download)
     app.router.add_get("/puck/assets.bin", assets_download)
     app.router.add_post("/puck/snapshot", snapshot_upload)  # one-time key, as on the LAN
+    app.router.add_post("/puck/ask", ask_by_text)            # a Shortcut's token, as on the LAN (ask.py)
     return app
 
 
@@ -1987,9 +2177,18 @@ class NotTooOften(logging.Filter):
 
 
 def main() -> None:
-    to_journal = logging.StreamHandler()
-    to_journal.setFormatter(OneLine("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"))
-    logging.basicConfig(level=logging.INFO, handlers=[to_journal])
+    # Everything to Puck's own log (data/log, privlog.py), and to the system journal each line without the words that
+    # were filled into it, unless PUCK_JOURNAL_DETAIL=full: a line can't be taken out of the journal, and what was
+    # said to Puck can be deleted for good (forget.py).
+    privlog.setup(OneLine("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"))
+    logging.getLogger().addHandler(trace.WarningsToTrace())   # what went wrong in a turn is part of it
+    log.info("Puck's own log: %s (kept %d days); the journal gets %s lines", privlog.LOG_DIR, privlog.keep_days(),
+             privlog.journal_detail())
+    try:   # receipts from before 1.15 carried the salt of their own hashes: those hashes go (forget.py)
+        if upgraded := forget_mod.upgrade_receipts():
+            log.info("%d receipts of deletions had their hashes taken out: they can't be checked again", upgraded)
+    except OSError as e:
+        log.warning("couldn't look at the receipts of deletions: %s", type(e).__name__)
     logging.getLogger("aiohttp.server").addFilter(NotTooOften())
     for noisy in ("httpx2", "httpx", "faster_whisper"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

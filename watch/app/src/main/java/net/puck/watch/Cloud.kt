@@ -55,6 +55,18 @@ class Cloud(private val n: Int = 1100, seed: Int = 7) {
         for (i in 0 until n) { u[i] = dice.nextFloat(); v[i] = dice.nextFloat(); w[i] = dice.nextFloat() }
     }
 
+    /**
+     * Every dot in its place in [scene] at once, drawn [scale] times as big, growing back to full size by itself
+     * from there: Puck as the tile showed it (TileFace.SCALE), coming alive.
+     */
+    fun wake(scene: Scene, scale: Float = 1f) {
+        step(0f, scene, 0f)
+        size = scale
+    }
+
+    /** Puck's eyes shut, whatever the time: the tile's picture of it blinking (Portrait). */
+    var eyesShut = false
+
     /** A push outward: a tap was felt, the next step came up. */
     fun kick(strength: Float = 1f) {
         for (i in 0 until n) {
@@ -303,7 +315,7 @@ class Cloud(private val n: Int = 1100, seed: Int = 7) {
         when {
             f < 0.11f -> {   // the eyes: on the front, blinking every few seconds
                 val side = if (c < 0.5f) -1 else 1
-                val blink = if (frac(t / 4.3f) > 0.965f) 0.12f else 1f
+                val blink = if (eyesShut || frac(t / 4.3f) > 0.965f) 0.12f else 1f
                 val r = 0.05f * sqrt(a)
                 at(side * 0.1f + r * cos(b * full), 0.26f + r * 1.35f * blink * sin(b * full), 0.21f); pTint = 1f; pLight = 1.3f
             }

@@ -1,0 +1,82 @@
+#!/bin/bash
+# Puck on a Wear OS emulator, to look at: installs a debug build, allows everything it asks for, gives it a timer and
+# wrist readings, puts its tile in the carousel, and takes pictures of the tile and of Puck's own screen. Then reads
+# the log for a crash of Puck's, or for the tile renderer giving up on the tile's live values. The workflow
+# (.github/workflows/watch.yml) runs it on every change to watch/; by hand, in watch/, with an emulator already up:
+#
+#   ./emulator-look emulator-5584 app/build/outputs/apk/debug/app-debug.apk /tmp/look
+#
+# The serial has no default on purpose, and only an emulator's is taken: a real watch is often on adb at the same
+# time, and this writes into the app's storage. The APK must be a debug build (the timer and the readings go in
+# through run-as, which a release build refuses), made with addresses that lead nowhere, as every copy for an
+# emulator is: ../tools/watch-build :app:assembleDebug -PpuckServer=10.0.2.2:9 -PpuckAway=https://127.0.0.1:9.
+# It opens Puck, and opened from the tile Puck tries to talk at once.
+set -eu
+[ $# -eq 3 ] || { sed -n '2,13p' "$0"; exit 2; }
+serial=$1; apk=$2; out=$3
+case "$serial" in emulator-*) ;; *) echo "$serial isn't an emulator: not touching it" >&2; exit 2 ;; esac
+E="adb -s $serial"
+mkdir -p "$out"
+pkg=net.puck.watch
+
+sdk=$($E shell getprop ro.build.version.sdk | tr -d '\r')
+px=$($E shell wm size | grep -o '[0-9]*x[0-9]*' | tail -1); w=${px%x*}
+echo "API $sdk, $px px, density $($E shell wm density | grep -o '[0-9]*$')"
+$E shell input keyevent KEYCODE_WAKEUP
+$E shell svc power stayon true
+$E shell settings put system screen_off_timeout 1800000
+$E shell dumpsys battery unplug   # or the charging screen covers everything
+
+$E install -r -g "$apk" | grep -q Success || { echo "couldn't install $apk" >&2; exit 1; }
+$E logcat -c   # from here on, all of it is kept (logcat.txt)
+# What Puck asks for on this version of Android, all of it allowed, or its question covers the screen. Below
+# Android 16 (Wear OS 6) it asks for BODY_SENSORS; from it, for the health.* permissions.
+for p in RECORD_AUDIO POST_NOTIFICATIONS ACTIVITY_RECOGNITION BODY_SENSORS BODY_SENSORS_BACKGROUND \
+         health.READ_HEART_RATE health.READ_HEALTH_DATA_IN_BACKGROUND health.READ_SKIN_TEMPERATURE; do
+  $E shell pm grant $pkg android.permission.$p >/dev/null 2>&1 || true   # one this Android doesn't have
+done
+$E shell run-as $pkg true || { echo "$apk isn't a debug build: run-as refuses it" >&2; exit 1; }
+
+now=$(( $($E shell date +%s | tr -d '\r') * 1000 ))
+day=$($E shell date +%F | tr -d '\r')
+q='&quot;'
+put() {   # put FILE XML: one of Puck's shared preferences, written as the app writes them
+  $E shell am force-stop $pkg
+  $E shell "run-as $pkg mkdir -p shared_prefs"
+  echo "<?xml version='1.0' encoding='utf-8' standalone='yes' ?><map>$2</map>" | $E shell "run-as $pkg sh -c 'cat > shared_prefs/$1'"
+}
+# A PCR timer half run down, another after it, and what the wrist last read.
+put timers.xml "<string name=\"list\">[{${q}id${q}:1,${q}label${q}:${q}pcr${q},${q}end${q}:$((now + 450000)),${q}duration${q}:900,${q}ringing${q}:false},{${q}id${q}:2,${q}label${q}:${q}digest${q},${q}end${q}:$((now + 1800000)),${q}duration${q}:3600,${q}ringing${q}:false}]</string>"
+put body.xml "<int name=\"heart_rate\" value=\"107\" /><long name=\"heart_rate_t\" value=\"$now\" /><int name=\"steps_today\" value=\"5960\" /><long name=\"steps_today_t\" value=\"$now\" /><string name=\"steps_day\">$day</string>"
+
+$E shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE --es operation add-tile \
+  --ecn component $pkg/$pkg.PuckTile | grep -o 'result=.*' || true
+sleep 3
+
+tile() {   # from the watch face, a swipe from right to left: the first tile, which is Puck's now
+  $E shell input keyevent KEYCODE_WAKEUP
+  $E shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1
+  sleep 2
+  # Slow: Wear OS 3's watch face let a quick swipe go by.
+  $E shell input touchscreen swipe $((w * 9 / 10)) $((w / 2)) $((w / 13)) $((w / 2)) 600
+  sleep 4
+}
+shot() { $E exec-out screencap -p > "$out/$1.png"; echo "$out/$1.png"; }
+tile; shot tile
+sleep 4; shot tile-4s-later   # the countdown and the ring run by themselves: these differ by four seconds
+$E logcat -d -s PuckTile:I | grep renderer | tail -1 || true
+
+$E shell am start -n $pkg/.MainActivity >/dev/null; sleep 6; shot puck
+put protocol.xml "<string name=\"open\">{${q}slug${q}:${q}pcr${q},${q}title${q}:${q}PCR${q},${q}step${q}:2,${q}moved${q}:$now,${q}told${q}:true,${q}timer_at${q}:0,${q}steps${q}:[{${q}cue${q}:${q}Thaw the master mix on ice${q},${q}seconds${q}:0},{${q}cue${q}:${q}Add 2 µl of the forward primer and 2 µl of the reverse primer, then spin the tubes down briefly${q},${q}seconds${q}:300},{${q}cue${q}:${q}Into the cycler${q},${q}seconds${q}:0}]}</string>"
+$E shell am start -n $pkg/.MainActivity >/dev/null; sleep 6; shot protocol
+put protocol.xml ""
+# As a tap on the tile opens it: listening at once. With nowhere to go it says why it can't, which is the point.
+$E shell am start -n $pkg/.MainActivity --ez talk true >/dev/null; sleep 12; shot talk
+$E shell am force-stop $pkg
+
+$E logcat -d -v threadtime > "$out/logcat.txt"
+grep -E "I PuckTile|PuckClient" "$out/logcat.txt" | head -20 || true
+bad=0
+if grep -A12 "FATAL EXCEPTION" "$out/logcat.txt" | grep -q "$pkg"; then echo "Puck crashed: see logcat.txt" >&2; bad=1; fi
+if grep -q "Dynamic type expression limit" "$out/logcat.txt"; then echo "the tile has more live values than the renderer allows: nothing on it moves" >&2; bad=1; fi
+exit $bad

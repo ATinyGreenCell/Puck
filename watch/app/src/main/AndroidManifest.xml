@@ -58,6 +58,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:theme="@style/Puck"
             android:exported="true"
             android:launchMode="singleTask">
             <intent-filter>
@@ -74,6 +75,13 @@
             android:launchMode="singleInstance" />
 
         <receiver android:name=".TimerReceiver" android:exported="false" />
+        <!-- A ready-made build told where its Puck is, from a computer (Setup.kt, README). INSTALL_PACKAGES is
+             signature|privileged: adb's shell, root and the system hold it, and `pm grant` can't give it to an app (as it
+             can DUMP, which has the development flag). -->
+        <receiver
+            android:name=".Setup"
+            android:exported="true"
+            android:permission="android.permission.INSTALL_PACKAGES" />
         <!-- Alarms and background readings don't survive a restart of the watch: set up again. -->
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
@@ -91,7 +99,7 @@
             <intent-filter>
                 <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
             </intent-filter>
-            <meta-data android:name="androidx.wear.tiles.PREVIEW" android:resource="@drawable/ic_puck" />
+            <meta-data android:name="androidx.wear.tiles.PREVIEW" android:resource="@drawable/tile_preview" />
         </service>
 
         <!-- On the watch face: the next timer counting down (the face ticks it), else Puck. -->

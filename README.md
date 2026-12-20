@@ -26,85 +26,115 @@ one person: read **Limits** before relying on it.
   when a question needs a source, and says where the answer came from.
 - **Memory.** It remembers the day's conversation and, overnight, a few lasting facts about your
   work. These only come from things you said, never from Puck's own answers.
+- **Deleting for good, and showing it.** Say "forget what I just said", and the exchange goes from every
+  place Puck keeps anything, along with what it learned from it. Then every file is read again to check, and you
+  get a receipt that holds no words and can be checked again later. A whole day, everything it heard, or a factory
+  reset work the same way.
 - **On the watch:** heart rate and steps on request, a flashlight, a red night mode for dark rooms,
-  and a three-tap way to make it stop talking.
+  a three-tap way to make it stop talking, and a tile that is Puck itself, with your timers around it.
+- **From an iPhone or an Apple Watch**, through a Siri Shortcut that asks the same Puck.
 - **Optional:** a voiceprint that can ignore voices other than yours (weak; see Limits), wake-word
-  training data, and access from away via Tailscale Funnel.
+  training data, and access from away via Tailscale.
 
 ## Limits
 
 - **One user, English only, one lab.** Puck has no accounts, and everything is shared by whoever
-  talks to it.
+  talks to it. At home, any device on your Wi-Fi that asks gets the key to talk to it, unless you pair
+  your watches and leave it at that; on a network Puck doesn't know as home it gives nothing away.
 - **The voiceprint is weak.** On a small microphone across a room, two recordings of the same person
   are only about 0.5 alike. It judges only long, clear speech, and "only answer me" is off by default.
 - **Answers are only as good as the language model.** The safety checks on numbers were tuned
-  against one model (see below). A smaller model will decline more often and get more wrong.
+  against one model family (Qwen's ~35B mixture of experts). A smaller model will decline more often
+  and get more wrong.
 - **It is not a safety device.** It refuses to guess the numbers it can't check, but confirm anything
   that goes into a flask.
+- **Deleting has honest limits**, written down in [server/README.md](server/README.md#your-data-only-yours-and-deleted-for-good-when-you-say-so):
+  an SSD may keep old blocks, swap that isn't encrypted may hold what your model server was shown, and copies you
+  made elsewhere are yours to delete.
 - **Bench hardware.** The firmware for the round-screen bench device (an ESP32-S3 board) is not in
   this repository yet. The watch app and a simulated device are.
 
 ## What you need
 
-The honest minimum for Puck to be good at its job, not just to start:
+The honest minimum for Puck to be good at its job, not just to start. `python -m puck_server.hardware`
+(after `uv sync`, in `server/`) looks at a machine and says whether it is enough, and why.
 
 | Part | Tested | Minimum that works well | Works, but worse |
 |---|---|---|---|
-| Server | Linux laptop, Core i7-11800H (8 cores), 32 GB RAM, RTX 3080 Laptop (8 GB) | Linux x86-64, 16 GB RAM, NVIDIA GPU with 6 GB or more | No GPU: CPU speech recognition, about 0.5 s more per sentence spoken, and lab words misheard more often |
-| Language model | Qwen4-35B-A3B on a Tiiny AI Pocket Lab NPU box, about 25 tokens/s | A model of the ~30B mixture-of-experts class behind an Ollama-compatible `/api/chat` | Smaller models: untested here; expect more refusals. Or Claude through the API (`PUCK_BRAIN=claude`, paid) |
-| Speech recognition | Cohere Transcribe 2 on the GPU, with Parakeet for lab words | The same | `PUCK_STT_MODEL=parakeet` on the CPU |
-| Voice | Kokoro (82M) on the GPU, 0.13 s per phrase | The same | Kokoro on the CPU, about 0.5 s per phrase |
-| Something to talk to | Pixel Watch 4 (Wear OS 7) | Any Wear OS 3+ watch (Galaxy Watch 4 or later, any Pixel Watch) | `devsim`, a simulated device, for trying it at a desk |
-| Network | Watch and server on one home Wi-Fi | The same | From away: Tailscale Funnel, set up separately |
+| Language model | Qwen4-35B-A3B on a Tiiny AI Pocket Lab's NPU, 25 to 36 tokens a second | A ~35B mixture-of-experts model (Qwen3-30B-A3B class) at 4-bit, about 20 GB, behind Ollama, llama.cpp's `llama-server`, LM Studio or vLLM: a 24 GB graphics card, or an Apple Silicon Mac with 32 GB or more | 32 GB of memory and no graphics card: it works, but the first word after a long question comes seconds later. Smaller models: untested here; expect more refusals |
+| The rest of the server (hearing, voice, memory) | A Linux laptop (8 cores, 32 GB, an 8 GB RTX 3080); and on its own, the Tiiny box's ARM cores | A few processor cores and about 3 GB of memory beside the model | No graphics card: speech recognition (Parakeet) on the processor, 0.2 to 0.3 s a sentence on the Tiiny box's ARM cores |
+| Something to talk to | Pixel Watch 4 (Wear OS 7) | Any Wear OS 3+ watch: a Galaxy Watch 4 or later, any Pixel Watch | An iPhone or Apple Watch through a Siri Shortcut (no Puck voice, Siri's); `devsim`, a simulated device, for trying it at a desk |
+| Network | Watch and server on one home Wi-Fi | The same | From away: Tailscale, set up separately (read its warning first) |
 
-Measured on the tested setup: with the model's read-ahead, the first spoken word comes 0.3 to 0.45 s
-after you stop talking for an ordinary question. Speech models use about 5.3 GB of GPU memory, and
-the server processes about 7 GB of RAM. Web search uses the free public endpoints of Exa, then
-Parallel. They need no key but have daily limits.
+Measured on the tested setups: the first spoken word comes 0.3 to 0.45 s after you stop talking with a
+graphics card and the model's read-ahead, and 0.9 to 2.3 s with everything on the Tiiny box. Web search uses
+the free public endpoints of Exa, then Parallel. They need no key but have daily limits.
 
 ## Getting started
 
-The server needs Python 3.12 and [uv](https://docs.astral.sh/uv/).
+### The quick way
+
+On Linux or macOS, with [uv](https://docs.astral.sh/uv/) installed and a language model server running:
 
 ```sh
-cd server
-uv sync
+tools/install                  # add --pull-model to fetch qwen3:30b-a3b through Ollama (about 19 GB)
 ```
 
-Models go in `server/models/` (about 5.4 GB with Cohere, 1.3 GB without; they are not in this repository):
-
-| File or folder | What it is | Licence |
-|---|---|---|
-| `asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/` | Parakeet TDT 0.6B, from the sherpa-onnx releases | CC-BY-4.0 |
-| `asr/cohere-transcribe-2.0/` | Cohere Transcribe 2 (optional, needs a GPU and `cohere-requirements.txt`) | check Cohere's terms |
-| `kokoro-v1.0.onnx`, `voices-v1.0.bin` | Kokoro TTS, from the kokoro-onnx releases | Apache-2.0 |
-| `embeddinggemma-300m/` | EmbeddingGemma 300M (ONNX), to match reworded commands | Gemma terms |
-| `speaker/wespeaker_en_voxceleb_CAM++.onnx` | CAM++ speaker model, for the optional voiceprint | Apache-2.0 |
-
-Point it at a language model. The default brain speaks Ollama's `/api/chat`:
-
-```sh
-export PUCK_TIINY_URL=http://localhost:11434        # Ollama, or a Tiiny box
-export PUCK_TIINY_MODEL=qwen3:30b-a3b               # whatever your endpoint serves
-export PUCK_STT_MODEL=parakeet                      # if there is no NVIDIA GPU
-.venv/bin/puck-server
-```
+It checks the machine, sets up the server, fetches the hearing, voice and meaning models from their
+publishers (about 1 GB, each pinned to a release and checked against its sha256), finds your model server,
+writes your settings to `~/.config/puck/puck.env` (readable by you alone), and starts Puck as a service of your
+own (systemd on Linux, launchd on macOS). Run it again after an update. Nothing in it needs the administrator.
 
 Try it without any hardware (it synthesises your question, streams it over the real protocol, and
 prints what comes back):
 
 ```sh
-.venv/bin/python -m puck_server.devsim "How much sodium chloride for 500 mL of 1 M?"
+cd server && .venv/bin/python -m puck_server.devsim "How much sodium chloride for 500 mL of 1 M?"
 ```
 
-Run it for good with the user units in `server/systemd/`: the server, plus three nightly jobs (a
-report, long-term memory, and the voiceprint).
+### By hand
+
+The server needs Python 3.12 and uv: `cd server && uv sync`. Models go in `server/models/` (they are
+not in this repository; `tools/install` lists exactly which files, with their sources):
+
+| File or folder | What it is | Licence |
+|---|---|---|
+| `asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/` | Parakeet TDT 0.6B, from the sherpa-onnx releases | CC-BY-4.0 |
+| `asr/cohere-transcribe-2.0/` | Cohere Transcribe 2 (optional, needs a GPU and `cohere-requirements.txt`) | check Cohere's terms |
+| `kokoro-v1.0.int8.onnx` (or `kokoro-v1.0.onnx`), `voices-v1.0.bin` | Kokoro TTS, from the kokoro-onnx releases | Apache-2.0 |
+| `embeddinggemma-300m/` | EmbeddingGemma 300M (ONNX), to match reworded commands | Gemma terms |
+| `speaker/wespeaker_en_voxceleb_CAM++.onnx` | CAM++ speaker model, for the optional voiceprint | Apache-2.0 |
+
+Point it at your language model and start it:
+
+```sh
+export PUCK_MODEL_API=openai                         # llama-server, LM Studio, vLLM; "ollama" (the default) for Ollama
+export PUCK_MODEL_URL=http://127.0.0.1:8080          # where it listens
+export PUCK_LOCAL_MODEL=qwen3-30b-a3b                # whatever it serves
+export PUCK_STT_MODEL=parakeet                       # without an NVIDIA GPU
+.venv/bin/puck-server
+```
+
+Every setting is listed in [server/README.md](server/README.md#running).
 
 ### The watch
 
-Set `puckServer` in `watch/gradle.properties` to your server's LAN address and port, and the same
-address in `watch/app/src/main/res/xml/network_security_config.xml`. Then build a **release** build
-and install it with adb:
+**The ready-made app** is on the [Releases](../../releases) page. It has no addresses built in: install it, then
+tell it where Puck is, from your computer, with the watch on adb (Wireless debugging):
+
+```sh
+adb install puck-watch.apk
+adb shell am broadcast -a net.puck.watch.SETUP -n net.puck.watch/.Setup --es home 192.168.1.10:8000
+```
+
+`home` is your server's address on your Wi-Fi (`tools/install` prints the exact line). Add
+`--es away https://<name>.<tailnet>.ts.net` if you set up access from away; the watch then shows a code to
+approve on the server (`tools/puck-net pair`), and from then on it is paired: it trusts only answers signed with
+its own key, and follows Puck by itself if Puck's address on your Wi-Fi changes. Only adb and the system can send
+that setup message.
+
+**To build it yourself**, set `puckServer` (and `puckAway`, if any) in `watch/gradle.properties` and build a
+**release** build (debug builds decode audio too slowly):
 
 ```sh
 cd watch
@@ -112,8 +142,20 @@ cd watch
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-Use a release build: debug builds decode audio too slowly. Tap the watch to talk, tap three times to
-make it stop, and press the crown to leave.
+An app you build is signed with your own key, so it can't be installed over the ready-made one: uninstall
+that first. Tap the watch to talk, tap three times to make it stop, and press the crown to leave.
+
+### An iPhone or an Apple Watch
+
+There is no Apple app, but a Siri Shortcut can ask the same Puck and read the answer out, from an iPhone,
+an Apple Watch, a HomePod or CarPlay: [the recipe](server/README.md#apple-watch-and-iphone-puck-through-a-siri-shortcut).
+
+### From away
+
+Puck is only on your own network unless you choose otherwise. Tailscale can reach it from away: **Serve** keeps
+it to your own devices on your tailnet, **Funnel** puts it on the internet, where only a paired watch or a
+Shortcut's own token gets in. Either way you are opening a door to everything Puck keeps: read
+[the warning](server/README.md#away-from-home-tailscale-funnel-and-the-wi-fi-list) before you do.
 
 ## How it fits together
 
@@ -132,19 +174,29 @@ a fork of it can be Puck's body as well as the watch. The session (`session.py`)
 sentence is: a command, an answer to a question Puck asked, part of a lab entry, or a question for
 the model.
 
-## Privacy
+## Your data
 
-Everything runs on your machines except web lookups. Those carry only the words of your question:
-never your notebook, your dictated entries, your to-do list or what Puck remembers about you.
-Recordings of your voice are kept in `server/data/audio`, to learn your voiceprint and to train a
-wake word, and never leave the server. Logs, conversations and the notebook are plain files you can
-read and delete.
+Everything Puck keeps stays on the machine it runs on, readable by its own user only. Only the words of a web
+search, a place for the weather, the watch's public address (to find the town) and a paper search ever leave it,
+and each is written down with exactly what went out: never your notebook, your dictated entries, your to-do list,
+what Puck remembers about you, or any audio. Your language model server sees each question with the day's
+conversation, so keep that on your own machine too.
+
+- **Puck's own log** has every line, words included (`tools/puck-log`); the system journal gets the same lines
+  with the words left out.
+- **The rich log** keeps each exchange whole: what was heard, what the model was shown and wrote back, every page a
+  search found. It is there so you can find out why Puck answered as it did, or hand a day of it to a coding
+  assistant of your own. `PUCK_RICH_LOG=off` keeps none.
+- **Deleting:** "forget what I just said", or `tools/puck-forget --last | --words ... | --day ... | --reset brain |
+  --reset factory`. Each ends with a check of every file and a receipt you can check again later
+  (`--verify`). How it works, how its tests prove it, and what it can't promise:
+  [server/README.md](server/README.md#your-data-only-yours-and-deleted-for-good-when-you-say-so).
 
 ## Extending it
 
 [AGENTS.md](AGENTS.md) is written for a coding agent or a person adding to Puck. It covers where things
-live, how to add a command, how the checks on numbers work, and how to run the tests (about 1,800 of
-them, ten minutes).
+live, how to add a command, how the checks on numbers and on deleting work, and how to run the tests (about 2,000
+of them, ten minutes).
 
 ## Licence
 

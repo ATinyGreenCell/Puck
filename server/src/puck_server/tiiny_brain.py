@@ -8,6 +8,7 @@ and a lab unit nobody said is ever spoken. After a lookup, the ones on the pages
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -16,8 +17,9 @@ from collections.abc import AsyncIterator
 from datetime import date
 
 import aiohttp
+from aiohttp.http_exceptions import LineTooLong
 
-from . import beside, boxcheck, commands, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing
+from . import beside, boxcheck, modelapi, commands, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing, trace
 from .brain import Conversation, pop_speech_chunks, text_of
 from .personality import DEFAULT_MANNER
 from .config import Settings
@@ -237,6 +239,11 @@ _DISCUSSION = re.compile(
     r"how (?:should|would) (?:i|we) (?:go about|approach|plan))\b", re.I)
 
 NUM_PREDICT = 200
+# One answer has an end, whatever the server does: one that keeps the stream open with keep-alive comments and never
+# sends a word was waited for for ever (the read timeout only counts silence). Thinking hard takes up to THINK_S.
+ANSWER_S = 180.0
+LONG_ANSWER_S = 600.0
+USAGE_WAIT_S = 0.5       # for an OpenAI-style server's count of what it read, sent after its last piece (if at all)
 
 # Strengths Puck will not say from its own memory: these go into a flask. Measured on 24 bench
 # questions (2026-12-10): every concentration the box got wrong was one of these units -- 500 ug/mL
@@ -572,6 +579,12 @@ class ExtractionError(RuntimeError):
     """The box answered, but not with usable calculator inputs."""
 
 
+def _fingerprint(messages: list[dict]) -> str:
+    """Six characters that differ when two prompts do: the log can then show whether what the box read ahead is
+    what the question came after (the same at once: 0.1 s; anything else: 2-3 s to read it all again)."""
+    return hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:6]
+
+
 def _today() -> str:
     today = date.today()
     return f"{today:%A, %B} {today.day}, {today.year}"
@@ -672,8 +685,14 @@ def _strip_think(text: str) -> str:
 class TiinyBrain:
     def __init__(self, settings: Settings, web: Web | None = None,
                  own: own_mod.Own | None = None) -> None:
-        self.url = settings.tiiny_url.rstrip("/") + "/api/chat"
+        # Any model server that speaks Ollama's or OpenAI's way (modelapi.py); the Tiiny box's bridge by default.
+        self.api = modelapi.API.of(getattr(settings, "model_api", "ollama"), settings.tiiny_url, settings.tiiny_model)
+        self.url = self.api.chat_url
         self.model = settings.tiiny_model
+        # On the Tiiny box (its bridge, Ollama's way) there is a box to look at and words for its own troubles; on any
+        # other model server, Ollama on a laptop included, there are neither (boxcheck.Nobody, "the model server").
+        self.on_box = bool(getattr(settings, "on_tiiny", True)) and self.api.kind == "ollama"
+        self.where = "the Tiiny box" if self.on_box else "the model server"
         # What it runs on, in its prompt: asked, it had said "I do not run a language model" (2026-12-13).
         self.me = getattr(settings, "about", "")
         self.personality = None  # personality.Personality: its humor and honesty (the app sets it)
@@ -682,7 +701,7 @@ class TiinyBrain:
         self.last_failure_at: float | None = None
         self.last_worked_at: float | None = None   # ...and when it last answered: see _box_trouble
         self.brain_fault = ""     # why the box failed, in Puck's words, for "is anything not working?" (health.py)
-        self.box = boxcheck.Box(self.url, self.model)
+        self.box = boxcheck.Box(self.url, self.model) if self.on_box else boxcheck.Nobody()
         self.web = web  # None: Puck says it can't look things up
         self.own = own  # None: Puck says it can't read their notes, as it used to for everything
         self._http: aiohttp.ClientSession | None = None
@@ -739,13 +758,7 @@ class TiinyBrain:
         t0 = time.monotonic()
         if messages == self._read[1] and t0 - self._read[0] < STILL_READ_S:
             return
-        body = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            "think": False,
-            "options": {"temperature": 0, "num_predict": 1},
-        }
+        body = self.api.body(messages, stream=False, think=False, most=1, temperature=0)
         try:
             async with self._session().post(self.url, json=body) as resp:
                 raw = await resp.read()
@@ -768,7 +781,8 @@ class TiinyBrain:
                     return
             self._read = (time.monotonic(), messages)
             self.last_worked_at, self.brain_fault = time.monotonic(), ""
-            log.info("read ahead in %.2fs (%d messages)", time.monotonic() - t0, len(messages))
+            log.info("read ahead in %.2fs (%d messages, prompt %s)", time.monotonic() - t0, len(messages),
+                     _fingerprint(messages))
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("couldn't read ahead: %s", e or type(e).__name__)
             self._box_failed(e)
@@ -796,45 +810,93 @@ class TiinyBrain:
         """("text", piece)... then ("done", reason): "stop" if the model finished, "length" if it
         hit `most`, "cut" if the stream ended without saying it was done. think: ("thought", piece) first."""
         self._read = (float("-inf"), [])   # whatever was read ahead may be gone after this one
-        body = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-            "think": think,
-            "options": {"temperature": 0.3, "num_predict": most},
-        }
-        # (reading 13,000 tokens takes longer than the silence that normally means a busy box)
-        slow = {"timeout": aiohttp.ClientTimeout(total=None, sock_connect=3, sock_read=90)} if most > NUM_PREDICT else {}
+        body = self.api.body(messages, stream=True, think=think, most=most, temperature=0.3)
+        # (reading 13,000 tokens takes longer than the silence that normally means a busy box; and either way an answer
+        # ends: keep-alive comments reset the read timeout, not this one)
+        slow = {"timeout": aiohttp.ClientTimeout(total=LONG_ANSWER_S, sock_connect=3, sock_read=90)} if most > NUM_PREDICT \
+            else {"timeout": aiohttp.ClientTimeout(total=ANSWER_S, sock_connect=3, sock_read=20)}
+        # The rich log keeps this call whole (trace.py): what the model was shown, what it wrote, how it ended.
+        written, thought, ended, read = [], [], "stopped", {}
+        t0 = time.monotonic()
+        box = self._stream_from_box(body, slow, think, read)
+        try:
+            async for piece in box:
+                if piece[0] == "text":
+                    written.append(piece[1])
+                elif piece[0] == "thought":
+                    thought.append(piece[1])
+                else:
+                    ended = piece[1]
+                yield piece
+        except BaseException as e:
+            ended = f"failed: {type(e).__name__}" if not isinstance(e, (GeneratorExit, asyncio.CancelledError)) else "stopped"
+            raise
+        finally:
+            # Stopped half way (they interrupted, a sentence was enough): the request to the box ends now, as it did
+            # when this was one generator, not whenever the inner one is collected -- the box writes for one at a time.
+            await box.aclose()
+            trace.add("model", model=self.model, messages=trace.messages(messages), most=most, temperature=0.3, think=think,
+                      thought="".join(thought), output="".join(written), ended=ended,
+                      seconds=round(time.monotonic() - t0, 2), **read)
+
+    async def _stream_from_box(self, body: dict, slow: dict, think: bool, read: dict) -> AsyncIterator[tuple[str, str]]:
+        pieces = self._pieces_from_box(body, slow, think, read)
+        try:
+            async for piece in pieces:
+                yield piece
+        except aiohttp.ClientError:
+            raise   # (some are ValueErrors too: a bad address is not a long line)
+        except (LineTooLong, ValueError) as e:   # (a line longer than aiohttp reads: the server's trouble, as any other)
+            raise RuntimeError(f"{self.where} sent a line too long to read ({type(e).__name__})") from None
+        finally:
+            await pieces.aclose()   # (stopped half way: the request to the box ends now, as it always did)
+
+    async def _pieces_from_box(self, body: dict, slow: dict, think: bool, read: dict) -> AsyncIterator[tuple[str, str]]:
+        parser = self.api.reader()   # (this answer's own: two at once, a Shortcut's and the watch's, shared one)
         async with self._session().post(self.url, json=body, **slow) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"bridge answered {resp.status}: {(await resp.text())[:200]}")
+            if resp.status != 200:   # (an error page in any charset, or none: the server's trouble, said as such)
+                raise RuntimeError(f"{self.where} answered {resp.status}: "
+                                   f"{(await resp.read())[:300].decode('utf-8', 'replace')[:200]}")
             async for line in resp.content:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:  # includes bad UTF-8: skip the line, keep the reply
-                    log.warning("bridge sent a line that isn't JSON: %.80r", line)
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                if obj.get("error"):
-                    raise RuntimeError(str(obj["error"]))
-                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                if think and isinstance(msg.get("thinking"), str) and msg["thinking"]:
-                    yield "thought", msg["thinking"]
-                content = msg.get("content")
-                if isinstance(content, str) and content:
-                    yield "text", content
-                if obj.get("done"):
-                    self.last_worked_at, self.brain_fault = time.monotonic(), ""
-                    if isinstance(obj.get("prompt_eval_duration"), (int, float)):   # how much of it was new
-                        log.info("the box read %s tokens in %.2fs", obj.get("prompt_eval_count"),
-                                 obj["prompt_eval_duration"] / 1e9)
-                    yield "done", str(obj.get("done_reason") or "stop")
-                    return
+                for piece in parser.read_line(line):   # (an error in it raises)
+                    if piece.kind == "thought":
+                        if think:
+                            yield "thought", piece.text
+                    elif piece.kind == "text":
+                        yield "text", piece.text
+                    elif piece.kind == "done":
+                        self.last_worked_at, self.brain_fault = time.monotonic(), ""
+                        if piece.read_tokens is None and self.api.kind == "openai":
+                            await self._usage_after(resp, piece, parser)
+                        if piece.read_tokens is not None:   # how much of it was new
+                            log.info("the box read %s tokens in %.2fs", piece.read_tokens, piece.read_s or 0.0)
+                            read.update(read_tokens=piece.read_tokens, read_s=piece.read_s)
+                        if piece.wrote_tokens is not None:
+                            read["wrote_tokens"] = piece.wrote_tokens
+                        yield "done", piece.text
+                        return
+        for piece in parser.flush():   # (held back as maybe half a <think>: the stream ended, so it wasn't)
+            if piece.kind == "text" or think:
+                yield piece.kind, piece.text
         yield "done", "cut"
+
+    async def _usage_after(self, resp: aiohttp.ClientResponse, done: modelapi.Piece, parser: modelapi.Reader) -> None:
+        """An OpenAI-style server counts what it read in a chunk of its own, after its last piece (stream_options):
+        taken into `done` when it is already on its way, never waited for when it isn't."""
+        until = time.monotonic() + USAGE_WAIT_S
+        while (left := until - time.monotonic()) > 0:
+            try:
+                line = await asyncio.wait_for(resp.content.readline(), left)
+                if not line or b"[DONE]" in line:
+                    return
+                pieces = parser.read_line(line)
+            except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError, ValueError, LineTooLong):
+                return
+            for p in pieces:
+                if p.read_tokens is not None or p.wrote_tokens is not None:
+                    done.read_tokens, done.wrote_tokens = p.read_tokens, p.wrote_tokens
+                    done.read_s = p.read_s if p.read_s is not None else done.read_s
+                    return
 
     async def _extract(self, tool: str, user_text: str, history: list[dict]) -> dict | None:
         """Ask the model to fill in one calculator's inputs (JSON-schema output, no free math).
@@ -850,29 +912,23 @@ class TiinyBrain:
         # The question isn't in history yet, so the last 4 include the previous answer.
         context = [m for m in history[-4:]
                    if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": EXTRACT_PROMPT.format(tool=tool)},
-                *context,
-                {"role": "user", "content": user_text},
-            ],
-            "format": schema,
-            "stream": False,
-            "think": False,
-            "options": {"temperature": 0, "num_predict": 200},
-        }
+        body = self.api.body([{"role": "system", "content": EXTRACT_PROMPT.format(tool=tool)}, *context,
+                              {"role": "user", "content": user_text}],
+                             stream=False, think=False, most=200, temperature=0, schema=schema)
         self._read = (float("-inf"), [])
+        t0 = time.monotonic()
         async with self._session().post(self.url, json=body) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"bridge answered {resp.status}: {(await resp.text())[:200]}")
-            data = await resp.json()
-        if not isinstance(data, dict):
-            raise ExtractionError(f"bridge answer wasn't a JSON object: {data!r:.80}")
-        if data.get("error"):
-            raise RuntimeError(str(data["error"]))
+            raw = await resp.read()
+            if resp.status != 200:   # (an error page in any charset: the server's trouble, said as such)
+                raise RuntimeError(f"{self.where} answered {resp.status}: {raw[:300].decode('utf-8', 'replace')[:200]}")
         try:
-            args = json.loads((data.get("message") or {}).get("content") or "{}")
+            content = self.api.answer(json.loads(raw))
+        except ValueError as e:   # not JSON, not UTF-8, not an object
+            raise ExtractionError(str(e)[:200]) from None
+        trace.add("model", model=self.model, messages=trace.messages(body["messages"]), most=200, temperature=0,
+                  purpose=f"the numbers for {tool}", output=content, seconds=round(time.monotonic() - t0, 2))
+        try:
+            args = json.loads(content or "{}")
         except (ValueError, AttributeError):
             args = None
         if not isinstance(args, dict):
@@ -902,23 +958,26 @@ class TiinyBrain:
         2026-12-17 the server only ever saw a bare timeout while the box could not allocate the model, so
         "The Tiiny box is busy right now" was all anybody heard for twenty minutes."""
         self.last_failure_at = time.monotonic()
-        if boxcheck.out_of_room(e):
-            self.brain_fault = boxcheck.MEMORY_TAKEN
+        if boxcheck.out_of_room(e):   # (off the box nobody else's model is to blame: it is out of memory, that's all)
+            self.brain_fault = boxcheck.MEMORY_TAKEN if self.on_box else f"{self.where} is out of memory"
         elif isinstance(e, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
-            self.brain_fault = "the Tiiny box is busy"
+            self.brain_fault = f"{self.where} is busy"
         else:
-            self.brain_fault = "I can't reach the Tiiny box"
+            self.brain_fault = f"I can't reach {self.where}"
         self.box.in_the_background(self._session(), self.last_worked_at)
         return self.brain_fault
 
     def _box_trouble(self, e: BaseException) -> str:
         """What to say when the box didn't answer. The looking into it happens in _box_failed; this is only the
         sentence, and it tells them which trouble it is as far as Puck can yet know."""
-        if "locked" in str(e):
+        if self.on_box and "locked" in str(e):
             self.last_failure_at = time.monotonic()
             self.brain_fault = "the Tiiny box is locked"
             return "The Tiiny box is locked. Unlock it with tk unlock, then ask me again."
         self._box_failed(e)
+        if not self.on_box and boxcheck.out_of_room(e):
+            return (f"{self.where[0].upper()}{self.where[1:]} is out of memory, so I can't think right now. A smaller "
+                    "model, or closing what else is using it, makes room.")
         # Another model holding the box is not "busy": it does not pass, and Puck's own model is what cannot be
         # loaded (2026-12-17, twenty minutes of it). Said plainly when the box has just told us so, or when a
         # look there found one -- and once Puck is already loading its brain back, every body hears that.
@@ -928,8 +987,8 @@ class TiinyBrain:
             squatter = self.box.knows_a_squatter()
             return boxcheck.NO_ROOM.format(model=squatter) if squatter else boxcheck.NO_ROOM_UNNAMED
         if isinstance(e, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
-            return "The Tiiny box is busy right now. Try me again in a moment."
-        return "I can't reach the Tiiny box right now. Is it on?"
+            return f"{self.where[0].upper()}{self.where[1:]} is busy right now. Try me again in a moment."
+        return f"I can't reach {self.where} right now. Is it on?"
 
     @staticmethod
     def _followup(convo: Conversation, user_text: str) -> tuple[str, dict] | str | None:
@@ -1174,6 +1233,7 @@ class TiinyBrain:
             await stream.aclose()
         log.info("enough thinking (%d characters): answering", len(thoughts))
         messages = [*messages[:-1], {"role": "user", "content": f"{messages[-1]['content']}\n\nYour thoughts on it so far:\n{thoughts[-6000:]}\n\nAnswer now."}]
+        trace.asked(messages[-1]["content"], messages[-1]["content"].split("\n\nYour thoughts on it so far:\n")[0])
         async for kind, payload in self._stream(messages, most=NUM_PREDICT * 2):
             yield kind, payload
 
@@ -1254,7 +1314,9 @@ class TiinyBrain:
         # of ten minutes before (2026-12-17). So it is told what stands just before.
         before = next((m["content"] for m in reversed(convo.messages[:-1]) if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
         about = JUST_BEFORE.format(said=before[:300]) if before else ""
+        question = messages[-1]["content"]
         messages[-1]["content"] += f"\n\n({ASK_WORDS if online else ASK_WORDS_HERE}{about})"
+        trace.asked(messages[-1]["content"], question)   # (the rich log keeps what was said just before apart)
         text = ""
         try:
             async for kind, payload in self._stream(messages):
@@ -1301,7 +1363,10 @@ class TiinyBrain:
             elif mine:
                 pages = await self.own.search(query, where=mine, talk=convo.lately())
             else:
-                pages = await self.web.search(query)
+                pages = await self.web.search(query)   # (lookup.Web.search puts every page in the rich log)
+            if mine:
+                trace.add("notes", where=mine, query=query, files_to_come=asking is not None,
+                          found=[{"site": p.site, "title": p.title, "date": p.date} for p in pages])
         except SearchFailed as e:
             log.warning("%s failed: %s", "notes search" if mine else "lookup", e)
             answer = self._not_here(mine) if mine else CANT_GET_ONLINE
@@ -1405,6 +1470,8 @@ class TiinyBrain:
         except Exception:   # noqa: BLE001 -- an answer already spoken must not die of a bad vault reply
             log.exception("couldn't read their files")
             files = []
+        trace.add("notes", where="their files, on the box", query=query,
+                  found=[{"site": p.site, "title": p.title} for p in files])
         if not said:
             # Nothing was spoken -- their notebook had nothing on it, or only a denial that was held
             # back -- so their files are the whole answer, not an addition to one. (Whatever was said

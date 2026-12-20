@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,13 +44,28 @@ from statistics import median
 from typing import Iterable, Iterator
 
 from . import commands, notebook, voiceprint
+from . import privlog
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
 
 FOLDER = "puck-review"              # in the notebook
 AUDIO_DIR = DATA_DIR / "audio"      # audio_archive's, read only
-UNIT = "puck-server"
+# Whose journal Puck's log is in. On a laptop it is the user's own service, puck-server (the default); on the Tiiny
+# box it is the system's "puck" (box-install sets PUCK_UNIT=puck and PUCK_JOURNAL=system). With the old defaults on
+# the box, every night read a unit that isn't there and found nothing: no record and no report of anything said
+# since the move (found 2026-12-20, before the first night's run).
+UNIT = os.environ.get("PUCK_UNIT") or "puck-server"
+SYSTEM_JOURNAL = os.environ.get("PUCK_JOURNAL", "user").strip().lower() == "system"
+
+
+def journal_scope() -> list[str]:
+    """journalctl's and systemctl's words for where the unit is: [] for the system's, ["--user"] for the user's."""
+    return [] if SYSTEM_JOURNAL else ["--user"]
+
+
+def journal_command() -> str:
+    return " ".join(["journalctl", *journal_scope(), "-u", UNIT])
 SHOW = 12                           # entries per section; the rest are counted
 AGAIN_WITHIN_S = 60                 # said again this soon after the answer...
 AGAIN_SIMILAR = 0.6                 # ...in words this close to the first time
@@ -77,6 +93,8 @@ class Line:
     level: str      # "" for lines that aren't log records: systemd's, a traceback's
     logger: str
     text: str
+    turn: str = ""  # the exchange it belongs to (Puck's own log, privlog.TURN): how forget.py tells one from another
+    device: str = ""  # the device that turn was on, where Puck's own log says (privlog.DEVICE)
 
 
 def parse_entry(entry: dict) -> Line | None:
@@ -96,7 +114,9 @@ def parse_entry(entry: dict) -> Line | None:
     msg = msg.rstrip("\n")
     m = _LOG.fullmatch(msg)
     pid = str(entry.get("_PID", ""))
-    return Line(at, pid, m[1], m[2], m[3]) if m else Line(at, pid, "", "", msg)
+    turn = entry.get("turn") if isinstance(entry.get("turn"), str) else ""
+    device = entry.get("device") if isinstance(entry.get("device"), str) else ""
+    return Line(at, pid, m[1], m[2], m[3], turn, device) if m else Line(at, pid, "", "", msg, turn, device)
 
 
 def parse_json_lines(raw: Iterable[bytes | str]) -> Iterator[Line]:
@@ -112,8 +132,34 @@ def parse_json_lines(raw: Iterable[bytes | str]) -> Iterator[Line]:
 
 
 def read_journal(day: date) -> list[Line]:
+    """The server's log for the day: Puck's own (privlog), and the system journal for what came before it -- on the
+    day the server first wrote its own log, the morning is only in the journal. The journal's lines from then on are
+    left out: by default they have no words in them (privlog.WordsFree), and with PUCK_JOURNAL_DETAIL=full they are
+    the same lines again.
+
+    Nothing from before Puck's memory was last reset (forget.py --reset, privlog.reset_at): what a journal still
+    holds from then is not read again, or the next night would write the record, the memory and the reports back."""
+    cut = privlog.reset_at()
     start = datetime.combine(day, dtime.min)
-    cmd = ["journalctl", "--user", "--unit", UNIT, "--no-pager", "--quiet", "--output", "json",
+    if cut is not None and cut >= start + timedelta(days=1):
+        return []   # all of that day was before the reset
+    start = max(start, cut) if cut is not None else start
+    own = [line for e in privlog.read_lines(day) if (line := parse_entry(e)) is not None and line.at >= start]
+    if own and own[0].at <= start + timedelta(minutes=1) or not _journal_readable():
+        return own   # (a machine without systemd has only Puck's own log)
+    journal = [line for line in _read_system_journal(day) if line.at >= start]
+    if own:
+        journal = [line for line in journal if line.at < own[0].at]
+    return journal + own
+
+
+def _journal_readable() -> bool:
+    return shutil.which("journalctl") is not None
+
+
+def _read_system_journal(day: date) -> list[Line]:
+    start = datetime.combine(day, dtime.min)
+    cmd = ["journalctl", *journal_scope(), "--unit", UNIT, "--no-pager", "--quiet", "--output", "json",
            "--output-fields", "MESSAGE,_PID",
            "--since", f"{start:%Y-%m-%d %H:%M:%S}", "--until", f"{start + timedelta(days=1):%Y-%m-%d %H:%M:%S}"]
     try:
@@ -167,6 +213,8 @@ class Turn:
     guess: Guess | None = None          # nothing parsed, so meant.py had a second look
     voice: float | None = None          # a long answer went to a voice it doesn't know
     not_answered: float | None = None   # ...and "only answer me" was on, so it kept quiet
+    turn: str = ""                      # its id in Puck's own log and the rich log (forget.py finds it by it)
+    device_known: bool = False          # `device` is the one it was said to, not the last one to connect
 
     @property
     def route(self) -> str:
@@ -230,6 +278,10 @@ def _literal(s: str) -> str:
 
 
 _HEARD = re.compile(r"heard ([\d.]+)s of speech at (-?[\d.]+) dBFS: (.*)", re.S)
+# ask.py: a Shortcut's question, an exchange too. Its name in quotes since 1.15 ("typed by 'shortcut:Sam’s iPhone': ..."):
+# a name may have spaces and colons in it. Lines from 1.14 have it bare, spaces and all, and the question always quoted.
+_TYPED = re.compile(r"""typed by ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|shortcut:.+?|[^:\s]+(?::[^:\s]+)*): (['"].*)""",
+                    re.S)
 _COMMAND = re.compile(r"command: Command\(kind='(\w+)'")
 _TURN = re.compile(r"turn \([\d.]+s speech\).*?you stopped talking -> first audio ([\d.]+)s")
 _TURN_ANY = re.compile(r"turn \([\d.]+s speech\)")  # one with no audio (0 chunks) ends the turn too
@@ -251,6 +303,14 @@ _SAID_YES = re.compile(r"they said yes to the guess: (\w+)")
 # Whose voice it thought it was (voiceprint.py): the gate kept quiet, or it only wrote it down
 _NOT_THEM = re.compile(r"that wasn't the user \((-?[\d.]+), and only answering them is on\)")
 _A_STRANGER = re.compile(r"that long answer went to a voice I don't know \((-?[\d.]+)\)")
+
+
+def without_forgotten(d: "Day", day: date) -> "Day":
+    """The day without what was deleted for good (forget.py): a night that read the log before an exchange was
+    deleted must not write it down again, in the record or in the report."""
+    from . import forget   # (forget reads the log through this module)
+    d.turns = [t for t in d.turns if not forget.forgotten(day, t.heard, t.at, t.turn)]
+    return d
 
 
 def assemble(lines: Iterable[Line], day: date) -> Day:
@@ -329,12 +389,21 @@ def assemble(lines: Iterable[Line], day: date) -> Day:
                 _note(d.warnings, line.at, f"{lg}: {text}")
             continue
 
+        if lg == "puck_server.ask" and (m := _TYPED.match(text)):
+            close()
+            t = Turn(at=line.at, heard=_literal(m[2]), device=_literal(m[1]) if m[1][:1] in "'\"" else m[1], turn=line.turn,
+                     device_known=True)   # (the name is in the line itself)
+            if t.heard.strip():
+                turn = recent = t
+            continue
         if lg == "puck_server.session" and (m := _HEARD.match(text)):
             close()
-            device = connected[-1] if connected else ""
-            if len({c.startswith("sim:") for c in connected}) > 1:
+            # Which device: as Puck's own log says (1.15), else the one that connected last -- a guess, and said to be one
+            device = line.device or (connected[-1] if connected else "")
+            if not line.device and len({c.startswith("sim:") for c in connected}) > 1:
                 device = "sim:ambiguous"  # a real puck's and a simulated one's at once: not reported
-            t = Turn(at=line.at, heard=_literal(m[3]), speech_s=float(m[1]), level_db=float(m[2]), device=device,
+            t = Turn(at=line.at, heard=_literal(m[3]), speech_s=float(m[1]), level_db=float(m[2]), device=device, turn=line.turn,
+                     device_known=bool(line.device),
                      greeting=greeting.get(device, ""))
             near = None     # meant.py's line belongs to the thing heard before this one
             if t.heard.strip():
@@ -880,7 +949,7 @@ def render(d: Day) -> str:
         out.append(f"- Pucks: {', '.join(sorted(d.devices))}.")
     if d.restarts:
         out.append(f"- The server restarted {_n(d.restarts, 'time')} (deploys, or crashes: "
-                   "`journalctl --user -u puck-server` says which).")
+                   f"`{journal_command()}` says which).")
     for x in d.installs:
         out.append(f"- Update installed: {x}.")
     for x in d.refused[:SHOW]:
@@ -948,7 +1017,7 @@ def notebook_dir() -> Path:
     so the reports stay beside the notes when the notebook moves."""
     if not os.environ.get("PUCK_NOTEBOOK_DIR"):
         try:
-            out = subprocess.run(["systemctl", "--user", "show", UNIT, "--property", "Environment", "--value"],
+            out = subprocess.run(["systemctl", *journal_scope(), "show", UNIT, "--property", "Environment", "--value"],
                                  capture_output=True, text=True, timeout=10, check=False)
             for item in shlex.split(out.stdout if isinstance(out.stdout, str) and out.returncode == 0 else ""):
                 if item.startswith("PUCK_NOTEBOOK_DIR=") and item[18:]:
@@ -994,7 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
             log.error("%s: %s", day, e)
             failed = True
             continue
-        d = assemble(lines, day)
+        d = without_forgotten(assemble(lines, day), day)
         attach_audio(d, AUDIO_DIR / f"{day:%Y-%m-%d}" / "index.tsv")
         if not d.worth_a_report():
             log.info("nothing heard on %s: no report", day)
@@ -1012,4 +1081,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Puck's own log as well (privlog): what the night did, with the words in it, and the journal without them.
+    privlog.setup(logging.Formatter("%(levelname)s %(message)s"), stream="nightly")
     sys.exit(main())

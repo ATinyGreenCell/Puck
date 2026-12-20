@@ -7,7 +7,10 @@ conversation end, and tapping on doesn't set it off again. Leaving Puck (the cro
 same; lowering the wrist doesn't. (Left while it was still thinking, it stays silent but the timer that was
 asked for is still set: ten seconds at most.) A long press puts Puck away; the tile and the watch face's complication
 bring it back. One app
-for any Wear OS 3+ watch (Galaxy Watch 4 and later, every Pixel Watch).
+for any Wear OS 3+ watch (Galaxy Watch 4 and later, every Pixel Watch). It is laid out on the Pixel Watch 4's 240 dp
+screen; on any other the words, the gaps round them and the tile's ring go with the screen's width (`TileFace.scale`,
+held between 0.8 and 1.2), as the cloud and Puck's picture already did, so a 40 mm Galaxy Watch (396 px, 198 dp) gets the
+same screen, smaller, instead of words that ran into the ring and a protocol step that ran into its own heading.
 
 - Same voice protocol as the puck: config check at `http://<puckServer>/xiaozhi/ota/` for the
   voice URL and token, then the WebSocket, `listen start`, Opus both ways through the watch's own
@@ -15,6 +18,23 @@ for any Wear OS 3+ watch (Galaxy Watch 4 and later, every Pixel Watch).
 - **The microphone is on from the tap**, about 30 ms later, with a tick on the wrist; the screen says "Go ahead"
   while the connection is made, and what is said meanwhile goes along (PuckClient.startMic). A tap then ends it,
   a tap while it listens means "that was all". Two short buzzes: it didn't work, and the screen says why.
+- **The tile is Puck itself** (Glance.kt, `TileFace`): a still of the app's own cloud at rest, which Portrait.kt
+  draws from Cloud's first frame the way CloudView's shader would and hands the tile as a PNG. The tile's renderer
+  makes it breathe and blink (a second picture with the eyes shut, shown for a moment every four seconds), so
+  nothing of Puck's runs while it is on the screen. A tap anywhere opens Puck already listening, and the app opens
+  on that same small Puck and grows it into what Puck is doing (CloudView, `opening`). The next timer is a ring of
+  dots lit for the share still to run, with its countdown at the top, both kept going by the renderer by the
+  second: one live arc cut into dots by black arcs between them, because the renderer refuses more than a few
+  hundred live-value steps in all (sixty dots each with its own froze the countdown). Heart rate and steps below.
+  On older watches the tile does what their renderer can (`adb logcat -s PuckTile` says which it has): below 1.400 Puck
+  sits still, eyes open (the Wear OS 5 emulator's says 1.300); one without live values at all (the Wear OS 3
+  emulator's, 1.0) gets a ring of round dots lit for what was left when the tile was asked for, again each minute, and
+  "pcr at 3:22" instead of a countdown that would stand still. The Wear OS 4 emulator's renderer says 1.0 too but counts,
+  so from Android 13 on the tile counts whatever the version says.
+  The icon is Puck in dots too (`tools/puck_icon.py` writes it): the launcher, the screen the watch shows while
+  Puck starts, the timer notification, the watch face's mark and the complication, which tint it one colour.
+  `PUCK_TILE=folder` with PortraitTest's `draw()` writes the pictures, the tile picker's preview among them, which a
+  test keeps in step with Cloud.
 - **A lab entry** ("start a lab entry"; server/README.md, "The lab notebook"): the screen shows an open book and
   "Writing. Tap when done", and the microphone goes back on by itself once Puck has said "Go ahead" (the server's
   `tts stop` carries `"listening": true` whenever it is your turn). If a call or the crown cuts it off, the book turns amber
@@ -84,9 +104,35 @@ on a LAN counts only if the server signed it for the number the watch had just s
 the same address on some other network gets nothing. `puck-net unpair <device>` for a lost watch: its
 key is dead at once, and a conversation from away ends.
 
-Server address: `puckServer` in gradle.properties (default 192.168.1.10:8000, a placeholder: change it), and the same address
-in app/src/main/res/xml/network_security_config.xml (the only one allowed without HTTPS). From away:
-`puckAway` (default https://your-server.your-tailnet.ts.net, a placeholder too: your server's Funnel name).
+Server address: `puckServer` in gradle.properties (empty in this repository, so the app is set up on the watch,
+below; to build one in: your server's address and port, such as 192.168.1.10:8000); from away, `puckAway`. Or set them on
+the watch itself, which wins over both (below). Plain HTTP may go to any address (network_security_config.xml), so the
+code holds it to Puck: the voice goes only to the host that answered the question it was named in.
+
+**Following Puck to a new address** (Find.kt): only a paired watch does. When the address it has leads nowhere on
+Wi-Fi, it looks for `_puck._tcp` on that network (the server announces itself: announce.py) and asks each one found on
+the watch's own subnet. Only an answer signed with the watch's own key counts, and only then is the address kept, as a
+cache: at its first failure it is forgotten and the address set up is tried again. The look runs beside the question,
+never holding it up, and what it finds is there for the next one. An unpaired watch talks only to the address it was
+set up with, and believes an answer there only from an address on its own Wi-Fi (a name that leads off it is refused).
+When the address is a name, the voice goes to the very address that answered, not wherever the name leads next.
+
+## A ready-made build (no addresses built in)
+
+Built from the sources as they are, the app has no addresses in it, and says so when tapped. Two commands, with the
+watch on adb (`adb pair`, under Build and install):
+
+    adb install puck-watch.apk
+    adb shell am broadcast -a net.puck.watch.SETUP -n net.puck.watch/.Setup --es home 192.168.1.10:8000 --es away https://name.tailnet.ts.net
+
+`home` is the server's address on your Wi-Fi (an IPv4 address or a host name; port 8000 unless you give another),
+`away` its https address from away (Tailscale Funnel), if it has one. Leave one out to keep it as it is; give it empty
+(`--es away ""`) to take it away. `am broadcast` prints what the watch has now, or why nothing was changed. Only adb's
+shell, root and the system can send it: the receiver asks its sender for android.permission.INSTALL_PACKAGES, which no
+app can be given (not even with `pm grant`, as DUMP can be). A home address that can't be a server on your Wi-Fi
+(localhost, 127.x, 0.x, broadcast, multicast, 169.254.x, a number written any other way than a.b.c.d) is refused, and
+so is anything but a string. A new away address is another server: the watch pairs again there. If the server's address changes, set it again the same way: a watch
+follows its Puck to a new address by itself only once it is paired.
 
 ## Trying a change without the watch
 
@@ -113,6 +159,29 @@ goes on it with `puckServer=10.0.2.2:9` (the app as built for the watch talks to
 it is opened). `adb exec-out screencap -p` takes in the cloud's own surface as well. The screen goes to
 ambient within seconds, where everything is drawn grey and still: `input keyevent KEYCODE_WAKEUP` first, or
 the screenshot is of that (it took a while to see why blackout mode looked dimmer than its arithmetic).
+
+The tile, on the Wear OS 6 image (`system-images;android-36;android-wear-signed;x86_64`, 2026-12-20; give the AVD
+the watch's 480 x 480 at 320 dpi and `hw.lcd.circular=true`): `am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE
+--es operation add-tile --ecn component net.puck.watch/net.puck.watch.PuckTile` (and `remove-tile --ei index 0`;
+there is no `show-tile`), then `am start -a android.intent.action.MAIN -c android.intent.category.HOME` and a swipe
+from right to left. `KEYCODE_HOME` opens the app list instead, and a force-stop takes the tile out of the carousel
+until it is added again, so the swipe lands on the watch's own Timer tile (a tap there starts a real timer). The
+signed image has no `adb root`: for timers and wrist readings to show, install the debug build and write
+`shared_prefs/timers.xml` and `body.xml` through `run-as net.puck.watch`. `pm grant` every permission Puck asks for
+first, or its question covers the screen. The tile renderer logs `Dynamic type expression limit reached` when a
+tile has too many live values, and then nothing on it moves: check for it. `screenrecord` while tapping shows
+what a tap does frame by frame.
+
+Other watches (2026-12-20): round AVDs at 396 px (a 40 mm Galaxy Watch) and 450 px, 320 dpi, on Wear OS 6, 5
+(`system-images;android-34;android-wear;x86_64`), 4 (`android-33`, the same) and 3 (`system-images;android-30;android-wear;x86`).
+The older images aren't the signed kind, and their watch faces let a quick swipe go by: 600 ms
+(`input touchscreen swipe`) gets to the tile. The Wear OS 3 image has Codec2 switched off (`debug.stagefright.ccodec` is 0), so it has
+no Opus encoder and Puck can't hear through it; Puck says so instead of "Something went wrong". Whether a real Wear OS 3
+watch has one wasn't seen. `./emulator-look SERIAL APK OUT` does the whole look for an emulator that is up: installs
+the debug build, allows everything, gives it a timer and wrist readings, adds the tile, takes pictures of the tile and
+of Puck's screen, and fails on a crash or on the renderer's `Dynamic type expression limit`. The workflow
+(`.github/workflows/watch.yml`) builds the app with addresses that lead nowhere, runs the unit tests and that script on
+Wear OS 6 at 396 and 480 px and on Wear OS 3, on every change to watch/, and keeps the pictures.
 
 Its sensors can be fed through its console (`sensor set acceleration x:y:z`), fast enough for the instruments; the
 gyroscope's values often arrive only once a second, so a flick that isn't noticed there proves nothing.

@@ -1,0 +1,24 @@
+#!/bin/bash
+# Puck's own log (privlog.py): the lines with the words in them, which the system journal doesn't get.
+#   tools/puck-log                 today's, so far
+#   tools/puck-log -f              ...and what comes next
+#   tools/puck-log --since 600     the last ten minutes
+#   tools/puck-log --turn ID       one exchange (its id is in the rich log, data/rich/<day>.jsonl)
+#   tools/puck-log --nightly       what the nightly jobs did
+# Puck on this machine (tools/install), or on another one over ssh, such as a Tiiny box: BOX=user@host, in the
+# environment or in ~/.config/puck/box (with BOX_SSH_PORT, and BOX_DIR where it is installed there: /data/puck).
+set -u
+conf=${PUCK_CONFIG:-$HOME/.config/puck}
+if [ -z "${BOX:-}" ] && [ -r "$conf/box" ]; then . "$conf/box"; fi
+if [ -n "${BOX:-}" ]; then
+    dir=${BOX_DIR:-/data/puck}
+    # Quoted for the shell over there, whichever it is (dash too): in single quotes, each ' as '\''. (printf %q made
+    # $'...' of some, which only bash reads.)
+    q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+    args=
+    for a in "$@"; do args="$args $(q "$a")"; done
+    exec ssh -p "${BOX_SSH_PORT:-22}" -o BatchMode=yes ${PUCK_TTY:+-t} "$BOX" \
+        "cd $(q "$dir")/server && set -a && . ../puck.env && set +a && .venv/bin/python -m puck_server.privlog$args"
+fi
+if [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi
+cd "$(dirname "$0")/../server" && exec .venv/bin/python -m puck_server.privlog "$@"

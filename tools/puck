@@ -1,0 +1,30 @@
+#!/bin/bash
+# Puck's own commands, with the settings its service has: on this machine (tools/install wrote them to
+# ~/.config/puck/puck.env: its data folder, PUCK_HOME_NET...), or on another one over ssh, such as a Tiiny box:
+# BOX=user@host, in the environment or in ~/.config/puck/box (with BOX_SSH_PORT, and BOX_DIR where it is installed
+# there: /data/puck), as tools/puck-log.
+#   tools/puck homenet --here            this network is home too (homenet.py)
+#   tools/puck ask add "My iPhone"       a Siri Shortcut's token (ask.py)
+#   tools/puck hardware                  can this machine run Puck
+#   tools/puck NAME ARGS...              python -m puck_server.NAME ARGS..., any of them
+# (Run as `python -m puck_server.NAME` from the server folder instead, they would use data/ beside the code: not
+# where an installed Puck keeps its tokens and home networks.)
+set -euo pipefail
+conf=${PUCK_CONFIG:-$HOME/.config/puck}
+if [ -z "${BOX:-}" ] && [ -r "$conf/box" ]; then . "$conf/box"; fi
+name=${1:-}
+case $name in
+    ""|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0;;
+    *[!a-z0-9_]*) echo "tools/puck: there is no command called '$name' (python -m puck_server.<name>)" >&2; exit 2;;
+esac
+shift
+if [ -n "${BOX:-}" ]; then
+    # Quoted for the shell over there, whichever it is (dash too): in single quotes, each ' as '\''.
+    q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+    args=
+    for a in "$@"; do args="$args $(q "$a")"; done
+    exec ssh -p "${BOX_SSH_PORT:-22}" -o BatchMode=yes ${PUCK_TTY:+-t} "$BOX" \
+        "cd $(q "${BOX_DIR:-/data/puck}")/server && set -a && . ../puck.env && set +a && exec .venv/bin/python -m puck_server.$name$args"
+fi
+if [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi
+cd "$(dirname "$0")/../server" && exec .venv/bin/python -m "puck_server.$name" "$@"

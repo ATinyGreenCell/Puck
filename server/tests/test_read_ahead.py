@@ -170,5 +170,75 @@ class BehindTheScenes(Reads):
             await reading
 
 
+
+class OnConnect(unittest.IsolatedAsyncioTestCase):
+    """A connection, its hello, and the tap that comes with it. The tap used to read ahead at once, before the place
+    was known, and the connection again with it: the box read everything twice, 2-3 s each, and the first question
+    waited for the second (2026-12-19)."""
+
+    async def test_one_read_ahead_and_the_place_is_in_it(self):
+        from test_session import FakeCtx, FakeWS
+        from puck_server import location
+        from puck_server.session import Session
+        ctx = FakeCtx()
+        read = []
+        ctx.warm_brain = lambda convo=None: read.append(convo.where)
+
+        class Locator:
+            enabled = True
+
+            async def where(self, via):
+                await asyncio.sleep(0.05)
+                return location.Place("Boston", "Massachusetts", "United States", "US", "America/New_York")
+        ctx.locator = Locator()
+        s = Session(FakeWS(), ctx, "02:00:00:00:00:0a")
+        await s.handle_text(json.dumps({"type": "hello"}))
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
+        await asyncio.sleep(0.3)
+        self.assertEqual(len(read), 1, "once")
+        self.assertIn("Boston", read[0], "and with the place in it")
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
+        self.assertEqual(len(read), 2, "a later tap reads ahead again: the box may have done something else since")
+        await s.close()
+
+    async def test_a_place_that_comes_late_and_the_same_is_not_read_twice(self):
+        from test_session import FakeCtx, FakeWS
+        from puck_server import location
+        from puck_server.session import Session
+        boston = location.Place("Boston", "Massachusetts", "United States", "US", "America/New_York")
+        ctx = FakeCtx()
+        ctx.convo.where = boston.prompt_line()   # (as a restart now brings it back)
+        read = []
+        ctx.warm_brain = lambda convo=None: read.append(convo.where)
+
+        class Slow:
+            enabled = True
+
+            async def where(self, via):
+                await asyncio.sleep(0.6)   # past LOCATE_FIRST_S
+                return boston
+        ctx.locator = Slow()
+        s = Session(FakeWS(), ctx, "02:00:00:00:00:0a")
+        await s.handle_text(json.dumps({"type": "hello"}))
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
+        await asyncio.sleep(0.9)
+        self.assertEqual(read, [boston.prompt_line()], "the place it already had: nothing new to read")
+        await s.close()
+
+    async def test_after_a_simulator_the_real_conversation_is_read_again(self):
+        """It took the box's memory of the real one: the first real question after a test waited for it."""
+        from test_session import FakeCtx, FakeWS
+        from puck_server.session import Session
+        ctx, real = FakeCtx(), Conversation()
+        real.messages = [{"role": "user", "content": "How long does the gel run?"}, {"role": "assistant", "content": "Forty minutes."}]
+        read = []
+        ctx.warm_brain = lambda convo=None: read.append(convo)
+        ctx.likely_next = lambda: real
+        for device, expected in (("02:00:00:00:00:0a", []), ("sim:00:00:00:00:01", [real])):
+            read.clear()
+            s = Session(FakeWS(), ctx, device)
+            await s.close()
+            self.assertEqual(read, expected, device)
+
 if __name__ == "__main__":
     unittest.main()

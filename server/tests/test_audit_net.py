@@ -219,3 +219,105 @@ class AnEndedConversationIsNotKept(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OffHome(Listeners):
+    """On a network that isn't home (homenet.py; an audit, 2026-12-20): a laptop at a cafe gave the token that opens a
+    conversation with Puck to anything that asked. Now: none for a device that isn't paired, the paired watch as at
+    home, and this machine's own simulator still welcome."""
+
+    @staticmethod
+    def stranger(**headers):
+        return {"X-Forwarded-For": "192.168.7.20", **headers}   # (seen as another machine, not this one)
+
+    async def test_a_device_that_is_not_paired_gets_no_token(self):
+        self.ctx.at_home = False
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO,
+                                   headers=self.stranger(**{"Device-Id": "02:00:00:00:00:98"}))
+        self.assertEqual(resp.status, 403)
+        reply = await resp.json()
+        self.assertEqual(reply["error"], "not a home network")
+        self.assertNotIn("websocket", reply)
+
+    @staticmethod
+    def proof(nonce: str, device: str = WATCH, key: str = WATCH_KEY) -> str:
+        """What the watch sends (X-Puck-Proof): HMAC-SHA256 with its key of "proof:<nonce>\n<Device-Id>"."""
+        return hmac.new(bytes.fromhex(key), b"proof:" + nonce.encode() + b"\n" + device.encode(), hashlib.sha256).hexdigest()
+
+    def proven(self, nonce: str = "0f" * 16, **more):
+        return self.stranger(**{"Device-Id": WATCH, "X-Puck-Nonce": nonce, "X-Puck-Proof": self.proof(nonce), **more})
+
+    async def test_the_paired_watch_goes_on_working(self):
+        self.ctx.at_home = False
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.proven())
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(await resp.read())["websocket"]["token"], self.away.lan_token(WATCH))
+        self.assertIn("X-Puck-Sig", resp.headers)
+        ws = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.stranger(**self.bearer(self.away.lan_token(WATCH))))
+        self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        await ws.close()
+
+    async def test_the_shared_token_opens_no_channel_off_home(self):
+        self.ctx.at_home = False
+        resp = await self.lan.get("/xiaozhi/v1/", headers=self.stranger(**self.bearer(self.ctx.settings.token, "someone")))
+        self.assertEqual(resp.status, 403)
+
+    async def test_this_machine_s_own_simulator_is_still_welcome(self):
+        self.ctx.at_home = False
+        resp = await self.lan.post("/xiaozhi/ota/", json={}, headers={"Device-Id": "sim:devsim"})
+        self.assertEqual((await resp.json())["websocket"]["token"], self.ctx.settings.token)
+
+    async def test_at_home_as_before(self):
+        self.ctx.at_home = True
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO,
+                                   headers=self.stranger(**{"Device-Id": "02:00:00:00:00:98"}))
+        self.assertEqual((await resp.json())["websocket"]["token"], self.ctx.settings.token)
+
+    async def test_off_home_naming_the_paired_watch_is_not_enough(self):
+        """(a second audit: its Device-Id is on the air, and was all it took to be handed its own token off home)"""
+        self.ctx.at_home = False
+        for headers in ({"Device-Id": WATCH}, {"Device-Id": WATCH, "X-Puck-Nonce": "0f" * 16}):
+            resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.stranger(**headers))
+            self.assertEqual(resp.status, 403, headers)
+            self.assertNotIn(self.away.lan_token(WATCH), await resp.text())
+
+    async def test_a_wrong_proof_is_refused_at_home_too(self):
+        for at_home in (True, False):
+            self.ctx.at_home = at_home
+            for nonce, proof in (("0f" * 16, self.proof("0e" * 16)), ("0f" * 16, self.proof("0f" * 16, key="44" * 32)),
+                                 ("not-hex", self.proof("not-hex"))):
+                resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.stranger(
+                    **{"Device-Id": WATCH, "X-Puck-Nonce": nonce, "X-Puck-Proof": proof}))
+                self.assertEqual(resp.status, 403, (at_home, nonce))
+                self.assertEqual((await resp.json())["error"], "wrong proof")
+
+    async def test_a_proof_is_good_once(self):
+        self.ctx.at_home = False
+        self.assertEqual((await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.proven("1a" * 16))).status, 200)
+        again = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.proven("1a" * 16))
+        self.assertEqual(again.status, 403, "a proof overheard once, played back")
+
+    async def test_at_home_an_older_watch_app_without_a_proof_is_taken_and_said_once(self):
+        self.ctx.at_home = True
+        app_mod._SAID_UNPROVEN.discard(WATCH)
+        with self.assertLogs("puck", "INFO") as said:   # (app.py's logger)
+            for _ in range(2):
+                resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO,
+                                           headers=self.stranger(**{"Device-Id": WATCH, "X-Puck-Nonce": "0f" * 16}))
+                self.assertEqual(json.loads(await resp.read())["websocket"]["token"], self.away.lan_token(WATCH))
+        self.assertEqual(sum("sent no proof of its key" in line for line in said.output), 1)
+
+    async def test_from_another_machine_with_no_proxy_header(self):
+        """(as the second audit asked: a client bound to 127.0.0.2, which is not this machine's 127.0.0.1)"""
+        import aiohttp
+        self.ctx.at_home = False
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(local_addr=("127.0.0.2", 0))) as other:
+            base = f"http://127.0.0.1:{self.lan.server.port}"
+            r = await other.post(base + "/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": WATCH})
+            self.assertEqual(r.status, 403)
+            r = await other.post(base + "/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": "02:00:00:00:00:98"})
+            self.assertEqual(r.status, 403)
+            nonce = "2b" * 16
+            r = await other.post(base + "/xiaozhi/ota/", json=WATCH_HELLO, headers={
+                "Device-Id": WATCH, "X-Puck-Nonce": nonce, "X-Puck-Proof": self.proof(nonce)})
+            self.assertEqual(json.loads(await r.read())["websocket"]["token"], self.away.lan_token(WATCH))

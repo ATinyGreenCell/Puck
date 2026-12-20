@@ -111,7 +111,9 @@ def _server_faults(server: dict) -> tuple[list[str], list[str]]:
     """The server's own side (the brain, the voice, the ears): what is wrong, what couldn't be told."""
     found: list[str] = []
     unknown: list[str] = []
-    for what, ok in (("my brain on the Tiiny box", server.get("brain")),
+    # Where the brain runs: the Tiiny box, or "the model server" on any other machine (tiiny_brain.where).
+    where = server.get("brain_where") if isinstance(server.get("brain_where"), str) else ""
+    for what, ok in ((f"my brain on {where or 'the Tiiny box'}", server.get("brain")),
                      ("my speech recognition", server.get("stt")),
                      ("my voice", server.get("tts"))):
         if ok is False:
@@ -188,6 +190,7 @@ def server_checks(ctx) -> dict:
     else:
         checks["brain"] = True
     checks["brain_why"] = getattr(brain, "brain_fault", "") if checks.get("brain") is False else ""
+    checks["brain_where"] = getattr(brain, "where", "") if isinstance(getattr(brain, "where", None), str) else ""
     ready = getattr(ctx, "voice_ready", None)
     checks["stt"] = checks["tts"] = True if ready else (None if ready is None else False)
     if getattr(ctx, "voice_error", None):

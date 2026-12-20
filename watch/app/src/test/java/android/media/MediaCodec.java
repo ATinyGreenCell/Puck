@@ -5,7 +5,7 @@ public class MediaCodec {
     public static final class BufferInfo { public int offset, size, flags; public long presentationTimeUs; }
     private final boolean enc; private int out; private final ByteBuffer in = ByteBuffer.allocate(1 << 16); private final ByteBuffer o = ByteBuffer.allocate(1 << 16); private boolean gone, told;
     private MediaCodec(boolean e) { enc = e; }
-    public static MediaCodec createEncoderByType(String t) { return new MediaCodec(true); } public static MediaCodec createDecoderByType(String t) { return new MediaCodec(false); }
+    public static MediaCodec createEncoderByType(String t) { if (fakes.World.noOpus) throw new IllegalArgumentException("Failed to initialize " + t + ", error 0xfffffffe"); return new MediaCodec(true); } public static MediaCodec createDecoderByType(String t) { return new MediaCodec(false); }
     public void configure(MediaFormat f, android.view.Surface s, MediaCrypto c, int fl) {} public void start() {} public void stop() { if (gone) throw new IllegalStateException(); nap(); } public void release() { gone = true; } static void nap() { int ms = Integer.getInteger("codecStopMs", 0); if (ms > 0) try { Thread.sleep(ms); } catch (InterruptedException e) {} }
     public int dequeueInputBuffer(long us) { if (gone) throw new IllegalStateException("codec released"); return 0; }
     public ByteBuffer getInputBuffer(int i) { return in; } public ByteBuffer getOutputBuffer(int i) { o.clear(); return o; }

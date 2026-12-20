@@ -23,8 +23,9 @@ RECORD_DIR = DATA_DIR / "record"
 def exchange(t) -> dict:
     """One review.Turn as it is kept: what is empty is left out."""
     all_of_it = {
-        "at": t.at.isoformat(timespec="seconds"), "heard": t.heard, "seconds": t.speech_s, "audio": Path(t.audio).name,
-        "device": t.device, "did": "not_them" if t.not_answered is not None else t.command or t.route, "searches": t.searches, "their_notes": t.own, "said": t.said,
+        "at": t.at.isoformat(timespec="seconds"), "turn": getattr(t, "turn", ""),   # (its id: forget.py finds it by it)
+        "heard": t.heard, "seconds": t.speech_s, "audio": Path(t.audio).name,
+        "device": t.device, "device_known": getattr(t, "device_known", False), "did": "not_them" if t.not_answered is not None else t.command or t.route, "searches": t.searches, "their_notes": t.own, "said": t.said,
         "first_word_s": t.latency, "interrupted": t.interrupted, "cut": t.cut, "said_again": t.again is not None,
         "warnings": t.warnings, "errors": t.errors}
     return {k: v for k, v in all_of_it.items() if v}

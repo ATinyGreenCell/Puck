@@ -140,7 +140,8 @@ class Services(unittest.IsolatedAsyncioTestCase):
                 self.exa.__init__(**behave)
                 self.web._resting.clear()    # (each way on its own: the one before may have sent it to rest)
                 pages = await self.web.search("weather Boston tomorrow")
-                self.assertEqual(pages, [Page("weather.com", "Boston", "High 46\nLow 34")])
+                # (and where the page is: kept for Puck's own log and the rich log, never shown to the model)
+                self.assertEqual(pages, [Page("weather.com", "Boston", "High 46\nLow 34", url="https://www.weather.com/x")])
                 self.assertEqual(len(self.exa.received), 1, "it was asked first")
         self.assertEqual(self.parallel.received[0][1]["params"]["arguments"],
                          {"objective": "Find the answer to this question: weather Boston tomorrow",

@@ -237,3 +237,23 @@ class Box:
             return self._working
         self._working = asyncio.create_task(self.look(session, last_worked_at))
         return self._working
+
+
+class Nobody:
+    """For a model server that isn't the Tiiny box (an OpenAI-style one: llama.cpp, LM Studio, vLLM): nothing to look
+    at, no model of another to find holding it. Box's questions, each answered with nothing."""
+
+    def __init__(self, *_) -> None:
+        self.squatter = ""
+
+    def in_the_background(self, *_args, **_kwargs) -> None:
+        return None
+
+    def working(self) -> bool:
+        return False
+
+    def knows_a_squatter(self) -> str:
+        return ""
+
+    async def stop(self) -> None:
+        return None

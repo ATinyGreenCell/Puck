@@ -1,0 +1,85 @@
+#!/bin/bash
+# Deletes what was said to Puck, for good, and checks every file afterwards (forget.py).
+#   tools/puck-forget --last                  the last exchange: what was said to Puck, and its answer
+#   tools/puck-forget --words "the gel"       every exchange with these words in what was heard or said
+#   tools/puck-forget --day 2026-12-20        a whole day
+#   tools/puck-forget --verify RECEIPT        check again, any time, that what a receipt covers is still gone
+#   tools/puck-forget --reset brain           everything Puck heard and learned (the notebook and pairings stay)
+#   tools/puck-forget --reset factory         everything, as the day it was installed (watches pair again)
+#   tools/puck-forget --clear-journal         the WHOLE system journal: an older Puck (before 1.13) wrote words there
+# Asks before deleting; --yes doesn't. A reset stops Puck and its nightly jobs, and starts them again afterwards.
+# By voice: "forget what I just said".
+# Puck on this machine (tools/install), or on another one over ssh, such as a Tiiny box: BOX=user@host, in the
+# environment or in ~/.config/puck/box (with BOX_SSH_PORT, and BOX_DIR where it is installed there: /data/puck).
+# There a reset or a journal needs root: the box's sudo password is read from ~/.config/puck/box-sudo (0600), or asked.
+set -euo pipefail
+conf=${PUCK_CONFIG:-$HOME/.config/puck}
+if [ -z "${BOX:-}" ] && [ -r "$conf/box" ]; then . "$conf/box"; fi
+reset=; journal=; yes=
+for a in "$@"; do case $a in --reset) reset=yes;; --clear-journal) journal=yes;; --yes) yes=yes;; esac; done
+warn="This clears the WHOLE system journal (every service's lines, not only Puck's)."
+# (The pause: --vacuum-time keeps a file whose newest line is younger than the time given, and the file rotate
+# has just closed can hold a line from that same second.)
+clear='journalctl --rotate && sleep 2 && journalctl --vacuum-time=1s && echo "the system journal is empty: $(journalctl --disk-usage)"'
+
+if [ -z "${BOX:-}" ]; then   # here
+    if [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi
+    cd "$(dirname "$0")/../server"
+    if [ -n "$journal" ]; then
+        command -v journalctl >/dev/null || { echo "no system journal here: Puck's lines are only in its own log"; exit 0; }
+        echo "$warn"
+        [ -n "$yes" ] || { read -rp "Type yes: " ok; [ "$ok" = yes ] || exit 1; }
+        exec sudo sh -c "$clear"
+    fi
+    units="puck-server.service puck-review.timer puck-memory.timer puck-voice.timer"
+    if [ -n "$reset" ] && systemctl --user cat puck-server.service >/dev/null 2>&1; then
+        echo "Stopping Puck and its nightly jobs for the reset..."
+        # shellcheck disable=SC2086
+        systemctl --user stop $units puck-review.service puck-memory.service puck-voice.service
+        status=0
+        .venv/bin/python -m puck_server.forget "$@" || status=$?
+        echo "Starting Puck again..."
+        # shellcheck disable=SC2086
+        systemctl --user start $units
+        exit $status
+    fi
+    exec .venv/bin/python -m puck_server.forget "$@"   # (a reset with Puck running elsewhere: it says to stop it first)
+fi
+
+PORT=${BOX_SSH_PORT:-22}
+# Quoted for the shell over there, whichever it is (dash too): in single quotes, each ' as '\''. (printf %q made
+# $'...' of some, which only bash reads.)
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+args=
+for a in "$@"; do args="$args $(q "$a")"; done
+run="cd $(q "${BOX_DIR:-/data/puck}")/server && set -a && . ../puck.env && set +a && .venv/bin/python -m puck_server.forget$args"
+if [ -z "$reset$journal" ]; then
+    exec ssh -p "$PORT" -o BatchMode=yes -t "$BOX" "$run"
+fi
+SUDO_FILE=${BOX_SUDO_FILE:-$conf/box-sudo}
+if [ -e "$SUDO_FILE" ]; then
+    case $(stat -c %a "$SUDO_FILE" 2>/dev/null || stat -f %Lp "$SUDO_FILE") in
+        600|400) ;; *) echo "$SUDO_FILE is readable by others: chmod 600 it" >&2; exit 1;; esac
+    IFS= read -r SUDO_PASS < "$SUDO_FILE"
+else read -rsp "the sudo password on $BOX: " SUDO_PASS; echo; fi
+# The password goes to sudo alone: read over there first, then the script. Piped straight into `sudo -S sh -s`, a sudo
+# that didn't ask for it (no password needed, or one it still remembered) left it for sh to run as a command.
+ROOT_SH='IFS= read -r p && printf "%s\n" "$p" | sudo -S -p "" -v && unset p && sudo -n sh -s'
+as_root() { { printf '%s\n' "$SUDO_PASS"; cat; } | ssh -p "$PORT" -o BatchMode=yes "$BOX" "$ROOT_SH"; }
+if [ -n "$journal" ]; then
+    echo "$warn"
+    [ -n "$yes" ] || { read -rp "Type yes: " ok; [ "$ok" = yes ] || exit 1; }
+    as_root <<<"$clear"
+    exit 0
+fi
+echo "Stopping Puck and its nightly jobs on $BOX for the reset..."
+as_root <<'ROOT'
+systemctl stop puck.service puck-review.timer puck-memory.timer puck-voice.timer puck-review.service puck-memory.service puck-voice.service
+ROOT
+status=0
+ssh -p "$PORT" -o BatchMode=yes -t "$BOX" "$run" || status=$?
+echo "Starting Puck again..."
+as_root <<'ROOT'
+systemctl start puck-review.timer puck-memory.timer puck-voice.timer puck.service && systemctl is-active puck.service
+ROOT
+exit $status

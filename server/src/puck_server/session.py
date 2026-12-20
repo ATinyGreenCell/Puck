@@ -11,6 +11,7 @@ Firmware facts this relies on (main/application.cc):
 """
 
 import asyncio
+import dataclasses
 import functools
 import json
 import logging
@@ -29,10 +30,12 @@ import numpy as np
 from aiohttp import web
 
 from . import (abilities, audio_archive, bodies, commands, dictation, health, memory, miccheck, notebook, papers, power,
-               protocols, roomnoise, todo, training, voiceprint, wakecheck, weather)
+               protocols, roomnoise, todo, trace, training, voiceprint, wakecheck, weather)
 from . import meant as meant_mod
 from . import changelog, gestures, sums, turnend
 from . import brain as brain_mod
+from . import forget as forget_mod
+from . import privlog
 from . import personality as personality_mod
 from .personality import ALL_GREETINGS, GREETINGS
 from .audio import FRAME_MS, IN_RATE, OUT_RATE, Endpointer, OpusIn, OpusOut
@@ -167,7 +170,7 @@ ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "protocol_ask"}
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on",
                 "remember", "unremember",
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
-                "volume", "mic_gain", "mic_calibrate", "forget", "screen_brightness", "screen_mode",
+                "volume", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
                 "screen_style", "instrument",
                 "flashlight", "voice_set", "voice_speed", "persona_set", "persona_step",
                 "protocol_start", "protocol_next", "protocol_back", "protocol_goto",
@@ -505,6 +508,11 @@ class Speculation:
             self.session.conversation.take_back(self.prepared.question, self.convo_len)
 
 
+def _fields(cmd: commands.Command) -> dict:
+    """A command as the rich log keeps it: what it was taken for, and only what is set."""
+    return {k: v for k, v in dataclasses.asdict(cmd).items() if v not in (None, "", 0, False, [], ())} | {"kind": cmd.kind}
+
+
 class Session:
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "") -> None:
@@ -523,6 +531,7 @@ class Session:
         self._alarm_since: float | None = None   # when the watchdog first saw an alarm session
         self._quick_follow_up = False   # the last turn was a finished one-shot command
         self.body = bodies.Body()   # the puck, unless the hello says otherwise (bodies.py)
+        self._getting_ready = False   # connected, and its read-ahead still to come (_get_ready)
         self._before_wake = True     # until the puck says what woke it
         self.opus_out = OpusOut()
         self.endpointer = Endpointer()
@@ -653,6 +662,11 @@ class Session:
                 if not waiter.done():
                     waiter.cancel()
             self._mcp_waiters.clear()
+            # A simulator's prompts took the box's memory of the real conversation (it keeps one): read that again,
+            # so the next real question, after a test of a fresh install, doesn't wait for it (2026-12-19).
+            if self.device_id.startswith("sim:") and (likely := getattr(self.ctx, "likely_next", None)) is not None:
+                if (convo := likely()) is not None:
+                    self.ctx.warm_brain(convo)
 
     # ---- a lab entry being dictated (dictation.py) ----------------------------------------------
 
@@ -1032,6 +1046,7 @@ class Session:
                 "audio_params": {"format": "opus", "sample_rate": OUT_RATE, "channels": 1,
                                  "frame_duration": FRAME_MS},
             })
+            self._getting_ready = True       # (a tap now leaves the read-ahead to that: see _get_ready)
             self._spawn(self._get_ready())   # they are about to talk
             self._last_activity = self._last_words = time.monotonic()
             if self._watchdog is None:
@@ -1057,6 +1072,11 @@ class Session:
         elif kind == "listen":
             state = msg.get("state")
             if state == "start":
+                if not self.busy or trace.current() is None:
+                    # A turn: every line logged from here carries its id (privlog), and what it comes to is one
+                    # exchange in the rich log (trace.py) -- which is how forget.py finds all of it again.
+                    trace.begin(self.device_id, self.session_id, self.via)
+                trace.add("listen", mode=str(msg.get("mode"))[:20], body=self.body.kind)
                 self.listening = True
                 self._last_activity = time.monotonic()
                 handed_back, self._handed_back = self._handed_back, None
@@ -1085,7 +1105,8 @@ class Session:
                     elif self._dictation is None:
                         self._spawn(self._offer_to_go_on())
                     await self.send_json({"type": "llm", "emotion": "listening"})
-                    self.ctx.warm_brain(self.conversation)   # (another tap: the box may have done something else since)
+                    if not self._getting_ready:   # (the tap that comes with the connection: _get_ready does it)
+                        self.ctx.warm_brain(self.conversation)   # (another tap: the box may have done something else since)
                 log.info("listening (mode %.20s)%s", msg.get("mode"), ", the lab entry goes on" if self._dictation else "")
             elif state == "stop":
                 self.listening = False
@@ -1258,6 +1279,10 @@ class Session:
         # echo cancellation removes the greeting from the mic).
         was_speaking = ep.in_speech
         utt = ep.feed(pcm)
+        if ep.in_speech and not was_speaking and ((t := trace.current()) is None or t.heard_anything()):
+            # Something new said in the same listening: a turn of its own -- also after the last one has ended (its
+            # trace finished), or it would go on under no id, or under the last one's.
+            trace.begin(self.device_id, self.session_id, self.via)
         if ep.in_speech or utt is not None:
             self._last_activity = time.monotonic()
         if utt is not None or not ep.in_speech:
@@ -1539,12 +1564,20 @@ class Session:
                 # in data/audio, which the user's own voice is learned from. Theirs is kept apart (_guest_sample).
                 log.info("heard %.1fs of speech at %.0f dBFS during a voice check (someone else's: not written down)",
                          turn.speech_s, audio_archive.level_dbfs(utt))
+                trace.add("heard", someone_else=True, seconds=round(turn.speech_s, 2))
             elif not written:
-                log.info("heard %.1fs of speech at %.0f dBFS: %r", turn.speech_s,
-                         audio_archive.level_dbfs(utt), text)
+                level = audio_archive.level_dbfs(utt)
+                log.info("heard %.1fs of speech at %.0f dBFS: %r", turn.speech_s, level, text)
+                trace.add("heard", text=text, seconds=round(turn.speech_s, 2), dbfs=round(level, 1),
+                          endpoint_s=round(endpoint_s, 2), speculated=spec is not None)
                 # kept for diagnosing the mics and as wake word training data (off a thread: never delays)
-                asyncio.get_running_loop().run_in_executor(None, functools.partial(
+                saved = asyncio.get_running_loop().run_in_executor(None, functools.partial(
                     audio_archive.save, utt, text or "", device=self._archive_device()))
+                if (t := trace.current()) is not None:   # its file, for the rich log and for forget.py to delete
+                    saved.add_done_callback(lambda f, t=t: t.add("audio", file=f.result().name)
+                                            if not f.cancelled() and f.exception() is None and f.result() else None)
+            else:
+                trace.add("dictated", text=text, command=cmd.kind if cmd is not None else "")
             if text and self._ringing_at_wake and _is_stop_not_echo(text):
                 pass   # "Stop", said while Puck says "...say stop to turn it off": every word of it is Puck's too
             elif text and maybe_echo and _is_greeting_echo(text, self._greeting_text):
@@ -1597,6 +1630,8 @@ class Session:
                 log.info("they said yes to the guess: %s", cmd.kind)   # (the nightly review counts these)
             if cmd is None:
                 cmd = await self._guess_command(text)
+            trace.add("understood", asked=text, command=_fields(cmd) if cmd is not None else None,
+                      route="command" if cmd is not None else "model")
             if cmd is None or cmd.kind != "meant_offer":
                 self._meant = None   # an offer lapses the moment anything else is said
             self._go_on_offer = None
@@ -1653,7 +1688,7 @@ class Session:
                 if n:
                     self._protocol_turn = cmd.kind.startswith("protocol_")
                 # (a repeat says the same again, or has the model answer and remember it)
-                if cmd.kind not in ("note_end", "forget", "lookup_own", "think", "repeat") and \
+                if cmd.kind not in ("note_end", "forget", "forget_last", "lookup_own", "think", "repeat") and \
                         cmd.kind not in PROTOCOL_STEPPING:
                     # What they put on record -- a note, a thing to do, a fact to keep -- is marked as an entry is:
                     # the model reads it, and no word of it words a web search unless they say it aloud ("look that
@@ -1684,6 +1719,7 @@ class Session:
             if n and not repeated:
                 self._turn_no += 1   # answered: what was offered or set before it lapses after the next (_next_turn)
             log.info(turn.summary(n, speculative))
+            trace.add("end", summary=turn.summary(n, speculative), sentences=n, said=said or None)
             await self._show_memory()
             if self._alarm_session and cmd is not None and cmd.kind in ("stop", "timer_cancel") \
                     and not (said and said[-1].startswith("Sorry")):
@@ -1695,6 +1731,8 @@ class Session:
             if prepared is not None:
                 prepared.cancel()
             self._keep_conversation()
+            if (t := trace.current()) is not None and t.heard_anything():
+                t.finish()   # the exchange, whole, in the rich log
 
     def _drop_prepared(self, prepared: "Prepared | None") -> None:
         """A speculative reply that won't be used: stop it and take it out of the conversation."""
@@ -1729,15 +1767,19 @@ class Session:
 
     async def _get_ready(self) -> None:
         """They are about to talk: where the puck is, before anyone asks, and then the brain reads everything
-        that will stand in front of their question (the place is part of that, and nearly always known)."""
+        that will stand in front of their question (the place is part of that, and nearly always known).
+        The tap that comes with the connection leaves it to this: it read ahead at once, without the place, so the
+        box read everything twice, 2-3 s each, and the first question waited for the second (2026-12-19)."""
         place = asyncio.ensure_future(self._locate())
         try:
             await asyncio.wait({place}, timeout=LOCATE_FIRST_S)
-            known = place.done()
+            known, before = place.done(), self.conversation.where
+            self._getting_ready = False
             self.ctx.warm_brain(self.conversation)
-            if not known and await place is not None:
+            if not known and await place is not None and self.conversation.where != before:
                 self.ctx.warm_brain(self.conversation)
         finally:
+            self._getting_ready = False
             place.cancel()
 
     def _read_ahead_after(self, prepared: "Prepared") -> None:
@@ -3377,6 +3419,29 @@ class Session:
         elif cmd.kind == "repeat":
             async for line in self._repeat():
                 yield line
+        elif cmd.kind == "forget_last":
+            # What was said before this, deleted for good from everywhere Puck keeps it, and every file checked
+            # afterwards (forget.py); the receipt is in data/receipts. Their conversation in memory goes first, here.
+            # This turn's own line in the rich log keeps only its own words: a reply made for it during a pause was
+            # shown the whole conversation, what is being deleted included, and that line is written after the check.
+            if (me := trace.current()) is not None:
+                me.private()
+            # The exchange before this one, on this device -- this one known by its id, whatever words it was in.
+            try:
+                gone = await asyncio.to_thread(forget_mod.last, 1, self.device_id, None, None, privlog.TURN.get() or "")
+            except forget_mod.Unsure:
+                yield ("I can't tell whether the last thing said was said to this device, so I haven't deleted "
+                       "anything. From a computer, tools/puck-forget --last shows it and deletes it.")
+                return
+            if not gone:
+                yield "There's nothing said before this for me to delete."
+                return
+            # Checking reads every file Puck keeps: about twenty seconds on the box. Said first, so the wait means
+            # something (measured 2026-12-20: 1,164 files, 133 MB and the journal in 22.6 s).
+            yield "Deleting it everywhere I keep it, then checking every file. This takes a few seconds."
+            stripped = forget_mod.strip_conversations(gone, self.ctx)
+            receipt = await asyncio.to_thread(forget_mod.forget, gone, True, stripped)
+            yield forget_mod.spoken(receipt)
         elif cmd.kind == "forget":
             self.conversation.messages.clear()
             if memory._CLEARED.search(self._utterance):   # (a "fresh start" is only about the conversation)
@@ -3791,6 +3856,7 @@ class Session:
                     turn.mark("first_audio")
                 await self.send_json({"type": "llm", "emotion": "talking"})
             log.info("say: %s", piece)
+            trace.add("say", text=str(piece))
             if self._on_watch() and (piece == LOOKING or piece in LOOKING_HERE.values()):   # the cloud shows where
                 await self.send_json({"type": "search", "where": "online" if piece == LOOKING else "own"})
             self.conversation.spoke_at = time.monotonic()

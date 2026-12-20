@@ -55,8 +55,10 @@ class PackedBodies(unittest.IsolatedAsyncioTestCase):
         self.assertLess(worst, 0.15, "unpacking 400 MB of zeros takes ten times that")
 
     def test_the_one_at_home_is_set_up_the_same(self):
+        # (and not the server's logging either: it would write this test run into Puck's own log, data/log)
         with mock.patch.object(app_mod.web, "run_app") as run, mock.patch.object(app_mod, "Context"), \
-                mock.patch.object(app_mod, "build_app"), mock.patch.object(app_mod, "current_release"):
+                mock.patch.object(app_mod, "build_app"), mock.patch.object(app_mod, "current_release"), \
+                mock.patch.object(app_mod.privlog, "setup"), mock.patch.object(app_mod.logging, "getLogger"):
             app_mod.main()
         self.assertFalse(run.call_args.kwargs["auto_decompress"])
 

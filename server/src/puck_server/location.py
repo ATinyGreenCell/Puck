@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 
+from . import trace
 from .lookup import read_json
 
 log = logging.getLogger(__name__)
@@ -143,14 +144,19 @@ class Locator:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT_S),
                                                headers={"User-Agent": "puck-server"})
         for url, parse in SERVICES:
+            # What goes out: the watch's public address, to find the town it is in (Puck's own log, the rich log).
+            log.info("asking %s where %s is", url.split("/")[2], ip)
             try:
                 async with self._http.get(url.format(ip=ip).replace("//json", "/json"), allow_redirects=False) as r:
                     if r.status != 200:
+                        trace.add("online", service=url.split("/")[2], sent=ip, error=f"HTTP {r.status}")
                         continue
                     place = parse(await read_json(r))
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 log.warning("location lookup at %s failed: %s", url.split("/")[2], e)
+                trace.add("online", service=url.split("/")[2], sent=ip, error=type(e).__name__)
                 continue
+            trace.add("online", service=url.split("/")[2], sent=ip, answered=place.spoken() if place else "")
             if place is not None:
                 log.info("the puck is near %s (%s)", place.spoken(), place.timezone or "no time zone")
                 return place

@@ -338,9 +338,15 @@ _SAID_NUMBER = rf"(?:-?\d[\d,]*(?:\.\d+)?|{_NUMBER_WORD}(?:[\s-]+(?:and[\s-]+)?(
 # which is 2.715" (both seen on the box, 2026-12-18). With nothing but a space between, only a number written in WORDS
 # counts as a restatement: "[= 100 / 50] 2 mL tubes" is two 2 mL tubes, and taking the 2 away left "2 mL tubes", which
 # is a tube size standing in for a count (an audit found that, 2026-12-18).
-_SAID_AGAIN = re.compile(rf"^(?:(?P<join>\s*(?:[,—–:(]\s*|\s-\s|\s+(?:which is|that is|that's|or|i\.e\.,?|=|equals|so)\s+))"
+# ("is" too: "[= 0.15 * 240] is 36." was said "36 is 36.", 2026-12-19. Only the same number goes, as with every join.)
+_SAID_AGAIN = re.compile(rf"^(?:(?P<join>\s*(?:[,—–:(]\s*|\s-\s|\s+(?:which is|that is|that's|is|or|i\.e\.,?|=|equals|so)\s+))"
                          rf"(?:about |roughly |around |approximately |exactly )?(?P<n>{_SAID_NUMBER})"
-                         rf"|\s+(?P<words>{_NUMBER_WORD}(?:[\s-]+(?:and[\s-]+)?(?:a[\s-]+)?{_NUMBER_WORD})*))\b", re.I)
+                         rf"|\s+(?P<words>{_NUMBER_WORD}(?:[\s-]+(?:and[\s-]+)?(?:a[\s-]+)?{_NUMBER_WORD})*)"
+                         # ...or in digits, as the last thing in the sentence: "That's [= 0.15 * 240] 36." was said "36
+                         # 36" (2026-12-19). Not when anything follows: "[= 100 / 50] 2 mL tubes" is two 2 mL tubes.
+                         # (A full stop with a digit after it is a decimal point: backed off to "37", the ".5" of
+                         # "37.5" passed for the end, and "[= 0.15 * 250] 37.5 µL" was said "37.5.5". An audit.)
+                         r"|\s+(?P<digits>-?\d[\d,]*(?:\.\d+)?)(?=\s*(?:[.!?;](?!\d)|$)))\b", re.I)
 _SAID_BEFORE = re.compile(rf"(?P<n>{_SAID_NUMBER})\s*(?:,|which is|i\.e\.,?|or|=)?\s*$", re.I)
 
 
@@ -398,7 +404,7 @@ def work_out_in(sentence: str, worked: list[float] | None = None, inputs: list[l
                 worked.append(value)
             if inputs is not None:
                 inputs.append(made_of(m[1]) or [])
-            if (again := _SAID_AGAIN.match(after)) and _same(again["n"] or again["words"], value):
+            if (again := _SAID_AGAIN.match(after)) and _same(again["n"] or again["words"] or again["digits"], value):
                 pos = m.end() + again.end()          # its own copy of the result goes, ours stays
             if (again := _SAID_BEFORE.search(before)) and _same(again["n"], value):
                 before = before[:again.start()]

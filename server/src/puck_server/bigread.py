@@ -22,6 +22,7 @@ import time
 from datetime import date, timedelta
 
 from . import lab, meaning, memory, notebook, record
+from . import privlog
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -123,7 +124,7 @@ def read(settings: Settings, today: date, only_try: bool = False) -> list[str]:
                         + f"\n\nAlready remembered:\n{remembered}", SCHEMA, most=1500, timeout_s=900)
     log.info("the big read: %d lines of %d days (%d characters) in %.0f s", len(all_of_it), len({e["at"] for e in all_of_it}),
              sum(map(len, shown)), time.monotonic() - t0)
-    gone = [f["text"] for f in memory._state()["forgotten"]]
+    gone = [f["text"] for f in memory._state()["forgotten"] if f.get("text")]   # (or a keyed hash: said_to_forget)
     new: list[str] = []
     for p in answer["facts"]:
         if not isinstance(p, dict) or not isinstance(p.get("fact"), str) or not isinstance(p.get("lines"), list):
@@ -131,7 +132,8 @@ def read(settings: Settings, today: date, only_try: bool = False) -> list[str]:
         fact = memory.tidy(p["fact"])
         old = [facts[n - 1] for n in dict.fromkeys(p.get("replaces") or []) if isinstance(n, int) and 1 <= n <= len(facts)]
         why = why_not(fact, p["lines"], old, all_of_it, links)
-        if not why and gone and (any(memory.same(fact, g) for g in gone) or meaning.alike(fact, gone) >= FORGOTTEN):
+        if not why and (gone and (any(memory.same(fact, g) for g in gone) or meaning.alike(fact, gone) >= FORGOTTEN)
+                        or memory.said_to_forget(fact)):
             why = "they said to forget it"
         if not why and meaning.alike(fact, [f.text for f in memory.read() if f not in old]) >= memory.SAID_AGAIN:
             why = "known already"
@@ -158,4 +160,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Puck's own log as well (privlog): what the night did, with the words in it, and the journal without them.
+    privlog.setup(logging.Formatter("%(message)s"), stream="nightly")
     sys.exit(main())

@@ -226,3 +226,15 @@ class BackgroundNoise(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0].split("\t")[1], "noise")
         self.assertGreaterEqual(float(rows[0].split("\t")[3]), 1.2)
         self.assertEqual(ctx.asked, [])
+
+
+class WhereTheNotebookIs(unittest.TestCase):
+    def test_a_tilde_in_its_setting_is_the_home_folder(self):
+        import os
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home, "PUCK_NOTEBOOK_DIR": "~/Lab notebook"}
+            out = subprocess.run([sys.executable, "-c", "from puck_server import notebook; print(notebook.NOTEBOOK_DIR)"],
+                                 capture_output=True, text=True, env=env, check=True, timeout=60).stdout.strip()
+        self.assertEqual(out, str(Path(home) / "Lab notebook"), "a folder called '~' beside the code")

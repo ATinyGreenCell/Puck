@@ -387,13 +387,17 @@ class VoicePrint:
 
     def judge(self, audio: np.ndarray, rate: int = RATE) -> Verdict:
         """Is this them? Mostly "no opinion": only long, clear speech is judged at all."""
-        if not self.known or not self.available():
+        if not self.known:
             return NO_OPINION
+        # The gates first, which hold whether or not the model is installed: what they turn away was never going to
+        # be judged, and why is worth saying.
         seconds = len(audio) / float(rate or RATE)
         if seconds < JUDGE_AT_LEAST_S:
             return Verdict(None, why="too short to tell")
         if level_dbfs(audio) < JUDGE_ABOVE_DBFS:
             return Verdict(None, why="too quiet to tell")
+        if not self.available():
+            return NO_OPINION
         v = self._embed(audio, rate)
         if v is None:
             return NO_OPINION
@@ -936,4 +940,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Puck's own log as well (privlog): what the night did, with the words in it, and the journal without them.
+    from . import privlog
+    privlog.setup(logging.Formatter("%(message)s"), stream="nightly")
     raise SystemExit(main())

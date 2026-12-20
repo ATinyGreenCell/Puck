@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Opening from cold, the watch shows the icon a moment before Puck's own screen is up: Puck in dots (ic_puck),
+         on black like everything of Puck's, not in a white ring. -->
+    <style name="Puck" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowSplashScreenBackground">@android:color/black</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@android:color/black</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_puck</item>
+    </style>
+</resources>

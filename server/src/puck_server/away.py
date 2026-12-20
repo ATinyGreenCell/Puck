@@ -17,6 +17,7 @@ check's reply, on either listener: only that puck can open them, so no password 
 the clear, and a fake server on someone else's network can't hand it networks or a new way home."""
 
 import base64
+import collections
 import hashlib
 import hmac
 import ipaddress
@@ -38,6 +39,7 @@ log = logging.getLogger("puck.away")
 
 KEY = re.compile(r"[0-9a-f]{64}")
 NONCE = re.compile(r"[0-9a-f]{32}")
+PROOFS_KEPT = 256   # nonces remembered per paired body, against a proof played back (proof_ok)
 TOKEN = re.compile(r"[0-9a-f]{32}")
 EXPIRES = re.compile(r"[0-9]{1,12}")
 MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
@@ -232,6 +234,7 @@ class Away:
         self._home_wifi: str | None = home.get("ssid") if isinstance(home, dict) else None
         self._wifi_cache: tuple[tuple, dict] | None = None
         self._thread: threading.Thread | None = None
+        self._proofs: dict[str, collections.OrderedDict] = {}   # device -> the nonces its proofs came with (proof_ok)
 
     # -- this machine
 
@@ -549,6 +552,26 @@ class Away:
             return None
         signed = b"nonce:" + nonce.encode() + b"\n" + body if nonce else body
         return hmac.new(bytes.fromhex(key), signed, hashlib.sha256).hexdigest()
+
+    def proof_ok(self, device: str, nonce: str, proof: str) -> bool:
+        """A paired body proving, in a config check on a LAN, that it holds its key (X-Puck-Proof): the hex of
+        HMAC-SHA256(key, "proof:<nonce>\\n<Device-Id>"), with the nonce it sent beside it (X-Puck-Nonce, 32 hex digits).
+        A nonce it has used before is refused, so a proof overheard on one network can't be played back on another (as
+        long as the server runs: the ones it remembers go with a restart)."""
+        key = self.key_for(device)
+        if key is None or not NONCE.fullmatch(nonce or "") or not isinstance(proof, str):
+            return False
+        expected = hmac.new(bytes.fromhex(key), b"proof:" + nonce.encode() + b"\n" + device.encode("utf-8", "surrogateescape"),
+                            hashlib.sha256).hexdigest()
+        if not same(proof.strip().lower(), expected):
+            return False
+        used = self._proofs.setdefault(device, collections.OrderedDict())
+        if nonce in used:
+            return False
+        used[nonce] = True
+        while len(used) > PROOFS_KEPT:
+            used.popitem(last=False)
+        return True
 
     def reply(self, device: str, reported) -> dict:
         """The "puck_net" part of a config check's reply: whether this puck is paired, and when what

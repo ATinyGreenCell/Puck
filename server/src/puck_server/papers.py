@@ -33,6 +33,8 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 
+from . import trace
+
 log = logging.getLogger(__name__)
 
 
@@ -239,6 +241,9 @@ class Papers:
             self._http = aiohttp.ClientSession()
             self._own_session = True
         # (never on to somewhere else: a catalogue's redirect could lead to anything at home)
+        # What goes out, in Puck's own log and the rich log: the catalogue's address with the search in it.
+        log.info("asking %s: %s", url.split("/")[2] if "//" in url else url, url[:300])
+        trace.add("online", service=url.split("/")[2] if "//" in url else url, sent=url[:2000])
         return self._http.get(url, allow_redirects=False,
                               headers={"User-Agent": USER_AGENT, **(headers or {})},
                               timeout=aiohttp.ClientTimeout(total=timeout))

@@ -12,8 +12,8 @@ android {
         applicationId = "net.puck.watch"
         minSdk = 30          // Wear OS 3: Galaxy Watch 4 and later, every Pixel Watch
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.6.11"
+        versionCode = 23
+        versionName = "1.6.18"
         buildConfigField("String", "PUCK_SERVER", "\"${project.property("puckServer")}\"")
         buildConfigField("String", "PUCK_AWAY", "\"${project.property("puckAway")}\"")
     }
@@ -55,7 +55,7 @@ dependencies {
     implementation("androidx.wear.watchface:watchface-complications-data-source-ktx:1.2.1")
     implementation("androidx.wear.tiles:tiles:1.4.1")
     implementation("androidx.wear.protolayout:protolayout:1.2.1")
-    implementation("androidx.wear.protolayout:protolayout-material:1.2.1")
+    implementation("androidx.wear.protolayout:protolayout-expression:1.2.1")   // the tile's countdown, run by the watch
     // Staying on the watch: dim (ambient) when the wrist drops, an icon on the watch face.
     implementation("androidx.wear:wear:1.3.0") {
         exclude(group = "androidx.fragment")   // old Fragments, used only by the ambient API we don't use

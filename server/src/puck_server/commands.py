@@ -30,7 +30,7 @@ class Command:
     # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_leave |
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
-    # forget | about
+    # forget | forget_last | about
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
@@ -1896,6 +1896,10 @@ _WHATS_NEW = re.compile(
     r"|what\s+(?:did|does|has)\s+(?:the|your|this)\s+(?:latest|last|newest|new|recent)\s+"
     r"(?:update|release|version|build|patch)\s+(?:change|changed|do|done|add|added|fix|fixed|bring|brought|include)"
     r"(?:\s+(?:in|to|for|about)\s+you)?\s*[?.!]*"
+    # "What's the latest updates?", asked straight after "what version are you running": it went to the model,
+    # which searched the web for Puck's changelog. Bare -- no "on the election" after it -- it can only be Puck's.
+    r"|(?:what'?s|what is|what are|what were)\s+(?:the|your)\s+(?:(?:most\s+)?recent|latest|last|newest)\s+"
+    r"(?:updates?|changes|releases?)\s*[?.!]*"
     r"|(?:have you been|were you|did you get)\s+(?:updated|upgraded|an update|an upgrade)"
     r"(?:\s+(?:recently|lately|today|again|since \w+))?\s*[?.!]*"
     r"|(?:your |the )?changelog\s*[?.!]*", re.I)
@@ -2414,8 +2418,25 @@ def parse(text: str) -> Command | None:
 LONGEST_COMMAND = 1200   # characters
 
 
+# Deleting what was just said, for good, everywhere it is kept, and checking (forget.py). Not the conversation
+# ("forget everything", _FORGET), not a fact ("forget that my tips are in drawer two", _UNREMEMBER), not taking back
+# a timer ("delete that", _UNDO): the words say which -- what was said, or "that" with "for good".
+_FORGET_LAST = re.compile(
+    r"(?:please )?(?:forget|delete|erase|remove|wipe)\s+"
+    r"(?:what (?:i|we) (?:just )?said(?: just now)?|what i just told you|the last thing (?:i|we) (?:said|told you)|"
+    r"(?:that|it|this|our last exchange|the last exchange|that last exchange|that last bit)\s+"
+    r"(?:for good|permanently|forever|completely|everywhere|from (?:your|the) (?:memory|memories|records?|logs?|history)))"
+    r"(?:\s+(?:for good|permanently|forever|completely|everywhere|please|puck|now))*")
+
+
+def parse_forget_last(text: str) -> Command | None:
+    t = " ".join(re.sub(r"[,;:]", " ", text.strip().lower()).split()).rstrip(".!?")
+    t = re.sub(r"^(?:(?:hey|ok|okay)\s+)?puck\s+", "", t)
+    return Command("forget_last") if _FORGET_LAST.fullmatch(t) else None
+
+
 def _parse_whole(text: str) -> Command | None:
-    cmd = parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
+    cmd = parse_forget_last(text) or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
         or parse_personality(text) \
         or parse_sound(text) \
         or parse_screen(text) or parse_protocol(text) or parse_hearing(text) or _parse(_clean(text)) \

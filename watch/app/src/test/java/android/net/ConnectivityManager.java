@@ -8,5 +8,5 @@ public class ConnectivityManager {
     public void requestNetwork(NetworkRequest r, NetworkCallback cb) { held.add(cb); World.wifiHeld = held.size(); World.say("Wi-Fi asked for");
         new Thread(() -> { try { Thread.sleep(World.wifiDelayMs); } catch (InterruptedException e) {} if (World.wifi && held.contains(cb)) { World.say("Wi-Fi up"); Network n = new Network(); up.put(cb, n); cb.onAvailable(n); } }).start(); }
     public void unregisterNetworkCallback(NetworkCallback cb) { if (!held.remove(cb)) throw new IllegalArgumentException("not registered"); World.wifiHeld = held.size(); World.say("Wi-Fi let go"); }
-    public LinkProperties getLinkProperties(Network n) { return null; } public NetworkCapabilities getNetworkCapabilities(Network n) { return null; } public Network[] getAllNetworks() { return new Network[0]; }
+    public LinkProperties getLinkProperties(Network n) { return World.link; } public NetworkCapabilities getNetworkCapabilities(Network n) { return null; } public Network[] getAllNetworks() { return new Network[0]; }
 }

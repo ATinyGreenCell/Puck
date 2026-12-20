@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta
 
 import aiohttp
 
+from . import trace
 from .lookup import read_json
 
 log = logging.getLogger(__name__)
@@ -310,13 +311,17 @@ class Weather:
         if self._http is None or self._http.closed:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT_S),
                                                headers={"User-Agent": "puck-server"})
+        # What goes out, in Puck's own log and the rich log: a place, as a name or a point on the map.
+        log.info("asking %s for %s", url.split("/")[2], params)
         try:
             async with self._http.get(url, params=params, allow_redirects=False) as r:
                 if r.status != 200:
                     raise NoWeather(f"{url.split('/')[2]} answered {r.status}")
                 data = await read_json(r)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            trace.add("online", service=url.split("/")[2], sent=params, error=type(e).__name__)
             raise NoWeather(f"{url.split('/')[2]}: {type(e).__name__}") from e
+        trace.add("online", service=url.split("/")[2], sent=params, answered=bool(data))
         if not isinstance(data, dict):
             raise NoWeather("not an answer")
         self._cache[key] = (time.monotonic() + TTL_S, data)

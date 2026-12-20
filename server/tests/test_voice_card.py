@@ -4,6 +4,7 @@ card is played by a small script here; the real one needs the card."""
 import sys
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -107,8 +108,68 @@ class Cores(unittest.TestCase):
             self.assertEqual(machine(d, [(4_600_000, 2)] * 8), 8)
         with TemporaryDirectory() as d:
             self.assertEqual(machine(d, [(4_700_000, 2)] * 4 + [(3_400_000, 1)] * 8), 4)
+        with TemporaryDirectory() as d:   # the Tiiny box: four 1.8 GHz cores, the rest 2.2 to 2.6 GHz
+            box = [(1_800_000, 1)] * 4 + [(2_200_000, 1)] * 2 + [(2_300_000, 1)] * 2 + \
+                [(2_500_000, 1)] * 2 + [(2_600_000, 1)] * 2
+            self.assertEqual(machine(d, box), 8)
         self.assertEqual(fast_cores(Path("/nowhere")), 4)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _have_the_voice() -> bool:
+    from puck_server import speech
+    return (speech.MODELS_DIR / "kokoro-v1.0.onnx").exists() or (speech.MODELS_DIR / speech.VOICE_MODEL).exists()
+
+
+@unittest.skipUnless(_have_the_voice(), "the voice's model (Kokoro) isn't in server/models here")
+class TheNpuVoice(unittest.TestCase):
+    """PUCK_VOICE_NPU: the Tiiny box's NPU speaks, with the processor's session behind it (server/box/kokoro)."""
+
+    def voice_with(self, module_text):
+        import os, sys
+        from puck_server import speech
+        d = TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        Path(d.name, "kokoro_npu.py").write_text(module_text)
+        sys.modules.pop("kokoro_npu", None)
+        self.addCleanup(sys.modules.pop, "kokoro_npu", None)
+        with unittest.mock.patch.dict(os.environ, {"PUCK_VOICE_NPU": d.name}):
+            return speech.TextToSpeech("af_heart", 1.0)
+
+    def test_it_speaks_through_the_npu_when_it_starts(self):
+        tts = self.voice_with(
+            "class NpuVoice:\n"
+            "    name = 'a stand-in NPU'\n"
+            "    def __init__(self, session, root, front):\n"
+            "        self.session, self.front, self.used = session, front, 0\n"
+            "    def run(self, *a, **k):\n"
+            "        self.used += 1\n"
+            "        return self.session.run(*a, **k)\n"
+            "    def get_inputs(self): return self.session.get_inputs()\n"
+            "    def get_outputs(self): return self.session.get_outputs()\n")
+        self.assertEqual(tts.kokoro.sess.name, "a stand-in NPU")
+        self.assertEqual(tts.kokoro.sess.front, "fp32")
+        self.assertGreater(len(tts.synthesize("Timer set.")), 0)
+        self.assertGreater(tts.kokoro.sess.used, 0)
+
+    def test_the_simulated_speaker_never_takes_the_npu(self):
+        import os, sys
+        from puck_server import speech
+        d = TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        Path(d.name, "kokoro_npu.py").write_text("raise AssertionError('the NPU voice was loaded')\n")
+        sys.modules.pop("kokoro_npu", None)
+        with unittest.mock.patch.dict(os.environ, {"PUCK_VOICE_NPU": d.name}):
+            tts = speech.TextToSpeech("af_heart", 1.0, npu=False)
+        self.assertNotIn("kokoro_npu", sys.modules)
+        self.assertGreater(len(tts.synthesize("Timer set.")), 0)
+
+    def test_the_processor_speaks_when_it_cannot_start(self):
+        with self.assertLogs("puck_server.speech", "WARNING") as logs:
+            tts = self.voice_with("class NpuVoice:\n    def __init__(self, *a, **k): raise RuntimeError('no NPU here')\n")
+        self.assertFalse(hasattr(tts.kokoro.sess, "name") and tts.kokoro.sess.name == "a stand-in NPU")
+        self.assertTrue(any("no NPU here" in line for line in logs.output))
+        self.assertGreater(len(tts.synthesize("Timer set.")), 0)

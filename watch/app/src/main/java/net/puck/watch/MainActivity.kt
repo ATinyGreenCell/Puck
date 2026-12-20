@@ -216,8 +216,8 @@ fun TimerLine(ambient: Boolean) {
     val text = timers.sortedBy { it.endMs }.take(1).joinToString("") {
         val left = ((it.endMs - at) / 1000).coerceAtLeast(0)
         val shown = if (it.ringing) "done" else if (ambient) "at " + android.text.format.DateFormat.getTimeFormat(context).format(it.endMs)
-        else "%d:%02d".format(left / 60, left % 60)
+        else TileFace.clock(left, it.durationS)   // as the tile counts it: hours and minutes for a long one
         (if (it.label.isNotEmpty()) it.label + " " else "") + shown
     } + if (timers.size > 1) "  +${timers.size - 1}" else ""   // the round top is narrow: ask for the others
-    Text(text, fontSize = 13.sp, color = Color(0xFFFFB547), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Text(text, fontSize = 13.sp * screenScale(), color = Color(0xFFFFB547), maxLines = 1, overflow = TextOverflow.Ellipsis)
 }

@@ -47,8 +47,9 @@ class WayTest {
 
     @After fun stop() { lan.shutdown(); funnel.shutdown() }
 
-    private val lanReply = """{"websocket": {"url": "ws://192.168.1.10:8000/xiaozhi/v1/", "token": "t"}}"""
-    private val awayReply = """{"websocket": {"url": "wss://h.ts.net/xiaozhi/v1/", "token": "a"}}"""
+    // The voice where the question went: the host asked (ServerCheck.voice).
+    private val lanReply by lazy { """{"websocket": {"url": "ws://localhost:${lan.port}/xiaozhi/v1/", "token": "t"}}""" }
+    private val awayReply by lazy { """{"websocket": {"url": "wss://localhost:${funnel.port}/xiaozhi/v1/", "token": "a"}}""" }
 
     private fun sign(nonce: String, body: String, key: String = watch.key): String {
         val mac = Mac.getInstance("HmacSHA256")
@@ -71,29 +72,29 @@ class WayTest {
 
     @Test fun `at home before pairing it works as it always did, and the key stays here`() = runBlocking {
         lanAnswers { null }
-        assertEquals("t", check.home(http).token)
+        assertEquals("t", check.home(http) { true }.token)
         assertFalse(watch.paired)
         assertNull(lan.takeRequest().getHeader("X-Puck-Key"))
     }
 
     @Test fun `a signed answer at home says it is paired`() = runBlocking {
         lanAnswers { sign(it, lanReply) }
-        check.home(http)
+        check.home(http) { true }
         assertTrue(watch.paired)
     }
 
     @Test fun `once paired, only our server counts at home`() {
         watch.paired = true
         lanAnswers { null }
-        refused { check.home(http) }
+        refused { check.home(http) { true } }
         lanAnswers { sign(it, lanReply, "ff".repeat(32)) }
-        refused { check.home(http) }
+        refused { check.home(http) { true } }
         lanAnswers { sign("00".repeat(16), lanReply) }   // a real answer, overheard earlier
-        refused { check.home(http) }
-        lanAnswers(lanReply.replace("192.168.1.10", "192.168.1.30")) { sign(it, lanReply) }
-        refused { check.home(http) }
+        refused { check.home(http) { true } }
+        lanAnswers(lanReply.replace("\"t\"", "\"u\"")) { sign(it, lanReply) }   // not what was signed
+        refused { check.home(http) { true } }
         lanAnswers { sign(it, lanReply) }
-        runBlocking { check.home(http) }
+        runBlocking { check.home(http) { true } }
         assertTrue(watch.paired)
     }
 
@@ -103,7 +104,7 @@ class WayTest {
         assertEquals("4F2A91", check.code.value)
         assertEquals(watch.key, funnel.takeRequest().getHeader("X-Puck-Key"))
         funnel.enqueue(MockResponse().setBody(awayReply))
-        assertEquals("wss://h.ts.net/xiaozhi/v1/", check.away(http).url)
+        assertEquals("wss://localhost:${funnel.port}/xiaozhi/v1/", check.away(http).url)
         assertTrue(watch.paired)
         assertEquals("", check.code.value)
     }
@@ -143,12 +144,116 @@ class WayTest {
     @Test fun `nonsense is refused`() {
         for (body in listOf("", "[]", "{}", """{"websocket": {"url": "wss://x/", "token": "t"}}""", "x".repeat(40_000))) {
             lanAnswers(body) { null }
-            refused { check.home(http) }
+            refused { check.home(http) { true } }
         }
     }
 
     @Test fun `only over https`() {
         refused { ServerCheck("http://a", "http://b", watch, "test") }
+    }
+
+    @Test fun `an app built with no way from away still works at home, and says so from away`() {
+        val noAway = ServerCheck("http://localhost:${lan.port}", "", watch, "test")
+        val e = refused { noAway.away(http) }
+        assertTrue(e.toString(), e is ServerCheck.NoAway)
+        assertEquals(0, funnel.requestCount)
+    }
+
+    @Test fun `with no address found yet, home is not tried`() {
+        val nowhere = ServerCheck({ "http://" }, "https://localhost:${funnel.port}", watch, "test")
+        refused { nowhere.home(http) { true } }
+        assertEquals(0, lan.requestCount)
+    }
+
+    @Test fun `the address is the one found as it is now, not when it was made`() = runBlocking {
+        var at = "http://localhost:1"
+        val moving = ServerCheck({ at }, "https://localhost:${funnel.port}", watch, "test")
+        at = "http://localhost:${lan.port}"
+        lanAnswers { null }
+        assertEquals("ws://localhost:${lan.port}/xiaozhi/v1/", moving.home(http) { true }.url)
+    }
+
+    @Test fun `which Puck is tried first, of those found - only an order, never a reason to believe one`() {
+        val names = listOf("Puck 0123", "Puck c0ff", "Puck c0ff (2)")
+        assertEquals("the one named after the id it answered for", 1, Finder.next(names, "c0ffee123456"))
+        assertEquals("with none, the first found", 0, Finder.next(names, ""))
+        assertEquals("with that one gone, the first found", 0, Finder.next(listOf("Puck 0123"), "c0ffee123456"))
+        assertEquals("192.168.1.42:8000", Finder.Found("192.168.1.42", 8000, "c0ffee123456").address)
+    }
+
+    @Test fun `the voice goes where the question went, and nowhere else`() {
+        lanAnswers("""{"websocket": {"url": "ws://192.168.1.66:8000/xiaozhi/v1/", "token": "t"}}""") { null }
+        assertTrue(refused { check.home(http) { true } }.toString(), refused { check.home(http) { true } }.message!!.contains("somewhere else"))
+        lanAnswers("""{"websocket": {"url": "ws://attacker.example:80/xiaozhi/v1/", "token": "t"}}""") { null }
+        refused { check.home(http) { true } }
+        funnel.enqueue(MockResponse().setBody("""{"websocket": {"url": "wss://elsewhere.example/xiaozhi/v1/", "token": "a"}}"""))
+        assertTrue(refused { check.away(http) }.message!!.contains("somewhere else"))
+        assertFalse("not paired by an answer it refused", watch.paired)
+        // Asked by name, a server names itself by the address it was reached on (server: server_host): that is where it was.
+        lanAnswers("""{"websocket": {"url": "ws://127.0.0.1:${lan.port}/xiaozhi/v1/", "token": "t"}}""") { null }
+        assertEquals("ws://127.0.0.1:${lan.port}/xiaozhi/v1/", runBlocking { check.home(http) { true } }.url)
+    }
+
+    @Test fun `an address found on the network counts only with a signed answer, paired or not`() = runBlocking {
+        lanAnswers { null }
+        assertTrue(refused { check.home(http, "http://localhost:${lan.port}", signedOnly = true) { true } } is ServerCheck.NotOurs)
+        lanAnswers { sign(it, lanReply) }
+        assertEquals("t", check.home(http, "http://localhost:${lan.port}", signedOnly = true) { true }.token)
+    }
+
+    @Test fun `paired, every question at home proves the watch holds its key`() {
+        watch.paired = true
+        lanAnswers { sign(it, lanReply) }
+        runBlocking { check.home(http) { true } }
+        val asked = lan.takeRequest()
+        val nonce = asked.getHeader("X-Puck-Nonce")!!
+        // Worked out here, not by the watch's code: HMAC-SHA256 with the key's 32 bytes, of "proof:" + nonce + "\n" + Device-Id.
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(watch.key.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), "HmacSHA256"))
+        val expected = mac.doFinal(("proof:" + nonce + "\n" + asked.getHeader("Device-Id")).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(expected, asked.getHeader("X-Puck-Proof"))
+        assertEquals(watch.deviceId, asked.getHeader("Device-Id"))
+    }
+
+    @Test fun `unpaired, it proves nothing - its key isn't on the server`() {
+        lanAnswers { null }
+        runBlocking { check.home(http) { true } }
+        assertNull(lan.takeRequest().getHeader("X-Puck-Proof"))
+        funnel.enqueue(MockResponse().setBody(awayReply))
+        runBlocking { check.away(http) }
+        assertNull("away carries the key itself, over https", funnel.takeRequest().getHeader("X-Puck-Proof"))
+    }
+
+    @Test fun `unpaired, an unsigned answer counts only from an address on the watch's own Wi-Fi`() {
+        lanAnswers { null }
+        var from = ""
+        val e = refused { check.home(http) { from = it; false } }
+        assertTrue(e.toString(), e is ServerCheck.NotHere)
+        assertEquals("the address it came from, not the name asked", "127.0.0.1", from)
+        assertEquals("t", runBlocking { check.home(http) { it == "127.0.0.1" } }.token)
+        watch.paired = true   // signed, it is ours wherever it came from
+        lanAnswers { sign(it, lanReply) }
+        assertEquals("t", runBlocking { check.home(http) { false } }.token)
+    }
+
+    @Test fun `asked by name, the voice is held to the address that answered for it`() {
+        lanAnswers { null }   // "ws://localhost:...": the name asked
+        val byName = runBlocking { check.home(http) { true } }
+        assertEquals("127.0.0.1", byName.pin)
+        lanAnswers("""{"websocket": {"url": "ws://127.0.0.1:${lan.port}/xiaozhi/v1/", "token": "t"}}""") { null }
+        assertNull("an address already", runBlocking { check.home(http) { true } }.pin)
+        funnel.enqueue(MockResponse().setBody(awayReply))
+        assertNull("away, the certificate holds the name", runBlocking { check.away(http) }.pin)
+    }
+
+    @Test fun `an away address set up later is held to https as well`() {
+        var at = "http://127.0.0.1:1"   // (nothing there: what matters is that it isn't even tried)
+        val set = ServerCheck({ "http://localhost:${lan.port}" }, { at }, watch, "test")
+        assertTrue(refused { set.away(http) }.message!!.contains("https only"))
+        at = ""
+        assertTrue(refused { set.away(http) } is ServerCheck.NoAway)
+        assertEquals(0, funnel.requestCount)
     }
 
     @Test fun `is this the home network`() {
@@ -202,5 +307,21 @@ class WayTest {
     @Test fun `called off from outside, it stops`() {
         val e = refused { withTimeout(50) { firstOf<Unit>(10, { awaitCancellation() }, { awaitCancellation() }) } }
         assertTrue(e is TimeoutCancellationException)
+    }
+
+    @Test fun `home wifi gets longer, and only at home`() {
+        val boot = 1_000_000L; val now = 1_700_000_000_000L
+        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, 0L))                        // never at home
+        assertEquals(Prefer.HOME_WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now - 60_000L))        // a minute ago
+        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now - Prefer.HOME_FOR_MS))  // too long ago
+        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now + 86_400_000L))        // a clock set back
+        assertEquals(Prefer.PHONE_FIRST_MS, Prefer.wifiHeadStartMs(boot, boot + 1, now, 0L))           // Wi-Fi just failed
+    }
+
+    @Test fun `a slow wake-up at home does not send the next quarter hour through the phone`() {
+        val boot = 1_000_000L; val now = 1_700_000_000_000L
+        assertEquals(0L, Prefer.phoneFirstUntil(boot, 0L, now, now - 60_000L))
+        assertEquals(boot + Prefer.PHONE_FIRST_FOR_MS, Prefer.phoneFirstUntil(boot, 0L, now, 0L))     // out: the phone first
+        assertEquals(boot + 5, Prefer.phoneFirstUntil(boot, boot + 5, now, 0L))                        // (not extended)
     }
 }

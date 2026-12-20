@@ -20,6 +20,8 @@ from typing import NamedTuple
 
 import aiohttp
 
+from . import trace
+
 log = logging.getLogger(__name__)
 
 # How the model asks for a search: this, then the search words. Never spoken.
@@ -57,6 +59,7 @@ class Page(NamedTuple):
     date: str = ""  # when it was published ("2026-10-07"), if known
     near: float = 0.0   # found by what it means (meaning.py): how near, 0 to 1
     room: int = 0       # characters of it the model gets to see; 0: CHARS_PER_PAGE
+    url: str = ""       # where it is (kept for Puck's own log and the rich log; the model is shown the site)
 
 
 class Service(NamedTuple):
@@ -94,7 +97,7 @@ def _exa_pages(result: dict) -> list[Page]:
     found = []
     for block in re.split(r"(?<!\n)\n+---\n+(?=Title: )", _result_text(result)):
         if (m := _EXA_PAGE.match(block.strip())) and (site := _site(m["url"])):
-            found.append(Page(site, m["title"].strip(), m["text"].strip(), _date(m["date"])))
+            found.append(Page(site, m["title"].strip(), m["text"].strip(), _date(m["date"]), url=m["url"].strip()[:500]))
     return found
 
 
@@ -116,7 +119,7 @@ def _parallel_pages(result: dict) -> list[Page]:
         if isinstance(r, dict) and (site := _site(str(r.get("url") or ""))):
             excerpts = r.get("excerpts") if isinstance(r.get("excerpts"), list) else []
             found.append(Page(site, str(r.get("title") or "").strip(), "\n".join(map(str, excerpts)).strip(),
-                              _date(r.get("publish_date"))))
+                              _date(r.get("publish_date")), url=str(r.get("url") or "").strip()[:500]))
     return found
 
 
@@ -177,13 +180,24 @@ class Web:
                 self._resting[service.name] = time.monotonic() + RATE_LIMIT_REST_S
                 log.warning("%s is rate limited: not asking it first for %d minutes (%s)", service.name,
                             RATE_LIMIT_REST_S // 60, str(e)[:120])
+                trace.add("search", service=service.name, query=query, error=f"rate limited: {str(e)[:200]}",
+                          seconds=round(time.monotonic() - t0, 2))
                 continue
             except Exception as e:  # whatever one service does, the other still gets its turn
                 log.warning("%s couldn't search after %.1fs: %s: %s", service.name, time.monotonic() - t0,
                             type(e).__name__, str(e)[:120])
+                trace.add("search", service=service.name, query=query, error=f"{type(e).__name__}: {str(e)[:200]}",
+                          seconds=round(time.monotonic() - t0, 2))
                 continue
             log.info("searched %s for %r: %d pages in %.2fs (%s)", service.name, query, len(pages),
                      time.monotonic() - t0, ", ".join(p.site for p in pages[:PAGES]))
+            # Every page that came back, where it is and what it is called: "it searched" said nothing about what
+            # it found, or why your own page wasn't among it (2026-12-20). In Puck's own log, not the journal's.
+            for i, p in enumerate(pages, 1):
+                log.info("  page %d: %s (%s)%s", i, p.url or p.site, p.title[:120], f", {p.date}" if p.date else "")
+            trace.add("search", service=service.name, query=query, seconds=round(time.monotonic() - t0, 2),
+                      pages=[{"url": p.url, "site": p.site, "title": p.title, "date": p.date, "text": p.text}
+                             for p in pages])
             answered = True
             # (one that answers is awake again. Left resting after a single refusal, the second service kept
             # "everyone is resting" true for a quarter of an hour, and the first was asked, and warned, every time)

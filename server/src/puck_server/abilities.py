@@ -101,6 +101,9 @@ ABILITIES: tuple[Ability, ...] = (
             ("about", "about_firmware", "whats_new", "memory", "forget"),
             watch="say which version I'm running, what changed in it, and what I remember of this conversation",
             watch_example="what version are you running"),
+    Ability("delete what you just said for good, from everywhere I keep it, and check that nothing of it is left",
+            "forget what I just said",
+            ("forget_last",)),
 )
 
 # Kinds that are not an ability anyone would ask for: they end or steer something already going.

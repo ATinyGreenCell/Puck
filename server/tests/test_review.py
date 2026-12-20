@@ -614,6 +614,17 @@ class Main(unittest.TestCase):
         self.assertEqual(cmd[-4:], ["--since", "2026-12-13 00:00:00", "--until", "2026-12-14 00:00:00"])
         self.assertEqual(len(lines), 3)
 
+    def test_on_the_box_it_reads_the_system_service_puck(self):
+        # The box runs Puck as the system's "puck" (box-install writes PUCK_UNIT=puck, PUCK_JOURNAL=system): with
+        # the laptop's defaults every night read a unit that isn't there and found nothing to record.
+        done = subprocess.CompletedProcess([], 0, b"\n".join(journal(A_DAY[:3])), b"")
+        with mock.patch.object(review, "UNIT", "puck"), mock.patch.object(review, "SYSTEM_JOURNAL", True), \
+                mock.patch.object(review.subprocess, "run", return_value=done) as run:
+            lines = review.read_journal(DAY)
+            self.assertEqual(review.journal_command(), "journalctl -u puck")
+        self.assertEqual(run.call_args[0][0][:4], ["journalctl", "--unit", "puck", "--no-pager"])
+        self.assertEqual(len(lines), 3)
+
 
 class CatchingUp(unittest.TestCase):
     def test_due_days_are_missing_or_unfinished(self):

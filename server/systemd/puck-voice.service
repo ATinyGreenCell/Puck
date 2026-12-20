@@ -11,5 +11,8 @@ ExecStart=%h/puck/server/.venv/bin/python -m puck_server.voiceprint
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes
+# Nothing Puck hears or says goes to swap: swap may not be encrypted (a Tiiny box's isn't, as shipped), and a
+# deleted word could outlive its deletion there.
+MemorySwapMax=0
 MemoryMax=2G
 TimeoutStartSec=20min

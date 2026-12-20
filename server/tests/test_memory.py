@@ -276,6 +276,41 @@ class Restarts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("A test.", self.file.read_text())
         self.assertEqual(self.context().conversation_for("02:00:00:00:00:0b").messages[0]["content"], TEST_ONE)
 
+    async def test_where_the_puck_is_and_which_body_speaks_survive_a_restart(self):
+        """They stand at the top of every prompt. The first prompt after a restart began without them, so the box
+        read the whole conversation twice before the first answer, 2-3 s each (2026-12-19)."""
+        ctx = self.context()
+        convo = ctx.conversation_for("dev-b")
+        convo.messages += conversation((TEST_ONE, "Okay.")).messages
+        convo.where = "- The puck is in or near Boston, Massachusetts (from its internet address, so approximate)."
+        convo.body = "Right now you are speaking through their Pixel Watch 4, on their wrist."
+        ctx.save_conversation("dev-b")
+        await ctx._saving
+        again = self.context().conversation_for("dev-b")
+        self.assertEqual((again.where, again.body), (convo.where, convo.body))
+
+    async def test_a_damaged_prompt_line_is_left_out_and_the_rest_kept(self):
+        key = self.context().conversation_key("dev-b")
+        self.file.write_text(json.dumps({key: {"at": time.time(), "where": ["not", "a", "line"], "body": "x" * 5000,
+                                               "messages": [{"role": "user", "content": TEST_ONE, "at": time.time()}]}}))
+        again = self.context().conversation_for("dev-b")
+        self.assertEqual((again.where, again.body), ("", ""))
+        self.assertEqual(again.messages[0]["content"], TEST_ONE)
+
+    async def test_the_box_reads_ahead_the_conversation_that_goes_on(self):
+        ctx = self.context()
+        self.assertIsNone(ctx.likely_next(), "nothing said yet")
+        ctx.conversation_for("sim:1").messages += conversation(("A test.", "Yes.")).messages
+        self.assertIsNone(ctx.likely_next(), "never a simulator's")
+        convo = ctx.conversation_for("dev-b")
+        convo.messages += conversation((TEST_ONE, "Okay.")).messages
+        self.assertIs(ctx.likely_next(), convo)
+        ctx.save_conversation("dev-b")
+        await ctx._saving
+        again = self.context()
+        self.assertIs(again.likely_next(), again.conversation_for("02:00:00:00:00:0a"),
+                      "after a restart: the very conversation the watch then gets")
+
     async def test_what_a_message_is_marked_as_survives_a_restart(self):
         """A dictated lab entry is in the conversation and is not a question they asked, so it never words a web
         search (Conversation.their_words). The mark that says so was not written down: a restart of the server

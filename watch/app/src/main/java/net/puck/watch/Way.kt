@@ -15,6 +15,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,8 +40,17 @@ import kotlin.coroutines.resumeWithException
  * LAN counts only if it is signed with the same key, for the number sent with the question: whoever
  * has 192.168.1.10 on some other network can't pass for the server and be handed the microphone and
  * the heart-rate log. The key itself only ever goes over https.
+ *
+ * Either answer names where the voice goes; it must be the host that answered (or, at home, the address that
+ * answered for a name), and nowhere else.
  */
-class ServerCheck(private val lanUrl: String, private val awayUrl: String, private val who: Who, private val version: String) {
+class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> String, private val who: Who, private val version: String) {
+    /** Away as built, checked at once: an address that isn't https is never taken. */
+    constructor(lanUrl: () -> String, awayUrl: String, who: Who, version: String) : this(lanUrl, { awayUrl }, who, version) {
+        require(httpsOrNone(awayUrl)) { "the key goes over https only" }
+    }
+    /** Both fixed when it was built, as before: tests, and anyone who prefers it. */
+    constructor(lanUrl: String, awayUrl: String, who: Who, version: String) : this({ lanUrl }, awayUrl, who, version)
 
     /** This watch, as the server knows it; kept across restarts. */
     interface Who {
@@ -50,24 +60,48 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
         var paired: Boolean    // the server has the key
     }
 
-    class Voice(val url: String, val token: String)
+    /** Where the voice goes, and with what. [pin]: at home, when [url] names its host by name, the address that answered
+     *  for it: the voice goes there and nowhere else (PuckClient.openSocket), not wherever the name leads by then. */
+    class Voice(val url: String, val token: String, val pin: String? = null)
     class NotPaired : IOException("not paired with the server")
 
     /** The code to approve with tools/puck-net pair; "" when there is nothing to approve. */
     val code = MutableStateFlow("")
 
-    init { require(awayUrl.startsWith("https://")) { "the key goes over https only" } }
+    // No way from away at all ("": an app built without one, as one from GitHub is) is allowed; an address that isn't
+    // https never is: the key goes over https only.
+    class NoAway : IOException("no way to Puck from away is set up")
+    /** An answer at home that isn't signed with this watch's key, where only a signed one counts. */
+    class NotOurs : IOException("an answer on this network that isn't from our server")
+    /** An unsigned answer from an address that isn't on the watch's own Wi-Fi: a name can lead anywhere. */
+    class NotHere(from: String?) : IOException("an unsigned answer from $from, which isn't on this Wi-Fi")
 
-    suspend fun home(http: OkHttpClient): Voice {
+    /**
+     * Puck at home, at [lan] ("http://192.168.1.42:8000"; the address set up, unless told another). [signedOnly]: an
+     * address found on the network, not the one set up: only an answer signed with this watch's key counts there, ever.
+     * [here]: whether an address is on the watch's own Wi-Fi. An unsigned answer, which only an unpaired watch takes on
+     * trust, counts only from there, whatever the address set up was: a name can lead off it as easily as an address.
+     *
+     * Paired, the watch also proves it holds its key (X-Puck-Proof, [proof]): the server gives a paired watch's own token
+     * off home only with it. Unpaired, its key isn't on the server, and nothing is sent.
+     */
+    suspend fun home(http: OkHttpClient, lan: String = lanUrl(), signedOnly: Boolean = false, here: (String) -> Boolean): Voice {
         val nonce = randomHex(16)
-        val answer = ask(http, request(lanUrl).header("X-Puck-Nonce", nonce), 6_000)
+        if (lan.removePrefix("http://").isEmpty()) throw IOException("no address for Puck at home")
+        val asking = request(lan).header("X-Puck-Nonce", nonce)
+        if (who.paired) asking.header("X-Puck-Proof", proof(nonce))
+        val answer = ask(http, asking, 6_000)
         if (answer.status != 200) throw IOException("config check ${answer.status}")
         if (signed(nonce, answer)) paired()
-        else if (who.paired) throw IOException("an answer on this network that isn't from our server")
-        return voice(answer, "ws://")
+        else if (who.paired || signedOnly) throw NotOurs()
+        else if (answer.peer == null || !here(answer.peer)) throw NotHere(answer.peer)
+        return voice(answer, "ws://", lan, answer.peer)
     }
 
     suspend fun away(http: OkHttpClient): Voice {
+        val awayUrl = awayUrl()
+        if (awayUrl.isEmpty()) throw NoAway()
+        if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
         val answer = ask(http, request(awayUrl).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
@@ -81,8 +115,9 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
             }
         }
         if (answer.status != 200) throw IOException("config check from away ${answer.status}")
+        val voice = voice(answer, "wss://", awayUrl, null)   // by name only: the certificate vouched for the name
         paired()
-        return voice(answer, "wss://")
+        return voice
     }
 
     private fun paired() {
@@ -99,27 +134,50 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
             .put("board", JSONObject().put("type", "puck-watch").put("name", "puck-watch"))
             .toString().toRequestBody("application/json".toMediaType()))
 
-    private fun voice(answer: Answer, scheme: String): Voice {
-        val ws = JSONObject(String(answer.body)).getJSONObject("websocket")
-        val url = ws.getString("url")
+    /** The voice channel an answer names: of [scheme], and on the host that was asked ([asked]), or at home on the address
+     *  that answered ([peer]: a name was asked, and the server names itself by its address). Anywhere else, nothing goes:
+     *  plain connections may go to any address now (network_security_config), so this is where they are held to Puck. */
+    private fun voice(answer: Answer, scheme: String, asked: String, peer: String?): Voice {
+        val (url, token) = try {
+            JSONObject(String(answer.body)).getJSONObject("websocket").let { it.getString("url") to it.getString("token") }
+        } catch (e: org.json.JSONException) {
+            throw IOException("an answer that isn't Puck's: $e")
+        }
         if (!url.startsWith(scheme)) throw IOException("a voice channel of the wrong kind")
-        return Voice(url, ws.getString("token"))
+        val host = ("http" + url.removePrefix("ws")).toHttpUrlOrNull()?.host
+        val askedHost = asked.toHttpUrlOrNull()?.host
+        if (host == null || host != askedHost && host != peer) throw IOException("a voice channel somewhere else ($host)")
+        // Named by name, as asked: held to the address that just answered for that name (at home; away, TLS holds it).
+        val byName = !host.all { it.isDigit() || it == '.' } && ':' !in host
+        return Voice(url, token, pin = if (byName && peer != null) peer else null)
+    }
+
+    private fun keyed(): Mac = Mac.getInstance("HmacSHA256").apply {
+        init(SecretKeySpec(who.key.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), "HmacSHA256"))
     }
 
     private fun signed(nonce: String, answer: Answer): Boolean {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(who.key.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), "HmacSHA256"))
+        val mac = keyed()
         mac.update("nonce:$nonce\n".toByteArray())
         return MessageDigest.isEqual(hex(mac.doFinal(answer.body)).toByteArray(), answer.signature.toByteArray())
     }
 
-    private class Answer(val status: Int, val signature: String, val body: ByteArray)
+    /** That this watch holds its key, for [nonce] and its own Device-Id exactly as sent: HMAC-SHA256 with the key's 32 bytes
+     *  of "proof:" + nonce + "\n" + Device-Id, in lowercase hex. */
+    private fun proof(nonce: String): String = hex(keyed().doFinal("proof:$nonce\n${who.deviceId}".toByteArray()))
+
+    /** [peer]: the address the answer came from (at home, where a name may have been asked). */
+    private class Answer(val status: Int, val signature: String, val body: ByteArray, val peer: String?)
 
     /** One question, and its whole answer. A limit on all of it: the client has no read timeout (a
      *  conversation can be quiet), and a name lookup doesn't listen to the client's own limits. */
     private suspend fun ask(http: OkHttpClient, request: Request.Builder, limitMs: Long): Answer = withTimeout(limitMs) {
         suspendCancellableCoroutine { cont ->
-            val call = http.newCall(request.build())
+            var peer: String? = null
+            val call = http.newBuilder().addNetworkInterceptor { chain ->
+                peer = chain.connection()?.route()?.socketAddress?.address?.hostAddress
+                chain.proceed(chain.request())
+            }.build().newCall(request.build())
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = cont.resumeWithException(e)
@@ -128,7 +186,7 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
                         response.use {
                             val source = it.body!!.source()
                             if (source.request(MAX_ANSWER + 1L)) throw IOException("too long an answer")
-                            Answer(it.code, it.header("X-Puck-Sig").orEmpty(), source.buffer.readByteArray())
+                            Answer(it.code, it.header("X-Puck-Sig").orEmpty(), source.buffer.readByteArray(), peer)
                         }
                     }
                     answer.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
@@ -144,6 +202,7 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
 
         private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
         fun randomHex(bytes: Int): String = hex(ByteArray(bytes).also { SecureRandom().nextBytes(it) })
+        fun httpsOrNone(url: String) = url.isEmpty() || url.startsWith("https://")
 
         /** Could `server` ("192.168.1.10:8000") be on this network, going by the watch's own
          *  addresses there? Asked before knocking: elsewhere, Puck doesn't introduce itself to
@@ -160,6 +219,37 @@ class ServerCheck(private val lanUrl: String, private val awayUrl: String, priva
                 }
             }
         }
+    }
+}
+
+/** How long Wi-Fi has the way to itself before the phone's link is tried as well.
+ *
+ *  Wear OS keeps Wi-Fi asleep while the phone is near, and waking it takes a few seconds. At home the 3 s
+ *  that suited everywhere was often too short: the phone's link won, every question went out through the
+ *  internet and back in through Funnel, and for the next 15 minutes the phone went first. So where Puck was last reached over home Wi-Fi not long ago, Wi-Fi gets longer, and a phone that
+ *  wins there is only a slow wake-up, not a sign of being out. Where Wi-Fi came to nothing, or to another
+ *  network, or loses twice running, home is forgotten: out, nothing waits for Wi-Fi longer than before. */
+object Prefer {
+    const val WIFI_MS = 3000L            // Wi-Fi's head start anywhere
+    const val HOME_WIFI_MS = 5000L       // ...where Puck was reached over home Wi-Fi in the last HOME_FOR_MS
+    const val PHONE_FIRST_MS = 250L      // ...and where Wi-Fi just came to nothing: the phone, almost at once
+    const val PHONE_FIRST_FOR_MS = 15 * 60_000L
+    const val HOME_FOR_MS = 4 * 3600_000L
+
+    /** Home seen this recently, by the wall clock (a clock set back is not "recent" for ever). */
+    fun atHomeLately(nowMs: Long, homeAtMs: Long) = homeAtMs > 0 && nowMs - homeAtMs in 0 until HOME_FOR_MS
+
+    fun wifiHeadStartMs(sinceBootMs: Long, phoneFirstUntil: Long, nowMs: Long, homeAtMs: Long) = when {
+        sinceBootMs < phoneFirstUntil -> PHONE_FIRST_MS
+        atHomeLately(nowMs, homeAtMs) -> HOME_WIFI_MS
+        else -> WIFI_MS
+    }
+
+    /** After the phone's link won: until when it goes first. At home lately, never: Wi-Fi was only slow to wake. */
+    fun phoneFirstUntil(sinceBootMs: Long, phoneFirstUntil: Long, nowMs: Long, homeAtMs: Long) = when {
+        atHomeLately(nowMs, homeAtMs) -> 0L
+        sinceBootMs < phoneFirstUntil -> phoneFirstUntil
+        else -> sinceBootMs + PHONE_FIRST_FOR_MS
     }
 }
 

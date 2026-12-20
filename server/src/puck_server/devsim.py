@@ -30,7 +30,7 @@ async def run(question: str) -> None:
     settings = Settings.load()
     base = f"http://127.0.0.1:{settings.port}"
     print("synthesizing the question...")
-    tts = TextToSpeech(settings.voice, 1.0)
+    tts = TextToSpeech(settings.voice, 1.0, npu=False)  # (the one asking: the NPU is the live Puck's voice)
     parts = [_resample(tts.synthesize(part.strip()), 24000, 16000) for part in question.split("|")]
     gap = np.zeros(int(16000 * 0.4), np.int16)  # "a | b" = a 400 ms mid-sentence pause
     voiced = np.concatenate([x for part in parts for x in (part, gap)][:-1])

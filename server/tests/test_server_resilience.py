@@ -75,6 +75,16 @@ class BrainChoice(unittest.TestCase):
         with self.assertLogs("puck", "WARNING"):
             self.assertEqual(pick(""), "tiiny")
 
+    def test_only_the_tiiny_box_has_a_vault_to_ask(self):
+        # Any other model server has no /tiiny/vault: asking it cost every search of their notes a failed request.
+        app_mod.TiinyBrain = lambda settings, web, own=None: own
+        def vault(url, on_tiiny):
+            return app_mod.make_brain(types.SimpleNamespace(brain="tiiny", lookups=False, tiiny_url=url,
+                                                            on_tiiny=on_tiiny)).vault_url
+        self.assertEqual(vault("http://127.0.0.1:11435/", True), "http://127.0.0.1:11435/tiiny/vault")
+        self.assertIsNone(vault("http://127.0.0.1:8080", False), "llama.cpp, LM Studio, vLLM: no vault")
+        self.assertIsNone(vault("http://127.0.0.1:11434", False), "the user's own Ollama: no vault")
+
 
 class SpeechModelsFailing(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

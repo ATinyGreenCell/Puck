@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = SERVER_ROOT / "data"
+# Where Puck keeps what it hears and learns: PUCK_DATA_DIR (tools/install sets ~/.local/share/puck), or beside the code.
+DATA_DIR = Path(os.environ.get("PUCK_DATA_DIR") or SERVER_ROOT / "data").expanduser()
 MODELS_DIR = SERVER_ROOT / "models"
 
 
@@ -67,6 +68,7 @@ class Settings:
     memory_ring: bool = True  # PUCK_MEMORY_RING: the ring on the puck's screen (memory left)
     away_host: str = ""   # the name Tailscale Funnel serves (default: this machine's tailnet name)
     away_port: int = 0    # the away listener, on 127.0.0.1 only (0: none)
+    model_api: str = "ollama"   # how the model server speaks: "ollama" (and the Tiiny box) or "openai" (modelapi.py)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -81,9 +83,12 @@ class Settings:
             voice=env("PUCK_VOICE", "af_heart"),
             speed=float(env("PUCK_VOICE_SPEED", "1.05")),
             brain=env("PUCK_BRAIN", "tiiny"),  # "tiiny" (free, local) or "claude" (API credits)
-            tiiny_url=env("PUCK_TIINY_URL", "http://127.0.0.1:11435"),
+            # The language model's server, any that speaks Ollama's or OpenAI's way (PUCK_MODEL_API): the Tiiny box's
+            # bridge by default. PUCK_MODEL_URL and PUCK_LOCAL_MODEL are the names for any machine; the Tiiny ones stay.
+            tiiny_url=env("PUCK_MODEL_URL") or env("PUCK_TIINY_URL", "http://127.0.0.1:11435"),
             # Qwen4 since 2026-12-13: no wrong bench facts where Qwen3.6 gave three (bench/20261213-qwen4)
-            tiiny_model=env("PUCK_TIINY_MODEL", "tiiny/Qwen/Qwen4-35B-A3B"),
+            tiiny_model=env("PUCK_LOCAL_MODEL") or env("PUCK_TIINY_MODEL", "tiiny/Qwen/Qwen4-35B-A3B"),
+            model_api=env("PUCK_MODEL_API", "ollama").strip().lower(),
             # looking things up online: sends the search words (only those) to a search service
             lookups=env("PUCK_LOOKUPS", "on").strip().lower() not in ("off", "0", "no", "false"),
             # the ring around the puck's screen: how full its memory of the conversation is
@@ -99,10 +104,21 @@ class Settings:
         """What Puck says it is and runs on: built from the settings it runs with, so a model
         swap (PUCK_TIINY_MODEL) changes the answer too. The model's prompt says the same."""
         thinks = spoken_model(self.model) if self.brain == "claude" else \
-            f"{spoken_model(self.tiiny_model)} on your Tiiny box"
+            f"{spoken_model(self.tiiny_model)} {self.model_place}"
         hears = {"cohere": "Cohere Transcribe", "parakeet": "Parakeet"}.get(self.stt_model, "Whisper")
         return (f"I'm Puck, running Puck OS on an ESP32-S3 with a round screen. "
                 f"I think with {thinks}, hear with {hears}, and speak with Kokoro.")
+
+    @property
+    def on_tiiny(self) -> bool:
+        """The model is the Tiiny box's, through its bridge (port 11435), as Puck was built on. (The address as the brain
+        uses it: "http://127.0.0.1:11435/api" is the bridge too.)"""
+        from .modelapi import API
+        return (self.model_api or "ollama") == "ollama" and API.of("ollama", self.tiiny_url, "").url.endswith(":11435")
+
+    @property
+    def model_place(self) -> str:
+        return "on your Tiiny box" if self.on_tiiny else "on your own computer"
 
     @property
     def websocket_url(self) -> str:

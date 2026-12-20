@@ -352,3 +352,18 @@ class ACentrifugesGIsNotGrams(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheResultSaidTwice(unittest.TestCase):
+    def test_a_restatement_in_digits_at_the_end_goes(self):
+        from puck_server import sums
+        self.assertEqual(sums.work_out_in("That's [= 0.15 * 240] 36."), "That's 36.")
+        self.assertEqual(sums.work_out_in("Use [= 100 / 50] 2 mL tubes."), "Use 2 2 mL tubes.")
+        self.assertEqual(sums.work_out_in("That's [= 0.15 * 240] 37."), "That's 36 37.")
+        # A decimal said again is not cut in two at its point (37.5.5 µL, an audit of this fix):
+        self.assertEqual(sums.work_out_in("Add [= 0.15 * 250] 37.5 µL."), "Add 37.5 37.5 µL.")
+        self.assertEqual(sums.work_out_in("Use [= 49 / 4] 12.25 mL"), "Use 12.25 12.25 mL")
+        self.assertEqual(sums.work_out_in("It's [= 3 * 0.4] 1.2."), "It's 1.2.")
+        self.assertEqual(sums.work_out_in("Step [= 4 * 2] 8. Then stir."), "Step 8. Then stir.")
+        self.assertEqual(sums.work_out_in("[= 0.15 * 240] is 36."), "36.")            # "36 is 36." (2026-12-19)
+        self.assertEqual(sums.work_out_in("[= 0.15 * 240] is 37."), "36 is 37.")     # (only the same number)

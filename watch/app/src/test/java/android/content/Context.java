@@ -12,4 +12,5 @@ public abstract class Context {
     public android.content.ComponentName startService(Intent i) { return null; }
     public void startActivity(Intent i) { fakes.World.say("startActivity"); }
     public ContentResolver getContentResolver() { return null; }
+    public Context createConfigurationContext(android.content.res.Configuration c) { return this; }
 }

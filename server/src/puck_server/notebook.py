@@ -18,7 +18,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-NOTEBOOK_DIR = Path(os.environ.get("PUCK_NOTEBOOK_DIR") or Path.home() / "puck" / "notebook")
+# (~ expanded, as PUCK_DATA_DIR's is: "~/notebook" in puck.env had made a folder called "~" beside the code)
+NOTEBOOK_DIR = Path(os.environ.get("PUCK_NOTEBOOK_DIR") or Path.home() / "puck" / "notebook").expanduser()
 _ENTRY = re.compile(r"(?m)^## ")
 _DAY = re.compile(r"(\d{4})-\d{2}-\d{2}")
 

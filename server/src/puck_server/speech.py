@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 import re
 import time
 
@@ -148,6 +149,10 @@ def make_stt(name: str):
     installed), 'parakeet', or a faster-whisper model name such as 'small.en'."""
     if name == "cohere":
         from . import cohere   # (it imports this module)
+        # Another worker speaking the same protocol: on the Tiiny box, the encoder on its NPU and the decoder on its
+        # processor (server/box/cohere, installed by tools/box-install).
+        if (worker := os.environ.get("PUCK_COHERE_WORKER", "").split()):
+            return cohere.CohereSTT(command=worker)
         missing = [p for p in (cohere.PYTHON, cohere.MODEL_DIR / "model.safetensors") if not p.exists()]
         if not missing:
             return cohere.CohereSTT()
@@ -185,6 +190,12 @@ class SpeechToText:
         return _filtered(fix_lab_terms(" ".join(p for p in parts if p).strip()), keep_all)
 
 
+# Which Kokoro file speaks on the processor. The full one is the default; on the Tiiny box's ARM cores the int8 one
+# is 3.4 times faster (0.50 s a phrase on 8 cores against 1.72 s, 2026-12-19) and is what keeps the first word
+# prompt there. (Where there is a graphics card, voice_card.py speaks with the full model either way.)
+VOICE_MODEL = os.environ.get("PUCK_VOICE_MODEL", "kokoro-v1.0.onnx")
+
+
 class TextToSpeech:
     """Kokoro, in whichever voice is chosen (voices.py): one of its own, or a blend of them with a
     pace and a tone. Not thread-safe: the app calls it from one thread (its TTS pool) only."""
@@ -194,7 +205,7 @@ class TextToSpeech:
     # every "talk slower" blocked the voice for seconds (audit).
     CALIBRATION = "The gel ran for forty minutes, and the bands look sharp."
 
-    def __init__(self, voice: str, speed: float) -> None:
+    def __init__(self, voice: str, speed: float, *, npu: bool = True) -> None:
         t = time.monotonic()
         # Own session: the fast cores only (measured on two laptops: 4 of one's, all 8 of the other's) and
         # no spin-waiting, so it doesn't fight the speech recognizer and VAD threads in the same process.
@@ -203,9 +214,26 @@ class TextToSpeech:
         opts.intra_op_num_threads = fast_cores()
         opts.inter_op_num_threads = 1
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        session = ort.InferenceSession(str(MODELS_DIR / "kokoro-v1.0.onnx"), sess_options=opts,
+        model = MODELS_DIR / VOICE_MODEL
+        if not model.exists():   # a slip in PUCK_VOICE_MODEL must not leave Puck without a voice (an audit)
+            log.warning("no voice model %s: speaking with the full one", model.name)
+            model = MODELS_DIR / "kokoro-v1.0.onnx"
+        session = ort.InferenceSession(str(model), sess_options=opts,
                                        providers=["CPUExecutionProvider"])
         self.kokoro = Kokoro.from_session(session, str(MODELS_DIR / "voices-v1.0.bin"))
+        # On the Tiiny box, its NPU speaks (server/box/kokoro, put under PUCK_VOICE_NPU by tools/box-install): 0.39 s a
+        # phrase against 0.83 on its processor, and nearer the full model than the int8 one by a factor of ten
+        # (2026-12-19). The processor's session stays behind it: a phrase too long for its graphs, or a worker that
+        # dies, is spoken by that; and if it can't start at all, the processor speaks everything, as before.
+        if npu and (root := os.environ.get("PUCK_VOICE_NPU")):
+            try:
+                if root not in sys.path:
+                    sys.path.insert(0, root)
+                from kokoro_npu import NpuVoice
+                self.kokoro.sess = NpuVoice(session, root=root, front=os.environ.get("PUCK_VOICE_NPU_FRONT", "fp32"))
+                log.info("speech synthesis on %s", getattr(self.kokoro.sess, "name", "the NPU"))
+            except Exception as e:  # noqa: BLE001 -- whatever stops it, the processor speaks
+                log.warning("the NPU voice didn't start (%s): speaking with the processor", e)
         # English voices only: Puck speaks en-us (af_/am_ American, bf_/bm_ British).
         self.kokoro_ids = {v for v in self.kokoro.get_voices() if v[:2] in ("af", "am", "bf", "bm")}
         self.voice = voice
@@ -289,7 +317,10 @@ def fast_cores(cpus: Path = Path("/sys/devices/system/cpu")) -> int:
             core = (cpu / "topology" / "thread_siblings_list").read_text().strip()
             speeds[core] = int((cpu / "cpufreq" / "cpuinfo_max_freq").read_text())
         top = max(speeds.values())   # (ValueError where none say)
-        return max(2, min(8, sum(s >= 0.95 * top for s in speeds.values())))
+        # Within a fifth of the top speed: one laptop's 3.4 GHz efficiency cores against 4.7 GHz stay out (4), all of
+        # another's count (8), and so do the Tiiny box's 2.2 to 2.6 GHz cores, not its 1.8 GHz ones (8). At 95 %
+        # the box got 4 threads and spoke a phrase in 1.7 s instead of 0.5 (2026-12-19).
+        return max(2, min(8, sum(s >= 0.80 * top for s in speeds.values())))
     except (OSError, ValueError):
         return 4
 

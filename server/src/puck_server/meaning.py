@@ -44,6 +44,7 @@ _broken = False
 _kept: dict[str, np.ndarray] | None = None
 _later: "queue.SimpleQueue[str | None]" = queue.SimpleQueue()   # None: that was all
 _worker: threading.Thread | None = None
+_forbidden: set[str] = set()     # keys of what was deleted for good (forget.py): never kept again by this process
 _closing = threading.Event()
 _starting = threading.Lock()
 
@@ -75,22 +76,36 @@ def available() -> bool:
     return not _broken and (_model is not None or (FOLDER / "tokenizer.json").exists())
 
 
+def _loaded():
+    """The model, loaded the first time (hold _lock); None without a working one."""
+    global _model, _broken
+    if _broken:
+        return None
+    if _model is None:
+        try:
+            t0 = time.monotonic()
+            _model = _Model()
+            log.info("finding by meaning (EmbeddingGemma 300M) ready in %.1fs", time.monotonic() - t0)
+        except Exception as e:  # noqa: BLE001 -- no files, no library: words alone
+            _broken = True
+            log.warning("finding by meaning is off, words only: %s: %s", type(e).__name__, str(e)[:200])
+            return None
+    return _model
+
+
+def load() -> None:
+    """Load the model now, behind the scenes (the server's start), not when someone is waiting on a sentence."""
+    if available():
+        with _lock:
+            _loaded()
+
+
 def _embed(text: str) -> np.ndarray | None:
     """None without a working model."""
-    global _model, _broken
     with _lock:
-        if _broken:
-            return None
-        if _model is None:
-            try:
-                t0 = time.monotonic()
-                _model = _Model()
-                log.info("finding by meaning (EmbeddingGemma 300M) ready in %.1fs", time.monotonic() - t0)
-            except Exception as e:  # noqa: BLE001 -- no files, no library: words alone
-                _broken = True
-                log.warning("finding by meaning is off, words only: %s: %s", type(e).__name__, str(e)[:200])
-                return None
-        model = _model
+        model = _loaded()
+    if model is None:
+        return None
     try:
         return model(text)
     except Exception:  # noqa: BLE001
@@ -148,6 +163,7 @@ def _from_file(keys: list[str]) -> dict[str, np.ndarray]:
 
 
 def _keep(new: dict[str, np.ndarray]) -> None:
+    new = {k: v for k, v in new.items() if k not in _forbidden}
     if not new:
         return
     with _lock:
@@ -183,6 +199,16 @@ def learn(texts: list[str], wait_s: float | None = None) -> None:
             _keep(new)
             new = {}
     _keep(new)
+
+
+def forbid(keys: set[str]) -> None:
+    """Exchanges deleted for good (forget.py): out of what is kept in memory, and never kept again here -- one still
+    waiting in later()'s queue would otherwise be worked out, and written down, after it was deleted."""
+    with _lock:
+        _forbidden.update(keys)
+        if _kept is not None:
+            for k in keys:
+                _kept.pop(k, None)
 
 
 def later(texts: list[str]) -> None:

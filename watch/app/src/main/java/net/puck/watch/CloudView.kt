@@ -14,7 +14,7 @@ import javax.microedition.khronos.opengles.GL10
  * that add up where they meet. 30 frames a second while something is going on, 20 while Puck only
  * breathes, none when it can't be seen (dimmed, covered, left).
  */
-class CloudView(context: Context) : GLSurfaceView(context), Choreographer.FrameCallback {
+class CloudView(context: Context, private val opening: Boolean = false) : GLSurfaceView(context), Choreographer.FrameCallback {
     private val cloud = Cloud()
     @Volatile var scene: Scene? = null
     @Volatile var level: Float = 0f
@@ -54,7 +54,7 @@ class CloudView(context: Context) : GLSurfaceView(context), Choreographer.FrameC
     private inner class Dots : Renderer {
         private val data = ByteBuffer.allocateDirect(cloud.dots.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private var program = 0; private var place = 0; private var light = 0; private var width = 0; private var redAt = 0
-        private var pixels = 480; private var before = 0L
+        private var pixels = 480; private var before = 0L; private var wokeAt = 0L
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             program = GLES20.glCreateProgram()
@@ -79,8 +79,13 @@ class CloudView(context: Context) : GLSurfaceView(context), Choreographer.FrameC
             before = now
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             val s = scene ?: return
+            // Every dot starts from Puck at rest and goes from there to what Puck is doing. Opening, as the tile shows
+            // it (Portrait, TileFace.SCALE), held a moment while the screen comes up, so that what was tapped is what
+            // comes alive: tapped to talk, it grows into the listening ball. Back from dimmed, as the dimmed screen had
+            // it, at full size.
+            if (wokeAt == 0L) { cloud.wake(Portrait.resting(), if (opening) TileFace.SCALE else 1f); wokeAt = now }
             push.takeIf { it > 0 }?.let { cloud.kick(it); push = 0f }
-            cloud.step(dt, s, level)
+            cloud.step(dt, if (opening && now - wokeAt < HOLD_NS) Portrait.resting() else s, level)
             data.position(0); data.put(cloud.dots)
             GLES20.glUseProgram(program)
             GLES20.glUniform1f(width, pixels.toFloat())
@@ -93,6 +98,7 @@ class CloudView(context: Context) : GLSurfaceView(context), Choreographer.FrameC
     }
 
     private companion object {
+        const val HOLD_NS = 160_000_000L   // about as long as the watch takes to fade the screen in
         const val VERTEX = """
             attribute vec3 place; attribute vec3 light; uniform float width; varying vec3 colour;
             void main() { gl_Position = vec4(place.xy, 0.0, 1.0); gl_PointSize = place.z * width; colour = light; }"""

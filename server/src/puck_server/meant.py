@@ -212,7 +212,7 @@ DOES = frozenset(WAYS)
 # a guess: timers, and anything that writes, ends or steers something.
 NEVER = frozenset({"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_multi",
                    "timer_ask", "timer_query", "timer_clock", "timer_too_long", "alarm_ignore",
-                   "stop", "forget", "note", "note_start", "note_end", "note_go_on", "note_leave", "dictate", "remember",
+                   "stop", "forget", "forget_last", "note", "note_start", "note_end", "note_go_on", "note_leave", "dictate", "remember",
                    "unremember", "todo_add", "todo_done", "todo_remove", "todo_read", "todo_ask",
                    "protocol_start", "protocol_stop", "protocol_next", "protocol_back", "protocol_goto",
                    "protocol_repeat", "protocol_more", "protocol_where", "protocol_materials",

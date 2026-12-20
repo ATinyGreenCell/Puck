@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Puck's server on the LAN speaks plain HTTP and ws:// (as the puck does). Only that address may
-     be reached in the clear; anything else stays HTTPS-only. Follows puckServer in gradle.properties. -->
-<!-- 192.168.1.10 is a placeholder: change it to your server's address, as puckServer in gradle.properties. -->
+<!-- Puck's server on the home network speaks plain HTTP and ws:// (as the puck does), at whatever address it is set up
+     with (Setup.kt, or as built) or, for a paired watch, where a look finds it (Find.kt), so plain connections can't be
+     limited to one address here. The code holds them to Puck instead: the voice goes only to the host that answered the
+     question it was named in (ServerCheck.voice); a found address counts only with an answer signed with the watch's own
+     key, and once paired, so does any answer at home (ServerCheck.home); the key itself, and pairing, go over https only. -->
 <network-security-config>
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">192.168.1.10</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

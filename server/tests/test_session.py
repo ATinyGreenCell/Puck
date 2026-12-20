@@ -13,11 +13,15 @@ from unittest import mock
 import numpy as np
 
 from puck_server import session as session_mod
-from puck_server import audio_archive, dictation
+from puck_server import audio_archive, dictation, gestures, notebook, training
 
 audio_archive.ENABLED = False  # tests must not fill the real archive
 _tmp = tempfile.TemporaryDirectory(prefix="puck-test-")   # (nor one leave a cut-off lab entry for the next)
 dictation.STATE_FILE, dictation.DRAFT_FILE = Path(_tmp.name) / "entry.json", Path(_tmp.name) / "draft.json"
+# Nor write a lab entry into the real notebook, or a wrist-flick sample into the real training data: two tests did,
+# on every run, from 2026-12-18 and 12-19 (found 2026-12-20). test_zz_wrote_nothing_real keeps it so.
+notebook.NOTEBOOK_DIR = Path(_tmp.name) / "notebook"
+gestures.TRAINING_DIR = training.TRAINING_DIR = Path(_tmp.name) / "training"
 from puck_server.brain import Conversation
 from puck_server.session import MIN_START_GAP, Session
 

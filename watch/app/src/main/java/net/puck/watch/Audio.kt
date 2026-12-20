@@ -21,6 +21,10 @@ import kotlin.math.tanh
  * the codec says (48 kHz on this watch) out.
  */
 class OpusEncoderNative(private val rate: Int, bitrate: Int) {
+    /** The watch has no Opus encoder that starts. The Wear OS 3 emulator's is Codec2's, and Codec2 is switched off there
+     *  (debug.stagefright.ccodec 0): MediaCodec says "Failed to initialize audio/opus". */
+    class Missing(cause: Throwable) : Exception("no Opus encoder that starts", cause)
+
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
     private val info = MediaCodec.BufferInfo()
     private var ptsUs = 0L

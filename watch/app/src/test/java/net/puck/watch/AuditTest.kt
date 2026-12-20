@@ -105,6 +105,8 @@ class AuditTest {
         server.voice(10); server.say("""{"type":"stt","text":"marker"}""")
         // The socket's thread used to wait for the whole repeat; long enough, and the pings went unanswered
         // and the conversation was taken for dead ("sent ping but didn't receive pong", "Lost the connection.").
+        // Then the lock (watch 1.6.17): taken straight back by the socket's thread each time it let go, the repeat
+        // waited for all of the voice already on its way, 32 ms to 2.9 s, and this failed one run in three.
         waitFor("the message after the voice", 500) { puck.heard.value == "marker" }
         assertTrue(puck.phase.value != Phase.Error)
     }

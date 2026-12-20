@@ -19,6 +19,12 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 | `memory.py`, `bigread.py`, `review.py` | Nightly jobs: long-term facts, the daily report |
 | `voiceprint.py` | Optional speaker check, the voice check with a friend, and its nightly improvement |
 | `bodies.py`, `devsim.py` | What each device can do; a simulated device |
+| `privlog.py`, `trace.py` | Puck's own log (words included; the system journal gets the lines without them) and the rich log of whole exchanges |
+| `forget.py` | Deleting an exchange, a day or everything from every store, the check that reads every file afterwards, receipts |
+| `modelapi.py`, `boxcheck.py`, `hardware.py` | Talking to any model server (Ollama's or OpenAI's API); what the machine can run |
+| `homenet.py`, `announce.py`, `away.py` | Which networks are home; saying where Puck is on them (mDNS); pairing and access from away |
+| `ask.py` | Questions as text, from a Siri Shortcut: tokens with one door each |
+| `tools/install`, `tools/puck-forget`, `tools/puck-log` | Installing on Linux or macOS; deleting and reading the log, here or on another machine over ssh |
 | `watch/app/src/main/java/net/puck/watch/` | The Wear OS app. `PuckClient.kt` is the protocol and audio |
 
 ## Adding a command
@@ -50,13 +56,22 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 - **A silent action is still an action** for "repeat that", protocol steps and follow-ups.
 - **Offers lapse after one answered turn** (`Session._next_turn`): "yes", "never mind" and "make it
   ten" only refer to the turn just before.
+- **Everything that keeps what was said can be deleted, and is checked.** A new file, folder or database that holds
+  anyone's words must be added to `forget.py`'s deletion (and to the brain reset), and `tests/test_forget.py` must
+  plant a copy there and see the check find it. Otherwise "forget what I just said" ends with "nothing of it is
+  left" while it is still there: that is the one claim Puck must never get wrong.
+- **Words never go into a log message itself.** Pass them as arguments (`log.info("heard %r", text)`), never in an
+  f-string or a `str(e)`: the system journal gets every line with its arguments left out. `tests/test_privlog.py`
+  reads every logging call in the code and fails on one that formats words into its message.
+- **A watch trusts only what it can check.** An unpaired watch talks only to the address it was set up with; an
+  address found on the network counts only with an answer signed with the watch's own key.
 
 ## Tests
 
 ```sh
 cd server/tests
 ../.venv/bin/python -m unittest test_commands               # one module
-../.venv/bin/python -m unittest discover -s . -p "test_*.py" # all, about ten minutes
+../.venv/bin/python -m unittest discover -s . -p "test_*.py" # all, about 2,000, ten minutes
 ```
 
 - A fix needs a test that **fails without the fix**. Check it by running the test against the code
@@ -64,7 +79,9 @@ cd server/tests
 - `uv sync` installs `puck_server` in editable mode. A script meant to test a *copy* of the code
   must put the copy's `src` first on `sys.path` and assert `puck_server.__file__`. `python -I`
   ignores `PYTHONPATH`, so it silently tests the installed code instead.
-- Tests must never write into `server/data` or the notebook. Redirect those paths in the test.
+- Tests must never write into `server/data` or the notebook. Redirect those paths in the test (`test_session` does it
+  for the notebook, the lab-entry files and the training data); `test_zz_wrote_nothing_real`, last in a full run,
+  fails if any test did.
 - Load models in as few test processes at a time as you can: each one takes about 1 GB.
 - The watch: `./gradlew :app:testDebugUnitTest` (JVM tests with Android stand-ins in `app/src/test`).
 

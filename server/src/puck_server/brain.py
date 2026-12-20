@@ -210,8 +210,9 @@ class Conversation:
         self.messages: list[dict] = messages if messages is not None else []
         self._touched = time.monotonic() - idle_s
         self.spoke_at = float("-inf")   # when Puck last said something in it out loud (time.monotonic)
-        # Not kept on disk. The first two are part of how every prompt begins, so they hold only what stays
-        # the same from one question to the next: a word changed up there and the box reads it all again.
+        # The first two are part of how every prompt begins, so they hold only what stays the same from one
+        # question to the next: a word changed up there and the box reads it all again. Kept on disk with the
+        # messages (app.PROMPT_LINES), so the first prompt after a restart begins as the last one did.
         self.where = ""  # where the puck is, a line for the model (location.py)
         self.body = ""   # which body Puck speaks through now (bodies.prompt_line)
         self.wearer = ""   # how they seem just now (bodies.describe_state): goes in front of the question

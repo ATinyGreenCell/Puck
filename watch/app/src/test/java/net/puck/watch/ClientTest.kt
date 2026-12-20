@@ -125,6 +125,14 @@ class ClientTest {
         tap(); waitFor("an end", 12_000) { puck.phase.value == Phase.Error }
         Thread.sleep(100); assertTrue(World.mics.isEmpty()); assertTrue(puck.said.value.isNotEmpty())
     }
+    @Test fun `a watch with no Opus encoder - they are told so, not that something went wrong, and nothing stays on`() {
+        World.noOpus = true   // as the Wear OS 3 emulator is
+        tap(); waitFor("told") { puck.phase.value == Phase.Error }
+        assertEquals(PuckClient.NO_OPUS, puck.said.value)
+        Thread.sleep(1500); World.say(state())
+        assertEquals("still saying so once the server has answered", PuckClient.NO_OPUS, puck.said.value)
+        assertEquals(Phase.Error, puck.phase.value); assertTrue(World.mics.isEmpty())
+    }
     @Test fun `nothing said and the server hangs up - that isn't a lost connection`() {
         startTalking(); Thread.sleep(2300); server.ws!!.close(1000, ""); Thread.sleep(700)
         assertEquals(Phase.Idle, puck.phase.value); assertEquals("", puck.said.value); assertTrue(World.mics.isEmpty())

@@ -48,6 +48,25 @@ value falls back to `tiiny` with a warning), `PUCK_TIINY_URL` (`http://127.0.0.1
 `PUCK_NOTEBOOK_DIR` (the lab notebook's folder, below),
 `PUCK_LOOKUPS` (`on`; `off` keeps everything on the LAN, and Puck says it can't look things up).
 
+On any machine (`tools/install` writes these to `~/.config/puck/puck.env`):
+
+- `PUCK_MODEL_API`: how the model server speaks: `ollama` (the default: Ollama, and the Tiiny box's bridge) or `openai`
+  (llama.cpp's llama-server, LM Studio, vLLM).
+- `PUCK_MODEL_URL`: its address (the old name `PUCK_TIINY_URL` still works; `http://127.0.0.1:11435`, the box's bridge,
+  by default). Copied from the server's own page with `/v1` or `/api` on the end is fine.
+- `PUCK_LOCAL_MODEL`: the model's name there (the old name `PUCK_TIINY_MODEL` still works).
+- `PUCK_DATA_DIR`: where Puck keeps what it hears and learns (`data/` beside the code by default; the installer uses
+  `~/.local/share/puck`). `PUCK_NOTEBOOK_DIR`: the lab notebook (`~/puck/notebook`). Both may start with `~`.
+- `PUCK_VOICE_MODEL`: the voice's model file in `models/` (`kokoro-v1.0.onnx`; the installer fetches the int8 one).
+- `PUCK_ANNOUNCE`: `on` (the default) says where Puck is on a home network, as printers do (mDNS, `announce.py`), so
+  a paired watch finds it again when its address changes (an unpaired one only ever uses the address it was set up
+  with); `off` says nothing.
+- `PUCK_HOME_NET`: which networks are home (`homenet.py`). By default the ones in `data/home_net.json`, known by their
+  router's hardware address: the first network Puck runs on, and any added with `tools/puck homenet --here`
+  (`--clear` forgets them; without options it says what is home and whether this network is). Off home Puck doesn't
+  announce itself, and a device that isn't paired gets no token (a paired one goes on working). `always`: every
+  network is home, as before 1.15 (a desktop that never moves). The Tiiny box is always at home.
+
 If a speech model fails to load, the server still starts: config checks and updates keep working (so
 a fix can reach the puck), voice connections are refused with 503, and the models are retried every
 minute. A `data/devices.json` it can't read is kept aside as `devices.json.bad-<time>`, not a crash loop.
@@ -315,6 +334,169 @@ Nothing of this leaves the machine, except to the box.
 
     cp systemd/puck-memory.* ~/.config/systemd/user/ && systemctl --user daemon-reload
     systemctl --user enable --now puck-memory.timer
+
+## Apple Watch and iPhone: Puck through a Siri Shortcut
+
+There is no Apple Watch app (it would be a separate app in Swift, built on a Mac). What works today, on an iPhone, an
+Apple Watch, a HomePod or in CarPlay, is a Siri Shortcut that sends what you say to Puck as text and has Siri read the
+answer out (`ask.py`). It is the same Puck: one conversation, notebook, memory and record with the watch. Siri's
+voice reads it, not Puck's; a timer Puck is asked for comes back for the Shortcut to start, so it rings on the phone
+or the Apple Watch; what needs the bench puck or a Wear OS watch in front of you (its light, its screen, its speaker,
+its microphone, its sensors) is said so.
+
+1. On Puck's machine, make a token for it: `tools/puck ask add "My iPhone"` (`tools/puck` runs Puck's commands with
+   the settings its service has: on an installed machine its data is in `~/.local/share/puck`, not `data/`). It is
+   shown once and kept only as a hash; `tools/puck ask remove "My iPhone"` stops it working. A name is found exactly
+   as kept, or else loosely, without case or apostrophes ("my iphone", and iOS's "Sam’s iPhone", which 1.14 kept as
+   "Sams iPhone"); when several match loosely, nothing is changed until it is given exactly. `add` for a name that
+   has a token asks before making a new one (`--replace` without asking); the old one then stops working.
+2. In the Shortcuts app, a new Shortcut named "Puck" (so "Hey Siri, Puck" runs it), with these actions:
+   - **Dictate Text** (or **Ask for Input**, for typing).
+   - **Get Contents of URL**: the `https://` address Tailscale gives Puck (Away from home, below), followed by
+     `/puck/ask`: it works from anywhere, home included. Method **POST**; header **Authorization** =
+     `Bearer <the token>`; request body **JSON**, with **text** = *Dictated Text*.
+   - **Get Dictionary Value**: **say**, from *Contents of URL*.
+   - **Speak Text**: *Dictionary Value*.
+   - For timers, add: **Get Dictionary Value** *timer* -> **If** it has any value -> **Get Dictionary Value**
+     *seconds* -> **Start Timer** for that many seconds.
+3. Turn on **Show in Apple Watch** in the Shortcut's details, and it runs from the watch too.
+
+**Each token opens one door.** A token from `ask add NAME` works only at that https address (the away listener),
+where nobody on the way can read it. One from `ask add NAME --home` works only at `http://<Puck's address>:8000/puck/ask`
+on your home network, in plain http, which anyone on your Wi-Fi could read -- and so it opens nothing from anywhere
+else: one overheard at home can't be used from the internet, and off home it is refused there too (403, below). A
+token made before 1.15 counts as an https one.
+
+Twenty questions a minute at most per token. One answer at a time: while Puck answers on the watch, a question from
+the Shortcut waits, and after twenty seconds it gets "I'm in the middle of another answer" (HTTP 503) rather than
+being mixed into that one. The answer comes back as soon as it is ready; the exchange joins the conversation once the
+watch has finished answering, never inside its answer (and a typed "new conversation" clears it as a spoken one does).
+A Shortcut that gave up waiting (Siri has its own time limit) is not answered, and nothing of it is kept in the
+conversation. Exchanges from a Shortcut are kept, and can be deleted, like any other (below).
+
+## Your data: only yours, and deleted for good when you say so
+
+**Everything Puck keeps stays on the machine it runs on, readable by its own user only.** What leaves it: what the
+model is asked, which goes to the model server that answers it (on the Tiiny box, the box's own; elsewhere, wherever
+`PUCK_MODEL_URL` points), and four kinds of request, each written down (below) with exactly what went out: the words of
+a web search (to Exa, or Parallel if Exa is down), a place for the weather (Open-Meteo), the watch's public address to
+find the town it is in (ipwho.is, or ipapi.co), and a paper search (OpenAlex, Europe PMC). No audio, no notes, nothing
+else that was said.
+
+| What | Where (in `data/` unless said) | How long |
+|---|---|---|
+| Puck's own log: every line it writes, words included | `log/<day>.jsonl` | 30 days (`PUCK_LOG_DAYS`) |
+| The rich log: each exchange whole -- what was heard, the recording's name, what the model was shown and wrote back, every search with every page found (address, title, text), every place asked online and what was sent, what was said, how long each part took | `rich/<day>.jsonl`, `rich/prompts/` | until deleted; `PUCK_RICH_LOG=off` keeps none |
+| The day's record ("save everything", the user's choice) | `record/<day>.jsonl` | for good |
+| Recordings of what was heard | `audio/<day>/` | capped by size (`audio_archive.MAX_BYTES`); `PUCK_SAVE_AUDIO=0` keeps none |
+| The last day's conversation | `conversations.json` | 24 hours |
+| What it learned about your work: the facts, and the same under each thing they are about with the words each came from | `notebook/memory.md`, `notebook/memory-map.md` | until deleted |
+| ...the words each fact came from, and every fact added, changed or dropped | `memory/links.json`, `memory/log.jsonl` | until deleted |
+| Finding by meaning | `memory/meaning.db` (numbers worked out from the words, under a hash of them) | until deleted |
+| Nightly reports | `notebook/puck-review/` | until deleted |
+| Material from older installs or benchmarks | `archive/` | until deleted |
+| Receipts of what was deleted (no words in them) | `receipts/` | kept |
+| The key of the receipts' and the tombstones' hashes (readable by Puck's user only); the tombstones (a keyed hash of each deleted exchange's whole words and of its id: no words); when Puck was last reset | `forget.key`, `forgotten.jsonl`, `reset.json` | kept (a factory reset makes a new key, and deletes the tombstones) |
+| On the watch itself: the timers going, with their names ("the gel"), and the step of a protocol it is on | the watch app's own storage | until the timer is done, or the protocol ended |
+
+The system journal gets each of Puck's lines **without the words** ("heard 2.1s of speech at -36 dBFS: …"), because a
+line can't be taken out of the journal: only whole files, of every service at once. That holds for lines made before
+they reach Puck's logging too (another library's, quoting an error: what is in quotes, and a web address's search, is
+left out), and when Puck's own log can't be written (a full disk: then only that it couldn't). `tools/puck-log` reads
+Puck's own log. (`PUCK_JOURNAL_DETAIL=full` puts the words back in the journal; deleting can't promise the journal then.)
+
+**The rich log is yours to learn from.** It is there so that you can find out exactly why Puck answered as it did:
+give a day of it (`data/rich/<day>.jsonl` and the prompts it points to) to a coding assistant of your own, such as
+Claude Code, and ask it what went wrong and how to fix it. Nobody else sees it unless you hand it over.
+
+### Deleting, and showing it is gone
+
+- **By voice:** "forget what I just said", "delete that for good", or any other way Puck takes it: the exchange before
+  it, on the device you ask (the request itself is known by its own id, so it is never the one deleted). Puck's own
+  log says which device each exchange was on; where it can't be told that the last one was said to this device (a log
+  from before 1.15), Puck says so and deletes nothing.
+- **From a computer:** `tools/puck-forget --last`, `--words "the gel"`, `--day 2026-12-20`. It lists what it found and
+  asks first. `tools/puck-forget` reads Puck's settings (`~/.config/puck/puck.env`); to run
+  `python -m puck_server.forget ...` by hand, read that file into the environment first (`set -a; . ~/.config/puck/puck.env;
+  set +a`), or it looks in the wrong data folder.
+- **Everything Puck heard and learned:** `tools/puck-forget --reset brain`. Your notebook (and notes on their way to it),
+  protocols, papers, to-do list, settings and paired watches stay, and so do the receipts and what was deleted before.
+- **Factory reset:** `tools/puck-forget --reset factory`: everything, as on the day it was installed, but the receipts
+  and the mark of when it was done. Watches pair again.
+
+An exchange is deleted from everywhere above: Puck's own log (its lines, and any other line that mentioned it), the
+rich log (its own line, and what every later exchange's model call was shown of it: the conversation, and earlier talk
+read back to the model), the record, the recording and its line in the recordings' index, the conversation (in the
+running server's memory too), the meaning index (under every form its words were kept in -- as heard, and as asked,
+without the "Hey Puck" -- with the database's freed pages wiped and the file compacted, so not even a deleted row's
+bytes stay), the nightly report, and what the nightly memory learned from it: each fact whose words came from it goes
+from `memory.md`, `memory-map.md`, `links.json` and the memory's log, and is never shown to the model again. It is
+tombstoned before any of that, so a night that read it first won't write it down again.
+
+**Then it is checked, not assumed.** Every file Puck keeps -- the data folder and the notebook, every byte,
+databases included, and through any link in them -- is read again for anything left of it: its id, its recording (by
+its fingerprint, so a copy under another name is found too), and every five words in a row of what was heard, said and
+searched for (all of a shorter thing down to three words). The system journal is read as well, each line with its
+time. A match is **left behind** unless it is one of three things, which are listed as kept, with where and when:
+- in your own notebook (not `memory.md` -- but for the lines you wrote there yourself --, `memory-map.md` or the
+  reports: Puck writes those);
+- written before the exchange happened: the same words said earlier, never a copy of it;
+- another exchange's own words, as heard or said: the same thing said again (a stock answer such as "Timer set for
+  five minutes", a question asked twice).
+
+An exchange of one or two words can't be told apart from ordinary talk by its words: the receipt and the answer say
+so, and that it was looked for by its id and its recording instead. A file that hasn't changed since the day before
+the exchange can't hold any of it and isn't read again (by its change time, which a copy can't carry over) -- on a
+disk that keeps change times honestly; on vfat, exFAT, a network or a FUSE disk every file is read.
+
+What the memory learned from an exchange goes with it only when the fact was learned from exactly that exchange's
+words (as heard, as asked, as a "remember that ..." took them); never because another exchange happens to share some
+of them. A fact you told Puck to forget stays forgotten: where it held the deleted words, it is kept as a keyed hash.
+
+You get a **receipt** (`data/receipts/<when>.json`): what was deleted (when, and from which device -- never the
+words), from where, how many files and bytes were read to check, and what was found. It keeps the words only as
+hashes, keyed with `data/forget.key` (which is never written into a receipt), of runs of five words that don't
+overlap -- no word alone, and no run that leads on to the next. **The receipt alone gives nothing back.** Checking it
+again (`tools/puck-forget --verify <receipt>`, by the same rules) needs Puck's key, which is readable only by Puck's
+user; someone who has both the receipt and the key, and a dictionary, can confirm a guess at what was said -- so keep
+any backup of the data folder as private as what is in it. Checked again, a copy is found when it holds one of those
+runs whole (when deleting, any five words of it are found). A factory reset makes a new key: its own receipt can be
+checked again, and no receipt made before it can (it says so). Receipts made before 1.15 held the salt of their own
+hashes, which let the words be read back with a guess: the first time 1.15 sees one, its hashes are taken out (what
+was deleted and when stay), and it can't be checked again; one from before 1.15's release keeps only its ids and
+recordings to be checked by. A reset's receipt fingerprints every file it deleted and shows that none of them is left
+under any name (an empty file is no copy of anything); a reset leaves a mark, `data/reset.json`, and the nightly jobs
+read nothing from before it -- not even an old journal's lines -- so a reset is not written back the next night (a
+mark dated after now is a clock that was wrong: said, and not obeyed). A reset doesn't start while a nightly job is
+running (it would write back what it had read), nor if something it would delete is a link leading out of Puck's
+folders: it deletes nothing outside them.
+
+How we know the check works: `tests/test_forget.py` plants copies after a deletion -- in a stray file, inside a JSON
+escape, five words in the middle of other words or running on to the next line, in a database, in the journal, behind
+a link, the recording renamed, the id alone, in a later exchange's search, in Puck's memory -- and the check must find
+each one; and it plants the same words said again, said before, and kept in your notebook, which must never be counted
+as left behind. Breaking any part of the deleting or the checking on purpose makes them fail.
+
+What it can't promise:
+- **Old blocks on the disk.** A disk may keep a deleted file's old blocks until it writes over them (on an SSD the
+  drive decides that alone). On the Tiiny box the data partition is encrypted.
+- **Swap.** Puck's own services never go to swap (`MemorySwapMax=0` in their systemd units: a Tiiny box's swap isn't
+  encrypted, as shipped, and on one, hundreds of megabytes of Puck's memory had been written there). The model server
+  is another program, though: the conversation Puck hands it to answer can reach swap with the rest of its memory
+  unless your swap is encrypted (macOS always encrypts it; on Linux it is when it lives on an encrypted disk).
+- **The model server's own files.** Every question goes to the model server with what the model is shown to answer
+  it: up to the last 24 hours of the conversation, and the facts Puck remembers that bear on it. What the model
+  server does with that is out of Puck's reach, and out of forget's: Puck keeps nothing there, but a model server may
+  log what it is asked (Ollama with `OLLAMA_DEBUG`, LM Studio's request log), and keeps the last prompt it read to
+  answer the next one sooner. On a Tiiny box none of what was said was found outside Puck's folder (every file
+  outside it searched).
+- **What the watch keeps** (above): a timer's name until the timer is done; nothing else that was said.
+- **Copies elsewhere** -- a backup, an old install on another machine, files you put in the box's own vault -- are
+  yours to delete.
+- **An older Puck's journal.** Before 1.13 Puck wrote the words into the system journal itself. A line can't be taken
+  out of a journal, only whole files: `tools/puck-forget --clear-journal` empties the whole journal (every service's
+  lines, so it asks first). The check reads the journal and says if anything is left there; a reset's receipt says how
+  many of Puck's lines with words the journal still holds.
 
 ## Debugging live
 
@@ -996,6 +1178,43 @@ the assets it got (by download, or from flash-puck.sh after a USB flash). If it 
 
 ## Away from home (Tailscale Funnel) and the Wi-Fi list
 
+> **Read this before turning it on.** Out of the box Puck is on your home network only, and nothing from outside can
+> reach it (unless the machine it runs on has a public address of its own, as some university networks give: then
+> keep a firewall in front of port 8000). Reaching it from away means putting a door to it on the internet, and behind
+> that door is everything it keeps: what you said to it, your notebook, what it learned about your work, your heart
+> rate and steps. The door is locked -- only a watch you paired, or a Siri Shortcut with a token made for that door
+> (`ask add NAME`, above), can use it; every request is checked, and the connection is encrypted -- but a lock can
+> have a fault nobody has found yet, a paired watch or a phone with a Shortcut can be lost (`tools/puck-net unpair`,
+> `tools/puck ask remove NAME`), and the services it goes through (Tailscale, your internet provider) see
+> that a connection was made. If you don't need Puck away from home, leave it off.
+>
+> Of the two ways Tailscale offers, **Tailscale Serve** (or your watch on your tailnet through its phone) keeps Puck
+> reachable only by your own devices, signed in to your own Tailscale account: choose that one if you can.
+> **Tailscale Funnel**, described below, makes the address public: anyone on the internet can reach the door, and
+> only the pairing and the Shortcuts' tokens keep them out. Puck's own pages for debugging are never on either: they
+> answer this machine only.
+
+### On a network that isn't home
+
+A laptop running Puck goes to a cafe, a conference, the lab. Puck knows which networks are home (`homenet.py`): by
+their router's hardware address, recorded the first time the server runs (`data/home_net.json`; the log says so),
+and any added with `tools/puck homenet --here`. It looks again every minute. Off home it doesn't announce
+itself (no mDNS), and the config check refuses a device that isn't paired instead of handing it the token every
+device at home gets (403, "not a home network"); that token doesn't open a voice channel there either (this machine's
+own simulator, asking from 127.0.0.1, still gets it), nor does a Shortcut's `--home` token. A paired watch goes on
+working: it has its own token from its own key, and off home it proves it holds that key -- its Device-Id is on the
+air, so anyone could say it: `X-Puck-Proof`, the hex of HMAC-SHA256(its key, `proof:<its X-Puck-Nonce>\n<Device-Id>`),
+each nonce once. At home a watch app that doesn't send a proof yet is let in as before (the log says so once); a wrong
+proof never is. When the router can't be told (no default route, a VPN), Puck
+does as it did before: as at home, and says so in the log once. `PUCK_HOME_NET=always` makes every network home; the
+Tiiny box is always at home.
+
+How the watch gets its token at home, for the record: a paired watch (one with a key in `data/puck_keys.json`, its
+Device-Id the one it paired with) gets a token of its own in a reply signed with its key, and only that token opens
+its channel; a watch that isn't paired, or a server whose away support isn't running, gets the shared one. Both are
+as before at home.
+
+
 At home the puck checks in on the LAN as always. On any other Wi-Fi network it goes to
 `https://your-server.your-tailnet.ts.net/xiaozhi/ota/` (built in as `CONFIG_PUCK_AWAY_URL`), which Tailscale
 Funnel forwards to a second listener, `127.0.0.1:8443` (`PUCK_AWAY_PORT`), loopback only. Funnel is
@@ -1057,7 +1276,8 @@ checks in hourly anyway.
 
 ## Endpoints
 
-- `POST /xiaozhi/ota/`: the puck asks where its voice server is (answers with the WebSocket URL and a token in `data/device_token`), and is offered the published firmware if it runs something else
+- `POST /xiaozhi/ota/`: the puck asks where its voice server is (answers with the WebSocket URL and a token in `data/device_token`, on a home network only, or its own token when it is paired), and is offered the published firmware if it runs something else
+- `POST /puck/ask`: a typed question from a Siri Shortcut (`ask.py`), with a token made for that listener
 - `GET /xiaozhi/v1/`: the voice WebSocket (XiaoZhi protocol, binary v1 = raw Opus frames)
 - `GET /puck/firmware.bin`, `GET /puck/assets.bin`: the published release, for the puck to download
   (404 without a complete release; each file is re-checked against the manifest as it is sent)

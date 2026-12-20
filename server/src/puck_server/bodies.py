@@ -22,7 +22,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-KINDS = ("puck", "watch")
+KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
 SENSORS = ("heart_rate", "steps", "moving", "on_wrist", "activity",
@@ -175,6 +175,10 @@ def prompt_line(body: Body) -> str:
     """For the model: which body it speaks through and what it can do. The same for every question from that
     body: it stands at the top of the prompt, which the box has then already read (TiinyBrain.warm). How they
     seem right now changes by the minute and goes with the question (describe_state)."""
+    if body.kind == "phone":
+        return ("Right now you are answering a typed question, from a Shortcut on their phone or Apple Watch; Siri "
+                "reads your answer out. Keep it especially short, with no lists or symbols. You can't use the watch's "
+                "screen, light or sensors from there.")
     if body.kind == "watch":
         return (f"Right now you are speaking through their {body.model or 'watch'}, on their wrist: a small "
                 "round screen, a small speaker and vibration. Keep answers especially short. The microphone is "
