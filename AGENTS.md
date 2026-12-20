@@ -14,6 +14,8 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 | `sums.py`, `labcalc.py`, `weighing.py`, `molar_masses.py`, `elements.py`, `density.py` | Lab maths done in code |
 | `quickparse.py` | Numbers and units in speech ("one point five millilitres", "10 µg/mL") |
 | `speech.py`, `cohere.py`, `voice_card.py` | Speech recognition and text to speech |
+| `voices.py`, `pitchgraph.py` | A voice as a recipe: a blend, a pace, a pitch, an inflection, a formant shift, a tone. `pitchgraph.py` gives Kokoro's graph the two inputs that move its pitch |
+| `voice-tuner/` | A static web page that runs the same speech model in the browser, for making a voice by ear. `server/tests/test_voice_tuner.py` (needs Node) holds its sums to the server's; a new speech model there is one file in `engines/` |
 | `turnend.py` | When a sentence has ended |
 | `dictation.py`, `notebook.py`, `todo.py`, `protocols.py` | The lab notebook, the list, protocols |
 | `memory.py`, `bigread.py`, `review.py` | Nightly jobs: long-term facts, the daily report |

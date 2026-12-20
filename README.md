@@ -30,6 +30,10 @@ one person: read **Limits** before relying on it.
   place Puck keeps anything, along with what it learned from it. Then every file is read again to check, and you
   get a receipt that holds no words and can be checked again later. A whole day, everything it heard, or a factory
   reset work the same way.
+- **A voice of your own.** "Change your voice to…" switches between ready-made voices. To make one by ear,
+  the voice tuner is a web page that runs Puck's speech model in your browser, with dials for pitch, inflection,
+  formant, speed and tone: https://atinygreencell.github.io/Puck/ (or `voice-tuner/` here). It saves the voice as
+  a small file, and `tools/puck-voice apply` gives it to Puck.
 - **On the watch:** heart rate and steps on request, a flashlight, a red night mode for dark rooms,
   a three-tap way to make it stop talking, and a tile that is Puck itself, with your timers around it.
 - **From an iPhone or an Apple Watch**, through a Siri Shortcut that asks the same Puck.

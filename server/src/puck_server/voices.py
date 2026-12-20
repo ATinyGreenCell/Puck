@@ -7,6 +7,13 @@ gives the same pitch every time for the same voice, so a recipe is measured once
 never per sentence: a voice costs Puck no time while it talks. Every voice is brought to the same
 loudness, so changing voice never makes Puck louder or quieter.
 
+A recipe can also move the voice itself (since 1.16): its pitch, in semitones, with the formants
+left where they are; its inflection, how far the melody moves around the phrase's middle (0 is a
+monotone, 1 the voice's own, 2 twice as lively); and its formants, in semitones, the size of the
+speaker with the pitch left where it is. The first two are the model's own doing (pitchgraph.py),
+the third is speech.resample. The voice tuner (voice-tuner/, a web page that runs the same model)
+is where a recipe is made by ear; what it saves is what from_recipe() reads.
+
 TARS and CASE here are styles, not copies: blends picked to land on a target pitch, pace and EQ,
 with no film audio anywhere in them.
 
@@ -26,15 +33,20 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 DEFAULT = "default"                 # the voice from the settings (PUCK_VOICE, PUCK_VOICE_SPEED)
+ENGINE = "kokoro-v1.0"              # the model these recipes are for (the voice tuner's name for it)
 MAX_CUSTOM = 40
 SPEED_RANGE = (0.5, 2.0)            # Kokoro's pace multiplier: half to double
+PITCH_RANGE = (-12.0, 12.0)         # semitones from the voice's own: an octave either way
+FORMANT_RANGE = (-4.0, 4.0)         # semitones: past a major third it is no longer a person
+INFLECTION_RANGE = (0.0, 2.5)       # 0: one note; 1: as the voice is; more: the melody moves that much further
 _NAME = re.compile(r"[a-z][a-z0-9 -]{0,22}[a-z0-9]|[a-z]")
 _KOKORO_ID = re.compile(r"[a-z]{2}_[a-z]+")
 
 
 @dataclass(frozen=True)
 class Voice:
-    """mix: Kokoro voice id -> weight (normalized to sum to 1); eq: (Hz, dB, width in octaves)."""
+    """mix: Kokoro voice id -> weight (normalized to sum to 1); eq: (Hz, dB, width in octaves); pitch and
+    formant: semitones from the voice's own; inflection: how far its melody moves (1: as it does)."""
     name: str
     mix: tuple[tuple[str, float], ...]
     speed: float = 1.0
@@ -42,6 +54,9 @@ class Voice:
     eq: tuple[tuple[float, float, float], ...] = ()
     about: str = ""
     builtin: bool = field(default=False, compare=False)
+    pitch: float = 0.0
+    formant: float = 0.0
+    inflection: float = 1.0
 
     @property
     def single(self) -> str | None:
@@ -57,7 +72,7 @@ class Voice:
 
 
 def make(name: str, mix, speed=1.0, highpass=0.0, eq=(), about="", known: set[str] | None = None,
-         builtin=False) -> Voice:
+         builtin=False, pitch=0.0, formant=0.0, inflection=1.0) -> Voice:
     """A validated voice. ValueError says what's wrong, in words for the CLI."""
     name = " ".join(str(name).lower().split())
     if not (_NAME.fullmatch(name) or (builtin and _KOKORO_ID.fullmatch(name))):
@@ -83,22 +98,48 @@ def make(name: str, mix, speed=1.0, highpass=0.0, eq=(), about="", known: set[st
     total = sum(w for _, w in parts)
     parts = tuple(sorted(((k, round(w / total, 3)) for k, w in parts), key=lambda p: -p[1]))
     try:
+        if any(isinstance(x, bool) for x in (speed, highpass, pitch, formant, inflection)):
+            raise TypeError
         speed, highpass = float(speed), float(highpass or 0)
+        pitch, formant = float(pitch or 0), float(formant or 0)
+        inflection = 1.0 if inflection is None else float(inflection)
         bands = tuple((float(b["f"]), float(b["g"]), float(b.get("w", 1.0))) if isinstance(b, dict)
                       else tuple(float(x) for x in b) for b in (eq or ()))
     except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
-        raise ValueError("speed, highpass and eq are numbers (eq: Hz:dB:width,...)") from None
-    if not all(math.isfinite(x) for x in (speed, highpass, *(v for b in bands for v in b))):
-        raise ValueError("speed, highpass and eq are finite numbers")
+        raise ValueError("speed, pitch, formant, inflection, highpass and eq are numbers (eq: Hz:dB:width,...)") from None
+    if not all(math.isfinite(x) for x in (speed, highpass, pitch, formant, inflection, *(v for b in bands for v in b))):
+        raise ValueError("speed, pitch, formant, inflection, highpass and eq are finite numbers")
     if not SPEED_RANGE[0] <= speed <= SPEED_RANGE[1]:
         raise ValueError(f"speed is {SPEED_RANGE[0]} to {SPEED_RANGE[1]}")
+    if not PITCH_RANGE[0] <= pitch <= PITCH_RANGE[1]:
+        raise ValueError(f"pitch is {PITCH_RANGE[0]:g} to {PITCH_RANGE[1]:g} semitones (0: the voice's own)")
+    if not FORMANT_RANGE[0] <= formant <= FORMANT_RANGE[1]:
+        raise ValueError(f"formant is {FORMANT_RANGE[0]:g} to {FORMANT_RANGE[1]:g} semitones (0: the voice's own)")
+    if not INFLECTION_RANGE[0] <= inflection <= INFLECTION_RANGE[1]:
+        raise ValueError(f"inflection is {INFLECTION_RANGE[0]:g} (one note) to {INFLECTION_RANGE[1]:g} "
+                         "(1: the voice's own)")
     if not 0 <= highpass <= 400:
         raise ValueError("highpass is 0 (off) to 400 Hz")
     if len(bands) > 6 or any(len(b) != 3 or not (20 <= b[0] <= 11000 and -12 <= b[1] <= 12 and 0.1 <= b[2] <= 4)
                              for b in bands):
         raise ValueError("up to 6 eq bands, each 20-11000 Hz, -12 to 12 dB, 0.1-4 octaves wide")
     return Voice(name=name, mix=parts, speed=round(speed, 3), highpass=round(highpass, 1), eq=bands,
-                 about=" ".join(str(about or "").split())[:160], builtin=builtin)
+                 about=" ".join(str(about or "").split())[:160], builtin=builtin, pitch=round(pitch, 2),
+                 formant=round(formant, 2), inflection=round(inflection, 2))
+
+
+def from_recipe(name: str, recipe, known: set[str] | None = None, builtin=False) -> Voice:
+    """A voice from a recipe as it is written down: in data/voices.json, in a request to the design tool, or in
+    what the voice tuner saves (voice-tuner/README.md: the same keys, and a few more that say what made it and
+    how to apply it, which nothing here needs). ValueError says what's wrong."""
+    if not isinstance(recipe, dict):
+        raise ValueError("a voice's recipe is a JSON object")
+    engine = recipe.get("engine", ENGINE)
+    if engine != ENGINE:
+        raise ValueError(f"this recipe is for the model {str(engine)[:40]!r}: Puck speaks with {ENGINE}")
+    return make(name, recipe.get("mix"), recipe.get("speed", 1.0), recipe.get("highpass", 0), recipe.get("eq", ()),
+                recipe.get("about", ""), known=known, builtin=builtin, pitch=recipe.get("pitch", 0),
+                formant=recipe.get("formant", 0), inflection=recipe.get("inflection", 1))
 
 
 # Measured 2026-12-13 through Puck's own synthesis, against target profiles, with a voicelab
@@ -159,8 +200,7 @@ class VoiceBook:
             return
         for name, r in (raw.get("voices") or {}).items():
             try:
-                v = make(name, r.get("mix"), r.get("speed", 1.0), r.get("highpass", 0), r.get("eq", ()),
-                         r.get("about", ""), known=self.kokoro_ids or None)
+                v = from_recipe(name, r, known=self.kokoro_ids or None)
             except (ValueError, AttributeError, TypeError) as e:
                 log.warning("voice %r in %s dropped: %s", name, self.path.name, e)
                 continue

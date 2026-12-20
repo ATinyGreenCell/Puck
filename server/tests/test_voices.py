@@ -1,11 +1,16 @@
 """Puck's voices: choosing one by voice, custom recipes, and every voice equally loud."""
 
 import asyncio
+import importlib.machinery
+import importlib.util
 import json
+import os
+import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from aiohttp import web
@@ -16,6 +21,13 @@ from puck_server import commands, session as session_mod, voices
 from puck_server.speech import TextToSpeech, speech_level, tone
 
 KOKORO = {"af_heart", "am_onyx", "am_michael", "bm_george", "am_puck", "bf_emma"}
+TOOL = Path(__file__).resolve().parents[2] / "tools" / "puck-voice"
+# What the voice tuner saves (voice-tuner/tuner.js, exported()): a recipe, and more that only its reader needs.
+TUNED = {"format": "puck-voice", "version": 1, "name": "gravel", "about": "low and level", "engine": "kokoro-v1.0",
+         "mix": {"am_onyx": 0.75, "bm_george": 0.25}, "speed": 0.9, "pitch": -1.5, "inflection": 0.8, "formant": -0.5,
+         "highpass": 65, "eq": [{"f": 200, "g": 2, "w": 1}],
+         "measured": {"text": "Timer set.", "pitch_hz": 81.2, "melody_semitones": 4.1, "words_per_second": 2.4, "seconds": 0.9},
+         "made": {"with": "Puck voice tuner", "on": "2026-12-20"}, "apply": ["how to give it to Puck"]}
 
 
 def book(tmp: str, **kw) -> voices.VoiceBook:
@@ -37,6 +49,42 @@ class Recipes(unittest.TestCase):
             voices.make("x", "am_onyx", eq=[{"f": 100, "g": 40}], known=KOKORO)
         with self.assertRaisesRegex(ValueError, "name"):
             voices.make("../etc", "am_onyx", known=KOKORO)
+
+    def test_a_pitch_an_inflection_and_a_formant_of_its_own(self):
+        v = voices.make("lab coat", "am_onyx", pitch=-2.5, inflection=0.6, formant=1, known=KOKORO)
+        self.assertEqual((v.pitch, v.inflection, v.formant), (-2.5, 0.6, 1.0))
+        self.assertEqual({k: v.recipe()[k] for k in ("pitch", "inflection", "formant")},
+                         {"pitch": -2.5, "inflection": 0.6, "formant": 1.0})
+        plain = voices.make("x", "am_onyx", known=KOKORO)
+        self.assertEqual((plain.pitch, plain.inflection, plain.formant), (0.0, 1.0, 0.0), "a voice as it is")
+        self.assertNotEqual(v, voices.make("lab coat", "am_onyx", known=KOKORO), "another voice, not the same one")
+        for ends in (dict(pitch=12, formant=4, inflection=2.5), dict(pitch=-12, formant=-4, inflection=0)):
+            voices.make("x", "am_onyx", known=KOKORO, **ends)
+        for bad, why in [(dict(pitch=12.5), "pitch is"), (dict(pitch=-13), "pitch is"), (dict(formant=4.5), "formant is"),
+                         (dict(formant=-5), "formant is"), (dict(inflection=-0.1), "inflection is"),
+                         (dict(inflection=2.6), "inflection is"), (dict(pitch="high"), "are numbers"),
+                         (dict(inflection=True), "are numbers"), (dict(formant=float("nan")), "finite"),
+                         (dict(pitch=float("inf")), "finite")]:
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, why):
+                voices.make("x", "am_onyx", known=KOKORO, **bad)
+
+    def test_a_recipe_as_it_is_written_down(self):
+        v = voices.from_recipe("gravel", TUNED, known=KOKORO)
+        self.assertEqual((v.name, v.mix, v.speed, v.pitch, v.inflection, v.formant, v.highpass, v.eq, v.about),
+                         ("gravel", (("am_onyx", 0.75), ("bm_george", 0.25)), 0.9, -1.5, 0.8, -0.5, 65.0,
+                          ((200.0, 2.0, 1.0),), "low and level"))
+        self.assertEqual(voices.from_recipe("again", v.recipe(), known=KOKORO).recipe(), {**v.recipe(), "name": "again"},
+                         "what a voice writes down is what it reads back")
+        old = voices.from_recipe("old", {"mix": {"am_onyx": 1}, "speed": 0.8}, known=KOKORO)   # a file from before 1.16
+        self.assertEqual((old.pitch, old.inflection, old.formant, old.speed), (0.0, 1.0, 0.0, 0.8))
+        nothing = voices.from_recipe("x", {"mix": {"am_onyx": 1}, "pitch": None, "inflection": None, "formant": None},
+                                     known=KOKORO)
+        self.assertEqual((nothing.pitch, nothing.inflection, nothing.formant), (0.0, 1.0, 0.0))
+        for bad, why in [({**TUNED, "engine": "another-tts-9"}, "for the model 'another-tts-9'"), (["am_onyx"], "JSON object"),
+                         ("am_onyx", "JSON object"), ({"speed": 1}, "mix"), ({**TUNED, "pitch": 40}, "pitch is"),
+                         ({**TUNED, "mix": {"zz_nope": 1}}, "isn't one of Kokoro")]:
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                voices.from_recipe("x", bad, known=KOKORO)
 
     def test_presets_hold_their_targets(self):
         # Measured against target profiles (2026-12-13): blends, not shifted pitch.
@@ -77,6 +125,9 @@ class Book(unittest.TestCase):
                 with self.subTest(taken), self.assertRaisesRegex(ValueError, "taken"):
                     b.put(voices.make(taken if "_" not in taken else "x", "am_onyx", known=KOKORO)
                           if "_" not in taken else voices.Voice(name=taken, mix=(("am_onyx", 1.0),)))
+            b.put(voices.from_recipe("low", TUNED, known=KOKORO))
+            kept = book(tmp).get("low")
+            self.assertEqual((kept.pitch, kept.inflection, kept.formant, kept.about), (-1.5, 0.8, -0.5, "low and level"))
             self.assertTrue(b.remove("gravel"))
             self.assertEqual(b.current, "default", "removing the voice in use goes back to the default")
             self.assertFalse(b.remove("tars"), "presets stay")
@@ -272,6 +323,98 @@ class DesignTool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(((await r.json())["current"], self.used[-1]), ("default", "default"))
         r = await self.post("", {})
         self.assertEqual([v["name"] for v in (await r.json())["voices"]], ["default", "tars", "case"])
+
+    async def test_the_voice_itself_from_the_tool(self):
+        r = await self.post("/try", {"mix": {"am_onyx": 1}, "pitch": -3, "inflection": 0.5, "formant": 2, "text": "Hello."})
+        self.assertEqual(r.status, 200)
+        tried = self.previews[-1][0]
+        self.assertEqual((tried.pitch, tried.inflection, tried.formant), (-3.0, 0.5, 2.0))
+        r = await self.post("/save", TUNED)
+        self.assertEqual({k: (await r.json())[k] for k in ("name", "pitch", "inflection", "formant")},
+                         {"name": "gravel", "pitch": -1.5, "inflection": 0.8, "formant": -0.5})
+        self.assertEqual(self.book.get("gravel").about, "low and level")
+        self.assertEqual((await self.post("/try", {"mix": {"am_onyx": 1}, "pitch": 40})).status, 400)
+        r = await self.post("/save", {**TUNED, "name": "other", "engine": "another-tts-9"})
+        self.assertEqual((r.status, "another-tts-9" in await r.text()), (400, True))
+        r = await self.post("", {})
+        listed = {v["name"]: v for v in (await r.json())["voices"]}
+        self.assertEqual((listed["gravel"]["pitch"], listed["tars"]["pitch"], listed["tars"]["inflection"]), (-1.5, 0.0, 1.0))
+
+    async def tool(self, *args, stdin: str | None = None):
+        """tools/puck-voice, against this test's server: (exit code, what it said, what it complained of)."""
+        env = {**os.environ, "PUCK_SERVER": "localhost", "PUCK_PORT": str(self.client.server.port),
+               "PUCK_CONFIG": self.tmp.name}
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(TOOL), *args, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), 60)
+        return proc.returncode, out.decode(), err.decode()
+
+    async def test_applying_what_the_tuner_saved(self):
+        saved = Path(self.tmp.name, "gravel.json")
+        saved.write_text(json.dumps(TUNED))
+        code, out, err = await self.tool("apply", str(saved))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("kept gravel (pitch -1.5, formant -0.5, inflection 0.8)", out)
+        self.assertIn("Puck now speaks as gravel", out)
+        self.assertEqual((self.used, self.book.get("gravel").pitch), (["gravel"], -1.5))
+        code, out, err = await self.tool("apply", "-", "--name", "second one", "--keep", stdin=json.dumps(TUNED))
+        self.assertEqual((code, self.used, self.book.get("second one").inflection), (0, ["gravel"], 0.8), err)
+        self.assertIn('change your voice to second one', out)
+        code, out, _ = await self.tool()
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"second one\s+am_onyx 0.75 \+ bm_george 0.25, speed 0.9, pitch -1.5, formant -0.5, inflection 0.8")
+        self.assertRegex(out, r"tars\s+am_onyx 0.75 \+ bm_george 0.25, speed 0.72, highpass", "nothing said of what a voice doesn't have")
+        code, _, _ = await self.tool("try", "--mix", "am_onyx:1", "--pitch", "-4", "--inflection", "0.3", "--formant", "1.5",
+                                     "--no-play", "Hello.")
+        tried = self.previews[-1][0]
+        self.assertEqual((code, tried.pitch, tried.inflection, tried.formant), (0, -4.0, 0.3, 1.5))
+
+    async def test_what_the_tool_will_not_apply(self):
+        nameless = Path(self.tmp.name, "nameless.json")
+        nameless.write_text(json.dumps({k: v for k, v in TUNED.items() if k != "name"}))
+        broken = Path(self.tmp.name, "broken.json")
+        broken.write_text("{not json")
+        other = Path(self.tmp.name, "other.json")
+        other.write_text(json.dumps({**TUNED, "engine": "another-tts-9"}))
+        for args, stdin, why in [(("apply", str(nameless)), None, "no name"), (("apply", str(broken)), None, "isn't JSON"),
+                                 (("apply", str(Path(self.tmp.name, "missing.json"))), None, "can't read"),
+                                 (("apply", "-"), "[1, 2]", "isn't a voice"), (("apply", str(other)), None, "another-tts-9"),
+                                 (("apply", "-", "--name", "tars"), json.dumps(TUNED), "taken")]:
+            with self.subTest(why):
+                code, out, err = await self.tool(*args, stdin=stdin)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(why, err)
+        self.assertEqual((self.used, sorted(self.book.custom)), ([], []), "and Puck's voice is as it was")
+
+    async def test_an_older_puck_is_told_apart(self):
+        # Before 1.16 the server kept such a voice and dropped what it didn't know, without a word.
+        before = lambda v: {k: x for k, x in voices.asdict(v).items() if k not in ("pitch", "inflection", "formant", "builtin")}
+        with mock.patch.object(voices.Voice, "recipe", lambda v: {**before(v), "mix": dict(v.mix), "eq": []}):
+            code, out, err = await self.tool("apply", "-", stdin=json.dumps(TUNED))
+        self.assertEqual(code, 0)
+        self.assertIn("kept gravel", out)
+        self.assertNotIn("pitch", out)
+        self.assertIn("doesn't know pitch, formant, inflection: it is older than 1.16", err)
+
+    def test_where_the_tool_looks_for_puck(self):
+        loader = importlib.machinery.SourceFileLoader("puck_voice_tool", str(TOOL))
+        tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("puck_voice_tool", loader))
+        loader.exec_module(tool)
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tool, "CONFIG", Path(tmp)):
+            clean = {k: v for k, v in os.environ.items() if k not in ("PUCK_SERVER", "BOX", "BOX_SSH_PORT")}
+            with mock.patch.dict(os.environ, clean, clear=True):
+                self.assertIsNone(tool.server(), "nothing says otherwise: this machine")
+                Path(tmp, "box").write_text("# where Puck is\nBOX=someone@192.0.2.7\nBOX_SSH_PORT='2222'\n\nnot a setting\n")
+                self.assertEqual(tool.box(), {"BOX": "someone@192.0.2.7", "BOX_SSH_PORT": "2222"})
+                self.assertEqual(tool.server(), [*ssh, "-p", "2222", "someone@192.0.2.7"])
+                with mock.patch.dict(os.environ, {"BOX": "other@192.0.2.9"}):
+                    self.assertEqual(tool.server(), [*ssh, "-p", "2222", "other@192.0.2.9"], "the environment's first")
+                with mock.patch.dict(os.environ, {"PUCK_SERVER": "elsewhere"}):
+                    self.assertEqual(tool.server(), [*ssh, "elsewhere"])
+                with mock.patch.dict(os.environ, {"PUCK_SERVER": "localhost"}):
+                    self.assertIsNone(tool.server())
 
     async def test_speed_from_the_tool(self):
         await self.post("/use", {"name": "case"})

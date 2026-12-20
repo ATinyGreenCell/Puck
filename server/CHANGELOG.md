@@ -10,6 +10,43 @@
 
 ---
 
+## [1.16.0] — 2026-12-20
+
+### New features
+
+- **A voice can be higher or lower and still be the same voice.** A voice's recipe now has a pitch, in semitones.
+  Kokoro works out a melody for each phrase and then speaks it; Puck now sits between the two and moves the melody,
+  so the throat stays the same: a deeper voice, not a recording slowed down. Asked for anything from an octave down
+  to an octave up, four voices landed within a twentieth of a semitone, as long as before and as easy for the
+  recognizer to follow. The voices you already have are untouched, to the last bit of their sound. A graphics card's
+  voice doesn't take a pitch yet, so there such a voice is spoken by the processor.
+  `puck-voice try --mix am_onyx:1 --pitch -3`.
+
+- **A voice can be flatter or livelier.** Inflection is how far the melody moves around the middle of each phrase:
+  at 0 it is one note, at 1 the voice's own, at 2 twice as lively. TARS and CASE were as level as blending could
+  make them; now any voice can be as level as you like.
+
+- **A voice can be a bigger or a smaller speaker.** The formant setting, in semitones, moves the size of the speaker
+  and leaves the pitch where it is. The pace can drift a few percent at its ends, because Kokoro's speed moves in
+  steps.
+
+- **You can make a voice by ear, in a web page with dials.** The voice tuner (`voice-tuner/`) runs Puck's own speech
+  model in the browser: all 28 voices and Puck's ready-made ones to start from, a blend of up to four, dials for
+  pitch, inflection, formant and speed, a tone curve to drag, any sentence you type, and the measured pitch and pace
+  after every try. It needs no Puck and no install, and nothing you type leaves the browser. What it saves is a small
+  file that says how to apply it, for you or for the model that looks after your Puck. Another speech model can be
+  added to it as one file.
+
+- **`puck-voice apply` gives Puck a voice made there.** It keeps the voice and switches to it, or only keeps it with
+  `--keep`. If the Puck it reaches is too old to know pitch, inflection and formant, it says so instead of dropping
+  them without a word.
+
+### Bug fixes
+
+- **`puck-voice` finds a Puck on another machine the way the other tools do.** It had to be told where each time.
+  It now reads where Puck is from `~/.config/puck/box`, as `tools/puck` and `tools/puck-log` do, and looks on this
+  machine when nothing says otherwise.
+
 ## [1.15.0] — 2026-12-20
 
 The first public release, 1.0.0, was taken from version 1.9.1 of the system Puck comes from. From here on the

@@ -12,6 +12,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 from kokoro_onnx import Kokoro
 
+from . import pitchgraph
 from .config import DATA_DIR, MODELS_DIR
 
 log = logging.getLogger(__name__)
@@ -194,11 +195,66 @@ class SpeechToText:
 # is 3.4 times faster (0.50 s a phrase on 8 cores against 1.72 s, 2026-12-19) and is what keeps the first word
 # prompt there. (Where there is a graphics card, voice_card.py speaks with the full model either way.)
 VOICE_MODEL = os.environ.get("PUCK_VOICE_MODEL", "kokoro-v1.0.onnx")
+PACE = (0.5, 2.0)   # what Kokoro's pace may be asked to be
+
+
+class Tuned:
+    """Kokoro's session once its graph has the pitch and inflection inputs (pitchgraph.py), for callers that give
+    them and callers that don't: without them it speaks exactly as the model always did, to the last bit. It is
+    what kokoro_onnx is built from, and what the NPU's and the graphics card's voices keep behind them."""
+    knobs = True    # (what tells the voices in front of it that the two inputs can be handed on)
+
+    def __init__(self, session, model: Path) -> None:
+        self.session = session
+        self._model_path = str(model)       # kokoro_onnx reads it from the session it is built from
+        self.curve: np.ndarray | None = None   # the pitch curve of the last phrase, in Hz, 80 values a second
+        self._one = np.array([1.0], np.float32)
+
+    def get_inputs(self):                   # what kokoro_onnx fills in: the model's own three
+        return [i for i in self.session.get_inputs() if i.name not in pitchgraph.INPUTS]
+
+    def get_outputs(self):
+        return self.session.get_outputs()
+
+    def get_modelmeta(self):
+        return self.session.get_modelmeta()
+
+    def run(self, names, inputs):
+        if not all(name in inputs for name in pitchgraph.INPUTS):
+            inputs = {**{name: self._one for name in pitchgraph.INPUTS}, **inputs}
+        out = self.session.run(names, inputs)
+        self.curve = out[1] if len(out) > 1 else None
+        return out
+
+
+class _Asked:
+    """A session for the length of one phrase, with that phrase's pitch and inflection added to what it is given."""
+
+    def __init__(self, session, pitch: float, inflection: float) -> None:
+        self.session = session
+        self.extra = {"pitch": np.array([pitch], np.float32), "inflection": np.array([inflection], np.float32)}
+
+    def run(self, names, inputs):
+        return self.session.run(names, {**inputs, **self.extra})
+
+
+def voice_session(model: Path, opts):
+    """Kokoro on the processor: with the pitch and inflection inputs if its graph can be given them, and as it
+    always was if not (voices then keep the pitch they have: said once, when one asks for another)."""
+    import onnxruntime as ort
+    providers = ["CPUExecutionProvider"]
+    try:
+        session = ort.InferenceSession(pitchgraph.patch(model.read_bytes()), sess_options=opts, providers=providers)
+    except Exception as e:  # noqa: BLE001 -- a graph it can't change, or one that won't load changed: never no voice
+        log.warning("%s can't be given a pitch of its own (%s): voices keep the pitch they have", model.name, e)
+        return ort.InferenceSession(str(model), sess_options=opts, providers=providers)
+    return Tuned(session, model)
 
 
 class TextToSpeech:
-    """Kokoro, in whichever voice is chosen (voices.py): one of its own, or a blend of them with a
-    pace and a tone. Not thread-safe: the app calls it from one thread (its TTS pool) only."""
+    """Kokoro, in whichever voice is chosen (voices.py): one of its own, or a blend of them with a pace, a pitch,
+    an inflection, a formant shift and a tone. Not thread-safe: the app calls it from one thread (its TTS pool)
+    only."""
     RATE = 24000
     # The sentence each voice is measured on, once, to bring it to the default voice's loudness. At
     # its own pace, never the chosen one: loudness doesn't change with pace, and re-measuring for
@@ -218,8 +274,8 @@ class TextToSpeech:
         if not model.exists():   # a slip in PUCK_VOICE_MODEL must not leave Puck without a voice (an audit)
             log.warning("no voice model %s: speaking with the full one", model.name)
             model = MODELS_DIR / "kokoro-v1.0.onnx"
-        session = ort.InferenceSession(str(model), sess_options=opts,
-                                       providers=["CPUExecutionProvider"])
+        session = voice_session(model, opts)
+        self._tuned = session if getattr(session, "knobs", False) else None   # what can always speak a pitch
         self.kokoro = Kokoro.from_session(session, str(MODELS_DIR / "voices-v1.0.bin"))
         # On the Tiiny box, its NPU speaks (server/box/kokoro, put under PUCK_VOICE_NPU by tools/box-install): 0.39 s a
         # phrase against 0.83 on its processor, and nearer the full model than the int8 one by a factor of ten
@@ -260,8 +316,25 @@ class TextToSpeech:
             return mix[0][0]
         return sum(w * self.kokoro.get_voice_style(v) for v, w in mix)
 
-    def _raw(self, text: str, style, speed: float) -> np.ndarray:
-        samples, rate = self.kokoro.create(text, voice=style, speed=speed, lang="en-us")
+    def _raw(self, text: str, style, speed: float, pitch: float = 1.0, inflection: float = 1.0) -> np.ndarray:
+        """The model's own sound. pitch: a factor on the voice's own (1: as it is); inflection: how much its melody
+        moves (1: as it does). Whoever speaks now is given the two if it takes them (the processor's session, the
+        NPU's voice); if it doesn't (the graphics card's), the processor speaks this phrase."""
+        speaker = getattr(self.kokoro, "sess", None)
+        asked = None
+        if (pitch != 1.0 or inflection != 1.0) and speaker is not None:
+            takes = speaker if getattr(speaker, "knobs", False) else getattr(self, "_tuned", None)
+            if takes is not None:
+                asked = self.kokoro.sess = _Asked(takes, pitch, inflection)
+            elif not getattr(self, "_said_no_pitch", False):
+                self._said_no_pitch = True
+                log.warning("this voice asks for a pitch or an inflection of its own and the model can't be given one: "
+                            "spoken without")
+        try:
+            samples, rate = self.kokoro.create(text, voice=style, speed=speed, lang="en-us")
+        finally:
+            if asked is not None:
+                self.kokoro.sess = speaker
         samples = np.asarray(samples, dtype=np.float32)
         if rate != self.RATE:
             n = int(len(samples) * self.RATE / rate)
@@ -269,12 +342,22 @@ class TextToSpeech:
                                 samples).astype(np.float32)
         return samples
 
+    def _shaped(self, text: str, voice, style, speed: float) -> np.ndarray:
+        """`voice`'s own sound at `speed`, before its loudness is matched: the pitch and the inflection are the
+        model's (it renders the curve it is given), the formant shift is the whole sound played faster or slower,
+        made up for in the pace and the pitch asked of the model so that neither changes, and the tone comes last."""
+        ratio = 2.0 ** (getattr(voice, "formant", 0.0) / 12)
+        pace = min(PACE[1], max(PACE[0], speed / ratio))
+        samples = self._raw(text, style, pace, 2.0 ** (getattr(voice, "pitch", 0.0) / 12) / ratio,
+                            getattr(voice, "inflection", 1.0))
+        return tone(resample(samples, ratio), self.RATE, voice.highpass, voice.eq)
+
     def _gain(self, voice, style) -> float:
         """Linear gain bringing this voice to the default voice's loudness (measured once each)."""
-        key = (voice.mix, voice.highpass, voice.eq)
+        key = (voice.mix, voice.highpass, voice.eq, getattr(voice, "pitch", 0.0), getattr(voice, "formant", 0.0),
+               getattr(voice, "inflection", 1.0))
         if key not in self._gains:
-            level = speech_level(tone(self._raw(self.CALIBRATION, style, 1.0), self.RATE,
-                                      voice.highpass, voice.eq))
+            level = speech_level(self._shaped(self.CALIBRATION, voice, style, 1.0))
             if self._level_target is None:  # the default voice sets the level every voice matches
                 self._level_target = speech_level(self._raw(self.CALIBRATION, self.voice, 1.0))
             db = 0.0 if level is None or self._level_target is None else self._level_target - level
@@ -298,7 +381,7 @@ class TextToSpeech:
             samples = self._raw(text, self.voice, self.speed)
         else:
             voice, style, gain = prepared
-            samples = tone(self._raw(text, style, voice.speed), self.RATE, voice.highpass, voice.eq) * gain
+            samples = self._shaped(text, voice, style, voice.speed) * gain
             peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
             if peak > 0.98:  # never clip: a loud sentence comes down, the rest are untouched
                 samples = samples * (0.98 / peak)
@@ -323,6 +406,25 @@ def fast_cores(cpus: Path = Path("/sys/devices/system/cpu")) -> int:
         return max(2, min(8, sum(s >= 0.80 * top for s in speeds.values())))
     except (OSError, ValueError):
         return 4
+
+
+def resample(samples: np.ndarray, ratio: float) -> np.ndarray:
+    """The clip played `ratio` times as fast: above 1 it is higher and shorter, and everything in it moves up
+    together, pitch and formants (what would pass half the sample rate is left out). How a voice's formants are
+    moved: a few milliseconds for a sentence (up to 20 for ten seconds of speech, measured), and nothing at all at
+    ratio 1. Done on the whole clip's spectrum, padded to a power of two, so the ratio it really uses is one whole
+    number of samples over another: a few parts in a million from the one asked for. The voice tuner does the same
+    in the browser with a windowed sinc, stepping by that same ratio (voice-tuner/dsp.js)."""
+    n = len(samples)
+    if ratio == 1.0 or n == 0:
+        return samples
+    nfft = 1 << int(np.ceil(np.log2(n + 2400)))     # padded: no wrap-around between the ends
+    out = max(2, int(round(nfft / ratio)))
+    spectrum = np.fft.rfft(samples, nfft)
+    bins = out // 2 + 1
+    spectrum = spectrum[:bins] if bins <= len(spectrum) else np.pad(spectrum, (0, bins - len(spectrum)))
+    played = np.fft.irfft(spectrum, out) * (out / nfft)
+    return played[: max(1, int(round(n / ratio)))].astype(np.float32)
 
 
 def tone(samples: np.ndarray, rate: int, highpass: float = 0.0, eq=()) -> np.ndarray:

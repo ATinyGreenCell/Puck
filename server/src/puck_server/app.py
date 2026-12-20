@@ -1655,8 +1655,7 @@ def _voice_from(body: dict, book: "voices.VoiceBook", name: str = "preview") -> 
             raise web.HTTPNotFound(text=f"no voice called {body['voice']!r}: {', '.join(book.names())}\n")
         return voice
     try:
-        return voices.make(body.get("name", name), body.get("mix"), body.get("speed", 1.0), body.get("highpass", 0),
-                           body.get("eq", ()), body.get("about", ""), known=book.kokoro_ids)
+        return voices.from_recipe(body.get("name", name), body, known=book.kokoro_ids)
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e}\n")
 
@@ -1667,8 +1666,8 @@ async def voices_list(request: web.Request) -> web.Response:
 
 
 async def voices_try(request: web.Request) -> web.Response:
-    """POST /puck/debug/voices/try {"voice": name | "mix": {...}, "speed", "highpass", "eq",
-    "text"}: a WAV of the text in that voice. Nothing changes on the puck."""
+    """POST /puck/debug/voices/try {"voice": name | "mix": {...}, "speed", "pitch", "inflection", "formant",
+    "highpass", "eq", "text"}: a WAV of the text in that voice. Nothing changes on the puck."""
     book = _voice_book(request)
     body = await _body(request)
     voice = _voice_from(body, book)
@@ -1679,8 +1678,8 @@ async def voices_try(request: web.Request) -> web.Response:
 
 
 async def voices_save(request: web.Request) -> web.Response:
-    """POST /puck/debug/voices/save {"name", "mix", "speed", "highpass", "eq", "about"}: keep a
-    custom voice (it isn't used until chosen)."""
+    """POST /puck/debug/voices/save {"name", "mix", "speed", "pitch", "inflection", "formant", "highpass", "eq",
+    "about"}: keep a custom voice (it isn't used until chosen). What the voice tuner saves is such a body."""
     book = _voice_book(request)
     body = await _body(request)
     voice = _voice_from({k: v for k, v in body.items() if k != "voice"}, book, name=str(body.get("name", "")))

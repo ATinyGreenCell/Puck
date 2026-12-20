@@ -1,0 +1,42 @@
+# The voice tuner (voice-tuner/), published as this repository's GitHub Pages site: a web page that runs Puck's
+# speech model in the browser, for making a voice by ear. It is static files: nothing is built, the folder is
+# uploaded as it is (without its test runner, which is for the repository's own tests).
+#
+# The repository's Pages setting must be "GitHub Actions" (Settings > Pages > Source). The page talks to no Puck
+# server and holds no secret; what it fetches at run time (the model, the runtime) comes from other hosts, to the
+# visitor's browser.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ['voice-tuner/**', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the voice tuner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The page alone
+        run: rm -rf voice-tuner/test
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: voice-tuner
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -840,6 +840,35 @@ Every voice is Kokoro, on this machine: one of its 28 English voices, or a recip
 highpass and peaking EQ bands). Kokoro gives the same pitch every time, so a
 recipe is measured once when chosen, never per sentence: a voice costs no time while Puck talks.
 
+A recipe can also move the voice itself (1.16):
+
+- **pitch**, in semitones (-12 to 12), with the formants left where they are: a deeper voice, not a
+  recording slowed down;
+- **inflection**, how far the melody moves around the middle of each phrase: 0 is one note, 1 the
+  voice's own, 2 twice as lively (0 to 2.5);
+- **formant**, in semitones (-4 to 4): a bigger or a smaller speaker, with the pitch left where it is.
+
+Pitch and inflection are the model's own doing. Kokoro predicts a pitch curve for a phrase and then
+renders it, and `pitchgraph.py` gives its graph two more inputs between the two: an edit of the model
+file's bytes as it loads (a third of a second; nothing on disk changes, no extra package), after which
+voiced frames are `f0 * exp((ln f0 - mean) * (inflection - 1)) * pitch`. With both at rest the sound is
+the same to the last bit, so a voice without them is the voice it always was. Measured through Puck's
+own synthesis on four voices (2026-12-20): asked for -12 to +12 semitones, the pitch moved by -12.0 to
++12.0, the length didn't change, and Parakeet heard the words as well as before at every one of 96
+settings. The graphics card's voice doesn't take the two inputs yet: there a voice that has them is
+spoken by the processor.
+
+Kokoro's two model files are not quite the same voice, whatever the recipe: the int8 one sits 0.2 to
+1 semitone lower than the full one (0.6 on average over eight voices and three sentences, at the same
+pace; 2026-12-20). The graphics card's voice is the full model, and the Tiiny box's NPU voice takes its
+melody from the full model; each falls back to the processor's model (the int8 one, where that is the
+one installed) for a phrase it can't do, which is then that much lower.
+
+The formant shift is the whole sound played faster or slower (`speech.resample`), made up for in the
+pace and the pitch asked of the model, so that only the formants move. The pitch comes back exactly;
+the pace within a few percent, because Kokoro's speed moves in steps (asked to go 1.3 times as fast it
+goes 1.22 times, asked for 1.4, 1.43).
+
 It speaks from the graphics card, beside Cohere, in a process of its own (`voice_card.py`, `kokoro_worker.py`,
 0.6 to 1.3 GB of its memory): a phrase is ready in 0.13 s instead of 0.53 (median of the same phrases, 2026-12-17). While that loads,
 or when it fails or hangs, the processor's own Kokoro says the same thing in the same voice.
@@ -854,12 +883,28 @@ synthesis: TARS is 75% `am_onyx` + 25% `bm_george`, at 99.6 Hz and 2.36 words a 
 the box (Qwen3-TTS VoiceDesign) was no use for a live voice: the box runs it at
 about 1x real time and one request at a time, so Puck's answers would queue behind the brain.
 
-Designing one, on the server or from any computer over ssh (`tools/puck-voice`):
+**By ear, with dials: the voice tuner** (`voice-tuner/`, its own README). A web page that runs the
+same model in the browser, with no Puck and no install: every voice to start from, a blend, dials for
+pitch, inflection, formant and speed, a tone curve, and the measured pitch and pace after each try. It
+saves the voice as a small JSON file, and this gives it to Puck. It is on the web at
+https://atinygreencell.github.io/Puck/ and in this repository:
+
+```
+puck-voice apply my-voice.json                      # keeps it and switches to it (--keep: only keeps it)
+```
+
+The file also says, in plain words, how to apply it, so it can be handed to whichever model looks
+after your Puck. The page and the server are held to the same sums by `tests/test_voice_tuner.py`
+(which needs Node): the model edit byte for byte, the tone, the formant shift, the loudness.
+
+Designing one from the command line (`tools/puck-voice`: on this machine, or over ssh on the one
+`~/.config/puck/box` names, as `tools/puck` reads it, or on `$PUCK_SERVER`):
 
 ```
 puck-voice                                          # the voices; * marks the one in use
 puck-voice try tars "Everybody good?"               # hear it here; Puck doesn't change
 puck-voice try --mix am_onyx:0.7,am_michael:0.3 --speed 0.8 --eq 2600:3:1.2 "A test line."
+puck-voice try --mix am_onyx:1 --pitch -3 --inflection 0.6 --formant -1 "A test line."
 puck-voice measure --mix am_onyx:0.7,am_michael:0.3 --target 100:2.33   # pitch, pace, and the speed to use
 puck-voice save gravel --mix am_onyx:0.7,am_michael:0.3 --speed 0.8 --about "low and rough"
 puck-voice use gravel                               # or say "change your voice to gravel"
