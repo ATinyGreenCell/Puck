@@ -1,0 +1,25 @@
+# Separate repositories and local data. No trailing slashes: a pattern ending in "/" matches only a
+# directory, so a symlink to the real folder elsewhere would be committed (as its target path).
+# firmware/ is the xiaozhi-esp32 fork (own git repository, branch puck-os),
+# wakeword/ the microWakeWord checkout, backup/ the factory firmware backup.
+/firmware
+/backup
+# wakeword/ holds the microWakeWord checkout, the recordings and the trained models: none of
+# those belong here. Our own tooling for training on the puck's recordings does.
+/wakeword/*
+!/wakeword/*.py
+!/wakeword/README.md
+
+# The lab notebook and the bench file: their own writing, not this project's
+/notebook
+
+# Server runtime state, models and environments.
+/server/.venv
+/server/data
+/server/models
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# The firmware signing key (tools/flash-puck.sh, not included here): private, never in any repository
+/keys

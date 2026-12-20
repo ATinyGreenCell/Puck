@@ -1,0 +1,443 @@
+"""Protocols Puck can walk you through, one step at a time, hands free.
+
+Plain markdown, one file per protocol, beside the lab notebook:
+
+    ~/puck/notebook/protocols/agrobacterium-colony-pcr.md
+
+    # Agrobacterium Colony PCR
+
+    Screening of transformed bacterial colonies via PCR.
+
+    - source: https://app.notion.com/p/your-page-id
+    - tags: Bacteria, PCR, DNA
+    - warning: Ethidium bromide is a mutagen: gloves, and the gel waste bin.
+
+    ## Materials
+
+    - Taq polymerase master mix
+    - ...
+
+    ## Steps
+
+    ### Add 20 microlitres of master mix to each labelled tube
+    The full paragraph from the protocol, word for word, as long as it needs to be.
+
+    ### Heat at 95 degrees for 5 minutes to lyse the cells  [5 min]
+    The full paragraph...
+
+A step's heading is its **cue**: the one line Puck says out loud when you reach it, short enough
+to hear with your hands in a hood. Everything under the heading is the step as written, spoken
+only when you ask for it ("more", "read it all"). `[5 min]` at the end of a heading is that step's
+timer, offered when you get there and started when you say so, never before: the clock should
+start when the jar is on the shaker, not when you hear the step.
+
+Nothing here reaches a language model. Cues are written once, when a protocol is imported, so a
+step is the same words every time and arrives as fast as the file can be read.
+"""
+
+import json
+import logging
+import os
+import re
+import tempfile
+import unicodedata
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from .config import DATA_DIR
+from .notebook import NOTEBOOK_DIR
+
+log = logging.getLogger(__name__)
+
+PROTOCOLS_DIR = Path(os.environ.get("PUCK_PROTOCOLS_DIR") or NOTEBOOK_DIR / "protocols")
+RUNS_FILE = DATA_DIR / "protocol-runs.json"
+# Away from it this long and the next "next" says where you are instead of moving: coming back the
+# day after and skipping a step you never saw is the one mistake this must not make.
+STALE_AFTER = timedelta(hours=4)
+
+# "[5 min]", "[90 s]", "[2 hours]", "[1 hr 30 min]" at the end of a cue. Anything else in brackets
+# is left in the cue and is not a timer ("[overnight]", "[until red callus forms]").
+_UNITS = {"s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+          "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+          "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600}
+_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]+)", re.I)
+_TRAILING_BRACKET = re.compile(r"\s*\[([^\[\]]+)\]\s*$")
+_META = re.compile(r"^-\s*(source|tags|warning|note)\s*:\s*(.*)$", re.I)
+# "1." or "step 3)" at the start of a cue, which its position already says. The (?!\d) matters:
+# without it, "2.5 mL of master mix into each tube" lost its "2." and Puck said "5 mL" -- a
+# tenfold dose, spoken as fact, from a heading anyone might reasonably write.
+_STEP_NUMBER = re.compile(r"^\s*(?:step\s*)?\d{1,3}\s*[.):](?!\d)\s*", re.I)
+MAX_TIMER_S = 24 * 3600
+
+
+def _duration(text: str) -> int:
+    """'5 min' -> 300. 0 when it isn't a plain duration, so the bracket stays part of the cue."""
+    parts = _PART.findall(text.strip())
+    if not parts or _PART.sub("", text, count=len(parts)).strip(" ,and"):
+        return 0  # words we don't understand: not a duration
+    seconds = 0.0
+    for number, unit in parts:
+        if unit.lower() not in _UNITS:
+            return 0
+        seconds += float(number) * _UNITS[unit.lower()]
+    return int(seconds) if 0 < seconds <= MAX_TIMER_S else 0
+
+
+@dataclass(frozen=True)
+class Step:
+    cue: str                 # what Puck says when you reach it
+    text: str = ""           # the step as written, said only when asked for
+    seconds: int = 0         # its timer, 0 for none
+
+    @property
+    def has_more(self) -> bool:
+        """True when the full text says more than the cue already did."""
+        return bool(self.text) and _plain(self.text) != _plain(self.cue)
+
+
+@dataclass(frozen=True)
+class Protocol:
+    slug: str
+    title: str
+    description: str = ""
+    source: str = ""
+    tags: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    materials: tuple[str, ...] = ()
+    equipment: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    steps: tuple[Step, ...] = ()
+    path: Path | None = None
+
+    def __len__(self) -> int:
+        return len(self.steps)
+
+    @property
+    def timers(self) -> int:
+        return sum(1 for s in self.steps if s.seconds)
+
+
+def _plain(text: str) -> str:
+    """For comparing two pieces of writing: letters and digits, lower case."""
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def slug_for(title: str) -> str:
+    ascii_ = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+    return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9]+", "-", ascii_.lower())).strip("-") or "protocol"
+
+
+def parse(text: str, slug: str = "", path: Path | None = None) -> Protocol | None:
+    """One protocol file. None when it has no title or no steps: a half-written file is not
+    offered rather than read out as an empty protocol."""
+    title, description = "", ""
+    source, tags = "", []
+    warnings, materials, equipment, notes = [], [], [], []
+    steps: list[tuple[str, list[str]]] = []
+    section = "head"
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("# ") and not title:
+            title = stripped[2:].strip()
+            continue
+        if stripped.startswith("## "):
+            section = stripped[3:].strip().lower()
+            continue
+        if stripped.startswith("### "):
+            section = "steps"
+            steps.append((stripped[4:].strip(), []))
+            continue
+        if section == "steps" and steps:
+            steps[-1][1].append(line)
+            continue
+        if not stripped:
+            continue
+        meta = _META.match(stripped)
+        if meta:
+            key, value = meta[1].lower(), meta[2].strip()
+            if key == "source":
+                source = value
+            elif key == "tags":
+                tags = [t.strip() for t in value.split(",") if t.strip()]
+            elif key == "warning" and value:
+                warnings.append(value)
+            elif key == "note" and value:
+                notes.append(value)
+            continue
+        item = stripped[2:].strip() if stripped.startswith(("- ", "* ")) else stripped
+        if section in ("materials", "material", "reagents"):
+            materials.append(item)
+        elif section in ("equipment", "tools"):
+            equipment.append(item)
+        elif section in ("notes", "note"):
+            notes.append(item)
+        elif section == "head" and not description:
+            description = stripped
+
+    if not title or not steps:
+        return None
+
+    made = []
+    for heading, body in steps:
+        cue, seconds = heading, 0
+        bracket = _TRAILING_BRACKET.search(cue)
+        if bracket:
+            seconds = _duration(bracket[1])
+            if seconds:
+                cue = cue[:bracket.start()].rstrip()
+        cue = _STEP_NUMBER.sub("", cue).strip()
+        text = "\n".join(body).strip()
+        if not cue:
+            # A heading that is only a number ("### 5.") leaves nothing to say. Dropping the step
+            # would renumber every step after it, moving someone mid-protocol without a word, so
+            # the step is kept and its first written line stands in as the cue.
+            first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+            cue = first[:120].rstrip() or "(this step says nothing)"
+        made.append(Step(cue=cue, text=text, seconds=seconds))
+
+    if not made:
+        return None
+    return Protocol(slug=slug or slug_for(title), title=title, description=description,
+                    source=source, tags=tuple(tags), warnings=tuple(warnings),
+                    materials=tuple(materials), equipment=tuple(equipment), notes=tuple(notes),
+                    steps=tuple(made), path=path)
+
+
+def load(path: Path) -> Protocol | None:
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    return parse(text, slug=path.stem, path=path)
+
+
+def all_protocols(root: Path | None = None) -> list[Protocol]:
+    """Every protocol on disk, by title. Re-read each time: editing a file needs no restart, and
+    there are a couple of dozen small files."""
+    folder = root or PROTOCOLS_DIR
+    found = []
+    try:
+        paths = sorted(folder.glob("*.md"))
+    except OSError:
+        return []
+    for path in paths:
+        protocol = load(path)
+        if protocol is not None:
+            found.append(protocol)
+    return sorted(found, key=lambda p: p.title.lower())
+
+
+# Words that say "protocol" rather than which one, and so never pick one on their own.
+_NOISE = re.compile(r"\b(?:the|a|an|my|our|protocol|protocols|procedure|steps?|for|of|on|to|with|"
+                    r"please|run|start|begin|open|load|do)\b", re.I)
+
+
+def _words(text: str) -> set[str]:
+    """The words that pick a protocol out. Trailing stops go ("E. coli" heard as "E coli" has to
+    match the same title), and single letters with them, since they carry no choice on their own."""
+    split = re.split(r"[^a-z0-9.]+", _NOISE.sub(" ", text.lower()))
+    return {w for w in (part.strip(".") for part in split) if len(w) > 1}
+
+
+def find(name: str, root: Path | None = None,
+         among: list[Protocol] | None = None) -> tuple[Protocol | None, list[Protocol]]:
+    """Which protocol they mean. Returns (the one, []) when it is clear, (None, several) when more
+    than one fits as well ("colony PCR" is two of them), and (None, []) when none does.
+
+    Heard speech has no spelling to rely on, so this is word overlap, not a fuzzy string distance:
+    every word they said that isn't filler has to be in the title."""
+    protocols = among if among is not None else all_protocols(root)
+    if not protocols:
+        return None, []
+    said = _words(name)
+    if not said:
+        return None, []
+
+    exact = [p for p in protocols if _plain(p.title) == _plain(name)]
+    if len(exact) == 1:
+        return exact[0], []
+
+    scored = []
+    for p in protocols:
+        title = _words(p.title)
+        if not title:
+            continue
+        hits = said & title
+        if not hits:
+            continue
+        # Every word they said must land, so "E. coli colony PCR" never matches the Agrobacterium
+        # one.
+        if hits != said:
+            continue
+        scored.append((len(title - said), p))
+    if not scored:
+        return None, []
+    if len(scored) == 1:
+        return scored[0][1], []
+    # Several fit. The only one that may still win is the one whose whole title they said: "TSS
+    # competent E. coli cell prep" is that protocol, not the "Ultra Fast" one that also contains
+    # every word of it. Otherwise it is a real choice -- "colony PCR" is two protocols, and
+    # picking the shorter title would start the wrong organism's -- so hand both back and ask.
+    named = [p for extra, p in scored if extra == 0]
+    return (named[0], []) if len(named) == 1 else (None, [p for _, p in scored])
+
+
+# ---- where you are in one, kept across sessions and restarts ----------------------------------
+
+@dataclass
+class Run:
+    """A protocol open at a step. These run for hours or days — bleach for 20 minutes, replate for
+    a fortnight — so where you are outlives the conversation, the session and a server restart."""
+    slug: str
+    step: int = 1                 # 1-based
+    started: str = ""             # ISO, when the protocol was opened
+    touched: str = ""             # ISO, when a step last moved
+    timer_at: int = 0             # the step whose timer has been started, 0 for none
+
+    @property
+    def stale(self) -> bool:
+        return _age(self.touched) > STALE_AFTER
+
+    def touch(self) -> None:
+        self.touched = datetime.now().isoformat(timespec="seconds")
+
+
+def _age(stamp: str) -> timedelta:
+    try:
+        return datetime.now() - datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return timedelta(0)
+
+
+def seconds_since(stamp: str) -> float:
+    return max(0.0, _age(stamp).total_seconds())
+
+
+def said_when(stamp: str) -> str:
+    """"a moment ago", "yesterday": how long a protocol has been sitting where it is."""
+    age = _age(stamp)
+    if age < timedelta(minutes=2):
+        return "a moment ago"
+    if age < timedelta(hours=1):
+        return f"{int(age.total_seconds() // 60)} minutes ago"
+    if age < timedelta(hours=20):
+        hours = int(age.total_seconds() // 3600)
+        return "an hour ago" if hours == 1 else f"{hours} hours ago"
+    try:  # by the calendar, so 46 hours ago is two days, not "yesterday"
+        days = (datetime.now().date() - datetime.fromisoformat(stamp).date()).days
+    except (TypeError, ValueError):
+        days = max(1, age.days)
+    return "yesterday" if days <= 1 else f"{days} days ago"
+
+
+class Runs:
+    """Every device's open protocol, and where each one stopped last time, in one small file."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or RUNS_FILE
+        self._state: dict = {"open": {}, "last": {}}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log.warning("couldn't read %s (%s): starting with no open protocol", self.path, e)
+            return
+        # Both halves have to be dicts keyed by device. Anything else is thrown away rather than
+        # kept: `open` is read on EVERY utterance, so a list here once made the whole assistant
+        # answer "something went wrong" to everything, protocol or not.
+        if isinstance(loaded, dict):
+            opened, last = loaded.get("open"), loaded.get("last")
+            self._state = {"open": opened if isinstance(opened, dict) else {},
+                           "last": last if isinstance(last, dict) else {}}
+
+    def _save(self) -> None:
+        """Written whole, then renamed: a half-written file would lose everyone's place."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False,
+                                             encoding="utf-8") as f:
+                json.dump(self._state, f, indent=1)
+                temp = Path(f.name)
+            temp.chmod(0o600)
+            temp.replace(self.path)
+        except OSError as e:
+            log.warning("couldn't save the open protocol: %s", e)
+
+    def open(self, device: str) -> Run | None:
+        """The run this puck has open, or None. Every field is checked: a step of "2", 0 or -1
+        would otherwise reach `steps[run.step - 1]` and either raise or quietly read a different
+        step from the one whose number Puck says out loud."""
+        raw = self._state["open"].get(device)
+        if not isinstance(raw, dict) or not isinstance(raw.get("slug"), str):
+            return None
+        try:
+            run = Run(**raw)
+        except TypeError:
+            return None
+        if not isinstance(run.step, int) or isinstance(run.step, bool) or run.step < 1:
+            run.step = 1
+        if not isinstance(run.timer_at, int) or isinstance(run.timer_at, bool):
+            run.timer_at = 0
+        for when in ("started", "touched"):
+            if not isinstance(getattr(run, when), str):
+                setattr(run, when, "")
+        return run
+
+    def start(self, device: str, slug: str, step: int = 1) -> Run:
+        now = datetime.now().isoformat(timespec="seconds")
+        run = Run(slug=slug, step=step, started=now, touched=now)
+        self._state["open"][device] = asdict(run)
+        self._save()
+        return run
+
+    def put(self, device: str, run: Run) -> None:
+        run.touch()
+        self._state["open"][device] = asdict(run)
+        self._save()
+
+    def close(self, device: str, bookmark: bool = True) -> Run | None:
+        """Stopping remembers the step, so starting the same protocol again offers it back.
+
+        `bookmark=False` for a protocol that was *finished*: bookmarking the last step there had
+        the next run open on the last step and skip the whole protocol, while saying they had
+        "stopped" at something they had in fact completed."""
+        run = self.open(device)
+        if run is not None:
+            if bookmark:
+                where = self._state["last"].get(device)
+                if not isinstance(where, dict):
+                    where = self._state["last"][device] = {}
+                where[run.slug] = run.step
+            self._state["open"].pop(device, None)
+            self._save()
+        return run
+
+    def last_step(self, device: str, slug: str) -> int:
+        where = self._state["last"].get(device)
+        step = where.get(slug) if isinstance(where, dict) else None
+        return step if isinstance(step, int) and not isinstance(step, bool) and step > 1 else 0
+
+
+def timer_name(title: str, step: int, limit: int) -> str:
+    """What a step's timer is called: "Colony Cracking step 2". A long title is cut, never the number:
+    two steps of "Stable Transformation of Lettuce Leaf Disks" used to have timers of the same name."""
+    tail = f" step {step}"
+    return title[:limit - len(tail)].strip() + tail
+
+
+def screen_text(cue: str, limit: int = 150) -> str:
+    """A cue for the puck's screen: its font has the Latin glyphs, not every sign a protocol may
+    carry, and a long cue is cut at a word rather than mid-word."""
+    text = (cue.replace("µ", "u").replace("°", " deg ").replace("—", "-").replace("–", "-")
+            .replace("’", "'").replace("“", '"').replace("”", '"').replace("×", "x"))
+    text = re.sub(r"\s+", " ", "".join(c for c in text if c == "\n" or 32 <= ord(c) < 127)).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "..."

@@ -1,0 +1,174 @@
+"""The box reads ahead what the next question's prompt will begin with, so that its first word doesn't wait
+for 1,300 tokens to be read again. That only works while every prompt begins, to the letter, with what was
+read ahead, and goes on where an answer would begin: one changed word near the top and nothing is gained,
+silently. So that is what is checked here, over whole conversations."""
+
+import asyncio
+import json
+import time
+import types
+import unittest
+from unittest import mock
+
+import test_brain
+from test_brain import chunk
+from test_lookup import ECLIPSE
+
+from puck_server import bodies, brain, memory, tiiny_brain
+from puck_server.brain import Conversation
+from puck_server.lookup import SearchFailed
+from puck_server.tiiny_brain import OPENING, TiinyBrain
+
+
+class Reads(test_brain.Brain):
+    for _name in [n for n in dir(test_brain.Brain) if n.startswith("test_")]:  # those run over there
+        locals()[_name] = None
+    del _name
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.known: list = []
+        patch = mock.patch.object(memory, "relevant", lambda question, loosely=False: self.known)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def sent(self):
+        return self.bridge.requests[-1]["messages"]
+
+    async def read_ahead(self):
+        self.brain._read = (float("-inf"), [])
+        await self.brain.warm(self.convo)
+        request = self.bridge.requests[-1]
+        self.assertEqual(request["options"]["num_predict"], 1)
+        self.assertEqual(request["messages"][-1]["role"], "user", "a prompt ends where an answer begins")
+        return request["messages"]
+
+    def goes_on_from(self, read, prompt, why=""):
+        self.assertEqual(prompt[: len(read)], read, f"{why}: the box has to read everything again")
+        self.assertEqual(prompt[len(read)]["role"], "assistant", why)
+
+    async def turn(self, question, answer="It is. "):
+        self.bridge.lines = [chunk(answer), chunk("", True, "stop")]
+        said = [s async for s in self.brain.reply(self.convo, question)]
+        self.assertTrue(said)
+        return self.sent()
+
+
+class WhatWasReadIsHowThePromptBegins(Reads):
+    async def test_the_first_question_of_all(self):
+        read = await self.read_ahead()
+        self.assertEqual([m["role"] for m in read], ["system"] + ["user", "assistant"] * (len(OPENING) - 1) + ["user"])
+        prompt = await self.turn("Why does agarose melt?")
+        self.goes_on_from(read, prompt)
+        self.assertEqual(len(prompt), len(read) + 2, "nothing else in front of it")
+
+    async def test_a_question_about_the_conversation_goes_without_the_opening(self):
+        """It said they had asked about EDTA and the capital of Japan."""
+        await self.turn("How do tomatoes root?")
+        for question in ("What did I ask you before?", "Can you recap our conversation?", "What was the first thing I asked you?"):
+            prompt = await self.turn(question)
+            self.assertEqual(prompt[1]["content"], "How do tomatoes root?")
+            self.assertNotIn("EDTA", json.dumps(prompt[1:]))
+
+    async def test_every_question_of_a_long_conversation(self):
+        """Past the six exchanges that go along word for word, the oldest goes with every question."""
+        for i in range(10):
+            read = await self.read_ahead()
+            self.goes_on_from(read, await self.turn(f"Question {i} about the gel?"), f"question {i}")
+
+    async def test_what_goes_with_one_question_only_stays_out_of_what_is_read(self):
+        for i in range(9):   # long enough for exchanges older than the window
+            self.convo.wearer = f"From their watch: {1000 + i * 37} steps today, heart rate {60 + i}."
+            self.known = [memory.Fact("Compares IAA and IBA on tomato", "2026-12-15")] if i % 2 else []
+            read = await self.read_ahead()
+            prompt = await self.turn(f"Is the ampicillin on tomato number {i} bad for my heart?")
+            self.goes_on_from(read, prompt, f"question {i}")
+            self.assertIn(self.convo.wearer, [m["content"] for m in prompt])
+        self.assertTrue(any("Earlier in this conversation" in m["content"] for m in prompt))
+
+    async def test_after_commands_in_between(self):
+        await self.turn("Why is my gel smiling?")
+        self.convo.messages += [{"role": "user", "content": "Set a timer for five minutes."},
+                                {"role": "assistant", "content": "Timer set for 5 minutes."}]
+        read = await self.read_ahead()
+        self.goes_on_from(read, await self.turn("And if I run it colder?"))
+
+    async def test_after_a_lookup_while_its_pages_are_shown_and_once_they_are_not(self):
+        class Web:
+            async def search(self, query):
+                return ECLIPSE
+
+            async def close(self):
+                pass
+        self.brain.web = Web()
+        self.bridge.lines = [chunk("It's on February 6, 2027, per NASA. "), chunk("", True, "stop")]
+        self.assertTrue([s async for s in self.brain.look_up(self.convo, "Look up the next eclipse", "next eclipse")])
+        for i, shown in enumerate((True, False, False)):
+            read = await self.read_ahead()
+            prompt = await self.turn(f"Where will it be visible, part {i}?")
+            self.goes_on_from(read, prompt, f"follow-up {i}")
+            self.assertEqual(any("Web search results" in m["content"] for m in prompt), shown)
+
+    async def test_after_a_quiet_spell_the_old_talk_is_gone_from_both(self):
+        await self.turn("Why is my gel smiling?")
+        for m in self.convo.messages:
+            m["at"] = time.time() - 3 * brain.TOPIC_GAP_S
+        read = await self.read_ahead()
+        self.assertEqual(len(read), 2 * len(OPENING), "only the opening")
+        self.goes_on_from(read, await self.turn("What is a T-DNA border?"))
+
+    async def test_what_that_is_never_comes_from_the_opening(self):
+        self.convo.messages.append({"role": "user", "content": "Look that up."})
+        self.bridge.lines = [chunk("SEARCH: gel smiling"), chunk("", True, "stop")]
+        await self.brain._search_words(self.convo)
+        self.assertEqual(len(self.sent()), 2)
+
+    async def test_how_they_are_goes_along_only_where_it_matters(self):
+        self.convo.wearer = "From their watch: heart rate 91."
+        self.assertNotIn(self.convo.wearer, [m["content"] for m in await self.turn("Why does agarose melt?")])
+        self.assertIn(self.convo.wearer, [m["content"] for m in await self.turn("Am I okay? My heart is racing.")])
+
+    def test_the_opening_is_for_every_body_and_says_what_stays_the_same(self):
+        watch = bodies.Body(kind="watch", model="Pixel Watch 4", readings={"heart_rate": 80, "steps_today": 12})
+        before = bodies.prompt_line(watch)
+        watch.readings = {"heart_rate": 91, "steps_today": 3456, "moving": True}
+        self.assertEqual(bodies.prompt_line(watch), before)
+
+
+class BehindTheScenes(Reads):
+    async def test_the_last_one_wins_and_one_at_a_time(self):
+        first, second, third = Conversation(), Conversation(), Conversation()
+        for convo, text in ((first, "one"), (second, "two"), (third, "three")):
+            convo.messages = [{"role": "user", "content": text}, {"role": "assistant", "content": "Yes."}]
+        for convo in (first, second, third):
+            self.brain.get_ready(convo)
+        await asyncio.wait_for(self.brain._reading, 5)
+        read = [r["messages"][-1]["content"] for r in self.bridge.requests]
+        self.assertEqual(read, ["three"], "asked three times before it could begin: only the latest counts")
+
+    async def test_not_twice_in_a_row_but_again_after_anything_else(self):
+        await self.brain.warm(self.convo)
+        await self.brain.warm(self.convo)
+        self.assertEqual(len(self.bridge.requests), 1)
+        self.bridge.extract = {"applies": False}
+        await self.brain._extract("dilution", "Dilute it", [])   # another prompt: the box has forgotten
+        await self.brain.warm(self.convo)
+        self.assertEqual(len(self.bridge.requests), 3)
+
+    async def test_a_box_that_is_off_is_no_trouble(self):
+        self.bridge.status = 500
+        await self.brain.warm(self.convo)
+        await self.server.close()
+        await self.brain.warm(self.convo)
+        self.assertIsNotNone(self.brain.last_failure_at, "and \"is anything not working?\" knows of it")
+
+    async def test_stopping_the_server_stops_it(self):
+        self.brain.get_ready(self.convo)
+        reading = self.brain._reading
+        await self.brain.close()
+        with self.assertRaises(asyncio.CancelledError):
+            await reading
+
+
+if __name__ == "__main__":
+    unittest.main()

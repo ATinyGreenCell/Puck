@@ -1,0 +1,32 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Puck voice server: backend for the puck (Cohere and Parakeet speech-to-text, Tiiny brain, Kokoro voice, OTA updates)
+Documentation=file://%h/puck/server/README.md
+# tiiny-bridge.service is a local bridge to a Tiiny box, and not part of this repository. Without such a
+# unit these two lines do nothing, and the server simply uses whatever PUCK_TIINY_URL points at.
+Wants=tiiny-bridge.service
+# No After=network-online.target: a user service can't see that system target, so it never waited
+# for anything. The server doesn't need the network up at start: it listens on all addresses and
+# hands the puck the address the puck reached it on.
+After=tiiny-bridge.service
+
+[Service]
+Type=simple
+# The paths assume this repository is at ~/puck (%h is your home folder): change them if it isn't.
+WorkingDirectory=%h/puck/server
+Environment=PYTHONWARNINGS=ignore::SyntaxWarning
+# Settings (server/README.md), here or with `systemctl --user edit puck-server`, e.g.:
+# Environment=PUCK_TIINY_URL=http://localhost:11434 PUCK_TIINY_MODEL=qwen3:30b-a3b
+ExecStart=%h/puck/server/.venv/bin/puck-server
+# Always come back, even after a clean exit, and never give up after a burst of failures. A speech
+# model that fails to load doesn't stop the server: config checks and updates keep working and the
+# models are retried every minute (see the log).
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+# A thousand idle connections from anything at home used up the usual 1024, and nobody got in any more.
+LimitNOFILE=65536
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

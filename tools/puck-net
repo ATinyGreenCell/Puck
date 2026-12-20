@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Puck away from home (the puck and the watch), and the Wi-Fi networks the puck knows.
+
+  puck-net                         what's paired, waiting to pair, and which networks the puck has
+  puck-net pair [CODE] [--replace] approve the puck or watch: CODE is what its screen shows (asks if left out);
+                                   --replace only if it was paired and lost its key
+  puck-net unpair [DEVICE]         it can't come in from away until it is paired again
+  puck-net unpair --all-pending    forget everyone waiting to pair (strangers can fill the list)
+  puck-net wifi                    the list on the server, and what the puck itself holds
+  puck-net wifi add SSID [--home | --not-home] [--open]
+                                   add or change a network (asks for its password, never echoed)
+  puck-net wifi home SSID [--off]  the puck looks for the server on the LAN first there (or not)
+  puck-net wifi remove SSID        forget it, here and on the puck (even one given on its hotspot)
+
+The server (puck-server on $PUCK_SERVER: by default this machine, otherwise reached over ssh) keeps
+the list. The puck gets changes at its next check-in, sealed with its own key: once it is paired,
+from any network.
+Passwords travel over ssh on stdin, never on a command line."""
+
+import argparse
+import getpass
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SERVER = os.environ.get("PUCK_SERVER", "localhost")
+PORT = int(os.environ.get("PUCK_PORT", "8000"))
+
+
+class Trouble(Exception):
+    pass
+
+
+def call(path: str, body: dict | None = None) -> dict:
+    """POST to the server's local debug endpoint (this machine only, so over ssh unless we're on
+    it). The body goes on stdin."""
+    data = json.dumps(body or {}).encode()
+    url = f"http://127.0.0.1:{PORT}{path}"
+    headers = {"X-Puck-Debug": "1", "Content-Type": "application/json"}
+    if SERVER in ("localhost", "127.0.0.1") or SERVER.lower() == socket.gethostname().lower():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=15) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise Trouble(e.read().decode(errors="replace").strip() or str(e)) from None
+        except OSError as e:
+            raise Trouble(f"the server isn't answering on port {PORT}: {e}") from None
+    remote = ("curl -sS -m 15 -X POST -H 'X-Puck-Debug: 1' -H 'Content-Type: application/json' "
+              f"--data-binary @- -w '\\n%{{http_code}}' {url}")
+    try:
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SERVER, remote],
+                              input=data, capture_output=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        raise Trouble(f"{SERVER} didn't answer in time") from None
+    if done.returncode != 0:
+        raise Trouble(f"couldn't reach the server on {SERVER}: "
+                      f"{done.stderr.decode(errors='replace').strip() or done.returncode}")
+    text, _, status = done.stdout.decode(errors="replace").rpartition("\n")
+    if status != "200":
+        raise Trouble(text.strip() or f"the server said {status}")
+    return printable(json.loads(text))
+
+
+def printable(value):
+    """What devices say about themselves can hold escape sequences: one could clear this screen or fake a
+    line on it, and this is where a pairing code is checked."""
+    if isinstance(value, dict):
+        return {printable(k): printable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [printable(v) for v in value]
+    return "".join(c if c.isprintable() else "\ufffd" for c in value) if isinstance(value, str) else value
+
+
+def ago(t: float | int | None) -> str:
+    if not t:
+        return "never"
+    s = max(0, int(time.time() - t))
+    return f"{s} s ago" if s < 120 else f"{s // 60} min ago" if s < 7200 else f"{s // 3600} h ago"
+
+
+def name(device: str) -> str:
+    """The watch makes up its own device id, and marks it as made up (the "locally administered"
+    bit); the puck's is its radio's real address."""
+    try:
+        return "watch" if int(device[:2], 16) & 2 else "puck"
+    except ValueError:
+        return "device"
+
+
+def show(status: dict) -> None:
+    url = status.get("url") or "(not known yet: is Tailscale up on the server?)"
+    print(f"Away from home the puck checks in at {url}")
+    print(f"Home (LAN first): {', '.join(status.get('home') or []) or 'none marked (puck-net wifi home SSID)'}")
+    if status.get("home_wifi") and status["home_wifi"] not in (status.get("home") or []):
+        print(f"  (the server is on {status['home_wifi']}: puck-net wifi home \"{status['home_wifi']}\" if that's home)")
+    paired = {p["device"]: p for p in status.get("paired", [])}
+    pucks = status.get("pucks", {})
+    for device in sorted(set(paired) | set(pucks)):
+        p, net = paired.get(device), (pucks.get(device) or {}).get("net") or {}
+        line = f"\n{name(device)} {device}: " + (f"paired (code {p['code']}, {p['paired']})" if p else "NOT paired")
+        if net:
+            line += f"\n  last check-in {ago(net.get('at'))} via {'Funnel (away)' if net.get('via') == 'away' else 'the LAN'}"
+            if net.get("ssid"):
+                line += f", on {net['ssid']}"
+            synced = net.get("sync") == status.get("sync")
+            sent = net.get("sent") == status.get("sync")
+            line += f"\n  holds: {', '.join(net.get('ssids') or []) or '(nothing reported)'}"
+            if p:
+                line += "\n  Wi-Fi list: " + (
+                    "up to date" if synced else "sent at its last check-in" if sent else
+                    "changes waiting: it gets them when it's next talked to, or within the hour")
+        print(line)
+    for d in status.get("contested", []):
+        print(f"\nCONTESTED: more than one key asked to pair as {d}. If you didn't cause that, someone "
+              f"may be trying to pair as your puck. puck-net unpair {d} clears it.")
+    for q in status.get("pending", []):
+        print(f"\nWAITING TO PAIR: the {name(q['device'])} {q['device']}, code {q['code']}, from {q['from'] or '?'}, "
+              f"asking since {ago(q['first'])} (last {ago(q['last'])})")
+    print("\nWi-Fi list on the server:")
+    if not status.get("networks"):
+        print("  (empty)")
+    for n in status.get("networks", []):
+        pw = {None: "password: the puck's own", True: "password set", False: "open network"}[n["password"]]
+        home = {True: ", home", False: ", not home", None: ""}[n["home"]]
+        print(f"  {n['ssid']}  ({pw}{home})")
+    if status.get("removed"):
+        print(f"  to forget: {', '.join(status['removed'])}")
+
+
+def cmd_status(_args) -> None:
+    show(call("/puck/debug/net"))
+
+
+def cmd_pair(args) -> None:
+    status = call("/puck/debug/net")
+    pending = status.get("pending", [])
+    code = args.code
+    if not code:
+        if not pending:
+            print("Nothing is waiting to pair. The puck asks when it checks in from away (it shows its\n"
+                  "code on screen), or at home after starting up if it isn't paired yet.")
+            return
+        for q in pending:
+            print(f"waiting: the {name(q['device'])} {q['device']}, code {q['code']}, from {q['from'] or '?'} ({ago(q['last'])})")
+        code = input("Type the code ITS OWN SCREEN shows (not one from this list): ").strip()
+    result = call("/puck/debug/net/pair", {"code": code, "device": args.device or "", "replace": bool(args.replace)})
+    print(f"Paired the {name(result['paired'])}, {result['paired']}. It gets through at its next check-in (within ~15 s if it's waiting).")
+
+
+def cmd_unpair(args) -> None:
+    if args.all_pending:
+        n = call("/puck/debug/net/unpair", {"pending": True})["forgotten"]
+        print(f"Forgot {n} request{'' if n == 1 else 's'} to pair. Yours asks again at its next check-in.")
+        return
+    device = args.device
+    if not device:
+        status = call("/puck/debug/net")
+        known = sorted({p["device"] for p in status.get("paired", [])} | set(status.get("contested", []))
+                       | {q["device"] for q in status.get("pending", [])})
+        if len(known) != 1:
+            raise Trouble("say which: " + ", ".join(f"{d} (the {name(d)})" for d in known) if known
+                          else "nothing is paired or waiting")
+        device = known[0]
+    call("/puck/debug/net/unpair", {"device": device})
+    print(f"Unpaired the {name(device)}, {device}.")
+
+
+def cmd_wifi(args) -> None:
+    if args.wifi_cmd is None:
+        show(call("/puck/debug/net"))
+        return
+    if args.wifi_cmd == "add":
+        home = True if args.home else False if args.not_home else None
+        if args.open:
+            password = ""
+        else:
+            password = getpass.getpass(f"Password for {args.ssid} (blank: keep the one the puck has): ")
+            if password == "":
+                password = None
+        status = call("/puck/debug/net/wifi", {"op": "add", "ssid": args.ssid, "password": password, "home": home})
+        what = "added/changed" if password is not None else "noted (password left to the puck)"
+    elif args.wifi_cmd == "home":
+        status = call("/puck/debug/net/wifi", {"op": "home", "ssid": args.ssid, "home": not args.off})
+        what = "marked not home" if args.off else "marked home"
+    else:
+        status = call("/puck/debug/net/wifi", {"op": "remove", "ssid": args.ssid})
+        what = "to be forgotten"
+    print(f"{args.ssid}: {what}. The puck gets it at its next check-in.")
+    if not any(name(p["device"]) == "puck" for p in status.get("paired", [])):
+        print("Note: no puck is paired yet, and only a paired puck can receive the list (puck-net pair).")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="puck-net", description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd")
+    p = sub.add_parser("pair", help="approve the puck's pairing code")
+    p.add_argument("code", nargs="?")
+    p.add_argument("--device", help="the puck's id (MAC), if more than one is waiting")
+    p.add_argument("--replace", action="store_true",
+                   help="the puck is paired but lost its key (it was erased): pair its new one instead")
+    p.set_defaults(func=cmd_pair)
+    p = sub.add_parser("unpair", help="revoke a puck's pairing")
+    p.add_argument("device", nargs="?")
+    p.add_argument("--all-pending", action="store_true",
+                   help="forget everyone waiting to pair (strangers filled the list); paired ones stay")
+    p.set_defaults(func=cmd_unpair)
+    p = sub.add_parser("status", help="the default")
+    p.set_defaults(func=cmd_status)
+    w = sub.add_parser("wifi", help="the Wi-Fi networks the puck should know")
+    w.set_defaults(func=cmd_wifi)
+    ws = w.add_subparsers(dest="wifi_cmd")
+    a = ws.add_parser("add")
+    a.add_argument("ssid")
+    g = a.add_mutually_exclusive_group()
+    g.add_argument("--home", action="store_true", help="the server is on this network's LAN")
+    g.add_argument("--not-home", action="store_true")
+    a.add_argument("--open", action="store_true", help="a network without a password")
+    h = ws.add_parser("home")
+    h.add_argument("ssid")
+    h.add_argument("--off", action="store_true")
+    r = ws.add_parser("remove")
+    r.add_argument("ssid")
+    args = parser.parse_args()
+    try:
+        (args.func if hasattr(args, "func") else cmd_status)(args)
+    except Trouble as e:
+        print(f"puck-net: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,3 @@
+package android.util;
+import fakes.World;
+public final class Log { public static int i(String t, String m) { World.say("[" + t + "] " + m); return 0; } public static int d(String t, String m) { return 0; } public static int w(String t, String m) { World.say("[" + t + "] W " + m); return 0; } public static int w(String t, String m, Throwable e) { World.say("[" + t + "] W " + m + " " + e); return 0; } public static int e(String t, String m) { World.say("[" + t + "] E " + m); return 0; } public static int e(String t, String m, Throwable e) { World.say("[" + t + "] E " + m + " " + e); return 0; } }

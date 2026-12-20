@@ -1,0 +1,12 @@
+[Unit]
+Description=Puck's nightly review, at half past three
+Documentation=file://%h/puck/server/README.md
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+# Missed while the server was off: run at the next boot (the review also catches up a week by itself).
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

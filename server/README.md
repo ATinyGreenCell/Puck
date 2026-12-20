@@ -1,0 +1,1084 @@
+# Puck server
+
+Voice backend for the puck (Waveshare ESP32-S3 AMOLED 1.75C running the `puck-os` XiaoZhi build).
+The puck streams Opus audio over a WebSocket; this server turns speech into text (Cohere
+Transcribe 2 on the graphics card, with Parakeet TDT 0.6B beside it for a list of rare lab words),
+answers with the Tiiny box (Qwen4-35B-A3B, through `tiiny-bridge`: a local bridge, not part of this
+repository, that speaks Ollama's `/api/chat` at `PUCK_TIINY_URL`; Ollama itself can take its place),
+and speaks the reply (Kokoro, voice `af_heart`). All of
+that stays on the LAN. The one exception is looking things up online, which sends out the search
+words and nothing else (see below).
+
+Dated measurements below cite their runs in `bench/`. That folder is not included in this repository.
+
+Lab math never comes from the model: questions that look like dilutions, solution masses, primer Tm
+or ligation amounts are routed to exact calculators (`labcalc.py`); the model only fills in their
+inputs, and the puck speaks the calculator's own sentence.
+
+## Hearing
+
+Every request goes to two recognizers at once (`cohere.py`). Cohere Transcribe 2 understands far more of
+them; Parakeet knows the lab words in `lab_words.txt`, and one of those is taken from it where both heard
+something that sounds alike. About 0.15 s for a short request (`bench/20261215-stt/REPORT.md`). Cohere runs
+in a process and an environment of its own (`cohere_worker.py`, 5 GB of the card's memory); how to install
+it is in `cohere-requirements.txt`. While it loads, or when it fails, hangs or isn't installed, Parakeet
+alone is what Puck hears with, and it is started again in the background. "Is anything not working?" says
+so too. `PUCK_STT_MODEL=parakeet` goes back to Parakeet alone.
+
+## Running
+
+It runs on the server as a user service (`systemd/puck-server.service`). The units assume this
+repository is at `~/puck` (they say `%h/puck/server`): change their paths if it is somewhere else.
+Enable lingering (`loginctl enable-linger`) so it starts at boot, not at login:
+
+```
+mkdir -p ~/.config/systemd/user && cp systemd/puck-server.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now puck-server
+systemctl --user status puck-server
+systemctl --user restart puck-server      # after changing code
+journalctl --user -u puck-server -f       # live log
+```
+
+Settings are environment variables (set them with `systemctl --user edit puck-server`):
+`PUCK_BRAIN` (`tiiny`, the default; only `claude` selects Claude with API credits, and any other
+value falls back to `tiiny` with a warning), `PUCK_TIINY_URL` (`http://127.0.0.1:11435`, the bridge;
+`http://localhost:11434` for Ollama), `PUCK_TIINY_MODEL`, `PUCK_STT_MODEL`, `PUCK_VOICE`,
+`PUCK_VOICE_SPEED`, `PUCK_PORT` (8000), `PUCK_PUBLIC_HOST` (defaults to this machine's LAN IP),
+`PUCK_NOTEBOOK_DIR` (the lab notebook's folder, below),
+`PUCK_LOOKUPS` (`on`; `off` keeps everything on the LAN, and Puck says it can't look things up).
+
+If a speech model fails to load, the server still starts: config checks and updates keep working (so
+a fix can reach the puck), voice connections are refused with 503, and the models are retried every
+minute. A `data/devices.json` it can't read is kept aside as `devices.json.bad-<time>`, not a crash loop.
+
+### Which model, and why that one
+
+`PUCK_TIINY_MODEL` picks it: **Qwen4-35B-A3B since 2026-12-13** (below). All four chat models the box
+could run on 2026-12-10, on Puck's own prompts and questions (`tests/` has none of this: it needs the box):
+
+| model | first word | writes | searches when it should | bench facts |
+|---|---|---|---|---|
+| **Qwen3.6-35B-A3B** (in use) | **1.0 s** | **31 tok/s** | 8/8, no false alarms | invents a strength rather than defer |
+| Qwen3.6-35B-A3B-Turbo | 2.2 s | 21 tok/s | 7/8 — invented an extinction coefficient | same, worse |
+| google/gemma-4-31B-it | 2.1 s | 8.3 tok/s | 8/8, no false alarms | best: right on ampicillin, gel smiling, ethanol, autoclaving glass beads |
+| Qwen/Qwen3.8-27B | 5.7 s | 11 tok/s | 8/8, no false alarms | middling |
+
+Gemma looked like the better brain on that table, so it was tried as the brain, on the real server
+with the bench file loaded and the lookups live. It is not. The same questions, first word to second:
+
+| | Qwen3.6-35B-A3B | gemma-4-31B-it |
+|---|---|---|
+| "Which plasmid am I using?" | 1.9 s | 3.4 s |
+| "What temperature do I keep Taq at?" | 1.9 s | 4.1 s |
+| "Why is my gel smiling?" | 3.2 s | 3.7 s |
+| "Tell me about plasmolysis in plant cells." | 4.6 s | 7.5 s |
+| rifampicin (a lookup: "searching online" → answer) | 2.1 → 4.8 s | 4.4 → 8.4 s |
+
+Twice the silence, on every answer, because a dense 31B reads a 900-token prompt at a fraction of
+the A3B's speed and the bench file is in every one of them. And the knowledge edge did not hold up:
+in the real pipeline gemma answered "no, don't autoclave them", the
+same answer the A3B gives, where in the cold benchmark it had said yes. Meanwhile both models now
+send a strength to a search, so most bench numbers come from a source either way — and the A3B's
+arrive three and a half seconds sooner.
+
+So: **one model, Qwen3.6-35B-A3B, for everything** — which is also what the other programs sharing
+the box pointed at, so the box never has to swap (swapping is what took Puck's brain down twice while measuring).
+Rather than buy gemma's silence, Puck *makes* the fast model defer: see the strength rule under
+"Looking things up online". Turbo is slower on every axis (built for batches, not for one voice) and
+skipped a search it should have made. To try another anyway:
+
+```
+systemctl --user edit puck-server      # Environment=PUCK_TIINY_MODEL=tiiny/google/gemma-4-31B-it
+```
+
+then, with the box's own tools, unload every model (they do not fit two at a time) and load the new one.
+
+Swapping models is not free on the box: loading one can leave the other unable to allocate NPU
+memory ("Container exited before readiness"), which took Puck's brain down for twenty minutes
+during these measurements. Unload everything first, then load the one you want.
+
+### The box reads ahead (2026-12-17)
+
+The box takes 1 ms to read a token and Puck's prompt is about 1,300 of them: 1.45 s before the first word of any
+answer. It does keep the state where a prompt ended, and goes on from there when the next one begins with all of
+it. So every prompt begins the same to the letter (`tiiny_brain.OPENING`, then the conversation), what changes
+goes right in front of the question, and everything up to the next question is read while they connect and while
+an answer is being said (`TiinyBrain.warm`; "read ahead in" in the log). First word: 0.3 to 0.45 s. One prompt
+of anything else on the box (another program using it, the nightly jobs) costs the next question the old wait, once.
+Don't put anything that changes near the front, and measure before changing the opening: with another one the
+model searched the web for the capital of France (`bench/20261217-read-ahead/REPORT.md`).
+
+### Qwen4-35B-A3B, measured (2026-12-13)
+
+Its NPU build reached the store (`Qwen/Qwen4-35B-A3B`), and it was measured against the brain in use
+on the same day, prompts and server (`bench/20261213-qwen4/REPORT.md`). On the 24 bench facts it
+gave **no wrong answer** (the brain in use gave three, confidently) because it searches far more:
+20 of 24 against 13. It is faster to the first word on a cold prompt (1.2 against 1.6 s median, and
+1.65 against 2.7 s on 1.9k tokens), but in the real server about a second slower (3.5 against
+2.3 s median) because its searches' pages stay in the prompt for the next messages. It also talks
+longer. The store's "Uncensored" build of it wasn't tried: Puck has refused nothing, and its
+failures are confident wrong answers.
+
+**Switched the same day**, with two settings fitted to it. Ordinary answers are held to the
+prompt's "a first sentence, at most one more" (`SHORT_SENTENCES`, 3 spoken pieces, then "there's
+more"); "tell me about...", "explain", "walk me through" still get 6. A lookup's pages stay in view
+for one follow-up instead of two (`_FOUND_FOR_MESSAGES` 4, was 6). The real server, same seven
+questions: median first word 2.8 s (Qwen3.6 2.3 s, Qwen4 before these 3.5 s), worst 4.3 s (5.4,
+4.2), and the gel answer down from 25 seconds to three sentences. Back to Qwen3.6:
+`systemctl --user edit puck-server` (`Environment=PUCK_TIINY_MODEL=tiiny/Qwen/Qwen3.6-35B-A3B`),
+then unload and load on the box as above. Anything else that uses the box's loaded chat model
+changes with it.
+
+## Testing without the puck
+
+```
+uv run python -m puck_server.devsim "How do I make 2 liters of 1X TAE from 10X?"
+uv run python -m unittest discover -s tests      # calculators and routing
+uv run python tests/eval_tiiny_math.py           # live check against the Tiiny box
+```
+
+## How a conversation ends
+
+After "Hi Puck", the puck streams the mic for as long as the session is open. The server ends the
+session after 20 seconds with nothing said (`FOLLOW_UP_WINDOW_S` in `session.py`), so follow-up
+questions work without the wake word, but lab chatter isn't answered afterwards, and the puck goes
+back to standby, where it can dim and, on battery, power off after 30 idle minutes.
+
+### Updates install themselves
+
+An idle puck holds no connection, so the server can never push to it: the puck only learns of a
+build when it asks. Plugged in and idle it asks every two minutes, and installs what is waiting
+when that interrupts nothing (no timer pending, build confirmed, nothing on its screen someone is
+reading, screen already dimmed). On battery it asks hourly, because each check wakes the radio.
+An install still never happens mid-conversation.
+
+### What is really working
+
+"How's the Wi-Fi?" and "is anything not working?" are answered from `self.system.health` on the
+puck plus what the server knows about itself (`health.py`), never from the model: it used to say
+"I don't have a Wi-Fi signal meter" (it does: minus 49 dBm) and "everything's running fine on my
+end" (it had not looked). A fault is only named when something says so, and a check that could
+not be read is called unknown rather than fine. The microphone chip answering at 0x42 instead of
+0x40, from the resistor that came off, is reported as the fault it is.
+
+### Papers
+
+"Send me the paper on orchid tissue culture", or "send me that paper" after Puck
+cites one (`papers.py`). Two keyless catalogues are asked in turn, OpenAlex and Europe PMC, and
+only the search words go out: no name, no email, nothing else that was said. A common name the
+catalogues index badly is joined by its scientific one (a plant's common name alone can return
+papers about some other plant), and results are ranked by how much of what was asked is in the title, so a free
+copy of the wrong paper never wins.
+
+Only copies the publisher or author put out free are downloaded: open access, PubMed Central,
+author manuscripts, preprints. Paywalled, Puck says so and sends the link to the paper's page,
+which is what a library proxy or an interlibrary loan starts from; it does not go around a
+paywall, and it doesn't use a site that hosts papers without their publishers' permission. When a
+publisher refuses the download anyway (MDPI answers 403), Puck says that instead of claiming it
+has the PDF.
+
+What arrives is treated as hostile: https only, every redirect followed by hand, and a host that
+resolves to anything inside this network is refused outright (`public_address`), so a catalogue
+reply can never make the server fetch from the lab's own LAN. PDFs are checked to be PDFs, capped
+at 60 MB, and named from the paper itself. Each one is added to `notebook/papers/reading-list.md`
+with its DOI, and its link goes on the puck's screen as a QR code to scan.
+
+### Battery
+
+On battery the puck saves where it can (its README: a slower clock when idle, the wake word
+recognizer run only around speech, the screen off after 3 idle minutes, the speaker amplifier off
+when silent) and logs its level once a minute. `power.py` turns those lines into a drain rate:
+"how's your battery?", "what's your power draw?" or "how long will your battery last?" answers
+"Battery at 57 percent, using about 14 percent an hour: about 4 hours left at this rate". The power
+chip has a fuel gauge but no current meter, so it never claims milliwatts; the rate is measured
+between the moments the level stepped down, over the last hour on battery (plugging in or a gap
+starts again), and is re-read from `data/logs/puck.log` when the server restarts. Questions about
+a gel box's or a centrifuge's power stay lab talk: "you" or "your" has to be in them.
+
+### One Puck, several bodies
+
+The puck and the watch (`watch/` in this repository) share one conversation; each says in its hello which body it is
+(`bodies.py`; no "body" means the puck). On the watch, anything only the puck has (screen, battery, wake
+word, recordings) is answered with "ask me there", and a firmware update waiting for the puck is left
+for the puck.
+
+The watch's readings (heart rate, steps, activity) go to `data/body/YYYY-MM-DD.tsv`, this user only, one
+line each at the time it was taken. They arrive in numbered batches when the watch is next used; the
+server answers `saved` once a batch is on disk, the watch deletes it only then, and a batch sent twice
+is kept once. What a hello or "what's my heart rate?" reports is only kept in memory: the watch logs
+those too. A heart rate older than 90 seconds is never given as the current one. A step count older than
+30 minutes is given with its age, and Puck's brain is told nothing from an older activity reading.
+"What version are you running?" on the watch gives the watch app's version (it says so at each config check).
+
+### What it remembers
+
+Everything said to Puck and by it is remembered for a day, word for word (`CONVERSATION_TTL_S` in
+`brain.py`), across sessions, bodies and server restarts
+(`data/conversations.json`, readable by this user only). Dictated lab entries are part of it. "Fresh
+start", "clear your memory", "reset your context" or "forget this conversation" clears it ("start
+over" doesn't: in a lab that's about the experiment).
+
+The box re-reads its whole prompt for every reply, so not everything goes along every time: the last
+six exchanges always do, up to three older ones when a question shares their rarer words, and all of it
+when they ask about the conversation ("what did I say about...", "recap"). After 15 minutes of quiet
+(`TOPIC_GAP_S`) nothing goes along word for word any more: the first two questions then get the last two
+exchanges as a reminder, with their time. See `Conversation.earlier`. "Can you repeat that?" says the
+last answer again as it was, without the model.
+
+So the model's prompt never overflows: what fills up is this memory (`Conversation.fullness`). Half of
+it is the six word-for-word exchanges. The other half is the older ones, in the short form a recap
+gives them, against the 3,000 characters a recap gets. When it's full, a recap leaves out the middle.
+"How much of your context window is left?" ("how full is your memory?") gets the percentage. A thin
+teal ring inside the timer's ring shows it on the screen: its bright part is the room left. It is
+hidden while there's nothing to remember, and the puck clears it itself when the day runs out.
+The server sends it after each turn (`self.screen.memory`). `PUCK_MEMORY_RING=off` stops it.
+
+### What it remembers for good
+
+`notebook/memory.md` (in the notebook folder, `PUCK_NOTEBOOK_DIR`) holds short facts about your work, one a line. Edit it freely: it counts from
+the next question. Facts get in two ways (`memory.py`):
+
+- "Remember that my lettuce is in tray 4", at once. ("Note that..." is still the lab notebook.)
+- Each night at five (`systemd/puck-memory.timer`) the box's model reads the day, one conversation at a
+  time, and proposes facts. It only proposes: much of what the microphone hears was never said to Puck.
+  Code keeps a fact only if its names and numbers are in your own words (never just in Puck's answers or a
+  web page) and, for a subject you asked about, if it came up more than once.
+
+What you said or wrote yourself is never replaced by a night, nor dropped when the list is full, and your own
+order, headings and remarks stay. A line you take out by hand stays out.
+
+"Forget that..." takes one out, and it isn't learned again that night. In other words than the fact's, Puck asks
+whether you mean that one. "What do you remember about me?"
+reads the latest. After "clear your memory" or "forget this conversation" nothing said earlier that day (just after midnight:
+that evening) is learned; a "fresh start" doesn't stop that. A question gets only the few facts that bear on it, by their words
+and by what they mean (below), and a word Puck has only from there never goes into a web
+search. `data/memory/log.jsonl` has every fact added, replaced or forgotten, and the words it is from.
+
+### Finding it when the words differ
+
+"Which antibiotics was I comparing?" shares no word with "Compares kanamycin and hygromycin...". A small model on this
+machine (EmbeddingGemma 300M, `models/embeddinggemma-300m`, ~15 ms a question) turns each fact and each
+recorded exchange into numbers that are near when the meaning is (`meaning.py`), and both the long-term
+facts and past conversations are searched that way as well as by words. On 30 such questions the right
+fact came along 28 times, against 4 by words alone (`bench/20261216-memory-meaning`). The numbers are kept
+in `data/memory/meaning.db`, worked out once; delete it and they are made again. Without the model's
+files everything falls back to words, and the log says so. The files aren't in the repository
+(`server/models/` is ignored); to fetch them:
+
+    mkdir -p models/embeddinggemma-300m/onnx
+    for f in tokenizer.json onnx/model_quantized.onnx onnx/model_quantized.onnx_data; do
+      curl -fL -o models/embeddinggemma-300m/$f \
+        "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/$f"
+    done
+
+What was said is searchable by meaning within the minute: the server takes each exchange in as the
+conversation is saved, and everything there is at startup.
+
+### Each fact's things, and the big read
+
+Each night, after the day's facts, the box names what each new fact is about -- organisms, chemicals,
+plasmids, methods, equipment -- and which kind it is (tried, result, plan, has, prefers, looking into).
+Facts about the same thing come along together, so "what have I tried on tomato?" brings the selection comparison,
+the Agrobacterium strain and how many survived the move to soil. Only things named in the fact itself are
+kept, and a thing most of the memory is about links nothing. `notebook/memory-map.md` is the same
+facts under each thing, rewritten each night; `data/memory/links.json` holds it.
+
+Then the big read (`bigread.py`): weeks of conversations and notebook days in one prompt (~70,000 tokens,
+about two minutes, which only a night has). It writes down what shows only across days -- a subject they
+kept coming back to, what came of an earlier plan -- and may replace a fact that is out of date. The same
+rules as the nightly learning decide, plus: something new needs two days or a notebook entry behind it, and
+a fact only gives way to one with newer words behind it that doesn't lose its names. What you said to
+remember, or wrote in the file yourself, is never replaced.
+
+    .venv/bin/python -m puck_server.bigread --try      # what it would change; changes nothing
+
+### What you did before, and thinking hard
+
+"What have I tried on tomato?", "how did the GUS assay go?", "what did I do yesterday?" search what Puck
+remembers, the notebook and past conversations (`history` in `commands.place_of_theirs`), never the web and
+not the box's vault, which is slower. A question that names a day or a week ("on Monday", "last week",
+"two weeks ago") is answered from those days (`own.days_meant`).
+
+"Think hard about why my tomatoes won't root" gathers everything of theirs on it -- memory, notebook, files,
+past conversations, about 13,000 tokens -- and gives the box a minute to think before it answers, in up to
+six sentences that say which part is from their material and which is Puck's own reasoning ("Thinking hard.
+Give me a minute", then "Still thinking" if it takes longer than 40 s). Nothing of it reaches the web, and
+the material is dropped from the conversation afterwards.
+
+The same run writes the day's record first: `data/record/2026-12-16.jsonl`, every exchange with what was
+heard, its recording, what Puck said and searched for, and whether it was cut off (`record.py`, from the
+server's log). These are kept for good, also what "clear your memory" forgot: delete a file to be rid of it.
+Nothing of this leaves the machine, except to the box.
+
+    .venv/bin/python -m puck_server.memory --date 2026-12-16 --try     # what it would learn; keeps no facts
+
+    cp systemd/puck-memory.* ~/.config/systemd/user/ && systemctl --user daemon-reload
+    systemctl --user enable --now puck-memory.timer
+
+## Debugging live
+
+`tools/puck-watch.py` (on a laptop, or the server) follows Puck while you use it: one line per question with what
+was heard, the mic level, what it did, and the time to its first word, and a `!!` line for anything that
+needs a look (slow replies, errors, restarts, an alarm that can't listen, no sign of life from the puck).
+`--minutes 29` stops with a summary; `--since 17:15` replays today from then. It only reads logs.
+
+The Tiiny box serves one request at a time: don't run evaluations on it while someone is using Puck, or
+their questions wait behind them.
+
+## Nightly review: what Puck got wrong
+
+Every night at 03:30 (`systemd/puck-review.timer`) the server's log becomes a short report in the
+lab notebook, `notebook/puck-review/YYYY-MM-DD.md`. It lists what Puck said it couldn't do or
+didn't understand, what someone had to say again, what its guards caught the model doing,
+questions about itself that went to the model or the web, slow answers, answers cut off, speech it
+heard no words in, and errors, each with the recording's path. Rules decide this, no model. Each
+finding is parsed again with today's code, so what has been fixed since says so, and what's still
+open ends up as drafted test cases (with a guessed command) to add to `tests/test_commands.py`.
+
+It also reports the two things that work by degree instead of by rule, so a day of real use can
+say whether their bars are set right: what nothing parsed and the second look made of it (score,
+runner-up, and whether an offer was taken up — a rewording it understood is one the parser could
+learn, a mishearing is one to listen to and never to teach), and every long answer that went to a
+voice the voiceprint couldn't place, with what was asked and whether it kept quiet.
+Quiet days get no report. A run fills in any day of the past week whose report is missing or was
+written before that day was over. The notes search and "read my last note" only read the day
+files, so the reports never come back as notes.
+
+```
+cp systemd/puck-review.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now puck-review.timer
+.venv/bin/python -m puck_server.review --date today --stdout    # today so far, on screen
+```
+
+## The lab notebook: notes and dictated entries
+
+`notebook/YYYY/YYYY-MM-DD.md`, one heading per entry (`notebook/` is the folder beside `server/` when this
+repository is at `~/puck`, ignored by git; `PUCK_NOTEBOOK_DIR` moves it). "Note that the gel ran at 120 volts" writes one sentence.
+"Start a lab entry" ("let's record a lab note") writes down everything from there on, until "end entry" or, on the
+watch, a tap (`dictation.py`):
+
+- **Nothing said has to wait for the server.** The sound is cut where you pause, or at the longest pause once a piece
+  gets long (30 seconds on the watch, 15 on the puck), and written down piece by piece while you talk on. Then the
+  sound around each cut is heard once more in one go, so that "focus on... plating" doesn't become two sentences, nor
+  "2.5 grams" "2.5. 5 grams". A piece that can't be written down leaves a line in the entry that says so, with the
+  name of its recording.
+- Timers work in the middle of it. Nothing else is taken for a command.
+- Two minutes with nothing said save it.
+- **Cut off by a call, the crown or the connection**, it is in the notebook at once, as far as it got. For three hours
+  the watch has a "Go on" button, and a tap with nothing said after it is asked, once, "Shall we pick up where we left
+  off on the lab note?" Puck never speaks up by itself after a call: it can't know who is there. "Go on with the lab
+  note" works for the day's last entry at any time. What you say then is the next paragraph of the same entry, or, if
+  another was written since, an entry of its own that says which one it belongs to.
+- Should the server go down in the middle of one, what had been written down by then goes into the notebook when it
+  starts again (`data/lab-entry-draft.json`).
+
+## Lab maths
+
+**The periodic table, and anything you can write a formula for** (`elements.py`): "what's the atomic
+weight of magnesium?" is 24.305, and "what's the molar mass of Ca(NO3)2.4H2O?" is 236.15, water of
+crystallisation included. Every weight is IUPAC's abridged standard atomic weight (CIAAW 2024), read off
+their table and PubChem's, which agree on all 84 elements that have one; the 34 with no stable isotope
+have no standard atomic weight, and Puck says so instead of quoting a mass number. `tests/test_elements.py`
+holds both sources word for word and weighs 93 of the reagents below from their formulas, so a wrong digit
+anywhere shows up as a wrong bottle. There is no catalogue of compounds and there won't be: the CAS registry
+is hundreds of millions of substances and is licensed, not published. A formula is better than a catalogue.
+
+**How much ethanol a weighed millilitre holds** (`density.py`): "the 1 millilitre mark reads 0.818 grams,
+how much ethanol is that?" is answered from Perry's table of ethanol and water at 20 °C -- 90 percent by
+weight, 93.3 by volume -- and so is the other way round ("what should 95 percent ethanol weigh per
+millilitre?"). It says what it assumed, since the same reading is also what a pipette 3.6 percent out would
+give on pure ethanol.
+
+Numbers spoken for dilutions, weighing (molar with a molecular weight, weight per volume, or
+percent w/v), ligations and primer Tm always come from the exact calculators in `labcalc.py`:
+
+- `quickparse.py` reads the question deterministically. It handles spoken number styles, works out
+  stock versus final from the wording, and treats "I have 20 µL of…" as a stock volume. It declines
+  rather than guessing.
+- If the parser declines but the question has the right quantities, the language model fills in the
+  calculator's inputs. Every number and unit it fills in must appear in what was said; otherwise
+  Puck asks for the missing value.
+- The chat model is told never to do lab maths itself.
+
+## Protocols: one step at a time
+
+"Run the colony cracking protocol", then "next", "back", "repeat", "more", "what step am I on",
+"go to step 7", "what do I need", "stop the protocol". Also "what protocols do I have" and
+"what's the protocol for colony cracking". They are the files in `notebook/protocols/`
+(`PUCK_PROTOCOLS_DIR` moves them).
+
+A protocol is plain markdown, one file each, and `protocols.py` reads it:
+
+```markdown
+### Cover the leaves with bleach in a sterile jar, a third full, and shake at 200 rpm  [20 min]
+Dilute household bleach to 10% in sterile water and add a drop of dish soap. Put the leaf pieces
+in a sterile jar and pour in the bleach until the jar is about a third full...
+```
+
+The heading is the **cue**: the one line Puck says when you reach that step, short enough to hear
+with your hands in a hood, with every quantity it needs spelled for speech. Underneath is the step
+exactly as the source protocol has it, word for word, said only when you ask ("more", "read it all"). Nothing
+is summarised at the bench and no model is in the loop: the cues are written once, when a protocol is
+added, so a step is the same words every time and arrives as fast as the file can be read.
+
+`[20 min]` is that step's timer. Reaching the step **offers** it — "say start when you want the 20
+minute timer" — and nothing runs until you say so, because the clock should start when the jar is
+on the shaker, not when you hear the step. A bare "start" means the timer only in the couple of
+minutes after it was offered; "start the timer" always works. Open-ended waits ("overnight",
+"until red callus forms") get no timer at all.
+
+Where you are is kept in `data/protocol-runs.json`, not in the session: these protocols run for
+hours or days, so it survives the conversation ending, the puck sleeping, and a server restart.
+Stopping remembers the step, so starting the same protocol again offers to pick up there.
+
+Three things it deliberately will not do:
+
+- **"next" is only a step while a protocol is open**, and only as the whole thing said. The mic
+  stays open for 20 seconds after the wake word, so bench talk lands here: "the next thing we
+  should do is cut the leaves" moves nothing.
+- **It will not skip a step you never saw.** Come back more than four hours later and the first
+  "next" tells you where you are and shows the step again; the second one moves on.
+- **It will not take Puck's own words for its own.** "Go on", "more", "say that again" and
+  "status" only mean the protocol when the last thing Puck did *was* a step. Puck ends a long
+  answer with "There's more. Say go on, and I'll continue" — with a protocol open, "go on" used
+  to move the step instead and the rest of the answer was lost. The unambiguous words ("next",
+  "back", "repeat", "what step am I on", "go to step 7") always work.
+
+A bare "start" means the step's timer only for 45 seconds after it was offered, and only "start",
+"go", "begin", "do it" and "go ahead" count — not "yes", "sure" or "now", which get said to the
+person next to you and would buy a four-hour countdown nobody asked for. "Start the timer" always
+works. A step's timer is labelled with its protocol ("Colony Cracking step 2"), so it is clear
+which one is ringing, and a timer that failed to set is never recorded as running.
+
+The step also goes to the puck's screen (`self.screen.protocol`), where it stays between replies:
+the step number takes the status line, and the cue stays in the caption until the protocol ends. A
+ringing timer takes the screen until it is dismissed, then the step comes back.
+
+There is no importer in this repository: to bring protocols in from elsewhere (a Notion database, a
+PDF), have a coding agent write each one in this format, cues included. The files are meant to be
+edited by hand too — the server re-reads them when they change, so there is nothing to restart.
+
+## Can it hear you? A hearing check
+
+"Test your hearing", "check your wake word", "how well do you hear me". Then say "Hey Puck" a
+dozen times from where you actually stand, and wake Puck when you are done; the verdict takes the
+greeting's place.
+
+Why this exists: the wake word runs on the puck and only ever reports a word it is sure enough
+about, so **a miss leaves no trace at all**. That is what made "in sleep mode the wake word seldom
+works" so hard to pin down — the scores that get through say nothing about the ones that don't,
+and they pile up just above whatever the threshold is. On 2026-12-13, with the threshold at 0.15:
+fifteen wakes, every score between 0.151 and 0.393, the lowest a thousandth above the line.
+
+A check holds the threshold down at 4% for a few minutes (`self.wakeword.check`), so nearly every
+"Hey Puck" is detected and its real score logged, including the attempts that would have been
+missed. **The puck does not wake while a check runs** — a conversation stops the recognizer, so
+the next attempt a second later would never be scored — it only measures. It ends itself as soon
+as it has the dozen attempts it asked for, so Puck starts answering again then rather than
+ignoring you for the rest of the window. Each score arrives in the puck's own log over UDP
+(`wakecheck.SCORE_LINE`), which is why a check needs the puck to be at home; from away Puck says
+so instead.
+
+The puck reports **which threshold the check is replacing**, and the verdict is measured against
+that rather than against an assumption: the build's own default is 20%, the server used to guess
+15%, and a verdict measured against the wrong number calls a missed attempt a caught one. If the
+puck restarts part way through, the floor goes with it, and Puck says the check was cut short
+instead of reporting a measurement it did not make.
+
+Afterwards the threshold goes back. **The puck puts it back itself** when the time is up, whether
+or not anyone asks, so a lost connection or a crashed server can never leave it waking at every
+noise. The verdict says how many of your attempts the threshold in use would have caught and, if a
+lower one would do better, offers it: "say use 10 percent and I'll change it" (that writes it with
+`self.wakeword.tune` and restarts the puck). The numbers go to `data/wake-checks/` and a report to
+`notebook/puck-hearing/`, so two checks can be compared — by the flow hood with it running,
+and at the bench with it off.
+
+It never suggests a threshold that would catch **fewer** attempts than the one in use, never one
+higher than it, and never one below 8% — MultiNet ships at 20, and below 8 the room starts waking
+it. When catching your quiet attempts would need less than that, the honest answer is that no
+number fixes it, and it says so: the fix is a wake word trained on your own voice, and the
+recordings for that are what "training mode" collects. The written report only ever shows a
+threshold the verdict was willing to offer, so the two cannot disagree.
+
+Anything on the LAN can send to the log's port, so a score is treated as hostile input: only a
+real probability is taken, the count is capped, and nothing in that path may raise — one
+400-digit number once turned into an `OverflowError` that the log took for a broken watcher and
+dropped for the life of the process, after which every check reported hearing nothing.
+
+## Where it is
+
+"Where am I?", "what city are we in?", "use my IP address to find where I am": "Going by the network
+I'm on, we're in or near Baltimore, Maryland. That's approximate." The place comes from the puck's
+internet address (`location.py`). From away, that's the address Funnel forwards. At home, it's this
+machine's own, looked up without naming one. It is looked up at each conversation's start, kept 12
+hours (a failure 10 minutes), at ipwho.is, or ipapi.co if that fails. Private and Tailscale
+addresses are never sent. With it:
+
+* the model is told where the puck is, so "is it cold out?" searches the right town's weather;
+* "what time is it?" and "what's the date?" follow the puck: away in another time zone, they're
+  that zone's, not the server's.
+
+It sends the address and nothing else; `PUCK_LOOKUPS=off` turns it off with the other lookups. A
+place from an address is where the network is registered, sometimes the provider's nearest hub.
+
+## The weather
+
+"What's the weather like?", "is it going to rain tomorrow?", "what's the forecast for the week?",
+"when is sunset?", "what's the weather in Paris on Sunday?" — answered from a forecast service
+(`weather.py`), never from a web search. It used to be a search, and a search engine finds pages
+*about* the weather: asked five times on 2026-12-13, three answers were "I couldn't find..." or a
+page about something else.
+
+Open-Meteo answers with numbers, without a key or an account, and asks to be named, so Puck names
+it. What goes out is a latitude and longitude **rounded to a tenth of a degree** — about 11 km, the
+town and never the house — or the name of a town they asked about. Nothing that was said, nothing
+about who is asking. `PUCK_LOOKUPS=off` turns it off with every other lookup.
+
+Degrees and wind are in the units of the country the puck is in. Today's rain that has already
+fallen is not counted as a forecast, which is how "rain likely today" once ended up in the same
+breath as "dry for the rest of today". Their own instruments are not the sky: "what's the
+temperature of the water bath", "is the incubator humid" and "how cold is the fridge" stay lab talk.
+
+## When the words don't fit a command
+
+`commands.py` is strict on purpose — a timer must never be set by a guess — and the cost of that
+strictness was everything worded a little differently falling through to the language model, which
+then answered for Puck and got it wrong: "I don't have a Wi-Fi signal meter" (it does), "I can't
+control the flashlight" (it can), the wrong time, once eight hours out.
+
+So anything that parses as nothing now gets a second look (`meant.py`), two ways, because the misses
+had two causes:
+
+* **reworded** — "Are there any subsystems that are not working?" is a health question in words no
+  pattern has: found by meaning, with the same small model the memory uses (~0.1 s, on this
+  machine's processor);
+* **misheard** — "Tim the screen", "increase might gain", "Cane voice guitars": the right words with
+  the sounds knocked about, found by how they sound, since an embedding of a mishearing means
+  nothing.
+
+What it is allowed to do is deliberately narrow:
+
+* a **reading** (the time, the battery, the Wi-Fi, what it runs on, how loud the room is) is simply
+  given: being wrong there costs one wrong answer, heard immediately;
+* anything that **changes something** (the flashlight, the screen, the voice, the volume) is
+  *offered*: "Did you mean: flashlight off? Say yes, and I will." Acting on a guess is what a
+  mishearing must never buy. Each way of asking carries the words Puck offers back, so "light off"
+  is never offered as "flashlight on", and every phrase it offers really parses — Puck never offers
+  words that would fail if you said them;
+* **timers, notes, protocols, "forget", searches, papers: never.** They stay exactly as strict as
+  they are, whatever this module thinks.
+
+Measured against every sentence Puck has really heard (`bench/20261216-meant`): of the 39 that
+should have been commands it finds 36, with no wrong kind, and no false alarm among the 427 that the
+model should go on answering. Without the model files the sound half still works.
+
+## Whose voice it is
+
+"Learn my voice", "only answer me", "answer anyone", "do you know my voice?" (`voiceprint.py`). They
+asked on 2026-12-14 whether Puck could be trained to answer only them; it can, within limits that
+were measured rather than assumed, and **the limits are the whole story**:
+
+* On this bench's audio — a small microphone, across a room, through noise suppression — a
+  voiceprint is a weak signal. Two of the user's own recordings from the same minute are only about
+  0.5 alike. Four models were measured (CAM++ twice, TitaNet, ERes2Net) and all four agreed.
+* So only **long, clear** speech is judged at all: four seconds and above -42 dBFS. Everything
+  shorter or quieter gets no opinion, and Puck answers it as it always did — which is most of what
+  anyone says to it.
+* **What a different person scores was never measured until 2026-12-19,** because Puck had never
+  recorded one. The bar, 0.30, comes from one side of the question only: it sits where the user
+  themselves almost never falls (of 95 of their own long recordings, 92 were recognised), which makes
+  refusing them rare and says nothing about how often a stranger would get through. An earlier round
+  of this work took the loudest recordings for a synthesised test voice and measured a beautiful
+  floor against them; they were the user talking close to the microphone. The first other voice (a
+  second person talking over a command on the watch) scored 0.19 and 0.24; the user's own watch
+  recordings since the print was learned, 0.41 to 0.62. One person, three seconds: a start.
+
+Because of that, answering only them is **off until it is switched on**, Puck says plainly what it
+cannot promise when you switch it on, and switched off it still judges long answers in the
+background and writes what it found in the log. That is how the missing half of the measurement gets
+collected: if a voice Puck doesn't know never appears there, the gate was never needed.
+
+Never gated, whatever the setting: "stop", a ringing timer, and anything about a timer. At a bench
+the person who needs the alarm stopped may be whoever is standing nearest.
+
+**Testing it against someone else** — "test my voiceprint with a friend", "see if you can tell us
+apart". Puck reads out six sentences and shows each on its screen; the other person says each back in
+one go. Their recordings go to `data/voices/others/` (0700) and never into `data/audio` (which the user's
+voice is learned from), nothing they say is answered or written to the log (whose "heard" lines become the
+day's record and the memory's facts), and "done" stops early ("stop" too, unless a timer is ringing: then
+that is what it stops). Something said that is not the sentence is not kept: once, the sentence is read
+again; twice running, the check ends. A tap while a sentence is read cuts it short and the check goes on;
+a fresh tap to talk ends it. At the end Puck says
+what it found, in its own scale of 100: their closest sentence, the user's own lowest among
+recordings the print was not built from, and the line. Each check is a line in
+`data/voices/others/checks.jsonl`. Recordings in the user's archive known to have someone else in
+them are listed in `data/voices/others/not_them.txt` (`day/file.wav`) and are never learned from.
+
+**Getting better with use** (`systemd/puck-voice.timer`, 04:15). Each night the print is built again
+from the newest recordings of the user (up to 300) — but only from ones the current print is already
+sure of (0.40, and 0.10 above the closest a recorded other voice has come), and none that sounds more
+like a checked voice than like them. The newest 20 long ones are held back, and the new print is kept
+only if, on those and on every sentence a check has recorded, it lets in no more other voices,
+misses no more of the user, and leaves at least as wide a gap between them, all measured against the
+old print at the line it is using. Otherwise the old one stays. Each print draws its own line: halfway
+between the user's low scores and the closest other voice once one has been measured, never under 0.30
+nor over 0.60 -- and a line in use is never moved so that more of a checked voice gets in: when a voice
+can't be told from theirs, the line stays where it was. The recordings held back are not new the night
+after, and "it has got better" counts only a print that did strictly better. If the print is changed
+while the night's run works ("learn my voice" at 04:15), the run leaves it as it is. So each night of talking to it adds
+recordings of the user, and each voice check adds to what it has to turn away; with no check done,
+only the first half holds. The server reads a new print by itself. Every night is a line in
+`data/voiceprint_history.jsonl`, kept or not, and why.
+
+    .venv/bin/python -m puck_server.voiceprint --try     # measure both prints; change nothing
+    cp systemd/puck-voice.* ~/.config/systemd/user/ && systemctl --user daemon-reload
+    systemctl --user enable --now puck-voice.timer
+
+The test puck's synthesised voice is never learned from: since 2026-12-19 the archive's index says
+which body heard each recording (`device`: watch, puck, sim), last on the line.
+
+The voice is learned from recordings Puck already has (`data/audio`, the long clear ones, newest
+first) — nothing new is recorded for it — and kept in `data/voiceprint.json`, readable by this user
+only. The model is `models/speaker/wespeaker_en_voxceleb_CAM++.onnx` (29 MB, not in the repo); with
+no model file nothing here has an opinion and Puck behaves exactly as before.
+
+## Voices
+
+"Change your voice to TARS", "use Michael's voice", "what voices do you have?", "what voice is
+this?", "go back to your normal voice". Speed: "talk faster" / "speak a bit slower", "double your
+speed", "half speed", "talk 50 percent faster", "set your speaking speed to 150 percent", "normal
+speed". Percentages are of the voice's own pace, so each voice keeps its own speed (half to
+double Kokoro's). The choice and the speeds last across restarts (`data/voices.json`), and a new
+voice answers in itself. The model knows how it's
+done and tells people to say it; it never claims to have changed its voice.
+
+Every voice is Kokoro, on this machine: one of its 28 English voices, or a recipe over them
+(`voices.py`), i.e. a blend of up to four (their style vectors, weighted), a pace, and a tone (a
+highpass and peaking EQ bands). Kokoro gives the same pitch every time, so a
+recipe is measured once when chosen, never per sentence: a voice costs no time while Puck talks.
+
+It speaks from the graphics card, beside Cohere, in a process of its own (`voice_card.py`, `kokoro_worker.py`,
+0.6 to 1.3 GB of its memory): a phrase is ready in 0.13 s instead of 0.53 (median of the same phrases, 2026-12-17). While that loads,
+or when it fails or hangs, the processor's own Kokoro says the same thing in the same voice.
+Every voice is brought to the default voice's loudness (capped at 12 dB either way), so changing
+voice never makes Puck louder or quieter.
+
+**TARS and CASE are styles, not copies.** They are blends picked to land on a target pitch and pace
+for each, with no film audio anywhere in them. Measured through Puck's own
+synthesis: TARS is 75% `am_onyx` + 25% `bm_george`, at 99.6 Hz and 2.36 words a second against
+100 and 2.33, and very level (pitch spread 15 Hz). CASE is 80% `am_michael` + 20% `am_onyx`, at
+111 Hz and 2.38 words a second against 114 and 2.36, with an EQ of its own. A voice-design model on
+the box (Qwen3-TTS VoiceDesign) was no use for a live voice: the box runs it at
+about 1x real time and one request at a time, so Puck's answers would queue behind the brain.
+
+Designing one, on the server or from any computer over ssh (`tools/puck-voice`):
+
+```
+puck-voice                                          # the voices; * marks the one in use
+puck-voice try tars "Everybody good?"               # hear it here; Puck doesn't change
+puck-voice try --mix am_onyx:0.7,am_michael:0.3 --speed 0.8 --eq 2600:3:1.2 "A test line."
+puck-voice measure --mix am_onyx:0.7,am_michael:0.3 --target 100:2.33   # pitch, pace, and the speed to use
+puck-voice save gravel --mix am_onyx:0.7,am_michael:0.3 --speed 0.8 --about "low and rough"
+puck-voice use gravel                               # or say "change your voice to gravel"
+```
+
+`measure` is optional: it needs a pitch-and-pace analyser that is not part of this repository
+(`PUCK_VOICELAB`, a folder with a `voicelab.py`; the top of `tools/puck-voice` says what it must
+provide). To match a voice to a recording you have the right to use (your own, someone who agreed),
+measure the recording with the same analyser, then blend and pace toward its numbers.
+
+## Personality: humor and honesty
+
+Two settings, 0 to 100 percent, after TARS's in *Interstellar*: "set humor to 75 percent", "honesty 90", "be funnier",
+"be a lot more serious", "no more jokes", "be more blunt", "be more tactful", "what are your
+settings?" (or `puck-voice personality --humor 75 --honesty 90`). Kept in `data/personality.json`,
+and in force from the very next reply, everywhere Puck talks (`personality.py`):
+
+* the model's instructions, for ordinary answers and for answers from a search or their notes, in
+  both brains;
+* the greeting: plain at humor 10 and under ("Listening."), dry from 70 ("Puck here. Fully
+  operational.");
+* after a command is done and confirmed, now and then one dry line, from humor 60: a quarter of the
+  time at 75, half at 100. Never after a failure, and never for stopping a timer, calibrating the mic
+  or dictating.
+
+Humor 75 is dry, deadpan wit about one answer in three, flat, never explained. Wit goes after the
+facts, never inside numbers, names or safety. **Honesty is candour, not truth.** At 100 there is no diplomatic filter: every relevant fact, bad news first, nothing
+softened. Lower settings word things more gently. At every setting what Puck says is true and
+exact, safety is said plainly, and the guards are unchanged. The defaults (humor 40, honesty 80)
+are Puck exactly as it was before the settings existed.
+
+## Sound: volume and microphone
+
+By voice, and kept on the puck: "louder", "volume 50", "volume up a little"; "turn your mic down", "set
+the mic gain to 30" (24 to 37.5 dB). Numbers up to 10 are out of ten ("volume seven" is 70 percent).
+
+"Calibrate your mic" sets the gain for the room: five quiet seconds, then a sentence from where you
+usually stand (`miccheck.py`). Speech should peak around -10 dBFS: loud enough to recognize, with room
+before it clips. Gain moves the voice and the noise together, so it can't make a voice stand out from a
+flow hood. The check measures that too, and says so when the noise is the problem.
+
+**How loud *you* are** is another question from how loud Puck is set, and is measured from the sentence
+that asks it: "how loud is my voice?", "am I too loud?", "how loud am I talking?". The level while speaking
+(`miccheck.speech_levels`, pauses left out) and how far that is above the room, with the microphone check's
+own three verdicts (`miccheck.above_the_room`): on the bench puck in dBFS, on the watch in the decibels people
+know, roughly. The room is the silence that ended the question and nothing else: the one stretch of the
+recording known to have nobody talking in it. The session's running figure for the room is their own voice
+when little but speech has been heard yet, and a question ended by a tap has no silence after it, so then the
+level is given and the room is left out. It was answered "My volume is at 73 percent" three times in one day, the last after "No, how
+loud is *my* voice?": nothing parsed the sentence, and to the second look (`meant.py`) "my voice" and "your
+volume" are the same sentence, so between those two kinds the words decide and the likeness does not. On the
+watch "calibrate my mic" has nothing to set (its gain is fixed), and "how well do you hear me?" has no wake
+word to check, so both come to this measurement or point to it.
+
+A ringing timer raises the volume to at least 85 percent and puts it back afterwards. It also opens a
+conversation by itself, so a plain "stop" works between the beeps, without the wake word.
+
+## Done, and not said
+
+The flashlight (on, red, off) and blackout mode (on, off) are carried out without a word when they work:
+asked for a light, nobody needs to be told there is one, and a light is asked for where it is dark and
+often where it is quiet. `session.Quietly` is a sentence that is never given a voice wherever it ends up
+(`Prepared` passes over it): it is written in the log ("done without a word: ..."), kept in the conversation
+so the model knows the light is on, marked `quiet` there so that "repeat that" passes over it, and never
+followed by a joke. Nor does it move a protocol's place: the step is still the last thing they heard, so
+"again" and "go on" still mean the protocol. A light that did *not* come on is said, because then there is
+nothing to see. Blackout mode is the watch's own too since app 1.6.10 (`watch/README.md`).
+
+What a message in the conversation is marked as (`own`, `dictated`, `quiet`) is written to disk with it
+(`app.KEPT_MARKS`). Only `own` used to be, so a restart of the server took the mark off a dictated lab entry
+and its words could word a web search again.
+
+## Searching: online, or here
+
+Puck says where it is searching before it does, and on the watch the cloud turns into a globe (online) or
+an open book (here) until the answer is told:
+
+| You say | Puck says | Where |
+|---|---|---|
+| "search online for...", "look up...", or a question that needs it | "Searching online." | the web |
+| "search my notes for...", "what do my notes say about..." | "Checking your notes." | the lab notebook, `lab.md`, the files in the box's vault |
+| "search our conversations for...", "check your memory for..." | "Checking our conversations." | the record of past days, today's talk, `memory.md` |
+| "search internally for..." ("locally", "offline") | "Checking your notes and our conversations." | all of those |
+
+**When the model won't answer.** The box's model declines some subjects outright -- Qwen4 refuses on what
+the Chinese state treats as sensitive, and did so with the BBC's, AP's and PBS's pages on Tiananmen Square
+in front of it, saying "I am unable to provide information about that topic" and then that it was only a
+lab assistant. Both read as "there is nothing to find", and the second is a pretext: the same model answers
+about relativity, pizza and Sumerian bread. Puck now says which it is -- "My model won't discuss that. I did
+find pages on it, from bbc.com, apnews.com and pbs.org" -- so the sites are there to read even though Puck
+won't say what is on them. A refusal that goes on to answer anyway ("I can't point you to a pizza spot, but
+there are two near...") is not one, and Puck's own limits ("I can't set timers") are not refusals either.
+
+With nothing found here, Puck says so and offers the web; it never goes there by itself. "Search online" then
+searches for what you asked, without any word it has only from your notes or an earlier conversation
+(`Conversation.keep_notes_home`). "Search internally" works the same way after an answer from the web. Past
+conversations (`own.talk_pages`) leave out commands, and what was said on a day before "clear your memory".
+What Puck itself said back then is shown to the model as its own old answer, which may have been wrong.
+
+### Online
+
+Puck searches the web in these cases:
+
+- **They ask for it:** "look up the CAS number for IPTG", "google...", "search the web for...",
+  "...? Look it up." `commands.parse_lookup` recognizes these, so they always search. If our own
+  calculators or molar mass table have the answer, that's given instead, right away.
+- **The question needs it:** weather, news, prices, dates of events, catalog numbers and the like. The
+  model decides: the system prompt has it reply `SEARCH: <words>` instead of answering, and that line
+  is never spoken. (Tool calling would add about a second to every reply.)
+- **They ask how or why something works.** The model is at its weakest explaining a mechanism, and it
+  does not sound any less sure: asked how a common reagent works it described a mechanism nobody else
+  does, and in another answer it swapped two reagents' roles mid-sentence. Ten of eleven such questions
+  in a week were answered out of its memory. Now they are looked up (`commands.asks_mechanism`), as a
+  strength already was: the reagent came back with what it does and the institute that says so, and
+  another answer came back with a 1993 paper and a figure. Chat is not looked up, and nor is anything of
+  theirs. A premise the pages don't bear out is said to be unsupported rather than explained away.
+- **It would otherwise say how strong to make something.** A strength the box half-remembers is worse
+  than three seconds of waiting: measured on 24 bench questions (2026-12-10), it gave 500 µg/mL
+  rifampicin for *Agrobacterium* where 10–50 is right, 5 µg/mL ethidium bromide where 0.5 is, and
+  500 µM acetosyringone where 100–200 is — each stated plainly, with no hedge. Every temperature,
+  time and percentage it gave was right, so those it still answers from memory. The prompt asks it
+  to search for a strength it isn't sure of, and `UNSOURCED_UNITS` enforces it: if an answer carries
+  a mass-per-volume or a molarity that is in nothing Puck was shown, that sentence is never spoken —
+  the search runs instead and the answer comes with its source. If the search finds nothing, the
+  number comes back labelled ("I couldn't check this, so don't trust it: ..."), and it is kept out of
+  the conversation so it can never become evidence for itself later.
+
+`lookup.py` sends the search words to [Exa](https://exa.ai), or to [Parallel](https://parallel.ai) if
+Exa fails. Both allow light use without an account or key. They send back passages from pages; the
+model reads the best ~600 characters of the first three and answers in a sentence or two. Puck never
+opens a web page itself.
+
+- **What leaves the LAN:** the search words, e.g. `IPTG CAS number`. No audio, no notes, no other part
+  of the conversation. Every search is in the log (`searched Exa for '...'`). Both companies can keep
+  what they're sent, so don't put unpublished names in a "look up". Anything of theirs — "look up my
+  notes", "search my notebook", "what's in my freezer" — is searched for here, however it's worded,
+  and a question about their own material is never turned into a query. For a bare "look it up" the box
+  writes the words from the last few exchanges, so those can include something said earlier.
+- **Numbers:** a number with a lab unit is only spoken if it's in what the model was shown — the pages,
+  the conversation, or what the scientist said earlier (their own words only). That holds for the turns
+  after a lookup too, while the pages are still in view. A table's column only licenses its own unit, so
+  a stock strength read as a working one (1000x) is caught. Web numbers never reach the calculators:
+  those only take what was said out loud.
+- **No made-up lookups.** After a few real ones the model began to say "according to..." and "I couldn't
+  find anything" without any search. So the conversation it sees includes each search it asked for, and a
+  sentence that claims a search or cites someone who isn't on a page is never spoken: a real search
+  runs instead.
+- **Pages are treated as quotes, not instructions.** A page can't start another search — not in its own
+  turn, and not in the turns after it while it's still in view (then Puck offers to search instead) —
+  and Puck's commands only ever come from what it hears. Page text is read line by line with a size
+  cap, because this runs on the same loop as the mic, the voice and the timers.
+- **What leaves the house** goes through one place (`TiinyBrain._for_the_web`): words the model has only from
+  `lab.md`, your notes, the memory, the wearer's readings or the town are taken out of what it wants to search
+  for. What you said yourself may go, and the town when the question is about here.
+- **If it stops working:** the free tiers have unpublished limits and may change. `couldn't search` in
+  the log says why; with both down, Puck says it can't get online.
+
+## What it knows about this bench
+
+`notebook/lab.md`, beside the lab notebook and the to-do list, goes in front of every answer.
+Without it the box answers like a textbook: told "I digested five micrograms of AB1234", it replied "you
+did not mention a plasmid", because nothing said AB1234 is one. A few lines fix that, for example:
+
+```markdown
+- Tomato transformation with Agrobacterium, aiming for stable lines, not transient expression.
+- Explants: cotyledons, cut in half across the midrib.
+- The plasmid in use is AB1234. Selection is kanamycin.
+```
+
+Edit it by hand; the server re-reads it when it changes, so there is nothing to restart. The startup
+log says how much of it was read, or that there is none. Keep it short: it is in front of every answer, and
+read again (about 0.4 s for a full file) whenever something else has used the box in between. Past `lab.MAX_CHARS` (1200) it is cut at a line and the rest
+is logged. `PUCK_NOTEBOOK_DIR` moves it with the notebook.
+
+## Searching your own notes and files
+
+"Search my notes for the last gel", "what do my notes say about the spin columns", "is AB1234
+in my plasmid list" — Puck looks in two places, both on this side of the door (`own.py`):
+
+- **The lab notebook on this machine** (the last 14 days, plus `lab.md`), ranked by how much of the
+  question each day shares. Milliseconds.
+- **The Tiiny box's vault**, the files indexed on the box, asked through the bridge's `/tiiny/vault`
+  route (without that bridge, this half finds nothing) and ranked by the box's own embedding model. About 6 s warm, longer cold, so the server warms
+  it at startup and only an explicit ask waits for it.
+
+The two are interleaved, so asking about your files never spends every page on your notebook. What
+comes back is treated exactly as a web page is: same passage picking, same caps, and the same rule
+that a number spoken aloud has to be *in* what the model was shown — ask what pressure the autoclave ran at and
+Puck will say 15 psi only if your note does (`psi` and inches of mercury are guarded units too).
+
+Nothing of yours leaves the LAN, and that is enforced rather than hoped for:
+
+- A question about your own things is searched where your things are, never on the web.
+- If your notes have nothing and the model then asks to search the web, the search is refused and
+  logged. It does try: asked "what's in my freezer?", it wrote `contents of freezer at biology bench
+  tomato transformation` — your bench, out of the bench notes, on its way to a search engine.
+- A question that merely mentions your plasmids ("how should I store my plasmids?") reads the
+  notebook quietly and, finding nothing, is answered as any question would be — no waiting, no "I
+  couldn't find that in your notes".
+
+Puck used to refuse all of this ("I can only look things up on the web, not in your own notes"). The
+refusal was right; searching the places that are yours is better.
+
+## Recovering the puck without a cable
+
+The bench puck's firmware (a fork of xiaozhi-esp32) and its build and flash tools (`tools/flash-puck.sh`,
+`tools/idf-env.sh`, `tools/serial_capture.py`) are not included in this repository. This section and
+the next describe them as they work with the server, whose side of it all is here.
+
+The puck has two firmware slots, `ota_0` (what it runs) and `ota_1` (what it falls back to), and four
+ways back from a bad build, in the order they're tried:
+
+1. **It crashes before its first config check:** the bootloader rolls it back.
+2. **It can't reach this server within 5 minutes:** it restarts itself, which rolls it back.
+3. **It crashes three times within 2 minutes of booting,** at any time, even long after it was
+   confirmed: it switches to the other slot by itself. (Until 2026-12-10 this could never fire after a
+   USB flash: it asked `esp_ota_check_rollback_is_possible()`, which needs an update history that a USB
+   flash deliberately blanks. That is why the puck had to be plugged in.)
+4. **It boots and runs but is broken** (deaf, blind, mute — no crash): nothing above notices, so ask it
+   to go back:
+   `curl -X POST -H "X-Puck-Debug: 1" 127.0.0.1:8000/puck/debug/tool -d '{"name": "self.firmware.rollback", "arguments": {}}'`
+   It switches slots and restarts the next time it connects (at its next boot, or when you tap it). It
+   refuses while a timer is pending.
+
+For any of that to work, the other slot has to hold a *valid* app, so `flash-puck.sh` writes one there
+on every USB flash: the previous last-good build, or the same build if there isn't one yet.
+`self.firmware.rollback` reports which version it is going back to.
+
+If the server's name stops resolving (mDNS is flaky), the puck alternates between the name and the
+address the server last answered on, which it remembers from the config check. Without that, one
+failed name lookup would mean no firmware could ever be installed over Wi-Fi again.
+
+Not covered: a build that *hangs* rather than crashes. `CONFIG_ESP_TASK_WDT_PANIC` is off, so the
+watchdog only warns, and nothing restarts it — check new builds over USB.
+
+## Updating the puck (no cable)
+
+`tools/flash-puck.sh` (on a laptop; not included here) builds the firmware and **publishes** it to `data/release/`
+here. Only a published release is ever offered, never the firmware build folder. Publishing copies
+`xiaozhi.bin` and `generated_assets.bin` under temporary names, checks their sha256 here, renames
+them into place and writes `manifest.json` last (sizes, sha256s, the app's elf sha256, a build id).
+The server offers a release only while both files match the manifest, both are signed (below), the
+app is a `puck-os` image, and the assets image is intact (header length and checksum) and ends below
+16 MB. A half-copied,
+mixed or damaged release is never offered; the log says why. A release published by an older
+flash-puck.sh has no manifest and is not offered: publish it again.
+
+```
+flash-puck.sh                        build, publish, flash over USB if plugged in, check the boot
+flash-puck.sh --no-build             the same with the last successful build (refused if build/ changed)
+flash-puck.sh --usb-only [--no-build]   flash and check over USB only; the server is left alone
+flash-puck.sh --restore-last-good [--usb-only]   last-good back on the puck (if plugged in), then the server
+```
+
+- **Puck on USB:** it is flashed right away (Wi-Fi settings kept), and its first 20 s of serial log
+  are checked. The check must see exactly one boot, no crash, and the app getting ready.
+  - **Passed:** the build becomes **last-good**: `firmware/last-good` on the laptop, holding
+    `flash_args`, every file it lists (bootloader, partition table, blank otadata, app, assets)
+    and `manifest.json`.
+  - **Crashed or rebooted:** last-good goes back on the puck first, then on the server.
+  - **Not verified** (no log, port lost, app not ready in time): last-good is left alone, and the
+    server goes back to last-good.
+  - **Script stopped after publishing** (error, Ctrl-C): the server goes back to last-good, or
+    offers nothing if there is none yet.
+- **Not on USB:** after your next question, Puck says it's installing an update, reboots, downloads
+  the build at boot, and is back in about a minute. The app goes first. Its assets (wake word,
+  phage images) follow after a later question, once the puck runs the published app.
+
+### Signed updates (2026-12-13)
+
+Every build is signed with a private key that lives only on the laptop, in `keys/` at the top of the
+repository, which git ignores: it is never committed anywhere. **Back that file up.** The build signs the app (ESP-IDF's "signed apps without secure
+boot", RSA-3072, `CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT`). flash-puck.sh signs the assets the
+same way (`espsecure sign-data --version 2`: padded to 4 KB, then a 4 KB signature sector). It
+refuses to publish anything that isn't signed with that key, and this server refuses to offer a
+file without a signature.
+
+A puck running a signed build installs only apps and assets signed with the same key, whoever
+handed them over: this server, Funnel or a network pretending to be home. The app is checked by
+ESP-IDF before the new build can be booted. The assets are checked after the download, before their
+header is written, so assets that fail are never used. The trusted key is the one the puck's running
+app is signed with, so no eFuse is burned and a USB flash can always change it. If the key is lost,
+wireless updates stop until a build signed with a new key goes on over USB. A signed app also
+switches only to apps signed with its key. So when last-good isn't (a build from before signing),
+flash-puck.sh puts the new build itself in the fallback slot. It also keeps the signature of
+unchanged assets: an RSA-PSS signature is different every time, and a new sha256 would make the
+server send the same 6 MB again. The boot log says whether the assets in flash are signed with the
+running app's key. They are checked once per change, which takes about 0.7 s.
+
+Tested on the puck (2026-12-13, through Funnel):
+- A signed build installed over the air: "#0 app key digest == #0 trusted key digest", RSA-PSS.
+- The same app signed with another key was downloaded intact (its sha256 matched what the server
+  announced), then refused: "Secure boot signature verification failed".
+- Assets signed with another key were reported as not signed; ours as signed.
+
+This covers anyone who could change what the puck downloads; it does not cover someone holding the
+puck. Hardware secure boot would, but it burns eFuses for good.
+
+Safety nets for updates over Wi-Fi:
+
+- **The puck's bootloader:** a build that crashes before its first config check is rolled back.
+- **The firmware:** a freshly installed build that can't reach this server within 5 minutes rolls
+  itself back.
+- **This server:** a try is a complete download of `/puck/firmware.bin`, not an offer: an offer the
+  puck puts off because a timer is running costs nothing. A build the puck downloaded twice
+  without coming back on it is not offered again. Neither is one it was offered 4 times without
+  finishing a download. So a bad build or a bad link can't cause an update loop. Assets the server
+  hasn't seen the puck get (e.g. a new device record) are pushed once; known-stale ones twice.
+  `POST /puck/debug/reset-offer` lets a given-up build be tried again.
+- **Not covered:** a build that crashes *after* its first config check, e.g. on the first wake
+  word, is confirmed and stays. Check new builds over USB.
+
+`data/devices.json` records what each puck runs (reported at every boot), its update tries, and
+the assets it got (by download, or from flash-puck.sh after a USB flash). If it can't be saved
+(disk full), the config check is still answered and the bookkeeping stays in memory.
+
+## Away from home (Tailscale Funnel) and the Wi-Fi list
+
+At home the puck checks in on the LAN as always. On any other Wi-Fi network it goes to
+`https://your-server.your-tailnet.ts.net/xiaozhi/ota/` (built in as `CONFIG_PUCK_AWAY_URL`), which Tailscale
+Funnel forwards to a second listener, `127.0.0.1:8443` (`PUCK_AWAY_PORT`), loopback only. Funnel is
+set up once on this machine: `sudo tailscale funnel --bg 8443` (never 8000: Funnel's requests come from
+localhost, which the debug endpoints trust). That listener has only the puck's own routes, and each
+one checks it is a paired puck: the config check carries `X-Puck-Key` (the puck's random 256-bit key,
+made on first use and kept in its NVS); the voice channel a token only an authenticated config check
+hands out; downloads a signed link that expires in a week (the puck keeps an assets link
+for its next boots). Every URL in its answers leads back
+through Funnel (`wss://`, `https://`).
+
+The watch comes in the same way, with its own key and pairing (watch/README.md). It gets no Wi-Fi list.
+It sends a number (`X-Puck-Nonce`, 32 hex digits) with its config check on the LAN, and `X-Puck-Sig` is
+then made over `nonce:<number>\n` and the reply: an answer recorded at home can't be played back to it.
+
+Pairing: a key the server doesn't know is kept as pending, and the puck shows its code (6 hex
+digits, made with the server's secret) on screen. `tools/puck-net pair` approves the one whose code matches the
+screen, and only if no other key has asked as that puck in the last day (a stranger who knows its
+MAC, which is on the air, could otherwise crowd its request out, or grind a key with the same code):
+then `puck-net unpair` clears it and the puck asks again (`puck-net unpair --all-pending` forgets everyone who is
+waiting). Pending requests are never pushed out by
+newer ones. Keys: `data/puck_keys.json` (0600). Unpairing or re-pairing voids its tokens and links and
+ends a voice channel opened with the old key.
+
+The Wi-Fi list is `data/wifi.json` (0600), edited with `tools/puck-net wifi add|home|remove`. It goes
+to the puck in its config check's reply, on either path, sealed with its key (AES-256-GCM, bound to
+its device id), only when what the puck reports (`sync`, a MAC with this server's secret, never a
+hash of passwords) is out of date. Only networks marked home by hand (`puck-net wifi home SSID`) are
+where the puck looks for the server on the LAN first, in plain HTTP; never automatically the one this
+machine is on (it's shown as a hint): a laptop on a cafe's Wi-Fi would make the puck trust that
+network. On any other network it never tries the LAN (a fake server there could feed it firmware),
+its UDP log stays on the serial port, and assets saved from home wait until it is home. A puck that
+has never been told which networks are home tries Funnel first, then the LAN. A connected puck whose
+list is out of date is asked to check in after its next answer (`self.network.check_in`); idle, it
+checks in hourly anyway.
+
+### Hardened after an audit (2026-12-13)
+
+* **Pairing codes are keyed with the server's secret.** They were a plain hash of the key, and anyone
+  could make a key showing the code on the owner's puck in seconds. The puck now shows the code the
+  server gives it. A code is only handed out for a request that is kept (a 429 "pairing busy"
+  otherwise). One address may keep 4 requests. A puck that is already paired keeps its key unless
+  `puck-net pair CODE --replace`.
+* **A paired puck believes a LAN reply only if it's signed** (`X-Puck-Sig`, an HMAC of the whole reply
+  with the puck's own key). An evil-twin "home" network or a fake `your-server.local` can't hand it firmware
+  or a voice URL; it goes through Funnel instead. Firmware comes only from a trusted reply, with its
+  sha256: an image that doesn't match is never booted. Replies are capped at 32 KiB. Only the voice
+  URL, token and version are kept from them (no MQTT keys).
+* **Wi-Fi boxes carry `seq`** (when the list last changed), and the puck refuses one older than what
+  it applied, so an old box played back can't roll the list back.
+* A download counts as an install attempt only if the puck was offered the build since the last one
+  counted, so someone else fetching a link can't use up its tries. Release files are hashed once per
+  publish, not per request.
+* **A packed request is never unpacked** (2026-12-17): a few kilobytes that became a gigabyte froze Puck for everyone,
+  from outside too. Compressed bodies and headers of other sites' pages are refused, and there are limits on open
+  voice channels and the log. A device that connects again ends its old conversation.
+* Debug endpoints refuse anything that came through a proxy (`X-Forwarded-For`, `Forwarded`,
+  `Tailscale-*`). Warnings anyone can cause are logged at most once a minute.
+
+## Endpoints
+
+- `POST /xiaozhi/ota/`: the puck asks where its voice server is (answers with the WebSocket URL and a token in `data/device_token`), and is offered the published firmware if it runs something else
+- `GET /xiaozhi/v1/`: the voice WebSocket (XiaoZhi protocol, binary v1 = raw Opus frames)
+- `GET /puck/firmware.bin`, `GET /puck/assets.bin`: the published release, for the puck to download
+  (404 without a complete release; each file is re-checked against the manifest as it is sent)
+- `POST /puck/snapshot`: the puck uploads a screenshot here (saved in `data/snapshots/`)
+- Local only: `POST` from this machine, with the header `X-Puck-Debug: 1` (which a web page can't send
+  without asking), and a `Host` of `localhost`, `127.0.0.1` or `[::1]` (which stops DNS rebinding):
+  - `/puck/debug/snapshot?count=1`: screenshot after the next reply
+  - `/puck/debug/update`: reboot the puck to update when it next connects (and says which pucks gave
+    up on the published build)
+  - `/puck/debug/flashed?device=<mac>&assets=<sha256>`: flash-puck.sh put these assets on that puck
+    over USB, so they aren't sent again
+  - `/puck/debug/reset-offer[?device=<mac>]`: forget the given-up updates, so the published build and
+    assets are offered again with fresh tries
+  - `/puck/debug/tool`: body `{"name": ..., "arguments": {...}, "reboot": bool}`, a puck tool to call
+    when it next connects. Only `self.wakeword.tune`, `self.wakeword.gate`, `self.audio.set_mic_gain`,
+    `self.audio.set_processing`, `self.power.status`, `self.timer.list`, `self.get_device_status`,
+    `self.firmware.rollback` and `self.network.check_in`, with arguments checked against their
+    declared types, ranges and allowed values.
+  - `/puck/debug/net`: pairing, the Wi-Fi list, what each puck holds (never a password or key);
+    `/puck/debug/net/pair` `{"code", "device"}`, `/puck/debug/net/unpair` `{"device"}`,
+    `/puck/debug/net/wifi` `{"op": "add"|"home"|"remove", "ssid", "password", "home"}`
+    (`tools/puck-net` calls these over ssh, passwords on stdin)
+
+  Example: `curl -X POST -H "X-Puck-Debug: 1" "http://127.0.0.1:8000/puck/debug/snapshot?count=1"`

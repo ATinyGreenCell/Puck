@@ -1,0 +1,125 @@
+# Lab words the speech recognizer should listen for (it boosts these while decoding).
+# One word or short phrase per line; # starts a comment. Edit freely, then restart the server.
+#
+# Only rare words belong here: drug, enzyme, reagent and species names the recognizer has barely
+# heard. Everyday words (ethanol, plaque, phage, titer) and short acronyms (LB, SOC, MOI) are
+# already recognized and make it hear lab words where none were said, so leave them out.
+
+# Antibiotics and selection agents
+ampicillin
+carbenicillin
+kanamycin
+chloramphenicol
+spectinomycin
+streptomycin
+gentamicin
+tetracycline
+rifampicin
+hygromycin
+zeocin
+blasticidin
+puromycin
+nourseothricin
+geneticin
+cefotaxime
+timentin
+meropenem
+imipenem
+polymyxin
+colistin
+vancomycin
+erythromycin
+trimethoprim
+apramycin
+phosphinothricin
+glufosinate
+bialaphos
+cycloheximide
+nystatin
+
+# Enzymes and kits
+DpnI
+BsaI
+BbsI
+BsmBI
+EcoRI
+BamHI
+HindIII
+XhoI
+NcoI
+NdeI
+NotI
+XbaI
+SpeI
+PstI
+KpnI
+Phusion
+lysozyme
+proteinase
+
+# Reagents and buffers
+HEPES
+EDTA
+MOPS
+PIPES
+IPTG
+X-gal
+imidazole
+acetosyringone
+mercaptoethanol
+guanidinium
+SYBR
+
+# Organisms
+Agrobacterium
+tumefaciens
+benthamiana
+Nicotiana
+tabacum
+Arabidopsis
+Pseudomonas
+Salmonella
+Staphylococcus
+Klebsiella
+Streptomyces
+Saccharomyces
+cerevisiae
+subtilis
+
+# Phage work
+bacteriophage
+lysogen
+lysogenic
+prophage
+endolysin
+holin
+depolymerase
+
+# Genes and markers
+cscA
+mCherry
+luciferase
+nptII
+
+# Methods
+miniprep
+midiprep
+maxiprep
+electroporation
+cocultivation
+agroinfiltration
+# A gellan gum that sets plant media: dictated into a lab entry as "gel right" (2026-12-17).
+gelrite
+
+# Tissue culture
+# More than one callus. "Transforming calli" was written "transforming Cali" (2026-12-18); the second
+# recognizer had it right and was not believed, because the word was not here. On 826 saved
+# recordings, listing it changed that sentence and no other.
+calli
+
+# Puck itself: its brain (heard as "Quen", 2026-12-13)
+Qwen
+# and its name, said along with a request (heard as Buck, Book, Park, Bud...). Tried on 655 saved
+# recordings (2026-12-15): written as Puck in 35 of 50 calls instead of 23, 4 of 158 others changed.
+# "Hey Puck" as a phrase caught 47 but turned "Eight bucks", "Here." and "A bug." into calls.
+Puck

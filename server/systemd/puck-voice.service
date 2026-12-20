@@ -1,0 +1,15 @@
+[Unit]
+Description=Puck's voiceprint: built again from the newest recordings of you, kept only if it does at least as well
+Documentation=file://%h/puck/server/README.md
+
+[Service]
+Type=oneshot
+# The paths assume this repository is at ~/puck (%h is your home folder): change them if it isn't.
+WorkingDirectory=%h/puck/server
+ExecStart=%h/puck/server/.venv/bin/python -m puck_server.voiceprint
+# The speaker model on the processor, a few hundred recordings: a minute or so, never in the way.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+MemoryMax=2G
+TimeoutStartSec=20min

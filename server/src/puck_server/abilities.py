@@ -1,0 +1,186 @@
+"""What Puck can do, as one list, so "what can you do?" can't drift from what it really does.
+
+A list like this rots: a feature ships, nobody updates the sentence, and Puck starts describing a
+version of itself that no longer exists - or, worse, promises something it can't do. So this is
+not prose kept in step by hand. Every group names the command kinds it covers and carries an
+example of how to ask for it, and `tests/test_abilities.py` checks both ways round:
+
+- every example really parses to the kind it claims, so Puck never offers a phrase that fails;
+- every kind the parser can produce appears here (or in INTERNAL below), so a new ability can't
+  be added without saying it out loud.
+
+Adding a command kind and not listing it here fails the tests. That is the whole point.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Ability:
+    said: str                 # what Puck says, spoken aloud
+    example: str              # how to ask for it: must parse to one of `kinds`
+    kinds: tuple[str, ...]    # the command kinds this covers
+    watch: str | None = None  # said on the watch instead; "" for what only the puck can do
+    watch_example: str = ""   # how to ask for it there, where `example` is something only the puck does
+
+
+# In the order Puck says them: the bench work first, the housekeeping last.
+ABILITIES: tuple[Ability, ...] = (
+    Ability("set timers that keep running even if the server goes down",
+            "set a timer for 5 minutes",
+            ("timer_set", "timer_ask", "timer_cancel", "timer_query", "timer_change",
+             "timer_extend", "timer_multi", "timer_clock", "timer_too_long", "alarm_ignore")),
+    Ability("walk you through a protocol, step by step, with its timers",
+            "start the leaf disc protocol",
+            ("protocol_start", "protocol_ask", "protocol_goto", "protocol_stop", "protocol_list",
+             "protocol_about", "protocol_timer"),
+            watch="walk you through a protocol, where a flick of your wrist is the next step"),
+    Ability("do lab maths: dilutions, how much to weigh out, ligations, melting temperatures",
+            "how do I make 2 litres of 1X TAE from 10X",
+            ()),   # the brain's calculators, not a command: see labcalc.py and quickparse.py
+    Ability("write in your lab notebook, go on with an entry that was cut off, and read the last one back",
+            "note that the gel ran at 120 volts",
+            ("note", "note_start", "note_go_on", "note_read")),
+    Ability("remember things about your work for good, and learn some by myself each night",
+            "remember that my lettuce is in tray 4",
+            ("remember", "unremember", "remembered")),
+    Ability("keep your to-do list", "add fresh ampicillin to my to-do list",
+            ("todo_add", "todo_ask", "todo_done", "todo_read", "todo_remove")),
+    Ability("search online", "search online for the melting point of agarose", ("lookup",)),
+    Ability("search your own notes, files and our past conversations, which never go online",
+            "search internally for the glycerol stocks", ("lookup_own",)),
+    Ability("tell you what you tried before and what came of it, and think hard about a problem for a minute",
+            "think hard about why my tomatoes won't root", ("think",)),
+    Ability("find a paper and send it to you, with a free copy when there legally is one",
+            "send me the paper on protoplast transformation", ("paper",)),
+    Ability("tell you the time, the date, and where we are", "what time is it",
+            ("time", "date", "location")),
+    Ability("give you the weather and the forecast, from a weather service",
+            "what's the weather like tomorrow", ("weather",)),
+    Ability("tell you how loud the room is, measure it properly, and say how well I'm hearing you",
+            "how loud is it in here",
+            ("noise", "speech_level", "calibrate_room", "mic_calibrate", "mic_gain", "mic_gain_ask",
+             "mic_gain_range", "hearing_start", "hearing_stop", "hearing_report", "hearing_apply"),
+            watch="tell you roughly how loud the room is, and how loud you are in it"),
+    Ability("measure how fast a shaker or a stir plate is really going, the light on your plants, the "
+            "air pressure, and which way you're facing, with your watch",
+            "how fast is the shaker", ("instrument", "sensors", "sensor", "cant_read", "raw_sensor"),
+            watch="measure how fast a shaker or a stir plate is really going, the light on your plants, "
+                  "the air pressure, your steps a minute, and which way you're facing"),
+    Ability("learn your voice, test it against a friend's, and answer only you if you want me to",
+            "learn my voice",
+            ("voiceprint_learn", "voiceprint_only", "voiceprint_ask", "voiceprint_guest")),
+    Ability("learn your wake word from recordings made on me",
+            "learn my wake word",
+            ("training_start", "training_switch", "training_end", "record_noise"),
+            # The watch records for it but does not yet run one, so it claims the recording and
+            # nothing more (2026-12-18). Over-claiming here is how "ask me there" got said about
+            # things the watch could have done all along.
+            watch="record Hey Puck and the room, to train a wake word for your watch, and watch your "
+                  "wrist to judge the flick"),
+    Ability("read your heart rate and steps from your watch",
+            "what's my heart rate", ("body",), watch="read your heart rate and your steps"),
+    Ability("tell you my battery, my Wi-Fi signal, and whether anything is broken",
+            "is anything not working", ("battery", "health", "wifi", "about_net"),
+            watch="tell you your watch's battery, the Wi-Fi signal, and whether my brain or my hearing is broken"),
+    Ability("change my screen: brightness, blackout mode, a flashlight, and whether you get my "
+            "face or a quieter wave while I talk",
+            "blackout mode",
+            ("screen_brightness", "screen_brightness_range", "screen_mode", "screen_style",
+             "flashlight"),
+            watch="be a flashlight, go red and dim in blackout mode, and make my screen brighter or dimmer",
+            watch_example="flashlight on"),
+    Ability("change my voice, my speaking speed, and how much I joke",
+            "change your voice to TARS",
+            ("voice_set", "voice_ask", "voice_list", "voice_speed", "persona_set", "persona_ask",
+             "persona_step", "persona_range", "volume", "volume_ask")),
+    Ability("say which build I'm running, what changed in it, and what I remember of this conversation",
+            "what firmware are you running",
+            ("about", "about_firmware", "whats_new", "memory", "forget"),
+            watch="say which version I'm running, what changed in it, and what I remember of this conversation",
+            watch_example="what version are you running"),
+)
+
+# Kinds that are not an ability anyone would ask for: they end or steer something already going.
+INTERNAL = frozenset({
+    "stop",              # "stop listening": ends the conversation
+    "training_sample",   # one recording inside training mode
+    "protocol_next", "protocol_back", "protocol_repeat", "protocol_more", "protocol_where",
+    "protocol_materials",  # moving about inside a protocol that is already open
+    "mic_sample",        # one sentence inside a microphone check
+    "note_end", "dictate",  # inside a dictated entry
+    "note_leave",        # "no", to going on with one
+    "abilities",         # this list itself
+    "repeat",            # "say that again": the last answer once more
+    "meant_offer",       # "did you mean the flashlight?", when nothing parsed (meant.py)
+})
+
+
+def all_kinds() -> set[str]:
+    kinds: set[str] = set()
+    for ability in ABILITIES:
+        kinds |= set(ability.kinds)
+    return kinds
+
+
+HUSH = "Tap me three times and I'm quiet at once."
+
+
+@dataclass(frozen=True)
+class Only:
+    said: str                 # what one body can do and the other can't, worded for either to say
+    kinds: tuple[str, ...]    # the command kinds it rests on: the other body turns each of them away
+
+
+# "What can you do that the bench puck can't?" The model answered it: "Honestly, not much. I'm just a
+# lighter version on your wrist" (2026-12-18), which was the opposite of true and was said with every
+# confidence. These are the differences as the code has them, for the same reason the list above is not
+# prose: `tests/test_abilities.py` runs every kind named here on the other body and requires that it is
+# turned away, and requires that everything `session.PUCK_ONLY` turns away on the watch is named here.
+# So a feature carried over to the watch (blackout mode, 2026-12-19) cannot stay on the bench's side of
+# this answer: the test fails until it is taken off it.
+ONLY_ON_THE_WRIST: tuple[Only, ...] = (
+    Only("measure a shaker's speed, the light, the air pressure, your steps a minute and which way you're facing",
+         ("instrument", "sensor")),
+    Only("take a flick of your wrist as the next step in a protocol", ()),     # watch/Protocol.kt: no command to it
+    Only("go quiet at three taps", ()),                                        # watch/Quiet.kt
+)
+ONLY_ON_THE_BENCH: tuple[Only, ...] = (
+    Only("wake to Hey Puck with no tap, and check how well that is heard",
+         ("hearing_start", "hearing_stop", "hearing_report", "hearing_apply")),
+    Only("set a microphone gain", ("mic_gain", "mic_gain_ask", "mic_gain_range", "mic_calibrate")),
+    Only("change the face on the screen", ("screen_style",)),
+)
+# (each body keeps its own timers, so "the same timers" would have been heard as shared ones)
+THE_REST_IS_ONE = "Everything else I do the same on both, out of one memory and one notebook. Each keeps its own timers."
+
+
+def _listed(things: tuple[Only, ...]) -> str:
+    said = [t.said for t in things]
+    return said[0] if len(said) == 1 else "; ".join(said[:-1]) + "; and " + said[-1]
+
+
+def differences(watch: bool) -> list[str]:
+    """What Puck says when asked how its two bodies differ: what only this one does, what only the other
+    does, and that the rest is one Puck (one conversation, one notebook: the user's decision of 2026-12-14)."""
+    here, there = (ONLY_ON_THE_WRIST, ONLY_ON_THE_BENCH) if watch else (ONLY_ON_THE_BENCH, ONLY_ON_THE_WRIST)
+    where = ("on your wrist", "on the bench") if watch else ("on the bench", "on your wrist")
+    return [f"Only {where[0]} can I {_listed(here)}.", f"Only {where[1]} can I {_listed(there)}.", THE_REST_IS_ONE]
+
+
+def spoken(short: bool = True, watch: bool = False) -> list[str]:
+    """What Puck says to "what can you do?". Short: the headlines, which is already a mouthful
+    out loud; otherwise each one with an example of how to ask."""
+    able = [(a.said, a.example) for a in ABILITIES]
+    if watch:
+        able = [(a.said if a.watch is None else a.watch, a.watch_example or a.example)
+                for a in ABILITIES if a.watch != ""]
+    if short:
+        lines = [f"I can {able[0][0]}"]
+        lines += [said for said, _ in able[1:-1]]
+        lines.append(f"and {able[-1][0]}.")
+    else:
+        lines = [f"{said[0].upper()}{said[1:]}. Say: {example}." for said, example in able]
+    return lines + [HUSH] if watch else lines

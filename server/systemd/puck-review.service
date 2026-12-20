@@ -1,0 +1,14 @@
+[Unit]
+Description=Puck's nightly review: what it got wrong, into the lab notebook (puck-review/)
+Documentation=file://%h/puck/server/README.md
+
+[Service]
+Type=oneshot
+# The paths assume this repository is at ~/puck (%h is your home folder): change them if it isn't.
+WorkingDirectory=%h/puck/server
+ExecStart=%h/puck/server/.venv/bin/python -m puck_server.review
+# Reads the journal and writes one small file: never in the way of the server.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=10min

@@ -1,0 +1,221 @@
+"""What anyone at home could do with the voice channel, after an audit (2026-12-19): be a paired body with the
+token every LAN client is handed (and so end its connection from away, and write readings under its name),
+hold channels open without ever saying hello, push the day's conversation out with made-up simulators, and
+leave a conversation that had ended on disk."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aiohttp import WSMsgType
+from aiohttp.test_utils import TestClient, TestServer
+
+from puck_server import app as app_mod
+
+from test_away import HOST, KEY, away_ctx
+from test_updates import PUCK, ReleaseDir
+
+WATCH = "02:00:00:00:00:0c"
+WATCH_KEY = "33" * 32
+WATCH_HELLO = {"application": {"version": "1.6.10", "name": "puck-watch"},
+               "board": {"type": "puck-watch", "name": "puck-watch"}}
+
+
+class FakeSession:
+    """Stands in for session.Session: what the voice channel does around it is what is tested here."""
+
+    def __init__(self, ws, ctx, device, **_):
+        self.ws, self.device, self.ended = ws, device, False
+
+    async def handle_text(self, raw):
+        pass
+
+    async def handle_audio(self, data):
+        pass
+
+    async def close(self):
+        self.ended = True
+
+
+class Listeners(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.release = ReleaseDir()   # (devices.json and the rest in a temporary folder)
+        self.addCleanup(self.release.close)
+        self.ctx = away_ctx(self.release.root / "away")
+        self.away = self.ctx.away
+        for device, key in ((PUCK, KEY), (WATCH, WATCH_KEY)):
+            self.away.check_key(device, key)
+            self.away.approve(self.away.code_for(device, key), device)
+        self.enterContext(mock.patch.object(app_mod, "Session", FakeSession))
+        self.lan = TestClient(TestServer(app_mod.build_app(self.ctx, warm_up=False)))
+        self.public = TestClient(TestServer(app_mod.build_away_app(self.ctx)))
+        await self.lan.start_server()
+        await self.public.start_server()
+        self.addAsyncCleanup(self.lan.close)
+        self.addAsyncCleanup(self.public.close)
+
+    def live(self):
+        return app_mod._live_sessions(self.ctx)
+
+    async def until(self, what, seconds=3.0):
+        for _ in range(int(seconds / 0.02)):
+            if what():
+                return True
+            await asyncio.sleep(0.02)
+        return False
+
+    def bearer(self, token, device=WATCH):
+        return {"Device-Id": device, "Authorization": f"Bearer {token}"}
+
+
+class APairedBodyIsNotEveryone(Listeners):
+    async def test_it_gets_a_token_of_its_own_at_home_in_a_signed_reply(self):
+        nonce = "0f" * 16
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": WATCH, "X-Puck-Nonce": nonce})
+        body = await resp.read()
+        token = json.loads(body)["websocket"]["token"]
+        self.assertEqual(token, self.away.lan_token(WATCH))
+        self.assertNotEqual(token, self.ctx.settings.token)
+        self.assertNotEqual(token, self.away.voice_token(WATCH), "overheard at home, it must not open Funnel too")
+        mac = hmac.new(bytes.fromhex(WATCH_KEY), b"nonce:" + nonce.encode() + b"\n" + body, hashlib.sha256).hexdigest()
+        self.assertEqual(resp.headers["X-Puck-Sig"], mac, "the watch believes it only signed (Way.kt)")
+        # the bench puck, as its firmware asks (it keeps url and token from the same reply)
+        puck = {"application": {"version": "2.6.0", "elf_sha256": "aa" * 32}, "board": {"type": "puck-os"}}
+        resp = await self.lan.post("/xiaozhi/ota/", json=puck, headers={"Device-Id": PUCK})
+        self.assertEqual((await resp.json())["websocket"]["token"], self.away.lan_token(PUCK))
+        # a body with no key here yet still gets the shared one (devsim, a watch not yet paired)
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": "02:00:00:00:00:99"})
+        self.assertEqual((await resp.json())["websocket"]["token"], self.ctx.settings.token)
+
+    async def test_the_shared_token_does_not_open_its_channel(self):
+        shared, own = self.ctx.settings.token, self.away.lan_token(WATCH)
+        for headers in (self.bearer(shared), self.bearer(shared, WATCH.upper()), self.bearer(own, WATCH.upper()),
+                        self.bearer(self.away.voice_token(WATCH)), self.bearer(self.away.lan_token(PUCK))):
+            resp = await self.lan.get("/xiaozhi/v1/", headers=headers)
+            self.assertEqual(resp.status, 401, headers)
+        ws = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(own))
+        self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        await ws.close()
+
+    async def test_nor_end_its_connection_from_away(self):
+        watch = await self.public.ws_connect("/xiaozhi/v1/", headers={**self.bearer(self.away.voice_token(WATCH)),
+                                                                     "Host": HOST})
+        self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        on_the_wrist = self.live()[WATCH]
+        resp = await self.lan.get("/xiaozhi/v1/", headers=self.bearer(self.ctx.settings.token))
+        self.assertEqual(resp.status, 401)
+        await asyncio.sleep(0.2)
+        self.assertIs(self.live().get(WATCH), on_the_wrist)
+        self.assertFalse(on_the_wrist.ended)
+        await watch.close()
+
+    async def test_unpairing_ends_its_channel_at_home_too_and_voids_its_token(self):
+        own = self.away.lan_token(WATCH)
+        ws = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(own))
+        self.assertTrue(await self.until(lambda: app_mod._away_sessions(self.ctx).get(WATCH)))
+        resp = await self.lan.post("/puck/debug/net/unpair", json={"device": WATCH}, headers={"X-Puck-Debug": "1"})
+        self.assertEqual(resp.status, 200)
+        msg = await asyncio.wait_for(ws.receive(), 5)
+        self.assertIn(msg.type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+        await ws.close()
+        self.assertEqual((await self.lan.get("/xiaozhi/v1/", headers=self.bearer(own))).status, 401)
+
+    async def test_tokens_and_keys_are_compared_in_constant_time(self):
+        with mock.patch("hmac.compare_digest", wraps=hmac.compare_digest) as compared:
+            resp = await self.lan.get("/xiaozhi/v1/", headers=self.bearer("not-the-token", "someone"))
+            self.assertEqual(resp.status, 401)
+            self.assertTrue(compared.called, "the shared token was compared with !=")
+            compared.reset_mock()
+            self.away.check_key("02:00:00:00:00:07", "ab" * 32, "203.0.113.9")
+            self.away.check_key("02:00:00:00:00:07", "ab" * 32, "203.0.113.9")   # the same key, waiting
+            self.assertTrue(compared.called, "a waiting key (the puck's own once approved) was compared with ==")
+
+
+class Channels(Listeners):
+    async def test_one_that_never_says_hello_is_closed(self):
+        with mock.patch.object(app_mod, "HELLO_WITHIN_S", 0.3):
+            quiet = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(self.ctx.settings.token, "quiet"))
+            polite = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(self.ctx.settings.token, "polite"))
+            await polite.send_str(json.dumps({"type": "hello"}))
+            msg = await asyncio.wait_for(quiet.receive(), 3)
+            self.assertEqual((msg.type, msg.data), (WSMsgType.CLOSE, 4002))
+            self.assertTrue(await self.until(lambda: "quiet" not in self.live()))
+            await asyncio.sleep(0.4)
+            self.assertIn("polite", self.live(), "a hello keeps it, as before")
+            await polite.close()
+
+    async def connect(self, device, token=None):
+        return await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(token or self.ctx.settings.token, device))
+
+    async def test_from_one_address_only_so_many(self):
+        with mock.patch.object(app_mod, "MAX_CHANNELS_PER_ADDRESS", 2), mock.patch.object(app_mod, "MAX_SHARED_CHANNELS", 10):
+            socks = [await self.connect("a"), await self.connect("b")]
+            resp = await self.lan.get("/xiaozhi/v1/", headers=self.bearer(self.ctx.settings.token, "c"))
+            self.assertEqual(resp.status, 503)
+            socks.append(await self.connect("a"))   # the same body again: its old one ends, so it doesn't count
+            socks.append(await self.connect(WATCH, self.away.lan_token(WATCH)))   # a paired body's own: counted apart
+            for ws in socks:
+                await ws.close()
+
+    async def test_and_only_so_many_in_all(self):
+        with mock.patch.object(app_mod, "MAX_CHANNELS_PER_ADDRESS", 10), mock.patch.object(app_mod, "MAX_SHARED_CHANNELS", 3):
+            socks = [await self.connect(d) for d in "abc"]
+            resp = await self.lan.get("/xiaozhi/v1/", headers=self.bearer(self.ctx.settings.token, "d"))
+            self.assertEqual(resp.status, 503)
+            socks.append(await self.connect(WATCH, self.away.lan_token(WATCH)))   # strangers can't keep it out
+            for ws in socks:
+                await ws.close()
+            self.assertTrue(await self.until(lambda: not app_mod._channel_info(self.ctx)), "and closed, they are let go of")
+
+
+def bare_context() -> app_mod.Context:
+    ctx = object.__new__(app_mod.Context)
+    ctx._conversations, ctx._saving, ctx._save_again = {}, None, False
+    return ctx
+
+
+class SimulatorsKeepToThemselves(unittest.TestCase):
+    def test_they_never_push_the_days_conversation_out(self):
+        ctx = bare_context()
+        day = ctx.conversation_for(WATCH)
+        day.messages.append({"role": "user", "content": "The titer on plate 3 was 4 times 10 to the 9."})
+        day._touched -= 600   # they last spoke ten minutes ago: the one idle longest
+        for i in range(app_mod.MAX_CONVERSATIONS + 4):
+            ctx.conversation_for(f"sim:{i}")
+        self.assertIs(ctx.conversation_for(WATCH), day)
+        self.assertLessEqual(sum(d.startswith("sim:") for d in ctx._conversations), app_mod.MAX_SIM_CONVERSATIONS)
+
+
+class AnEndedConversationIsNotKept(unittest.IsolatedAsyncioTestCase):
+    async def test_not_even_when_a_simulator_is_first_in_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "conversations.json"
+            with mock.patch.object(app_mod, "CONVERSATIONS_FILE", file):
+                ctx = bare_context()
+                test = ctx.conversation_for("sim:00:00:00:00:01")   # devsim, first after a restart
+                test.messages.append({"role": "user", "content": "a test"})
+                day = ctx.conversation_for(WATCH)
+                day.messages += [{"role": "user", "content": "The freezer log PIN is 4471."},
+                                 {"role": "assistant", "content": "Got it."}]
+                ctx.save_conversation(WATCH)
+                await ctx._saving
+                self.assertIn("4471", file.read_text())
+                day._touched -= app_mod.CONVERSATION_TTL_S + 60   # a day and a minute later...
+                for m in day.messages:
+                    m["at"] -= app_mod.CONVERSATION_TTL_S + 60
+                test._touched -= 3600                             # ...with the simulator used an hour ago
+                ctx.forget_expired()
+                if ctx._saving is not None:
+                    await ctx._saving
+                self.assertNotIn("4471", file.read_text() if file.exists() else "")
+                self.assertEqual(list(ctx._conversations), ["sim:00:00:00:00:01"])
+
+
+if __name__ == "__main__":
+    unittest.main()

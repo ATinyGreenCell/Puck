@@ -1,0 +1,14 @@
+[Unit]
+Description=Puck's memory: the day's record, what to remember of it (notebook/memory.md), what each fact is about, the big read over weeks, and finding by meaning
+Documentation=file://%h/puck/server/README.md
+
+[Service]
+Type=oneshot
+# The paths assume this repository is at ~/puck (%h is your home folder): change them if it isn't.
+WorkingDirectory=%h/puck/server
+ExecStart=%h/puck/server/.venv/bin/python -m puck_server.memory
+# Waits until nobody has talked to Puck for ten minutes: the box answers one at a time.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=4h

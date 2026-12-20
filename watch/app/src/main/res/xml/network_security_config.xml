@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Puck's server on the LAN speaks plain HTTP and ws:// (as the puck does). Only that address may
+     be reached in the clear; anything else stays HTTPS-only. Follows puckServer in gradle.properties. -->
+<!-- 192.168.1.10 is a placeholder: change it to your server's address, as puckServer in gradle.properties. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.1.10</domain>
+    </domain-config>
+</network-security-config>

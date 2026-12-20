@@ -1,0 +1,12 @@
+#!/bin/bash
+# Builds the watch app with a lid on its memory: tools/watch-build [gradle arguments]   (none: the release build)
+#   tools/watch-build :app:testDebugUnitTest --tests 'net.puck.watch.ClientTest'
+# Left to itself Gradle keeps two helpers running for hours after a build, and a lid on the command doesn't hold them:
+# 2.6 GB of a 15 GB laptop, and the rest pushed into swap (2026-12-17). Here they live and end with the build.
+# Needs a JDK (JAVA_HOME, or one in ~/.local/jdk) and the Android SDK (ANDROID_HOME, else Android Studio's ~/Android/Sdk).
+set -eu
+[ -n "${JAVA_HOME:-}" ] || [ ! -d "$HOME/.local/jdk" ] || export JAVA_HOME="$HOME/.local/jdk"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+cd "$(dirname "$0")/../watch"
+[ $# -gt 0 ] || set -- :app:assembleRelease
+exec systemd-run --user --scope -q -p MemoryMax="${LID:-4G}" -p MemorySwapMax=0 ./gradlew --no-daemon "$@"
