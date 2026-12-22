@@ -315,7 +315,8 @@ class ClientTest {
         waitFor("listening again") { puck.phase.value == Phase.Listening && World.mics.size == 1 }
         assertEquals(PuckClient.Note.Open, puck.note.value); assertEquals(2, listens().size); assertEquals(1, server.sockets)
         val on = World.log.indexOfLast { it.contains("MIC ON") }; assertTrue("into its own voice", World.log.indexOfLast { it.contains("SPEAKER OFF") } < on)
-        val before = server.frames; Thread.sleep(400); assertTrue("what they say arrives", server.frames > before + 3)
+        // (waited for, not slept: 400 ms held fewer than four frames on a slow machine -- the public CI, 2026-12-22)
+        val before = server.frames; waitFor("what they say arrives") { server.frames > before + 3 }
         server.say("""{"type":"stt","text":"Plated the orchid explants."}"""); Thread.sleep(100)
         assertEquals("each piece written doesn't end it", Phase.Listening, puck.phase.value); assertEquals("Plated the orchid explants.", puck.heard.value)
         tap(); waitFor("done") { server.got.last().contains("\"stop\"") }; assertTrue(World.mics.isEmpty())
