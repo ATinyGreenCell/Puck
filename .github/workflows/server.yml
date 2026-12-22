@@ -1,0 +1,39 @@
+name: server
+
+# Puck's server tests, on every change to the server, the voice tuner (the dashboard's Voice tab serves it) or the tools.
+# Without the speech models (not in this repository) the tests that need them skip, and say so.
+on:
+  push:
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', '.github/workflows/server.yml']
+  pull_request:
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', '.github/workflows/server.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10
+      # opuslib finds the Opus library at run time; it is not a wheel
+      - name: System libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libopus0
+      - name: Python and the server's packages, as locked
+        run: uv sync --frozen --python 3.12
+      - name: Tests
+        env:
+          PYTHONPATH: src:tests
+          PUCK_ANNOUNCE: 'off'
+        run: .venv/bin/python -m unittest discover -s tests -t tests
