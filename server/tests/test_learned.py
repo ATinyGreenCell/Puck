@@ -10,6 +10,7 @@ from puck_server import commands
 
 LEARNED = [
     # (said, kind) -- one line a fix: written by Puck, approved by you
+    ('So he did. Um, white flashlight.', 'flashlight'),   # fix 20261222-0442-1
     ('Which language model powers you?', 'about'),   # fix 20261221-0401-1
 ]
 

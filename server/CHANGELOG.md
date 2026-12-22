@@ -10,6 +10,13 @@
 
 ---
 
+## [1.28.1] — 2026-12-22
+
+### Fixes
+
+- **"What version of the watch are you running?" was answered with the models Puck uses, and no version.** It now gets
+  Puck's version and the watch app's, as "what version are you on?" does.
+
 ## [1.28.0] — 2026-12-21
 
 ### Fixes

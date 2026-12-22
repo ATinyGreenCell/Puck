@@ -54,6 +54,7 @@ class Heard(unittest.TestCase):
             ("Tell me everything you can do.", "abilities", "more"),
             ("What can you do, with examples?", "abilities", "examples"),
             ("What's your current version?", "about_firmware", ""),
+            ("What version of the watch are you running?", "about_firmware", ""),   # (2026-12-22: "about")
             ("Summarize briefly all the updates.", "whats_new", "explain"),
             ("APUC, tell me what your latest updates mean.", "whats_new", "explain"),
             ("What's your latest software and what are the newest updates?", "whats_new", "explain"),

@@ -1365,10 +1365,14 @@ _ABOUT_FIRMWARE = re.compile(
     r"what(?:'s| is) your (?:current |latest )?version(?: number)?(?: now| right now)?|"
     r"(?:what|which) version (?:of puck )?are you(?: on| running| now)?(?: now| right now)?|"
     r"what(?:'s| is) your (?:firmware |software |build |app )?version(?: number)?|"
-    # the watch's app; "the app" alone may be anyone's, so it needs "you"
-    r"(?:what|which) version of (?:the |your )?(?:puck|(?:(?:puck|watch) )?app) (?:are you|do you)(?: currently| now)?"
-    r"(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
+    # the watch's app; "the app" alone may be anyone's, so it needs "you". "What version of the watch are you
+    # running?" went to what Puck thinks with, and no number (2026-12-22).
+    r"(?:what|which) version of (?:the |your )?(?:puck|watch|(?:(?:puck|watch) )?app) (?:are you|do you)"
+    r"(?: currently| now)?(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
     r"(?:what|which) version of (?:puck|(?:the |your )?(?:puck|watch) app) is (?:this|it|that)|"
+    r"(?:what|which) version (?:is|of puck is) (?:the|your|my) watch(?: app)?(?: (?:on|running|using|at))?"
+    r"(?: now| right now| currently)?|"
+    r"what(?:'s| is) (?:the|your|my) watch app(?:'s)? version(?: number)?|"
     r"(?:what|which) app version (?:are you|do you)(?: (?:using|running|on|have|run))?(?: now| right now| right)?|"
     r"what(?:'s| is) the (?:firmware |software |build )?version(?: number)? (?:of|for) "
     r"(?:that|this|the|your) (?:build|firmware|software|puck ?os)|"
@@ -1409,6 +1413,7 @@ _FLASHLIGHT_ON = re.compile(rf"(?:(?:turn on|switch on|turn|switch|give me|i nee
                             rf"(?:(?P<c1>white|red) )?{_LIGHT}"
                             rf"(?: (?:in )?(?P<c2>white|red))?(?: on| mode)?|(?:(?:turn|switch)(?: on)?|give me) (?:a |the |my |your )?"
                             r"(?P<c3>white|red) light(?: on)?|(?:the |a )?(?P<c4>white|red) light on")
+_FLASHLIGHT_ON = re.compile("(?:" + _FLASHLIGHT_ON.pattern + ")|(?:" + '(?:so|well|okay|ok|and|then|but)? ?(?:he|it|that|this)? ?(?:did|said|says|is|was)? ?white flashlight' + ")", _FLASHLIGHT_ON.flags)   # learned: fix 20261222-0442-1
 _FLASHLIGHT_OFF = re.compile(rf"(?:(?:turn off|switch off|stop|kill|end|cancel) (?:the |your )?)(?:{_LIGHT}|light)|"
                              rf"(?:turn|switch) (?:the |your )?(?:{_LIGHT}|light) off|"
                              rf"(?:{_LIGHT}|lights?) off|(?:that'?s|ok(?:ay)?,? that'?s) enough light")

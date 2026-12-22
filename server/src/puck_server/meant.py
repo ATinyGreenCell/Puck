@@ -90,6 +90,7 @@ EXAMPLES: dict[str, tuple[str, ...]] = {
                   "which wi-fi are you connected to", "what connection are you using",
                   "are you on the home network"),
     "about_firmware": ("what firmware are you running", "what version are you on",
+                       "what version of the watch are you running",
                        "which build is this", "what software version are you running",
                        "when were you last updated"),
     "location": ("where am I", "where are we right now", "what's my location", "what city are we in",
