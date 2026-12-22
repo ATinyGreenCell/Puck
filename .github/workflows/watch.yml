@@ -60,7 +60,11 @@ jobs:
     name: On ${{ matrix.name }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
+    # Shown, but not what passes or fails a build: on GitHub's runners a Wear OS 6 emulator sometimes never comes up
+    # for adb, KVM and all (one of the three, a different one each time, in the 1.15.0 and 1.28.0 builds; three boots
+    # in a row once), before anything of Puck's has run. The unit tests above are the gate.
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
