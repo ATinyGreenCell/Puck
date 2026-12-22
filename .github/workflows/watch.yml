@@ -115,12 +115,21 @@ jobs:
           boot() {
             nohup "$ANDROID_HOME/emulator/emulator" -avd wear -no-window -no-audio -gpu swiftshader_indirect \
               -no-snapshot -no-boot-anim -port 5584 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-            timeout 300 adb -s emulator-5584 wait-for-device &&
+            timeout 600 adb -s emulator-5584 wait-for-device &&
               timeout 900 bash -c 'until [ "$(adb -s emulator-5584 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 5; done'
           }
-          # (GitHub's runners sometimes boot one slower than that, or never: once more from the start. The release
-          # builds of 1.15.0 and 1.28.0 each lost one emulator this way, at boot, with nothing of Puck's run yet.)
-          boot || { adb -s emulator-5584 emu kill || true; sleep 10; boot; }
+          # (GitHub's runners sometimes boot one slower than that, or never: from the start again, three times at most,
+          # each failure with the end of the emulator's own log. The builds of 1.15.0 and 1.28.0 each lost a Wear OS 6
+          # emulator this way, at boot -- twice in a row once -- with nothing of Puck's run yet.)
+          for attempt in 1 2 3; do
+            boot && break
+            echo "The emulator didn't boot (attempt $attempt). The end of its log:"
+            tail -40 "$RUNNER_TEMP/emulator.log" || true
+            adb -s emulator-5584 emu kill || true
+            pkill -f qemu-system || true
+            sleep 15
+            [ "$attempt" != 3 ] || exit 1
+          done
           # The watch face takes a while after that ("Starting..." on Wear OS 3 and 5): a swipe before it is lost.
           sleep 45
           adb -s emulator-5584 shell getprop ro.build.version.release
