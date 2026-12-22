@@ -207,6 +207,9 @@ class AlertsTest {
     @Test fun `a conversation of their own never says locked`() {
         puck.lockedNow = { true }   // (as it can't be: no conversation of theirs goes on behind the lock screen)
         startTalking()
+        // (the listen start goes out just after the phase says so: read before it, on a slow machine there was none
+        // -- the public CI, 2026-12-22)
+        waitFor("a listen start") { listenStarts().isNotEmpty() }
         assertEquals(false, listenStarts().last().opt("locked"))
     }
 
