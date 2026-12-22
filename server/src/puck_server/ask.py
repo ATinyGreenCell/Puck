@@ -287,6 +287,8 @@ async def _closing(gen) -> None:
 async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple | None]:
     """(what to say, what joins the conversation: None when nothing does)"""
     from . import session as session_mod
+    from . import talking
+    talking.touch()   # (a typed question has the box too: the night's jobs give it way, talking.py)
     s = session_mod.Session(_Nothing(), ctx, f"shortcut:{name}")
     shared = s.conversation
     if not await _quiet(ctx, shared, BUSY_WAIT_S):

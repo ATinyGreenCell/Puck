@@ -11,6 +11,9 @@ Firmware facts this relies on (main/application.cc):
 """
 
 import asyncio
+import secrets
+import hmac
+import hashlib
 import dataclasses
 import functools
 import json
@@ -30,8 +33,12 @@ import numpy as np
 from aiohttp import web
 
 from . import (abilities, audio_archive, bodies, commands, dictation, health, memory, miccheck, notebook, papers, power,
-               protocols, roomnoise, todo, trace, training, voiceprint, wakecheck, weather)
+               protocols, roomnoise, routines, todo, trace, training, voiceprint, wakecheck, weather, wishes)
+from . import fixes as fixes_mod
+from . import machines as machines_mod
 from . import meant as meant_mod
+from . import situation as situation_mod
+from . import skills as skills_mod
 from . import changelog, gestures, sums, turnend
 from . import brain as brain_mod
 from . import forget as forget_mod
@@ -73,6 +80,8 @@ FOLLOW_UP_WINDOW_S = 20.0
 QUICK_FOLLOW_UP_S = 6.0
 ONE_SHOT = {"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_multi", "timer_query",
             "timer_clock", "note", "todo_add", "todo_done", "todo_remove", "time", "battery",
+            "routine_teach", "routine_forget", "wish_add", "wish_forget", "machine_status", "machine_all",
+            "machine_act", "machine_can", "stand_down", "stand_up",
             "flashlight", "location", "body"}
 LOCATE_FIRST_S = 0.4    # for where the puck is (kept for hours, so known at once), before the brain reads ahead
 TOOL_WAIT_S = 3.0       # for the puck to answer a tool call (timers): it replies in milliseconds
@@ -166,8 +175,10 @@ COMMAND_SETTLE_S = 0.6
 # A command that does something waits for the sentence to finish before it acts (_settle): without
 # that, "Volume 50... microliters of master mix" set the volume and never heard the rest.
 # Questions back wait too: "Set a timer... for five minutes" was asked "For how long?" over its own answer.
-ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "protocol_ask"}
+ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "protocol_ask", "machine_print"}
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on",
+                "routine_teach", "routine_forget", "wish_add", "wish_forget", "machine_act", "machine_print_go",
+                "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                 "remember", "unremember",
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
                 "volume", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
@@ -204,15 +215,80 @@ PUCK_ONLY = {
 }
 # What these say is read from their own notebook, list, protocols or memory.
 READS_THEIRS = {"note_read", "remembered", "unremember", "todo_read", "todo_add", "todo_done", "todo_remove", "protocol_about",
-                "protocol_list", "body"}
+                "routine_list", "routine_teach", "routine_forget", "wish_list", "wish_add", "wish_forget",
+                "protocol_list", "body", "fix_list", "skill_approve", "skill_decline"}
 PROTOCOL_OFFER_S = 45.0   # after "say start when you want the timer", a bare "start" is that timer
 ANSWER_WITHIN_S = 90.0    # on the watch, a bare "yes" this long after Puck last spoke answers it
 TODO_ASK_S = 30.0         # after "What should I add?", the next thing said is the to-do item
 # Asking what's new again this soon carries on down the release notes instead of starting over.
 WHATS_NEW_GOES_ON_S = 120.0
+# The release notes summed up or explained by the model (session._whats_new): what it is shown, and how long it may be.
+SUM_UP_RELEASE = """These are the release notes of the newest version of Puck, the lab assistant you are. Each line is \
+one change, as the person who uses you would have seen it.
+
+{headlines}
+
+Say what changed in this release in one or two short spoken sentences of at most twenty words each, in plain words for \
+a scientist who doesn't write code: the change they will notice most, not how it was done. Speak as Puck, in the first person ("I now..."). Say only what these \
+notes say. No lists, no markdown, no version numbers."""
+EXPLAIN_UPDATES = """These are the release notes of Puck, the lab assistant you are: its newest releases, newest first.
+
+{notes}
+
+Answer the question about them in at most three short spoken sentences of at most twenty words each, in plain words \
+for a scientist who doesn't write code: what changed for them and what it means for them, not how it was done. Speak as Puck, in the first person \
+("I now..."). Say only what these notes say, and if they don't answer the question, say so. No lists, no markdown, \
+no version numbers unless they are asked for."""
+# (Asked for "one or two sentences", the box's model said four, 30 s of speech: the length they had asked to be spared.)
+UPDATES_MOST_TOKENS = 160
+SUMMARY_SENTENCES, EXPLAINED_SENTENCES = 2, 3
+_RELEASE_SUMMARIES: dict[str, list[str]] = {}   # each release in a sentence or two, made once while Puck runs
+_SHOWN_IN: set[str] = set()   # fixes said on a watch's screen to be in, this run (session._fixes_in_to_watch)
 # After "Did you mean the flashlight?", a yes carries that out (meant.py). The session itself closes
 # after 20 s of silence, so this only has to outlast one answer.
 MEANT_OFFER_S = 30.0
+MOST_FIXES_SHOWN = 5      # fixes sent to the watch's screen at once
+MENTION_AFTER_S = 1.2     # after the first reply, before saying what is waiting (if nothing else has started)
+FIX_SHIPPING = "Putting the fix in: back in a few seconds."
+FIX_VIEW_S = 180.0        # the session held open while a fix's face is up on the watch
+AGAIN_AFTER_S = 2.0       # at most one list sent again this often, for answers to an out-of-date one
+FIX_DECLINED = "Set aside: I won't draft that one again."
+FIX_ONLY_YOURS = "That's for your own watch or puck: I don't take it from here."
+# Starting a print heats a nozzle and a bed and moves the printer: asked for on your own watch or puck only (its own
+# key), not by a Shortcut or anything else holding the shared token -- nor on a guess (meant.py never offers it).
+PRINT_ONLY_YOURS = "Starting a print is for your own watch or puck: I don't take it from here."
+# A printer alert's conversation over the watch's lock screen ("locked" in its listen start): whoever holds the watch
+# then may ask about the printers and pause one, and nothing else -- not the notebook, the memory, starting a print,
+# "say that again" (an answer from before), or the model (the second review of the watch, 2026-12-21).
+LOCKED_SAY = "Unlock your watch for that."
+LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "stop"})
+# A print's "Is the bed clear?" waits this long for its yes, from when it was said to the end (Session._offer): time to
+# go and look at the bed. That is longer than a conversation stays open after it (FOLLOW_UP_WINDOW_S), so the offer is
+# kept by device for the watch's next one too (_PRINT_OFFERS) -- and the yes still has to be the next thing said, on
+# the same watch, to that very offer.
+PRINT_OFFER_S = 90.0
+# ...and a yes to it after that, with nothing else said in between, is told so, never answered by the model: it had
+# seen "Is the bed clear? Say yes to start it." and could say the print was starting. So is the bed said to be clear
+# when no print was offered at all.
+PRINT_ANSWERED_LATE_S = 600.0
+PRINT_LAPSED = "That offer had lapsed, so I didn't start anything. Ask me to print it again."
+_PRINT_OFFERS: dict[str, tuple] = {}   # device -> the print offer it heard, open now (Session._meant): the one a yes takes
+
+
+def drop_print_offer(device: str) -> None:
+    """The device unpaired, or paired with a new key (app._end_away_sessions): a print offer it heard under the old key
+    is over -- for the watch's next conversation, and for any still holding it, which a yes asks for the device's very
+    offer (command_for). It was kept, and the watch's first conversation under the new key had it to say yes to (the
+    decision, 2026-12-21)."""
+    _PRINT_OFFERS.pop(device, None)
+
+
+# A printer alert stops what the conversation is doing to be said: a turn that begins as that is stopped is stopped too,
+# this many times at most -- then the alert is handed back, to be said at the next look (Session.alert).
+ALERT_STOPS = 3
+# Offers that aren't guesses at what was meant (meant.py, a machine's name heard wrong): what Puck asked outright, and
+# the yes to it. The nightly review counts the yeses to its guesses only (review._SAID_YES).
+OFFERED_NOT_GUESSED = frozenset({"machine_print_go", "fix_undo", "fix_decline", "skill_approve", "unremember"})
 # Answering only the user (voiceprint.py) never covers these: stopping a ringing timer, or anything
 # about a timer at all. Whoever is standing nearest may be the one who has to stop it.
 ANYONE_MAY = ("stop", "timer_", "alarm_", "protocol_")
@@ -322,12 +398,48 @@ def _voice_name(name: str) -> str:
     return name.split("_", 1)[1].capitalize() if "_" in name else name
 
 
+# Kokoro's voices, by what their names start with (af_heart: an American woman).
+_KOKORO_GROUPS = (("af_", "American women"), ("am_", "American men"), ("bf_", "British women"), ("bm_", "British men"))
+
+
+def _kokoro_groups(ids) -> list[tuple[str, list[str]]]:
+    """Kokoro's voices in groups, each by its spoken name; any that fit none ("ef_dora") together at the end."""
+    out, placed = [], set()
+    for start, group in _KOKORO_GROUPS:
+        names = sorted(i for i in ids if i.startswith(start))
+        placed |= set(names)
+        if names:
+            out.append((group, [_voice_name(n) for n in names]))
+    if rest := sorted(set(ids) - placed):
+        out.append(("And", [_voice_name(n) for n in rest]))
+    return out
+
+
+def _listed(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1] if names else ""
+
+
 def _and(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1] if names else "nothing else"
 
 
+_PROMISES_A_ROUTINE = re.compile(r"\b(?:when(?:ever)?|if|each time|every time) you say\s+[\"“'‘]?(?P<words>[^,\"”'’]{1,40}?)"
+                                 r"[\"”'’]?\s*,\s*i(?:'ll| will)\b", re.I)
+
+
+def _a_routine_it_doesnt_have(words: str) -> bool:
+    """Words the model promised to act on that are neither Puck's own (stop, next, hey Puck) nor a routine's: a
+    promise Puck can't keep. ("When you say stop, I'll silence the alarm" is true, and stays: the third review.)"""
+    if not commands.strip_wake(words).strip():
+        return False
+    return routines.known(words) is None and routines.trigger_trouble(words) == ""
+
+
 def _claim_fix(sentence: str) -> str | None:
     """What to say instead of a model sentence claiming an action, or None if it's fine."""
+    if (m := _PROMISES_A_ROUTINE.search(sentence)) is not None and _a_routine_it_doesnt_have(m["words"]):
+        return ("I haven't learned that. To teach me a routine, say: when I say, the words, then what I should do, "
+                "like set a timer or note something.")
     if _EXPLAINING.match(sentence.strip()) or not _CLAIM.search(sentence):
         return None
     if re.search(r"\b(?:timer|alarm|remind|minutes?|seconds?|hours?)\b", sentence, re.I):
@@ -515,15 +627,25 @@ def _fields(cmd: commands.Command) -> dict:
 
 class Session:
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
-                 links=None, via: str = "") -> None:
+                 links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
         self.ctx = ctx
         self.device_id = device_id
+        self.own_key = own_key   # opened with the token of its own pairing key (app.voice_channel): fixes are decided only so
+        self._mentioned = False  # what is waiting for you, said once a connection (_mention_waiting)
+        self._quiet_turn = False # the reply just done was done without a word (Quietly): no mention after it
+        self._fix_nonce: str | None = None   # for the watch's signature on its yes or no (_fix_proof_ok): each once
+        self._said_refused = False   # a refused yes or no, logged once a connection
+        self._fix_view_until = 0.0   # the watch shows a fix's face: the session stays open meanwhile (FIX_VIEW_S)
+        self._sent_again_at = 0.0    # the last list sent again for an out-of-date answer (AGAIN_AFTER_S)
         self.via = via        # its public address when it came in from away ("" at home)
         self.place = None     # location.Place: where it is, once looked up
         self.host = host or ctx.settings.public_host  # our address as this puck reaches it
         self.links = links  # set when it came in from away: URLs back to it go through Funnel
         self._net_nudged = False  # asked it to check in for a newer Wi-Fi list (once per session)
+        self._skills_matched: dict = {}   # name -> the Skill that matched (skills/): the one that runs is the one that matched
+        self._skill_wrote = False         # a skill had Puck write a note or a to-do in this turn
+        self._taught_now: tuple[int, str, str] | None = None   # (turn, "routine" or "wish", which): "forget that"
         self.session_id = uuid.uuid4().hex[:12]
         self.opus_in = OpusIn()
         self._wake_opus = OpusIn()   # the wake-word clip the puck sends before "detect"
@@ -573,7 +695,8 @@ class Session:
         self._go_on_offer: float | None = None       # when Puck asked whether to go on with one that was cut off
         self._flick_place = 0          # which of FLICK_THINGS the wrist is being watched for
         self._flick_counts: dict[str, int] = {}
-        self._new_place = 0            # how far down the release notes they have been read (changelog.py)
+        self._new_place: int | None = None   # how far down the release notes they have been read (changelog.py)
+        self._trace: "trace.Trace | None" = None   # the turn's rich-log record, last begun here
         self._new_asked_at = 0.0       # ...and when, so asking again carries on rather than repeating
         self._training: str | None = None  # training mode: "menu" or the category being recorded
         self._wake_place = 0   # which of WAKE_WORD_PLACES the wake-word samples are being said from
@@ -598,8 +721,15 @@ class Session:
         self._protocol_suggested: tuple[str, float] | None = None  # (title, when) after describing one
         self._hearing_offer: float | None = None  # when a hearing check suggested a threshold
         # (command, when, how it would be said): what nothing-parsed probably meant and was offered
-        # out loud, waiting for a yes (meant.py).
-        self._meant: tuple[commands.Command, float, str] | None = None
+        # out loud, waiting for a yes (meant.py). A print offer from this watch's last conversation is still open in
+        # this one (_PRINT_OFFERS), until anything else is said.
+        carried = _PRINT_OFFERS.get(device_id) if own_key else None
+        self._meant = carried if carried is not None and time.monotonic() - carried[1] < PRINT_ANSWERED_LATE_S else None
+        self._meant_taken: tuple[commands.Command, float, str] | None = None   # the one the reply in flight let lapse
+        self._locked = False   # this conversation is a printer alert's over the watch's lock screen (LOCKED_MAY)
+        # (command, how it would be said, the reply it was asked in): a print's offer, until that reply has said it to
+        # the end (play) -- only then is it _meant, and the device's (_PRINT_OFFERS)
+        self._unheard: tuple[commands.Command, str, asyncio.Task | None] | None = None
         # True when the last thing Puck did was a protocol step. Only then do the words it also
         # uses elsewhere ("go on", "more", "say that again") mean the protocol: otherwise "say go
         # on, and I'll continue" -- how it offers the rest of a long answer -- moved the step
@@ -630,6 +760,22 @@ class Session:
         self.conversation = self.ctx.conversation_for(self.device_id)
         return self.conversation
 
+    @property
+    def _meant(self) -> tuple[commands.Command, float, str] | None:
+        return self.__dict__.get("_offer_open")
+
+    @_meant.setter
+    def _meant(self, value: tuple[commands.Command, float, str] | None) -> None:
+        """The offer open now; a print offer is also kept by device, beyond this conversation (_PRINT_OFFERS), and
+        whatever replaces it here -- a yes, anything else said, an alert, another offer -- ends it there too."""
+        self.__dict__["_offer_open"] = value
+        if not self.own_key:   # (nothing a conversation without its own key says touches a print: PRINT_ONLY_YOURS)
+            return
+        if value is not None and value[0].kind == "machine_print_go":
+            _PRINT_OFFERS[self.device_id] = value
+        else:
+            _PRINT_OFFERS.pop(self.device_id, None)
+
     async def close(self) -> None:
         """The connection is gone: stop everything this session started."""
         if self._over:   # (ended from outside, and then by its own connection)
@@ -656,6 +802,10 @@ class Session:
             self._drop_speculation()
             self._carry = None
             await self.cancel()
+            # A turn left open for the rest of a question (they kept talking after a pause), and the connection went
+            # before it was answered: what there is of it, in the rich log (a review: else nothing of it was kept).
+            if (t := self._trace) is not None and not t.done and t.heard_anything():
+                t.finish()
             for task in list(self._background):
                 task.cancel()
             for waiter in self._mcp_waiters.values():
@@ -673,6 +823,10 @@ class Session:
     async def _open_entry(self, first: str = "", after: dictation.Left | None = None, goes_on: bool = False) -> None:
         """From here on everything they say belongs to the entry, until they say or tap that it is over."""
         self._go_on_offer = None
+        # (and an offer open -- "Is the bed clear?", kept from the watch's last conversation -- lapses, as it does for
+        # anything else said: opened with the watch's button no word went through a turn, and a yes after the entry
+        # started the print. The decision, 2026-12-21)
+        self._meant = self._meant_taken = None
         self._drop_speculation()
         self._dictation = dictation.Dictation(self._transcribe, first, after, goes_on)
         if first:
@@ -837,6 +991,318 @@ class Session:
         if (rest := self.endpointer.flush()) is not None:
             self._put_in_line(rest)
 
+    # ---- fixes to Puck's own code, and skills drafted from your wishes (fixes/) ----
+
+    def _may_decide_fixes(self) -> bool:
+        """A fix to Puck's own code is approved only on your watch's screen, over a channel its own pairing key
+        opened: never by voice, never from the bench puck, a Shortcut or anything holding the shared token."""
+        return self.own_key and getattr(self, "body", None) is not None and self.body.kind == "watch"
+
+    async def _fixes_to_watch(self, open_it: bool = False) -> None:
+        """The fixes waiting, to this watch's screen, with a nonce for its signature. open_it: Puck has just said one is
+        waiting there, so the watch opens it as soon as Puck stops talking, and the conversation stays open while it is
+        read (FIX_VIEW_S): said to be "on your watch's screen", it was a small line there that went with the
+        conversation 20 s later, before anyone had looked (2026-12-21)."""
+        if not self._may_decide_fixes():
+            return
+        try:
+            waiting = await asyncio.to_thread(fixes_mod.waiting)
+        except Exception:  # noqa: BLE001 -- the fixes in trouble are no reason for the connection to be
+            log.exception("couldn't read the fixes waiting")
+            return
+        if open_it and waiting:
+            self._fix_view_until = time.monotonic() + FIX_VIEW_S
+        self._fix_nonce = secrets.token_hex(16)
+        await self.send_json({"type": "fixes", "nonce": self._fix_nonce, **({"open": True} if open_it and waiting else {}),
+                              "fixes": [f.for_watch() for f in waiting[:MOST_FIXES_SHOWN]]})
+        log.info("%d fixes waiting, sent to the watch%s", len(waiting), " to open" if open_it and waiting else "")
+
+    async def _fixes_in_to_watch(self) -> None:
+        """A fix approved on this watch and now in Puck's code, said on its screen when it comes back: Puck restarts to
+        take a fix in, and the watch, which saw "Putting the fix in", had no word of it after that (2026-12-21)."""
+        if not self._may_decide_fixes():
+            return
+        try:
+            done = await asyncio.to_thread(fixes_mod.in_now)
+        except Exception:  # noqa: BLE001
+            log.exception("couldn't read the fixes put in")
+            return
+        for f in [f for f in done if f.id not in _SHOWN_IN][-2:]:
+            _SHOWN_IN.add(f.id)   # (once: said aloud too, after the next answer, by _mention_waiting)
+            await self.send_json({"type": "fix", "id": f.id, "state": "in", "said": fixes_mod.said_in(f)})
+
+    def _fix_proof_ok(self, msg: dict, fix_id: str, decision: str) -> bool | None:
+        """The watch signs its yes or no with its pairing key: HMAC-SHA256 of "fix:<nonce>\\n<Device-Id>\\n<id>\\n
+        <decision>", with the nonce of the last list sent to it, good once. A Device-Id alone, which anyone at home can
+        say, gets a channel the watch's own token opens (an older watch app's way in): never a fix."""
+        nonce, self._fix_nonce = self._fix_nonce, None
+        away = getattr(self.ctx, "away", None)
+        key = away.key_for(self.device_id) if away is not None else None
+        proof, sent = msg.get("proof"), msg.get("nonce")
+        if key is None or not isinstance(proof, str) or not isinstance(sent, str):
+            return False
+        if not nonce or not hmac.compare_digest(sent.encode(), nonce.encode()):
+            return None   # (the list it answered was replaced meanwhile: it is sent again, nothing refused)
+        expected = hmac.new(bytes.fromhex(key), f"fix:{nonce}\n{self.device_id}\n{fix_id}\n{decision}".encode(),
+                            hashlib.sha256).hexdigest()
+        return hmac.compare_digest(proof.strip().lower().encode(), expected.encode())
+
+    async def _fix_from_watch(self, msg: dict) -> None:
+        """Approve or Decline, tapped on the watch's screen, signed with its key."""
+        fix_id, decision = str(msg.get("id", ""))[:40], msg.get("decision")
+        if decision not in ("approve", "decline"):
+            why = "That's neither approve nor decline."
+        elif not self._may_decide_fixes() or (proved := self._fix_proof_ok(msg, fix_id, decision)) is False:
+            if not self._said_refused:   # (once a connection: a client sending these can't fill the journal)
+                self._said_refused = True
+                log.warning("a fix's yes or no from %s that isn't your watch's, signed with its key: refused",
+                            self.device_id)
+            why = "Only your paired watch can decide my fixes."
+        elif proved is None:
+            now = time.monotonic()
+            if now - self._sent_again_at < AGAIN_AFTER_S:   # (a client sending these can't keep Puck reading fixes)
+                return
+            self._sent_again_at = now
+            await self.send_json({"type": "fix", "id": fix_id, "state": "again",
+                                  "said": "That list was out of date: here it is again."})
+            await self._fixes_to_watch()
+            return
+        else:
+            try:
+                why = await asyncio.to_thread(fixes_mod.ship if decision == "approve" else
+                                              (lambda i: fixes_mod.decline(i, "declined on the watch")), fix_id)
+            except Exception:  # noqa: BLE001 -- said, and Puck goes on as it was
+                log.exception("couldn't %s fix %s", decision, fix_id)
+                why = "Something went wrong with that fix, so I left my code as it was."
+            if not why and decision == "approve":
+                fixes_mod.restart_soon()   # (first: whatever happens to this connection now, Puck restarts with it)
+                log.info("fix %s approved on the watch: restarting to take it in", fix_id)
+                try:
+                    await self.send_json({"type": "fix", "id": fix_id, "state": "shipping", "said": FIX_SHIPPING})
+                except Exception:  # noqa: BLE001 -- the watch's channel may be going: the restart isn't
+                    pass
+                if not self.busy:
+                    self.start(self.speak_lines([FIX_SHIPPING]))
+                return
+            if not why:
+                await self.send_json({"type": "fix", "id": fix_id, "state": "declined", "said": FIX_DECLINED})
+                await self._fixes_to_watch()
+                return
+        await self.send_json({"type": "fix", "id": fix_id, "state": "refused", "said": why})
+        if not self.busy and why and decision == "approve" and self._may_decide_fixes():
+            self.start(self.speak_lines([why]))
+        await self._fixes_to_watch()
+
+    async def _fixes(self, cmd: commands.Command) -> AsyncIterator[str]:
+        if cmd.kind == "fix_list":
+            waiting, drafts = await asyncio.to_thread(lambda: (fixes_mod.waiting(), fixes_mod.waiting_skills()))
+            if not waiting and not drafts:
+                yield "Nothing is waiting for you: no fixes to my code, and no skills drafted from your wishes."
+                return
+            for f in waiting[:3]:
+                yield (f"A fix to my own code: to understand \u201c{fixes_mod._short(f.heard)}\u201d as: {f.does}. "
+                       f"{f.checks.get('said', '').capitalize()}.")
+            if len(waiting) > 3:
+                yield f"And {len(waiting) - 3} more fixes."
+            if waiting:
+                yield ("It's on this watch's screen: tap Approve or Decline." if self._may_decide_fixes() and len(waiting) == 1
+                       else "They're on this watch's screen: tap Approve or Decline." if self._may_decide_fixes() else
+                       "Fixes to my code are approved on your watch's screen: open Puck there.")
+                await self._fixes_to_watch(open_it=True)
+            if drafts:
+                yield fixes_mod.said_skills(drafts)
+            await asyncio.to_thread(lambda: (fixes_mod.mark_told(waiting), fixes_mod.mark_skills_told(drafts)))
+        elif cmd.kind == "fix_undo":
+            if not self.own_key:
+                yield FIX_ONLY_YOURS
+                return
+            if cmd.text != "yes":   # (said back first, and done on the yes that follows: _meant)
+                last = await asyncio.to_thread(fixes_mod.last_shipped)
+                if last is None:
+                    yield "There's no fix of mine to undo."
+                    return
+                self._meant = (commands.Command("fix_undo", text="yes"), time.monotonic(), "undo the last fix")
+                yield (f"Take out the fix for \u201c{fixes_mod._short(last.heard)}\u201d again? I'll restart for it. "
+                       "Say yes.")
+                return
+            why = await asyncio.to_thread(fixes_mod.undo)
+            if why:
+                yield why
+                return
+            fixes_mod.restart_soon()
+            yield "Taking that fix out again. I'll be back in a few seconds."
+        elif cmd.kind == "fix_approve":
+            waiting = await asyncio.to_thread(fixes_mod.waiting)
+            if not waiting:
+                yield "There's no fix waiting."
+                return
+            yield ("Fixes to my own code are approved on your watch's screen, never by voice: a yes I misheard "
+                   "mustn't change my code. " + ("It's on this watch now." if self._may_decide_fixes()
+                                                 else "Open Puck on your watch to see it."))
+            await self._fixes_to_watch()
+        elif cmd.kind == "fix_decline":
+            waiting = await asyncio.to_thread(fixes_mod.waiting)
+            if not self.own_key:
+                yield FIX_ONLY_YOURS
+            elif not waiting:
+                yield "There's no fix waiting."
+            elif len(waiting) > 1:
+                yield f"{len(waiting)} fixes are waiting: decline each on your watch's screen."
+            elif cmd.label != waiting[0].id:   # (said back first, and done on the yes that follows: _meant)
+                self._meant = (commands.Command("fix_decline", label=waiting[0].id), time.monotonic(), "decline the fix")
+                yield (f"Decline the fix for \u201c{fixes_mod._short(waiting[0].heard)}\u201d? I won't draft it again. "
+                       "Say yes.")
+            else:
+                why = await asyncio.to_thread(fixes_mod.decline, waiting[0].id, "declined by voice")
+                yield why or "Set aside: I won't draft that one again."
+                await self._fixes_to_watch()
+        elif cmd.kind == "skill_approve":
+            async for line in self._skill_yes(cmd):
+                yield line
+        elif cmd.kind == "skill_decline":
+            if not self.own_key:
+                yield FIX_ONLY_YOURS
+                return
+            drafts = await asyncio.to_thread(fixes_mod.waiting_skills)
+            d = fixes_mod.skill_called(cmd.label, drafts)
+            if d is None:
+                yield self._no_such_draft(drafts)
+                return
+            from .skills.__main__ import decline_draft
+            yield await asyncio.to_thread(decline_draft, d.name)
+
+    def _alerts_asked(self, ids) -> list[str]:
+        """The printer alerts the watch opened this conversation to hear (machines/alerts.py), by id: only ones given
+        to this device, and only on your own watch or puck."""
+        if not ids or not self.own_key:
+            return []
+        from .machines import alerts
+        return [a.said() for a in alerts.WATCHER.by_ids(self.device_id, ids)]   # (minutes late: with how long ago)
+
+    async def alert(self, lines: list[str]) -> bool:
+        """Something that can't wait (a printer that needs you: machines/alerts.py), said at once, over whatever this
+        conversation is doing: what was being said stops, as a tap would stop it, and the alert takes its place.
+
+        True once it is being said. False when it can't be: the conversation is gone, or turns kept beginning as the
+        last was stopped -- then it is handed back to whoever told it (alerts.tell_open), never left marked as heard
+        and unsaid (it was, when a third turn began while the second was stopped: the decision, 2026-12-21)."""
+        log.info("an alert, over whatever was going on: %.200s", " ".join(lines))
+        self._drop_speculation()
+        # (nor is a question asked before it the one a yes answers now: "Is the bed clear?", an alert about another
+        # printer, then "yes" -- and the print started. The review, 2026-12-21. Nor any other: "What should I add?",
+        # an alert, then "is it out of filament?" went on the to-do list. As a tap: _todo_ask, _timer_ask, _go_on_offer)
+        self._meant = None
+        self._todo_ask = self._timer_ask = self._go_on_offer = None
+        await self.cancel()   # (its own cleanup sends "tts stop" if an answer had started)
+        if self._tts_started_at is not None:
+            await self.stop_tts()
+        for _ in range(ALERT_STOPS):   # (a turn that began while the last one was being stopped)
+            if not self.busy:
+                break
+            await self.cancel()
+        # ...and again now that it is stopped (the second review, 2026-12-21): nor is the yes the half of a sentence
+        # kept aside (_meant_taken) -- carried on with as the alert came, it brought the offer back (_continue_question).
+        self._meant = self._meant_taken = None
+        self._todo_ask = self._timer_ask = self._go_on_offer = None
+        if self.busy or self.closed:
+            log.warning("an alert couldn't be said in this conversation (%s): handed back",
+                        "it is gone" if self.closed else "turns kept beginning")
+            return False
+        # The reply in flight, as any answer is: a tap stops it, and a later alert takes its place. (Said beside the
+        # conversation, a tap only sent "tts stop", and the alert went on being said after it -- the review.)
+        self.start(self.speak_lines(lines))   # (nothing awaited since the look above: this one starts)
+        return True
+
+    def _offer(self, offer: commands.Command, what: str) -> None:
+        """An act described and waiting for its yes (a print's start, machines._offer_print): the yes that follows
+        within PRINT_OFFER_S is that command, and anything else said lets it lapse, as an offered guess does; it
+        outlives this conversation (_PRINT_OFFERS).
+
+        It counts only once its question has been said to the end, in this conversation (play): a reply makes what it
+        says ready ahead of saying it, and the offer was made then -- a tap, an alert or a lost connection that cut
+        the question short left a yes that started the print, here or in the watch's next conversation (the decision,
+        2026-12-21). Until then a yes doesn't take it, and a reply that ends without saying it drops it."""
+        self._unheard = (offer, what, self.task)
+
+    def _no_such_draft(self, drafts: list) -> str:
+        if not drafts:
+            return "No skill drafted from your wishes is waiting."
+        names = " or ".join(d.name.replace("_", " ") for d in drafts[:4])
+        return f"I didn't catch which drafted skill. Waiting: {names}."
+
+    async def _skill_yes(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """A drafted skill turned on by voice: described and offered first, and approved only on the yes that follows,
+        exactly as it was described (its file's hash then)."""
+        from .skills import approve, file_hash, read_file, yours_dir
+        from .skills._draft import as_draft
+        if not self.own_key:   # (your own watch or puck: not a Shortcut, nor anything holding the shared token)
+            yield FIX_ONLY_YOURS
+            return
+        drafts = await asyncio.to_thread(fixes_mod.waiting_skills)
+        d = fixes_mod.skill_called(cmd.label, drafts) if not cmd.text else \
+            next((x for x in drafts if x.name == cmd.label), None)
+        if d is None:
+            yield self._no_such_draft(drafts)
+            return
+        try:
+            source = await asyncio.to_thread(read_file, yours_dir() / f"{d.name}.py")
+        except (OSError, ValueError):   # (ValueError: no longer an ordinary file, or too long)
+            yield "I can't read that draft any more."
+            return
+        # Described from the very bytes that are approved, and only while they are still that draft: what the list
+        # said of it was read a moment before, and could have been another file's (2026-12-21)
+        if (d := as_draft(source, d.name)) is None:
+            yield "That isn't a draft of mine any more, so I didn't turn it on."
+            return
+        digest = file_hash(source)
+        if not cmd.text:   # (described now; the yes runs this again, with the hash it was described as)
+            offer = commands.Command("skill_approve", label=d.name, text=digest)
+            self._meant = (offer, time.monotonic(), f"turn on {d.name}")
+            yield f"Turn on the skill I drafted to {d.said}? Say yes."
+            return
+        if digest != cmd.text:
+            yield "That draft changed since I described it, so I didn't turn it on. Ask me again."
+            return
+        # The night's checks, again, on the bytes about to be approved: a yes approves a draft as plain computation, and
+        # one edited since it was drafted had been turned on as it was (2026-12-21)
+        from .skills import registry
+        from .skills._draft import recheck
+        if problems := await asyncio.to_thread(lambda: recheck(source, d.name, registry().all())):
+            log.warning("a drafted skill not turned on by voice: it fails %d of the night's checks now", len(problems))
+            yield (f"I didn't turn it on: that draft doesn't pass my checks any more ({problems[0][:160]}). Read it "
+                   f"first: tools/puck skills show {d.name}.")
+            return
+        await asyncio.to_thread(approve, d.name, source)
+        log.info("skill %s approved by voice", d.name)
+        examples = getattr(d, "examples", None) or ()
+        yield "It's on." + (f" Try saying: {examples[0]}." if examples else "")
+
+    async def _mention_waiting(self) -> None:
+        """Once a connection, after the first reply: what came of a fix since, and what is waiting that you haven't
+        heard of (the morning after the box drafted something)."""
+        await asyncio.sleep(MENTION_AFTER_S)
+        if self.closed or self.busy or self._dictation is not None or self.endpointer.in_speech:
+            self._mentioned = False   # (another time, after another reply)
+            return
+        try:
+            done, waiting, drafts = await asyncio.to_thread(
+                lambda: (fixes_mod.done_untold(), fixes_mod.untold(), fixes_mod.untold_skills()))
+        except Exception:  # noqa: BLE001
+            log.exception("couldn't read what is waiting")
+            return
+        lines = [x for x in (fixes_mod.said_done(done), fixes_mod.said_waiting(waiting),
+                             fixes_mod.said_skills(drafts)) if x]
+        if not lines:
+            return
+        if self.closed or self.busy or self.endpointer.in_speech:   # (another time, after another reply)
+            self._mentioned = False
+            return
+        self.start(self.speak_lines(lines))   # (nothing awaited since the check: this one starts)
+        await asyncio.to_thread(lambda: (fixes_mod.mark_done_told(done), fixes_mod.mark_told(waiting),
+                                         fixes_mod.mark_skills_told(drafts)))
+        if waiting:
+            await self._fixes_to_watch(open_it=True)
+
     async def _tell_what_was_left(self) -> None:
         """Whether there is one to go on with, for the watch's button. After the Wi-Fi went, the old connection only
         lets go of the entry now that this one is here: that takes it a moment."""
@@ -895,6 +1361,9 @@ class Session:
     async def _watch_once(self) -> bool:
         """One look at the session; True once it has been closed."""
         now = time.monotonic()
+        if now < self._fix_view_until and not self.closed:   # (a fix being read on the watch: not closed under it)
+            self._last_activity = self._last_words = now
+            return False
         long_mode = (self._dictation is not None or self._training is not None or self._noise is not None
                      or self._mic_check is not None   # walking to where they usually stand takes a while
                      or self._guest is not None)      # ...and handing the watch to someone else
@@ -1056,6 +1525,8 @@ class Session:
             self._spawn(self._show_memory())
             self._steps_sent = None
             self._spawn(self._protocol_on_connecting(msg.get("body")))
+            self._spawn(self._fixes_to_watch())   # (the fixes waiting for its yes or no, to its screen)
+            self._spawn(self._fixes_in_to_watch())   # (and one it approved that is in now)
             pending = getattr(self.ctx, "pending_tools", None)
             known = self.device_id in getattr(self.ctx, "devices", {self.device_id: None})
             if pending and known:  # debug: settings queued for this puck (e.g. noise suppression on/off)
@@ -1072,10 +1543,11 @@ class Session:
         elif kind == "listen":
             state = msg.get("state")
             if state == "start":
+                self._locked = msg.get("locked") is True   # (a printer alert's conversation over the lock screen)
                 if not self.busy or trace.current() is None:
                     # A turn: every line logged from here carries its id (privlog), and what it comes to is one
                     # exchange in the rich log (trace.py) -- which is how forget.py finds all of it again.
-                    trace.begin(self.device_id, self.session_id, self.via)
+                    self._trace = trace.begin(self.device_id, self.session_id, self.via)
                 trace.add("listen", mode=str(msg.get("mode"))[:20], body=self.body.kind)
                 self.listening = True
                 self._last_activity = time.monotonic()
@@ -1094,8 +1566,15 @@ class Session:
                     # A training session that was interrupted is picked up by the next tap. It used to
                     # be picked up only by a wake word, which the watch has not got -- so on the watch a
                     # session that was broken off could never be resumed at all, and 30 recordings sat
-                    # there with no way back to them (2026-12-18, walking to the flow hood).
-                    if self._training is None and (again := self._resume_training()):
+                    # there with no way back to them (2026-12-18).
+                    alerted = self._alerts_asked(msg.get("alert"))
+                    if alerted:   # (opened by the watch for a printer alert: said first, and nothing else offered)
+                        log.info("opened for %d printer alert(s): saying them", len(alerted))
+                        # (as alert(): what is said now answers no question from before it)
+                        self._meant = None
+                        self._todo_ask = self._timer_ask = self._go_on_offer = None
+                        self.start(self.speak_lines(alerted))   # (the reply in flight, as alert(): a tap stops it)
+                    elif self._training is None and (again := self._resume_training()):
                         self._resumed_by_tap = True
                         if self._training == "flick":   # (the wrist is watched again: nothing came in, picked up)
                             await self.send_json({"type": "gesture", "state": "start"})
@@ -1180,11 +1659,25 @@ class Session:
             replying = self.task is not None and not self.task.done()
             self._drop_speculation()
             self._carry = None
+            # (A print offered in the reply this stops, its question not yet said to the end, goes with it: _offer. One
+            # said to the end is theirs to answer, tap or not.)
             await self.cancel()  # the reply's own cleanup sends "tts stop" if it had started
             if self._tts_started_at is not None:
                 await self.stop_tts()
             elif not replying:  # nothing of ours was playing: still reset the puck's state
                 await self.send_json({"type": "tts", "state": "stop"})
+        elif kind == "alert":   # the watch's own check found printer alerts while this conversation was open
+            alerted = self._alerts_asked(msg.get("ids"))
+            if alerted:
+                await self.alert(alerted)
+        elif kind == "fix":
+            await self._fix_from_watch(msg)
+        elif kind == "fix_view":   # the fix's face opened on the watch (a fresh list, and the session held), or closed
+            if msg.get("open") is True and self._may_decide_fixes():
+                self._fix_view_until = time.monotonic() + FIX_VIEW_S
+                await self._fixes_to_watch()
+            else:
+                self._fix_view_until = 0.0
         elif kind == "mcp":
             payload = msg.get("payload") or {}
             log.info("mcp from puck: %.300s", json.dumps(payload))
@@ -1282,7 +1775,7 @@ class Session:
         if ep.in_speech and not was_speaking and ((t := trace.current()) is None or t.heard_anything()):
             # Something new said in the same listening: a turn of its own -- also after the last one has ended (its
             # trace finished), or it would go on under no id, or under the last one's.
-            trace.begin(self.device_id, self.session_id, self.via)
+            self._trace = trace.begin(self.device_id, self.session_id, self.via)
         if ep.in_speech or utt is not None:
             self._last_activity = time.monotonic()
         if utt is not None or not ep.in_speech:
@@ -1368,6 +1861,9 @@ class Session:
             self._continuing = False
             self._hold.set()
         self.conversation.take_back(self._utterance, self._reply_convo_len)
+        if self._meant is None and self._meant_taken is not None:   # (the whole sentence may still be its yes)
+            self._meant = self._meant_taken
+        self._meant_taken = None
         self._carry, self._carry_since = carry, time.monotonic()
         self.ctx.warm_brain(self.conversation)   # the dropped reply took its place on the box
         await self.stop_tts(go_on=True)  # puck back to listening; it keeps streaming the mic meanwhile
@@ -1443,6 +1939,7 @@ class Session:
     def _reset_after_reply(self) -> None:
         was_greeting, self._greeting = self._greeting, False
         self.busy = False
+        self._unheard = None   # (a print offered in a reply that ended without saying it to the end: gone with it)
         self._current_utt = None
         self._committed = False
         self._end_after_reply = False
@@ -1454,6 +1951,10 @@ class Session:
             self._continuations = 0
         if not was_greeting:   # (what was prepared while the greeting played is for their question)
             self._drop_speculation()
+            quiet, self._quiet_turn = self._quiet_turn, False
+            if not self._mentioned and not self.closed and not quiet:   # (a flashlight in a dark room: not now)
+                self._mentioned = True
+                self._spawn(self._mention_waiting())
         # Mid-question (continuing), or just greeted (they may already be talking): keep what the
         # endpointer is collecting.
         if not self._continuing and not was_greeting:
@@ -1535,6 +2036,7 @@ class Session:
         """`text` and `cmd`: what they said, and what it asks for, where that is known (a timer, while dictating).
         `they_said_so`: they tapped to end it, so nothing is waited for."""
         turn = Turn(len(utt) / IN_RATE, endpoint_s)
+        self._meant_taken = None   # (only this reply's own, if it lets one lapse: _continue_question)
         self._endpoint_s = COMMAND_SETTLE_S + 0.55 if they_said_so else endpoint_s
         self._tail_s = 0.0 if they_said_so else endpoint_s   # the silence at the end of `utt` (a tap leaves none)
         self._starting = None
@@ -1627,13 +2129,21 @@ class Session:
             self._utterance = text  # what a command answers, word for word (the notes search asks it)
             cmd = cmd or self.command_for(text)
             if cmd is not None and self._meant is not None and cmd is self._meant[0]:
-                log.info("they said yes to the guess: %s", cmd.kind)   # (the nightly review counts these)
+                if cmd.kind in OFFERED_NOT_GUESSED:   # (asked of them outright: "Is the bed clear?", "Undo the fix?")
+                    log.info("they said yes to the offer: %s", cmd.kind)
+                else:
+                    log.info("they said yes to the guess: %s", cmd.kind)   # (the nightly review counts these)
             if cmd is None:
                 cmd = await self._guess_command(text)
             trace.add("understood", asked=text, command=_fields(cmd) if cmd is not None else None,
                       route="command" if cmd is not None else "model")
             if cmd is None or cmd.kind != "meant_offer":
-                self._meant = None   # an offer lapses the moment anything else is said
+                # An offer lapses the moment anything else is said -- kept aside only until this reply is dropped as
+                # the first half of a sentence: "Yes..." and then "...the bed is clear" lost the offer with the first
+                # half, and the whole of it went to the model (the review, 2026-12-21). _continue_question
+                self._meant_taken, self._meant = self._meant, None
+            else:
+                self._meant_taken = None
             self._go_on_offer = None
             self._woke_at = None  # only the first thing said after the wake word
             self._quick_follow_up = False   # until this turn turns out to be a one-shot command
@@ -1654,6 +2164,14 @@ class Session:
                 self._drop_prepared(prepared)
                 prepared = None
                 return
+            if self._locked and not (cmd is not None and (cmd.kind in LOCKED_MAY or
+                                                          cmd.kind == "machine_act" and cmd.text == "pause")):
+                self._drop_prepared(prepared)
+                prepared = None
+                log.info("the watch is locked: only the printers are answered (%s)",
+                         cmd.kind if cmd is not None else "a question for the model")
+                await self.speak_lines([LOCKED_SAY])
+                return
             # Commit to answering: switch the puck to speaking now, while the brain thinks.
             await self.start_tts()
             await self.send_json({"type": "stt", "text": text})
@@ -1671,15 +2189,17 @@ class Session:
                 n = await self.play(prepared, turn)
             elif cmd is not None:
                 self._drop_prepared(prepared)  # can't happen (speculation skips commands); be safe
-                if cmd.kind in SIDE_EFFECTS and not written and not (cmd.kind == "stop" and (self._alarm_session or ringing)):
+                if self._acts(cmd) and not written and not (cmd.kind == "stop" and (self._alarm_session or ringing)):
                     await self._settle(cmd.kind in ASKS_BACK)  # cancelled here if they carry on talking
                 self._committed = True    # from here on it acts exactly once
                 if cmd.kind != "repeat":   # (asked again what it said, the question it asked is still open)
                     self._timer_ask = self._todo_ask = None  # answered (or moved on)
                 log.info("command: %s", cmd)
                 prepared = Prepared(self.ctx, self._recorded(self._with_quip(cmd, self.run_command(cmd)), said))
-                if cmd.kind in ("lookup_own", "think", "repeat", "forget"):   # (no other uses the brain)
-                    self._read_ahead_after(prepared)
+                skill = self._skill_of(cmd)
+                if cmd.kind in ("lookup_own", "think", "repeat", "forget", "whats_new") or \
+                        (skill is not None and "brain" in skill.needs):
+                    self._read_ahead_after(prepared)   # (no other uses the brain)
                 n = await self.play(prepared, turn)
                 # (a lab entry is remembered as it's saved; a notes search records its own exchange, with
                 # its pages: recorded twice, the pages were out of view by the next "go on")
@@ -1694,7 +2214,8 @@ class Session:
                     # the model reads it, and no word of it words a web search unless they say it aloud ("look that
                     # up" after "note that the isolate JX117..." searched for the isolate: audit, 2026-12-19).
                     self._remember_turn(text, said, theirs=cmd.kind in READS_THEIRS,
-                                        dictated=cmd.kind in ("note", "todo_add", "remember"), quiet=n == 0)
+                                        dictated=cmd.kind in ("note", "todo_add", "remember", "routine_teach", "wish_add")
+                                        or (cmd.kind == "skill" and self._skill_wrote), quiet=n == 0)
                 self._quick_follow_up = (cmd.kind in ONE_SHOT and self._timer_ask is None
                                          and self._todo_ask is None
                                          and not (said and said[-1].rstrip().endswith("?")))
@@ -1731,8 +2252,11 @@ class Session:
             if prepared is not None:
                 prepared.cancel()
             self._keep_conversation()
-            if (t := trace.current()) is not None and t.heard_anything():
-                t.finish()   # the exchange, whole, in the rich log
+            # The exchange, whole, in the rich log -- but not yet when they carried on talking after a pause: the reply
+            # dropped for that ended here, and what came after (the rest of the question, the answer to all of it) went
+            # into a finished trace and was lost (2026-12-21). The turn that answers the whole of it finishes it.
+            if (t := trace.current()) is not None and t.heard_anything() and not self._continuing:
+                t.finish()
 
     def _drop_prepared(self, prepared: "Prepared | None") -> None:
         """A speculative reply that won't be used: stop it and take it out of the conversation."""
@@ -1756,12 +2280,12 @@ class Session:
             except asyncio.TimeoutError:
                 pass
 
-    @staticmethod
-    async def _recorded(sentences: AsyncIterator[str], sink: list[str]) -> AsyncIterator[str]:
+    async def _recorded(self, sentences: AsyncIterator[str], sink: list[str]) -> AsyncIterator[str]:
         async for sentence in sentences:
             sink.append(str(sentence))
             if isinstance(sentence, Quietly):   # kept as what was done, and that is all
                 log.info("done without a word: %s", sentence)
+                self._quiet_turn = True   # (and nothing is said after it either: _mention_waiting)
                 continue
             yield sentence
 
@@ -1860,6 +2384,74 @@ class Session:
         now = datetime.now()
         local = now.astimezone().utcoffset()
         return zone if now.astimezone(zone).utcoffset() != local else None
+
+    async def _whats_new(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """Puck's own release notes, beside its code (changelog.py), and never the web: asked, it searched and found a
+        React component editor that happens to be called Puck (2026-12-18). "What's new?": which release, what kind of
+        release, and what changed in it in a sentence or two of plain words, made by the model from its headlines (once
+        a release: they don't change while Puck runs); asked again, the changes themselves, a few at a time. "Summarize
+        the updates", "what do they mean?": the model answers that, given the notes of the last few releases. Read out
+        as they are written, 27 headlines three at a time got "Summarize briefly all the updates" in reply, and later
+        "tell me what your latest updates mean" (2026-12-20, 2026-12-21)."""
+        release = changelog.latest()
+        now = time.monotonic()
+        going_on = cmd.text != "explain" and self._new_place is not None and now - self._new_asked_at <= WHATS_NEW_GOES_ON_S
+        self._new_asked_at = now
+        if release is None or not release.headlines:
+            for line in changelog.spoken(release):
+                yield line
+            return
+        if cmd.text == "explain":
+            notes = changelog.notes()
+            yield "From my own release notes."
+            said = await self._from_the_notes(EXPLAIN_UPDATES.format(notes=notes),
+                                              cmd.label or "What changed in my newest releases?", EXPLAINED_SENTENCES)
+            for line in said or ["The box couldn't sum them up just now. Ask me what's new, and I'll read them to you."]:
+                yield line
+            self._new_place = None
+            return
+        if going_on:
+            for line in changelog.spoken(release, start=self._new_place, version_said=True):
+                yield line
+            self._new_place += changelog.HEADLINES
+            if self._new_place >= len(release.headlines):
+                self._new_place = None        # all of it read: the next ask starts again
+            return
+        counted, when = release.counted(), release.when()
+        yield f"Version {release.version}" + (f", {when}" if when else "") + (f": {counted}." if counted else ".")
+        summary = _RELEASE_SUMMARIES.get(release.version)
+        if summary is None:
+            heads = "\n".join(f"- {h}" for h in release.headlines)
+            summary = await self._from_the_notes(SUM_UP_RELEASE.format(headlines=heads), "What changed?", SUMMARY_SENTENCES)
+            if summary:
+                _RELEASE_SUMMARIES[release.version] = summary
+        if summary:
+            for line in summary:
+                yield line
+            yield "Ask me again, and I'll go through the changes one by one."
+            self._new_place = 0
+            return
+        # (no model to sum it up: the headlines, as before)
+        for line in changelog.spoken(release, version_said=True):
+            yield line
+        self._new_place = changelog.HEADLINES if len(release.headlines) > changelog.HEADLINES else None
+
+    async def _from_the_notes(self, system: str, question: str, most: int) -> list[str]:
+        """The model's answer from Puck's own notes, in sentences to say; [] when there is no answer to be had."""
+        one_off = getattr(getattr(self.ctx, "brain", None), "one_off", None)
+        if one_off is None:
+            return []
+        try:
+            answer = await one_off(system, question, most=UPDATES_MOST_TOKENS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 -- the notes summed up are a nicety: without them, they are read out
+            log.warning("couldn't sum up the release notes: %s: %s", type(e).__name__, e)
+            return []
+        answer = re.sub(r"[*#`_]+", "", answer or "").strip()
+        out, rest = brain_mod.pop_sentences(answer + " ")
+        out = [line.strip() for line in out if line.strip()] + ([rest.strip()] if rest.strip() else [])
+        return out[:most]
 
     def _about_memory(self) -> str:
         """"How much of your context window is left?" Puck's prompt never overflows; what fills is
@@ -2258,9 +2850,18 @@ class Session:
             apply = commands.parse_hearing_apply(text)  # "use ten percent", after a check
             if apply is not None:
                 return apply
-        if self._meant is not None and now - self._meant[1] < MEANT_OFFER_S \
-                and commands.is_go_ahead(text):
-            return self._meant[0]   # "yes" to "did you mean...?"; cleared by the turn that follows
+        offer = self._meant
+        printing = offer is not None and offer[0].kind == "machine_print_go"
+        if offer is not None and (commands.is_go_ahead(text) or printing and commands.is_bed_clear(text)):
+            # (a print's is the device's: answered only while it is still the very one asked, not once another of the
+            # watch's conversations -- the one a reconnect left behind -- or a new pairing has ended or replaced it)
+            still = not printing or _PRINT_OFFERS.get(self.device_id) is offer
+            if still and now - offer[1] < (PRINT_OFFER_S if printing else MEANT_OFFER_S):
+                return offer[0]   # "yes" to "did you mean...?"; cleared by the turn that follows
+            if printing and now - offer[1] < PRINT_ANSWERED_LATE_S:
+                return commands.Command("print_lapsed")   # (never the model's: PRINT_ANSWERED_LATE_S)
+        if commands.is_bed_clear(text) and re.search(r"\bbed\b", text, re.I):   # (no print offered: no model either)
+            return commands.Command("print_lapsed")
         store = self._runs
         open_run = store.open(self.device_id) if store is not None else None
         if self._protocol_suggested and now - self._protocol_suggested[1] < TODO_ASK_S \
@@ -2298,7 +2899,92 @@ class Session:
             # after the wake word, so only "for thirty seconds" arrives. A lone duration then is
             # that timer (and Puck says so, so a wrong guess is heard and undone).
             cmd = commands.parse_lone_duration(text)
+        if cmd is None and commands.parse(text) is None:
+            # (not only what parsed to nothing here: "look it up" with lookups off is Puck's own, declined by the model)
+            cmd = self._skill_for(text)
         return cmd
+
+    def _skill_for(self, text: str) -> commands.Command | None:
+        """A skill that answers this (skills/), tried only once none of Puck's own commands took it: a skill never takes
+        "stop", a timer, a note, or anything else Puck's own parser knows."""
+        try:
+            skill = skills_mod.registry().match(text)
+        except Exception:  # noqa: BLE001 -- a skills folder in trouble is never a reason for a turn to fail
+            log.exception("couldn't look through the skills")
+            return None
+        if skill is None:
+            return None
+        if skill.origin == "routine" and self._just_asked():
+            # Puck has just asked something, and this is the answer: "Which one first, the gel or the plates?" --
+            # "The plates." ran the plates routine, and the question went unanswered (the second review)
+            log.info("a routine's words, said as an answer to Puck's question: left to the model")
+            return None
+        self._skills_matched[skill.name] = skill
+        return commands.Command("skill", label=skill.name, text=text)
+
+    def _just_asked(self) -> bool:
+        """Did the model's last answer, a moment ago, end in a question (and nothing answered since)?"""
+        if self._model_answered_at is None or time.monotonic() - self._model_answered_at > ANSWER_WITHIN_S:
+            return False
+        said = next((m.get("content") for m in reversed(self.conversation.messages) if m.get("role") == "assistant"),
+                    None)
+        return isinstance(said, str) and said.rstrip().endswith("?")
+
+    def _skill_of(self, cmd: commands.Command | None):
+        if cmd is None or cmd.kind != "skill":
+            return None
+        if (skill := getattr(self, "_skills_matched", {}).get(cmd.label)) is not None:
+            return skill
+        try:
+            return skills_mod.registry().get(cmd.label)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _acts(self, cmd: commands.Command) -> bool:
+        """Does carrying this out change something? Then it waits for the sentence to finish first (_settle)."""
+        if cmd.kind == "skill":
+            skill = self._skill_of(cmd)
+            return skill is not None and skill.does
+        return cmd.kind in SIDE_EFFECTS
+
+    async def _skill(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """A skill, checked against where Puck is (situation.py) and run with only the doors it declared."""
+        skill = self._skill_of(cmd)
+        if skill is None:
+            yield "I don't have that skill any more."
+            return
+        here = situation_mod.of(self)
+        if why := here.lacks(skill.needs):
+            log.info("the %s skill can't run here: %s", skill.name, why)
+            yield why
+            return
+        log.info("skill: %s (%s)", skill.name, skill.origin)
+        self._skill_wrote = False
+        ask = skills_mod.Ask(skill, cmd.text, here, do=functools.partial(self._for_a_skill, skill),
+                             think=functools.partial(self._think_for_a_skill, skill))
+        async for line in skills_mod.perform(skill, ask):
+            yield line
+
+    async def _for_a_skill(self, skill, cmd: commands.Command) -> list[str]:
+        """One of Puck's own commands, had done by a skill (skills.DOABLE): the same code as when it is said. Checked
+        again here, on Puck's side of the door, whatever the skill's own Ask said."""
+        if not skill.does or cmd.kind not in skills_mod.DOABLE or cmd.then is not None:
+            raise skills_mod.Refused(f"{skill.name} may not have Puck do {cmd.kind}")
+        from . import ask as ask_mod   # (it imports this module)
+        if self.body.kind == "phone" and (cmd.kind in ask_mod.NEEDS_A_BODY or cmd.kind in ask_mod.TIMER_SET):
+            return [ask_mod.NEEDS_A_BODY_SAID]   # (a Shortcut has nothing to ring, light or show: as when it is typed)
+        log.info("the %s skill has Puck do: %s", skill.name, cmd)
+        if cmd.kind in ("note", "todo_add"):
+            self._skill_wrote = True   # their words, on record: no word of this turn words a web search
+        return [line async for line in self.run_command(cmd)]
+
+    async def _think_for_a_skill(self, skill, system: str, question: str, most: int) -> str:
+        if "brain" not in skill.needs:
+            raise skills_mod.Refused(f"{skill.name} didn't say it needs the brain")
+        one_off = getattr(self.ctx.brain, "one_off", None)
+        if one_off is None:
+            raise skills_mod.Refused("this brain can't be asked on a skill's behalf")
+        return await one_off(system, question, most=most)
 
     async def _someone_else(self, cmd: commands.Command | None, utt: np.ndarray) -> bool:
         """True if this was a voice Puck knows isn't the user, and it was told to answer only them.
@@ -2344,6 +3030,18 @@ class Session:
         """What they probably meant, when no pattern fits (meant.py). A question Puck can answer
         from a reading is answered; anything that changes something is offered and waits for a yes,
         because a mishearing must never buy an action."""
+        try:   # a machine's name heard wrong ("Bronzino" for Branzino): a question answered, an act offered
+            heard = await self.ctx.run_blocking(machines_mod.sounds_like, text)
+        except Exception:  # noqa: BLE001
+            log.exception("couldn't match a name to the machines")
+            heard = None
+        if heard is not None:
+            cmd, offer = heard
+            log.info("nothing parsed; a machine's name, heard wrong: %s", cmd.kind)
+            if cmd.kind in ("machine_status", "machine_can"):   # (a question: answered, the machine named first)
+                return cmd
+            self._meant = (cmd, time.monotonic(), offer)
+            return commands.Command("meant_offer", text=offer)
         try:   # off the event loop: it reads the sentence with a small model (~0.1 s)
             got = await self.ctx.run_blocking(meant_mod.guess, text, self._on_watch())
         except Exception:  # noqa: BLE001 -- a guess is never a reason for a turn to fail
@@ -3163,6 +3861,10 @@ class Session:
                 (why := next((w for p, w in PUCK_ONLY.items() if cmd.kind.startswith(p)), "")):
             yield why
             return
+        if cmd.kind == "skill":
+            async for line in self._skill(cmd):
+                yield line
+            return
         if cmd.kind.startswith("voiceprint_"):
             print_ = getattr(self.ctx, "voiceprint", None)
             if print_ is None:
@@ -3205,6 +3907,8 @@ class Session:
                 yield "Let me listen back to what I've recorded of you."
                 _, said = await asyncio.to_thread(print_.learn)   # (seconds of work: hearing goes on meanwhile)
                 yield said
+        elif cmd.kind == "print_lapsed":
+            yield PRINT_LAPSED
         elif cmd.kind == "meant_offer":
             yield f"Did you mean: {cmd.text}? Say yes, and I will."
         elif cmd.kind == "note":
@@ -3379,6 +4083,17 @@ class Session:
             self._end_after_reply = True
             self._mic_check = None
             yield await self._stop_ringing() or "Okay."
+        elif cmd.kind.startswith(("routine_", "wish_")):
+            async for line in self._taught(cmd):
+                yield line
+        elif cmd.kind in ("machine_print", "machine_print_go") and not self.own_key:
+            yield PRINT_ONLY_YOURS
+        elif cmd.kind.startswith("machine_") or cmd.kind in ("stand_down", "stand_up"):
+            async for line in machines_mod.speak(cmd, show=self._show_reading, offer=self._offer):   # (machines/)
+                yield line
+        elif cmd.kind.startswith("fix_") or cmd.kind in ("skill_approve", "skill_decline"):
+            async for line in self._fixes(cmd):   # (fixes to Puck's own code, and skills drafted from your wishes)
+                yield line
         elif cmd.kind.startswith("todo_"):
             async for line in self._todo(cmd):
                 yield line
@@ -3400,19 +4115,8 @@ class Session:
         elif cmd.kind == "about_net":
             yield self._about_net()
         elif cmd.kind == "whats_new":
-            # Puck's own release notes, beside its code (changelog.py). Never the web: asked this, it
-            # searched and found a React component editor that happens to be called Puck (2026-12-18).
-            release = changelog.latest()
-            now = time.monotonic()
-            if now - self._new_asked_at > WHATS_NEW_GOES_ON_S:
-                self._new_place = 0           # a fresh ask: from the top
-            self._new_asked_at = now
-            for line in changelog.spoken(release, start=self._new_place,
-                                         version_said=self._new_place > 0):
+            async for line in self._whats_new(cmd):
                 yield line
-            self._new_place += changelog.HEADLINES
-            if release is None or self._new_place >= len(release.headlines):
-                self._new_place = 0           # all of it read: the next ask starts again
         elif cmd.kind == "about_firmware":
             describe = getattr(self.ctx, "describe_firmware", None)
             yield describe(self.device_id) if describe else "I can't tell which build I'm running."
@@ -3503,8 +4207,14 @@ class Session:
         elif cmd.kind == "speech_level":
             yield self._say_speech_level()
         elif cmd.kind == "abilities":
-            said = abilities.differences(self._on_watch()) if cmd.text == "differs" else \
-                abilities.spoken(short=cmd.text != "more", watch=self._on_watch())
+            # Short first (abilities.overview): the whole list was 23 sentences, cut off twice (2026-12-20). "Everything
+            # you can do" for the list, "with examples" for how to ask for each.
+            if cmd.text == "differs":
+                said = abilities.differences(self._on_watch())
+            elif cmd.text in ("more", "examples"):
+                said = abilities.spoken(short=cmd.text == "more", watch=self._on_watch(), extra=self._skills_here())
+            else:
+                said = abilities.overview(self._on_watch())
             for line in said:
                 yield line
         elif cmd.kind in ("wifi", "health"):
@@ -3618,9 +4328,17 @@ class Session:
             yield "I can't change my voice right now."
             return
         others = [_voice_name(n) for n in book.names() if n != "default"]
+        if cmd.kind == "voice_list" and cmd.text == "all":
+            # Every one by name, grouped as Kokoro's names say: af_ an American woman, bm_ a British man. Asked for all
+            # of them, it named three, and "all the voices Kokoro has" went to the web (2026-12-20).
+            yield f"Besides my usual voice, I can be {_and(others).replace(' or ', ' and ')}."
+            for group, names in _kokoro_groups(book.kokoro_ids):
+                yield f"{group}: {_listed(names)}."
+            yield "Say change your voice to, and a name."
+            return
         if cmd.kind == "voice_list":
             yield (f"Besides my usual voice, I can be {_and(others)}. Kokoro has {len(book.kokoro_ids)} more, "
-                   f"like Michael, Emma or George. Say change your voice to, and a name.")
+                   f"like Michael, Emma or George. Say all your voices, for every name.")
             return
         if cmd.kind == "voice_ask":
             now = book.now()
@@ -3656,8 +4374,12 @@ class Session:
         except (RuntimeError, ValueError):
             yield "Sorry, I couldn't change my voice."
             return
+        # Its own pace, if it was kept faster or slower: CASE came back at 241 percent and nothing said so, and it took
+        # "talk slower" four times to bring it down (2026-12-20).
+        speed = book.speed_percent(voice.name)
+        at = f" At {speed} percent of its own speed: say normal speed to reset it." if speed != 100 else ""
         yield ("Okay, my usual voice again." if voice.name == "default" else
-               f"Okay. This is the {_voice_name(voice.name)} voice.")
+               f"Okay. This is the {_voice_name(voice.name)} voice.") + at
 
     async def _screen(self, cmd: commands.Command) -> AsyncIterator[str]:
         """The puck's screen: brightness (for the mode it is in: blackout keeps its own level),
@@ -3762,6 +4484,40 @@ class Session:
                 if status != "ok":
                     done = "Sorry, I couldn't change my mic gain."
             yield done
+
+    async def _taught(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """Routines (routines.py) and the wish list (wishes.py), both kept in the notebook. Off the loop: teaching a
+        routine reads the skills again, so that its words work the moment Puck has said so."""
+        reg = skills_mod.registry()
+        # "Forget that routine" / "forget that wish": the one made in the turn just before, or Puck asks which -- the
+        # last line of the file was taken, after a routine that was refused, or a wish that was there already
+        just = self._taught_now if self._taught_now is not None and self._next_turn(self._taught_now[0]) else None
+        self._taught_now = None
+        if cmd.kind == "routine_teach":
+            said, routine = await asyncio.to_thread(routines.teach_one, cmd.label, cmd.text.split("\n"), reg)
+            if routine is not None:
+                self._taught_now = (self._turn_no, "routine", routine.trigger)
+            yield said
+        elif cmd.kind == "routine_list":
+            for line in await asyncio.to_thread(routines.say_list, reg):
+                yield line
+        elif cmd.kind == "routine_forget":
+            which = cmd.label or (just[2] if just is not None and just[1] == "routine" else "")
+            yield await asyncio.to_thread(routines.forget, which, reg)
+        elif cmd.kind == "wish_add":
+            said, made = await asyncio.to_thread(wishes.wish_one, cmd.text, reg)
+            if made is not None:
+                self._taught_now = (self._turn_no, "wish", made.text)
+            yield said
+        elif cmd.kind == "wish_list":
+            for line in await asyncio.to_thread(wishes.say_list):
+                yield line
+        elif cmd.kind == "wish_forget":
+            if cmd.text:
+                yield await asyncio.to_thread(wishes.forget, cmd.text)
+            else:   # (the very wish just made: a fuzzy match had taken an older one with the same words in it)
+                yield await asyncio.to_thread(wishes.forget, just[2] if just is not None and just[1] == "wish" else "",
+                                              True)
 
     async def _todo(self, cmd: commands.Command) -> AsyncIterator[str]:
         """The to-do list (todo.md beside the notebook). A list that can't be written is said so."""
@@ -3875,6 +4631,11 @@ class Session:
                 (0.0 if self._on_watch() and self._their_turn_next() else TAIL_MARGIN_S)
             if remaining > 0:
                 await asyncio.sleep(remaining)
+            # Said to the end: a print offered in this reply is open from now, for its yes (_offer) -- in this
+            # conversation, and kept for the watch's next one. Not over a connection already gone.
+            if (unheard := self._unheard) is not None and unheard[2] is asyncio.current_task() and not self.closed:
+                self._unheard = None
+                self._meant = (unheard[0], time.monotonic(), unheard[1])
         await self.stop_tts()
         if played and self.ctx.snapshots_wanted > 0:  # debug: see the caption as the puck shows it
             self.ctx.snapshots_wanted -= 1
@@ -3926,6 +4687,21 @@ class Session:
     def _on_watch(self) -> bool:
         return getattr(self, "body", None) is not None and self.body.kind == "watch"
 
+    async def _show_reading(self, card: dict) -> None:
+        """A machine's reading on the watch's screen too (a NanoDrop's: the number and its curve), so it is still
+        there after Puck stops talking. Only the watch has the tool; older watch apps answer "Unknown tool", and the
+        reading is said either way."""
+        if self._on_watch():
+            await self.call_device_tool("self.screen.reading", card)
+
+    def _skills_here(self) -> list[tuple[str, str]]:
+        """(what it does, how to ask) for each skill that can run for this body now: for "what can you do?"."""
+        try:
+            return skills_mod.registry().said_here(situation_mod.of(self))
+        except Exception:  # noqa: BLE001 -- the list of what Puck can do never fails for want of its skills
+            log.exception("couldn't list the skills")
+            return []
+
     def _judge_the_pause(self, text: str, version: int, heard_s: float) -> None:
         """The words heard so far, transcribed during a pause: a whole question ends the pause sooner, half a
         sentence makes it last longer (turnend.py). On the watch, where the wait was a fixed second; only while
@@ -3959,20 +4735,15 @@ class Session:
             time.monotonic() - self.conversation.spoke_at > ANSWER_WITHIN_S
 
     def _about_net(self) -> str:
-        """How it reaches the server, from what it reported at its last check-in."""
+        """How it reaches the server, from what it reported at its last check-in and where Puck runs (situation.py):
+        this named the old server for two days after Puck had moved to the Tiiny box (2026-12-20)."""
+        here = situation_mod.of(self)
         if self.body.kind == "watch":   # it may be on Wi-Fi or on the phone's link: it doesn't say
-            if self.links is not None:
-                return ("I'm on your wrist, and I reach the server over the internet, through Tailscale "
-                        "Funnel: encrypted, and only with my own key.")
-            return "I'm on your wrist, talking to the server directly over your home network."
+            return here.connection()
         devices = getattr(self.ctx, "devices", None) or {}
         net = (devices.get(self.device_id) or {}).get("net") or {}
         ssid = "".join(ch for ch in str(net.get("ssid") or "") if ch.isprintable())[:32].strip()
-        on = f"on the Wi-Fi network {ssid}" if ssid else "on Wi-Fi"
-        if self.links is not None:
-            return (f"I'm {on}, away from home, so I reach the server over the internet, through Tailscale "
-                    "Funnel: encrypted, and only with my own key.")
-        return f"I'm {on}, talking to the server directly over your home network."
+        return here.connection(ssid)
 
     async def _maybe_update(self) -> None:
         """After an answer (never mid-question): install a newer build over Wi-Fi by rebooting."""

@@ -109,6 +109,91 @@ class WayTest {
         assertEquals("", check.code.value)
     }
 
+    // Printer alerts (PrinterAlert): asked for by the background check only, read as given, and never more than five.
+    @Test fun `the background check asks for alerts, a conversation's never does`() = runBlocking {
+        funnel.enqueue(MockResponse().setBody(awayReply))
+        val plain = check.away(http)
+        assertTrue(plain.alerts.isEmpty())
+        assertEquals(-1, plain.alertsEvery)
+        assertTrue("alerts" !in funnel.takeRequest().body.readUtf8())
+        val given = (1..7).joinToString(",") { """{"id": $it, "text": "The Prusa needs you ($it)."}""" }
+        funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) +
+            """, "alerts": [$given, {"id": 0, "text": "no id"}, {"id": 9, "text": " "}], "alerts_every": 20}"""))
+        val asked = check.away(http, alerts = true)
+        assertTrue(org.json.JSONObject(funnel.takeRequest().body.readUtf8()).getBoolean("alerts"))
+        assertEquals(listOf(1, 2, 3, 4, 5), asked.alerts.map { it.id })
+        assertEquals("The Prusa needs you (1).", asked.alerts[0].text)
+        assertEquals(20, asked.alertsEvery)
+    }
+
+    // The server's alert ids are time-based since 2026-12-21: large (under 2^31), not 1, 2, 3 from its start.
+    @Test fun `alert ids as large as the server's own are read as they are`() = runBlocking {
+        funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) +
+            """, "alerts": [{"id": 2147400001, "text": "The Prusa needs you.", "at": 1766300000}], "alerts_every": 20}"""))
+        val asked = check.away(http, alerts = true)
+        funnel.takeRequest()
+        assertEquals(listOf(2147400001), asked.alerts.map { it.id })
+        assertEquals(1766300000L, asked.alerts[0].atS)
+    }
+
+    /** Between the watch and a stand-in server: what the watch sends is counted. */
+    private class Relay(host: String, to: Int) : AutoCloseable {
+        private val listening = java.net.ServerSocket(0, 50, InetAddress.getByName(host))
+        private val open = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
+        val port get() = listening.localPort
+        @Volatile var sent = 0L
+        init {
+            kotlin.concurrent.thread(isDaemon = true) {
+                while (true) {
+                    val watch = runCatching { listening.accept() }.getOrNull() ?: break
+                    val server = java.net.Socket(host, to)
+                    open += watch; open += server
+                    pipe(watch, server, counted = true); pipe(server, watch, counted = false)
+                }
+            }
+        }
+        private fun pipe(from: java.net.Socket, to: java.net.Socket, counted: Boolean) = kotlin.concurrent.thread(isDaemon = true) {
+            val buf = ByteArray(8192)
+            runCatching {
+                while (true) {
+                    val n = from.getInputStream().read(buf)
+                    if (n < 0) break
+                    if (counted) sent += n
+                    to.getOutputStream().write(buf, 0, n)
+                }
+            }
+            runCatching { to.shutdownOutput() }
+        }
+        override fun close() { listening.close(); open.forEach { runCatching { it.close() } } }
+    }
+
+    // The app's one client pings every 8 s, for the voice channel's sake (PuckClient: a link that is gone is noticed). A
+    // config check's HTTP/2 connection, made with it and kept for the next 5 minutes, was pinged all that time too: with
+    // the printer alerts' background check every 20 s to 5 minutes, the watch's radio was never left alone.
+    @Test fun `a check leaves nothing talking on the network behind it`() {
+        val h2 = MockWebServer().apply {
+            useHttps(HandshakeCertificates.Builder().heldCertificate(cert, ca.certificate).build().sslSocketFactory(), false)
+            protocols = listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1)
+        }
+        var protocol: okhttp3.Protocol? = null
+        val asTheApp = http.newBuilder().pingInterval(100, java.util.concurrent.TimeUnit.MILLISECONDS)   // (8 s in the app)
+            .addNetworkInterceptor { chain -> protocol = chain.connection()?.protocol(); chain.proceed(chain.request()) }.build()
+        try {
+            Relay(h2.hostName, h2.port).use { relay ->
+                h2.enqueue(MockResponse().setBody("""{"websocket": {"url": "wss://localhost:${relay.port}/xiaozhi/v1/", "token": "a"}}"""))
+                val check = ServerCheck("http://localhost:${lan.port}", "https://localhost:${relay.port}", watch, "test")
+                runBlocking { check.away(asTheApp, alerts = true) }
+                assertEquals(okhttp3.Protocol.HTTP_2, protocol)
+                Thread.sleep(150)   // (what belongs to the answer itself)
+                val after = relay.sent
+                Thread.sleep(1000)
+                assertEquals("bytes sent to the server after the check was over", after, relay.sent)
+            }
+        } finally {
+            h2.shutdown()
+        }
+    }
+
     @Test fun `unpaired on the server, it knows`() {
         watch.paired = true
         funnel.enqueue(MockResponse().setResponseCode(403).setBody("""{"error": "not paired", "pair_code": "<b>"}"""))

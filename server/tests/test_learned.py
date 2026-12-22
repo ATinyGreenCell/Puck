@@ -1,0 +1,25 @@
+"""What Puck's own fixes taught it to understand (fixes/_night.py writes each line; you approve each on the watch).
+
+Each line is a sentence that once went unrecognized, and the command the nightly review guessed it meant: the fix that
+added it was checked against this whole suite before it shipped, and the line keeps it so.
+"""
+
+import unittest
+
+from puck_server import commands
+
+LEARNED = [
+    # (said, kind) -- one line a fix: written by Puck, approved by you
+    ('Which language model powers you?', 'about'),   # fix 20261221-0401-1
+]
+
+
+class Learned(unittest.TestCase):
+    def test_each_sentence_a_fix_taught_is_understood(self):
+        for said, kind in LEARNED:
+            with self.subTest(said=said):
+                self.assertEqual(getattr(commands.parse(said), "kind", None), kind)
+
+
+if __name__ == "__main__":
+    unittest.main()

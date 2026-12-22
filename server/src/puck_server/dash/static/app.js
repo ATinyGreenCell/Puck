@@ -1,0 +1,1152 @@
+/* Puck's dashboard. Everything on it comes from /api/v1, the same API agents use. No framework, nothing fetched
+   from anywhere else. Words from Puck's files are only ever put on the page as text, never as markup. */
+'use strict';
+
+// ── making the page ──
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'style') for (const [p, val] of Object.entries(v)) el.style.setProperty(p, val);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const $ = (sel, root = document) => root.querySelector(sel);
+const clear = (el) => { while (el.firstChild) el.firstChild.remove(); return el; };
+// (Element.append would put "null" and "[object HTMLDivElement]" on the page: these flatten and leave nothing out wrongly.)
+function addTo(el, ...kids) {
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const fill = (el, ...kids) => addTo(clear(el), ...kids);
+// Pairs of what and how much, each its own cell of the grid: kv('model', m, 'where', w); a pair whose name is null is left out.
+function kv(...pairs) {
+  const box = h('div', { class: 'kv' });
+  for (let i = 0; i < pairs.length; i += 2) if (pairs[i] !== null && pairs[i] !== undefined) box.append(h('span', { text: pairs[i] }), h('span', { text: String(pairs[i + 1] ?? '—') }));
+  return box;
+}
+
+function bytes(n) {
+  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${u[i]}`;
+}
+function span(s) {
+  if (s === null || s === undefined) return '—';
+  s = Math.round(s);
+  if (s < 60) return `${s} s`;
+  // (rounded whole first, then split: rounding the remainder alone made "10 d 24 h" and "60 min")
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  if (m < 1440) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  const h = Math.round(s / 3600);
+  return `${Math.floor(h / 24)} d ${h % 24} h`;
+}
+function when(iso) {
+  if (!iso) return '—';
+  const d = new Date(typeof iso === 'number' ? iso * 1000 : iso);
+  if (isNaN(d)) return String(iso);
+  const s = (Date.now() - d.getTime()) / 1000;
+  if (s > -60 && s < 60) return 'just now';
+  if (s > 0 && s < 86400) return `${span(s)} ago`;
+  if (s < 0 && s > -86400) return `in ${span(-s)}`;
+  return d.toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+const dayName = (day) => new Date(day + 'T12:00').toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+
+function dots(share, n = 20, kind = '') {
+  const lit = Math.round(Math.max(0, Math.min(1, share || 0)) * n);
+  return h('div', { class: `dots ${kind}`, role: 'img', 'aria-label': `${Math.round((share || 0) * 100)} percent` },
+    Array.from({ length: n }, (_, i) => h('i', { class: i < lit ? 'lit' : '' })));
+}
+const chip = (words, kind = '') => h('span', { class: `chip ${kind}` }, words);
+
+// ── talking to Puck ──
+class Refused extends Error { constructor(status, message) { super(message); this.status = status; } }
+async function call(method, path, body) {
+  const init = { method, credentials: 'same-origin', headers: {} };
+  if (method !== 'GET') { init.headers['X-Puck'] = '1'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
+  let r;
+  try { r = await fetch(path, init); } catch (e) { throw new Refused(0, "Puck isn't answering: is the box on?"); }
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = null; }
+  if (r.status === 401 && path !== '/api/v1/login') { signedOut(); throw new Refused(401, 'sign in'); }
+  if (!r.ok) throw new Refused(r.status, (data && data.error) || `Puck said ${r.status}`);
+  return data;
+}
+const get = (path) => call('GET', path);
+const post = (path, body) => call('POST', path, body);
+
+// ── every touch answers at once: the button glows and a few dots fly ──
+function sparks(x, y, colour = '') {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2 + Math.random() * 0.6, r = 16 + Math.random() * 22;
+    const dot = h('i', { class: `spark ${colour}`, style: { left: `${x}px`, top: `${y}px`, '--dx': `${Math.cos(a) * r}px`, '--dy': `${Math.sin(a) * r}px` } });
+    document.body.append(dot);
+    setTimeout(() => dot.remove(), 520);
+  }
+}
+document.addEventListener('pointerdown', (e) => {
+  const b = e.target.closest('button, .days .row');
+  if (!b || b.disabled) return;
+  b.classList.add('pressed');
+  sparks(e.clientX, e.clientY, b.classList.contains('amber') ? 'amber' : '');
+  for (const c of clouds) c.kick(0.35);
+  const off = () => setTimeout(() => b.classList.remove('pressed'), 110);
+  b.addEventListener('pointerup', off, { once: true });
+  b.addEventListener('pointerleave', off, { once: true });
+  b.addEventListener('pointercancel', off, { once: true });
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('button')) {
+    e.target.classList.add('pressed'); setTimeout(() => e.target.classList.remove('pressed'), 140);
+  }
+});
+
+let toastTimer = 0;
+function toast(words, kind = '') {
+  for (const t of document.querySelectorAll('.toast')) t.remove();
+  const t = h('div', { class: `toast ${kind}`, role: 'status' }, words);
+  document.body.append(t);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.remove(), kind === 'amber' ? 6000 : 3200);
+}
+// A button that does something slow: busy while it runs, its answer as a toast, its error in amber.
+async function doing(button, work, said) {
+  if (button) { button.disabled = true; button.classList.add('busy'); }
+  try {
+    const out = await work();
+    if (said) toast(typeof said === 'function' ? said(out) : said);
+    return out;
+  } catch (e) {
+    if (e.status !== 401) toast(e.message, 'amber');
+    return undefined;
+  } finally {
+    if (button) { button.disabled = false; button.classList.remove('busy'); }
+  }
+}
+// Something that can't be undone asks twice: the first touch turns it amber and says what it will do.
+function sure(label, warning, act, kind = 'small') {
+  let armed = 0;
+  const b = h('button', { class: `btn ${kind}`, type: 'button' }, label);
+  b.addEventListener('click', async () => {
+    if (!armed) {
+      armed = setTimeout(() => { armed = 0; b.textContent = label; b.classList.remove('amber'); }, 5000);
+      b.textContent = warning; b.classList.add('amber'); return;
+    }
+    clearTimeout(armed); armed = 0; b.textContent = label; b.classList.remove('amber');
+    await act(b);
+  });
+  return b;
+}
+function switchFor(on, onchange, kind = '') {
+  const s = h('button', { class: `switch ${kind}`, role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false' });
+  s.addEventListener('click', () => onchange(s.getAttribute('aria-checked') !== 'true', s));
+  return s;
+}
+
+// ── Puck itself: the cloud of dots, as on the watch ──
+const clouds = new Set();
+const CORNERS = (() => {
+  const c = [[0, 1, 0]];
+  for (let k = 0; k < 5; k++) { const th = k * 2 * Math.PI / 5 + Math.PI / 2; c.push([0.894 * Math.cos(th), 0.447, 0.894 * Math.sin(th)]); }
+  for (let k = 0; k < 5; k++) { const th = (k + 0.5) * 2 * Math.PI / 5 + Math.PI / 2; c.push([0.894 * Math.cos(th), -0.447, 0.894 * Math.sin(th)]); }
+  c.push([0, -1, 0]);
+  return c;
+})();
+const EDGES = (() => {
+  const e = [];
+  for (let i = 0; i < CORNERS.length; i++) for (let j = i + 1; j < CORNERS.length; j++) {
+    const d = CORNERS[i].reduce((s, v, k) => s + (v - CORNERS[j][k]) ** 2, 0);
+    if (d < 1.3) e.push([i, j]);
+  }
+  return e;
+})();
+function sprite(rgb) {
+  const c = document.createElement('canvas'); c.width = c.height = 32;
+  const g = c.getContext('2d'), grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(0.18, `rgba(${rgb},1)`);
+  grad.addColorStop(0.45, `rgba(${rgb},.35)`); grad.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = grad; g.fillRect(0, 0, 32, 32);
+  return c;
+}
+class Cloud {
+  constructor(canvas, n = 520) {
+    this.canvas = canvas; this.n = n; this.t = 0; this.yaw = 0; this.pitch = 0.2; this.last = 0;
+    let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    this.u = Float32Array.from({ length: n }, rnd); this.v = Float32Array.from({ length: n }, rnd); this.w = Float32Array.from({ length: n }, rnd);
+    this.p = new Float32Array(n * 3); this.vel = new Float32Array(n * 3); this.begun = false;
+    this.colour('94,242,214'); this.white = sprite('255,255,255');
+    this.frame = this.frame.bind(this); this.running = false;
+    canvas.addEventListener('pointerdown', () => this.kick(1.2));
+    clouds.add(this); this.start();
+  }
+  colour(rgb) { if (rgb !== this.rgb) { this.rgb = rgb; this.base = sprite(rgb); } }
+  kick(s = 1) {
+    for (let i = 0; i < this.n; i++) {
+      const x = this.p[i * 3], y = this.p[i * 3 + 1], r = Math.max(0.15, Math.hypot(x, y)), k = s * (0.6 + 1.4 * this.w[i]);
+      this.vel[i * 3] += x / r * k + (this.u[i] - 0.5) * k; this.vel[i * 3 + 1] += y / r * k + (this.v[i] - 0.5) * k;
+      this.vel[i * 3 + 2] += (this.w[i] - 0.5) * 2 * k;
+    }
+  }
+  place(i) {   // where dot i belongs in the phage: eyes, head, collar, tail, base plate, legs
+    const a = this.u[i], b = this.v[i], c = this.w[i], f = (i + 0.5) / this.n, full = 2 * Math.PI, t = this.t;
+    const breath = 1 + 0.02 * Math.sin(t * 1.9);
+    if (f < 0.11) {
+      const side = c < 0.5 ? -1 : 1, blink = ((t / 4.3) % 1) > 0.965 ? 0.12 : 1, r = 0.05 * Math.sqrt(a);
+      return [side * 0.1 + r * Math.cos(b * full), 0.26 + r * 1.35 * blink * Math.sin(b * full), 0.21, 1, 1.3];
+    }
+    if (f < 0.5) {
+      const e = EDGES[Math.min(EDGES.length - 1, Math.floor((f - 0.11) / 0.39 * EDGES.length))];
+      const p = CORNERS[e[0]], q = CORNERS[e[1]], m = (k) => p[k] + (q[k] - p[k]) * a;
+      return [m(0) * 0.31 * breath + (b - 0.5) * 0.016, 0.27 + m(1) * 0.37 * breath + (c - 0.5) * 0.016, m(2) * 0.31 * breath, 0, 1];
+    }
+    if (f < 0.55) return [0.105 * Math.cos(a * full), -0.125 + (b - 0.5) * 0.015, 0.105 * Math.sin(a * full), 0.5, 1];
+    if (f < 0.73) { const ring = Math.floor(b * 9) / 8; return [0.055 * Math.cos(a * full), -0.14 - 0.27 * ring, 0.055 * Math.sin(a * full), 0, 0.85]; }
+    if (f < 0.78) return [0.125 * Math.cos(a * full), -0.42, 0.125 * Math.sin(a * full), 0.5, 1];
+    const leg = Math.floor(c * 6), th = (leg + 0.5) / 6 * full, lift = 0.05 * Math.max(0, Math.sin(t * 1.3 + leg * 2.1)) ** 4;
+    let r, y;
+    if (a < 0.45) { const k = a / 0.45; r = 0.11 + 0.25 * k; y = -0.42 + 0.2 * k; } else { const k = (a - 0.45) / 0.55; r = 0.36 + 0.13 * k; y = -0.22 - 0.37 * k; }
+    return [r * Math.cos(th) + (b - 0.5) * 0.012, y + lift * a, r * Math.sin(th), 0, 0.85];
+  }
+  start() { if (!this.running && document.visibilityState === 'visible') { this.running = true; this.last = 0; requestAnimationFrame(this.frame); } }
+  stop() { this.running = false; }
+  frame(now) {
+    if (!this.running) return;
+    if (!this.canvas.isConnected) { this.running = false; clouds.delete(this); return; }
+    const d = this.last ? Math.min(0.05, (now - this.last) / 1000) : 0; this.last = now; this.t += d;
+    const cv = this.canvas, dpr = Math.min(2, window.devicePixelRatio || 1), W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    const g = cv.getContext('2d'); g.clearRect(0, 0, W, H); g.globalCompositeOperation = 'lighter';
+    const look = 0.38 * Math.sin(this.t * 0.6); this.yaw += (look - this.yaw) * Math.min(1, d * 4);
+    const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw), cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    for (let i = 0; i < this.n; i++) {
+      const [tx, ty, tz, tint, light] = this.place(i), j = i * 3;
+      if (!this.begun) { this.p[j] = tx; this.p[j + 1] = ty; this.p[j + 2] = tz; }
+      const k = 45 + 90 * this.w[i], damp = 1.7 * Math.sqrt(k);
+      this.vel[j] += (k * (tx - this.p[j]) - damp * this.vel[j]) * d; this.vel[j + 1] += (k * (ty - this.p[j + 1]) - damp * this.vel[j + 1]) * d;
+      this.vel[j + 2] += (k * (tz - this.p[j + 2]) - damp * this.vel[j + 2]) * d;
+      this.p[j] += this.vel[j] * d; this.p[j + 1] += this.vel[j + 1] * d; this.p[j + 2] += this.vel[j + 2] * d;
+      const x = this.p[j], y = this.p[j + 1] + 0.1, z = this.p[j + 2];
+      const x1 = x * cy + z * sy, z1 = z * cy - x * sy, y1 = y * cp - z1 * sp, z2 = z1 * cp + y * sp;
+      const near = 1 / (1 - 0.35 * Math.max(-1.5, Math.min(1.5, z2)));
+      const px = (x1 * near * 1.12 + 1) / 2 * W, py = (1 - y1 * near * 1.12) / 2 * H;
+      const depth = Math.max(0.22, Math.min(1.15, 0.62 + 0.55 * z2));
+      const bright = Math.min(1, light * depth * (0.8 + 0.2 * Math.sin(this.t * (1.5 + 3 * this.u[i]) + 20 * this.v[i])));
+      const size = W * (0.013 + 0.012 * this.w[i]) * (0.65 + 0.55 * depth) * 2.6;
+      if (tint < 1) { g.globalAlpha = bright * (1 - tint); g.drawImage(this.base, px - size / 2, py - size / 2, size, size); }
+      if (tint > 0) { g.globalAlpha = bright * tint; g.drawImage(this.white, px - size / 2, py - size / 2, size, size); }
+    }
+    this.begun = true; g.globalAlpha = 1;
+    requestAnimationFrame(this.frame);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  for (const c of clouds) document.visibilityState === 'visible' ? c.start() : c.stop();
+  if (document.visibilityState === 'visible') for (const p of pollers) p.wake(); else for (const p of pollers) p.sleep();
+});
+
+// ── asking again, only while the page is in view ──
+const pollers = new Set();
+function every(ms, fn) {
+  const p = { id: 0, wake() { this.sleep(); fn(); this.id = setInterval(fn, ms); }, sleep() { clearInterval(this.id); this.id = 0; } };
+  pollers.add(p);
+  if (document.visibilityState === 'visible') p.wake();
+  return () => { p.sleep(); pollers.delete(p); };
+}
+
+// ── markdown, safely: only shapes, never markup ──
+function inline(text) {
+  const out = [], re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g;
+  let at = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > at) out.push(text.slice(at, m.index));
+    const s = m[0];
+    out.push(s[0] === '`' ? h('code', { text: s.slice(1, -1) }) : s.startsWith('**') ? h('strong', { text: s.slice(2, -2) }) : h('em', { text: s.slice(1, -1) }));
+    at = m.index + s.length;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+function markdown(text) {
+  const box = h('div', { class: 'md' }), lines = String(text || '').split('\n');
+  let list = null, para = [], code = null;
+  const flush = () => { if (para.length) { box.append(h('p', {}, inline(para.join(' ')))); para = []; } list = null; };
+  for (const line of lines) {
+    if (code) { if (line.startsWith('```')) { box.append(h('pre', { text: code.join('\n') })); code = null; } else code.push(line); continue; }
+    if (line.startsWith('```')) { flush(); code = []; continue; }
+    const hd = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (hd) { flush(); box.append(h(`h${hd[1].length}`, {}, inline(hd[2]))); continue; }
+    const li = /^\s*(?:[-*]|\d+\.)\s+(.*)$/.exec(line);
+    if (li) { if (para.length) { box.append(h('p', {}, inline(para.join(' ')))); para = []; } if (!list) { list = h('ul'); box.append(list); } list.append(h('li', {}, inline(li[1]))); continue; }
+    const bq = /^>\s?(.*)$/.exec(line);
+    if (bq) { flush(); box.append(h('blockquote', {}, inline(bq[1]))); continue; }
+    if (!line.trim()) { flush(); continue; }
+    list = null; para.push(line.trim());
+  }
+  if (code) box.append(h('pre', { text: code.join('\n') }));
+  flush();
+  return box;
+}
+
+// ── the frame and the way around ──
+const PLACES = [['overview', 'Overview'], ['conversations', 'Conversations'], ['notebook', 'Notebook'], ['readings', 'Readings'], ['memory', 'Memory'], ['settings', 'Settings'],
+  ['voice', 'Voice'], ['machines', 'Machines'], ['puck', "Puck's own"], ['todo', 'To-do'], ['logs', 'Log'], ['nightly', 'Nightly']];
+let stopView = null, signed = null, waitingFixes = 0;
+const app = document.getElementById('app');
+
+function frame(here) {
+  clear(app);
+  const mini = h('canvas', { 'aria-hidden': 'true' });
+  const nav = h('nav', { 'aria-label': 'Places' }, PLACES.map(([id, name]) => h('button', {
+    type: 'button', class: id === here ? 'here' : '', 'data-place': id, onclick: () => { location.hash = `#/${id}`; } },
+    name, id === 'puck' && waitingFixes ? h('span', { class: 'count', title: 'fixes waiting for the watch', text: waitingFixes }) : null)));
+  const main = h('main');
+  app.append(h('header', { class: 'top' }, mini, h('div', { class: 'brand' }, 'Puck', h('small', { text: 'dashboard' })),
+    h('div', { class: 'spacer' }), h('button', { class: 'btn quiet small', type: 'button', onclick: signOut }, 'Sign out')), nav, main);
+  new Cloud(mini, 220);
+  return main;
+}
+
+async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } signedOut(); }
+function signedOut() {
+  signed = false;
+  if (stopView) { stopView(); stopView = null; }
+  clear(app);
+  const input = h('input', { type: 'password', autocomplete: 'off', placeholder: "the dashboard's token", 'aria-label': 'token', spellcheck: 'false' });
+  const go = h('button', { class: 'btn', type: 'submit' }, 'Sign in');
+  const said = h('p', { class: 'small dim' }, 'On the laptop: ', h('code', { text: 'tools/puck dash --copy' }), ' puts it on the clipboard.');
+  const form = h('form', { class: 'card login stack' }, h('canvas', { 'aria-hidden': 'true' }), h('h1', { text: 'Puck' }),
+    h('p', { class: 'dim' }, "Everything Puck is and keeps. Sign in with the dashboard's token."), input, go, said);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const token = input.value.trim(); if (!token) return input.focus();
+    const ok = await doing(go, () => post('/api/v1/login', { token }));
+    if (ok) { input.value = ''; signed = true; route(); }
+  });
+  app.append(form);
+  new Cloud($('canvas', form), 520);
+  input.focus();
+}
+
+async function route() {
+  if (stopView) { stopView(); stopView = null; }
+  const [place = 'overview', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
+  const view = VIEWS[place] ? place : 'overview';
+  if (signed === null) {
+    try { await get('/api/v1/whoami'); signed = true; } catch (e) { if (e.status === 401) return; signed = true; }
+  }
+  const main = frame(view);
+  // (a link with a broken escape in it, "#/notebook/%E0%A4%A", threw here and left the page empty: it is taken as it
+  // is, and the view says what it makes of it -- the audit, 2026-12-21)
+  const words = (part) => { try { return decodeURIComponent(part); } catch (e) { return part; } };
+  stopView = VIEWS[view](main, rest.map(words)) || null;
+}
+window.addEventListener('hashchange', route);
+
+function card(title, ...kids) { return h('section', { class: 'card' }, title ? h('h2', { text: title }) : null, ...kids); }
+function fail(where, e) { fill(where, h('p', { class: 'amber' }, e.message)); }
+
+// ── overview ──
+function overview(main) {
+  const big = h('canvas', { 'aria-hidden': 'true' }), cloud = new Cloud(big, 900);
+  const head = h('div', { class: 'big', text: 'Puck' }), said = h('div', { class: 'said' }), chips = h('div', { class: 'chips' });
+  const grid = h('div', { class: 'grid' });
+  main.append(h('div', { class: 'hero' }, big, h('div', {}, head, said, h('div', { style: { 'margin-top': '10px' } }, chips))), grid);
+  const slots = {};
+  for (const id of ['brain', 'speech', 'bodies', 'timers', 'machine', 'waiting', 'storage', 'nightly', 'code']) grid.append(slots[id] = h('section', { class: 'card' }));
+  let timersShown = null;
+  const timerText = (t) => (t && typeof t === 'object' ? [t.name || t.label, t.remaining_s !== undefined ? span(t.remaining_s) : t.remaining || t.left || t.ends || ''].filter(Boolean).join(' · ') || JSON.stringify(t) : String(t));
+  const drawTimers = (connected) => {
+    if (timersShown === connected && slots.timers.firstChild) return;
+    timersShown = connected;
+    const ask = h('button', { class: 'btn small', type: 'button' }, 'Ask for them');
+    const said = h('div');
+    ask.addEventListener('click', async () => {
+      const r = await doing(ask, () => get('/api/v1/timers'));
+      if (!r) return;
+      fill(said, r.bodies.length ? r.bodies.map((b) => [h('div', { class: 'tiny dim', text: b.answered ? `on the ${b.body}` : `the ${b.body} didn't answer` }),
+        (Array.isArray(b.timers) ? b.timers : b.timers && Array.isArray(b.timers.timers) ? b.timers.timers : []).map((t) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow', text: timerText(t) }))),
+        b.answered && !(Array.isArray(b.timers) ? b.timers.length : b.timers && b.timers.timers && b.timers.timers.length) ? h('p', { class: 'empty', text: 'No timers running.' }) : null]) :
+        h('p', { class: 'empty', text: r.note }));
+    });
+    fill(slots.timers, h('h2', { text: 'Timers' }), connected ? [h('p', { class: 'small dim', text: 'They live on the watch: it is connected, so it can be asked.' }), ask, said] :
+      h('p', { class: 'empty', text: 'They live on the watch: they can be asked for while it is connected.' }));
+  };
+  let nightlyAt = 0, storageAt = 0;
+  const show = (s) => {
+    const b = s.brain, sp = s.speech, sys = s.system, puck = s.puck;
+    waitingFixes = s.fixes_waiting || 0;
+    // (by its place, not its position: a tab added before it once moved this count onto Settings)
+    const fixesTab = $('nav button[data-place="puck"]');
+    let badge = fixesTab && $('.count', fixesTab);
+    if (fixesTab && waitingFixes) { if (!badge) fixesTab.append(badge = h('span', { class: 'count' })); badge.textContent = waitingFixes; }
+    else if (badge) badge.remove();
+    cloud.colour(b.ok === false ? '255,77,94' : s.standing_down ? '255,181,71' : '94,242,214');
+    head.textContent = b.ok === false ? "Puck can't think right now" : s.standing_down ? 'Puck is standing down' : 'Puck is well';
+    said.textContent = `${puck.version ? `version ${puck.version}` : 'version unknown'} · up ${span(puck.up_s)} · ${s.bodies.filter((x) => !x.sim).length ? 'talking with you' : 'nobody connected'}`;
+    fill(chips, 
+      chip(b.ok === false ? 'brain unreachable' : `brain: ${short(b.model)}`, b.ok === false ? 'bad' : ''),
+      chip(sp.ready ? `hears with ${sp.hears_with || '?'}` : 'not hearing', sp.ready ? (sp.hearing_trouble ? 'warn' : '') : 'bad'),
+      chip(sp.voice_on ? `voice on the ${sp.voice_on}` : 'no voice', sp.voice_on ? '' : 'warn'),
+      chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
+      waitingFixes ? chip(`${waitingFixes} fix${waitingFixes > 1 ? 'es' : ''} waiting on the watch`, 'warn') : null,
+      s.away_listener ? chip('reachable from away') : chip('home only', 'off'));
+    fill(slots.brain, h('h2', { text: 'Brain' }), kv(
+      'model', b.model || '—', 'where', b.place || '—', 'last answered', b.worked_s_ago === null ? 'not yet' : `${span(b.worked_s_ago)} ago`,
+      'last trouble', b.failed_s_ago === null ? 'none' : `${span(b.failed_s_ago)} ago`,
+      b.crowded_out_by ? 'crowded out by' : null, b.crowded_out_by || null),
+      b.trouble ? h('p', { class: 'amber small', text: b.trouble }) : null);
+    fill(slots.speech, h('h2', { text: 'Hearing and voice' }), kv(
+      'ready', sp.ready ? 'yes' : 'no', 'hears with', sp.hears_with || '—', 'speaks as', sp.voice || '—', 'voice runs on', sp.voice_on || '—'),
+      sp.trouble ? h('p', { class: 'amber small', text: sp.trouble }) : null,
+      sp.hearing_trouble ? h('p', { class: 'amber small', text: 'The main ear had trouble: hearing with the spare one.' }) : null);
+    fill(slots.bodies, h('h2', { text: 'Connected now' }),
+      s.bodies.length ? s.bodies.map((x) => h('div', { class: `row dot${x.busy ? ' warn' : ''}` }, h('div', { class: 'grow' },
+        `${x.sim ? 'simulator' : x.kind}${x.model ? ` · ${x.model}` : ''}`, h('div', { class: 'small dim' },
+          [x.away ? 'away, through Funnel' : 'at home', x.listening ? 'listening' : null, x.busy ? 'thinking or speaking' : null, x.app ? `app ${x.app}` : null].filter(Boolean).join(' · '))))) :
+        h('p', { class: 'empty', text: 'Nobody: the watch connects when you talk to Puck.' }));
+    drawTimers(s.bodies.some((x) => !x.sim && (x.kind === 'watch' || x.kind === 'puck')));
+    const mem = sys.memory || {}, used = mem.total ? 1 - (mem.available || 0) / mem.total : 0;
+    const disk = s.disk || {}, full = disk.total ? 1 - disk.free / disk.total : 0;
+    fill(slots.machine, h('h2', { text: 'The box' }),
+      h('div', { class: 'small dim', text: `memory: ${bytes(mem.total - mem.available)} of ${bytes(mem.total)} in use · Puck holds ${bytes(sys.puck_memory)}` }), dots(used, 24, used > 0.9 ? 'bad' : used > 0.75 ? 'warn' : ''),
+      h('div', { class: 'small dim', text: `disk: ${bytes(disk.free)} free of ${bytes(disk.total)}` }), dots(full, 24, full > 0.92 ? 'bad' : full > 0.8 ? 'warn' : ''),
+      kv('load', (sys.load || []).join(' · ') || '—', 'processors', sys.cpus || '—',
+        'warmest', sys.warmest_c ? `${sys.warmest_c} °C` : '—', 'up', span(sys.up_s)));
+    fill(slots.waiting, h('h2', { text: 'Waiting and kept' }), kv(
+      'fixes for the watch', String(s.fixes_waiting ?? '—'), 'to-do, open', String(s.todo_open ?? '—'), 'wishes, open', String(s.wishes_open ?? '—'),
+      'facts remembered', String(s.facts ?? '—'), 'routines', String(s.routines ?? '—')));
+    fill(slots.code, h('h2', { text: 'Code' }), kv('version', puck.version || '—', 'released', puck.released || '—',
+      'commit', puck.code && puck.code.commit ? `${puck.code.commit}${puck.code.dirty ? ' (with changes)' : ''}` : 'not known here',
+      'runs as', puck.unit && puck.unit.unit ? `${puck.unit.unit}${puck.unit.possible ? ', restarts itself' : ''}` : 'by hand'), puck.news.length ? h('ul', { class: 'small dim' }, puck.news.map((n) => h('li', { text: n }))) : null);
+  };
+  const stopStatus = every(8000, async () => {
+    try { show(await get('/api/v1/status')); } catch (e) { if (e.status !== 401) said.textContent = e.message; }
+    if (Date.now() - nightlyAt > 60000) { nightlyAt = Date.now(); get('/api/v1/nightly').then((n) => {
+      fill(slots.nightly, h('h2', { text: 'Nightly jobs' }), n.jobs.length ? n.jobs.map((j) => h('div', { class: `row dot${j.result && j.result !== 'success' ? ' warn' : ''}${j.running ? '' : ''}` },
+        h('div', { class: 'grow' }, j.about, h('div', { class: 'small dim', text: `last ${when(j.last)}${j.result && j.result !== 'success' ? ` (${j.result})` : ''} · next ${when(j.next)}${j.running ? ' · running now' : ''}` })))) :
+        h('p', { class: 'empty', text: "systemd doesn't run Puck's nightly jobs on this machine." }));
+    }).catch(() => {}); }
+    if (Date.now() - storageAt > 60000) { storageAt = Date.now(); get('/api/v1/storage').then((st) => {
+      const top = st.data.slice(0, 7);
+      fill(slots.storage, h('h2', { text: 'What Puck keeps' }), h('div', { class: 'small dim', text: `data ${bytes(st.data_bytes)} · notebook ${bytes(st.notebook_bytes)}` }),
+        top.map((p) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, p.name, h('span', { class: 'small dim', text: `  ${bytes(p.bytes)}${p.folder ? ` · ${p.files} files` : ''}` })))));
+    }).catch(() => {}); }
+  });
+  return stopStatus;
+}
+const short = (model) => String(model || '?').split('/').pop();
+
+// ── notebook ──
+function notebookView(main, [day]) {
+  const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack' });
+  const search = h('input', { type: 'search', placeholder: 'Find in the notebook', 'aria-label': 'find in the notebook' });
+  const box = h('textarea', { placeholder: 'A new entry, now (as "note that ..." does)', 'aria-label': 'new entry' });
+  const add = h('button', { class: 'btn', type: 'button' }, 'Note it');
+  addTo(main, h('h1', { text: 'Notebook' }), h('div', { class: 'cols' },
+    h('div', { class: 'stack' }, card(null, search), card('Days', list)),
+    h('div', { class: 'stack' }, card('New entry', box, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow small dim', text: 'Goes into today, with the time.' }), add)), pane)));
+  add.addEventListener('click', async () => {
+    const text = box.value.trim(); if (!text) return box.focus();
+    const r = await doing(add, () => post('/api/v1/notebook/entries', { text }), 'Noted.');
+    if (r) { box.value = ''; location.hash = `#/notebook/${r.day}`; if (r.day === day) showDay(r.day); loadDays(); }
+  });
+  let found = 0;
+  search.addEventListener('input', () => {
+    clearTimeout(found);
+    found = setTimeout(async () => {
+      const q = search.value.trim(); if (!q) return day ? showDay(day) : clear(pane);
+      try {
+        const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`);
+        fill(pane, card(`Found ${r.found.length}${r.found.length >= 100 ? '+' : ''}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
+          h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), h('div', { class: 'pre', text: f.text }))) :
+          h('p', { class: 'empty', text: 'Nothing has those words.' })));
+      } catch (e) { fail(pane, e); }
+    }, 250);
+  });
+  const dayRow = (d) => h('div', { class: `row dot${d.day === day ? ' here' : ''}`, tabindex: '0',
+    onclick: () => { location.hash = `#/notebook/${d.day}`; }, onkeydown: (e) => { if (e.key === 'Enter') location.hash = `#/notebook/${d.day}`; } },
+    h('div', { class: 'grow' }, d.day, h('div', { class: 'tiny dim', text: `${d.entries} entr${d.entries === 1 ? 'y' : 'ies'}${d.history ? ` · ${d.history} earlier version${d.history > 1 ? 's' : ''}` : ''}` })));
+  async function loadDays(all = false) {
+    try {
+      const r = await get('/api/v1/notebook/days'), shown = all ? r.days : r.days.slice(0, 14);
+      const more = r.days.length > shown.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => loadDays(true) }, `All ${r.days.length} days`) : null;
+      fill(list, r.days.length ? [shown.map(dayRow), more] : h('p', { class: 'empty', text: 'No notes yet.' }));
+      if (!day && r.days.length) location.hash = `#/notebook/${r.days[0].day}`;
+    } catch (e) { fail(list, e); }
+  }
+  async function showDay(d) {
+    try {
+      const r = await get(`/api/v1/notebook/day/${d}`);
+      const entries = card(dayName(d), r.entries.length ? r.entries.map((e) => entryView(d, e)) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
+      const history = h('details', {}, h('summary', { text: 'Earlier versions' }));
+      history.addEventListener('toggle', () => { if (history.open) showHistory(d, history); });
+      fill(pane, entries, card(null, history));
+    } catch (e) { fail(pane, e); }
+  }
+  function entryView(d, e) {
+    const text = h('div', { class: 'pre', text: e.text });
+    const node = h('div', { class: 'entry' }, h('div', { class: 'when', text: e.heading }), text);
+    const tools = h('div', { class: 'tools' });
+    const change = h('button', { class: 'btn small', type: 'button' }, 'Change');
+    change.addEventListener('click', () => {
+      const area = h('textarea', {}); area.value = e.text;
+      const save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
+      const back = h('button', { class: 'btn quiet small', type: 'button', onclick: () => showDay(d) }, 'Never mind');
+      save.addEventListener('click', async () => {
+        const ok = await doing(save, () => post(`/api/v1/notebook/day/${d}/entry`, { index: e.index, sha: e.sha, text: area.value }), 'Changed. The old words are kept in its earlier versions.');
+        if (ok) showDay(d);
+      });
+      text.replaceWith(area); fill(tools, save, back); area.focus();
+    });
+    const out = sure('Take out', 'Sure? (kept as an earlier version)', async (b) => {
+      const ok = await doing(b, () => post(`/api/v1/notebook/day/${d}/entry/remove`, { index: e.index, sha: e.sha }), 'Taken out. It can be put back from its earlier versions.');
+      if (ok) { showDay(d); loadDays(); }
+    });
+    addTo(tools, change, out); node.append(tools);
+    return node;
+  }
+  async function showHistory(d, into) {
+    try {
+      const r = await get(`/api/v1/notebook/day/${d}/history`);
+      for (const old of into.querySelectorAll('.entry, .empty, .split')) old.remove();
+      if (!r.versions.length) return addTo(into, h('p', { class: 'empty', text: 'None: nothing of this day was changed from here.' }));
+      for (const v of r.versions) {
+        const back = h('button', { class: 'btn small', type: 'button' }, 'Put back');
+        back.addEventListener('click', async () => { if (await doing(back, () => post(`/api/v1/notebook/day/${d}/history/put-back`, { id: v.id }), 'Put back, as an entry of its own.')) showDay(d); });
+        const drop = sure('Delete for good', 'Sure? It cannot come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { id: v.id }), 'Deleted for good.')) showHistory(d, into); });
+        addTo(into, h('div', { class: 'entry' }, h('div', { class: 'when', text: `${v.heading} · ${v.op === 'change' ? 'before a change' : 'taken out'} ${when(v.at)}` }), h('div', { class: 'pre dim', text: v.text }), h('div', { class: 'tools' }, back, drop)));
+      }
+      addTo(into, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow' }),
+        sure("Delete all of this day's", 'Sure? None can come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { all: true }), 'Deleted for good.')) { showHistory(d, into); loadDays(); } })));
+    } catch (e) { fail(into, e); }
+  }
+  loadDays();
+  if (day) showDay(day);
+}
+
+// ── memory ──
+function memoryView(main) {
+  const factsCard = card('What Puck remembers'), convCard = card('Conversations now'), receiptsCard = card('Deleted for good: the receipts');
+  const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'filter facts' });
+  const box = h('input', { type: 'text', placeholder: 'Remember that…', 'aria-label': 'a new fact' });
+  const keep = h('button', { class: 'btn', type: 'button' }, 'Remember');
+  main.append(h('h1', { text: 'Memory' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), keep)), factsCard, convCard, receiptsCard));
+  keep.addEventListener('click', async () => {
+    const text = box.value.trim(); if (!text) return box.focus();
+    const r = await doing(keep, () => post('/api/v1/memory/remember', { text }), (r) => r.said);
+    if (r) { box.value = ''; loadFacts(); }
+  });
+  let facts = [];
+  filter.addEventListener('input', () => drawFacts());
+  function drawFacts() {
+    const q = filter.value.trim().toLowerCase(), shown = facts.filter((f) => !q || f.text.toLowerCase().includes(q) || f.about.join(' ').toLowerCase().includes(q));
+    fill(factsCard, h('h2', { text: `What Puck remembers (${facts.length})` }), filter,
+      shown.length ? shown.map(factView) : h('p', { class: 'empty', text: facts.length ? 'None like that.' : 'Nothing yet. Say "remember that …", or write it above.' }));
+  }
+  function factView(f) {
+    const words = h('div', { class: 'grow' }, h('div', { text: f.text }), h('div', { class: 'tiny dim' },
+      [f.on ? `learned ${f.on}` : 'written by you', f.told ? 'you asked' : null, f.kind || null, f.about.length ? `about ${f.about.join(', ')}` : null].filter(Boolean).join(' · ')),
+      f.from.length ? h('details', { class: 'tiny' }, h('summary', { text: 'what it was learned from' }), f.from.map((w) => h('div', { class: 'dim pre', text: `“${w}”` }))) : null);
+    const change = h('button', { class: 'btn small', type: 'button' }, 'Change');
+    change.addEventListener('click', () => {
+      const input = h('input', { type: 'text' }); input.value = f.text;
+      const save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
+      save.addEventListener('click', async () => { if (await doing(save, () => post('/api/v1/memory/change', { text: f.text, on: f.on, new: input.value }), 'Changed.')) loadFacts(); });
+      fill(words, input, h('div', { class: 'split', style: { 'margin-top': '6px' } }, save, h('button', { class: 'btn quiet small', type: 'button', onclick: drawFacts }, 'Never mind')));
+      input.focus();
+    });
+    const forget = sure('Forget', "Sure? Puck won't learn it again", async (b) => { if (await doing(b, () => post('/api/v1/memory/forget', { text: f.text, on: f.on }), 'Forgotten.')) loadFacts(); });
+    // Delete for good: first what it would delete (what you said, when), then exactly that, or nothing.
+    const gone = h('button', { class: 'btn small', type: 'button' }, 'Delete for good');
+    gone.addEventListener('click', async () => {
+      const p = await doing(gone, () => post('/api/v1/memory/delete/preview', { text: f.text, on: f.on }));
+      if (!p) return;
+      if (!p.exchanges.length) { toast('Nothing kept that it was learned from (or too short to tell apart): Forget takes it out of the memory.', 'amber'); return; }
+      const go = sure(`Delete these ${p.exchanges.length} for good`, 'Sure? They cannot come back', async (b) => {
+        const r = await doing(b, () => post('/api/v1/memory/delete', { text: f.text, on: f.on, confirm: p.confirm }));
+        if (r) { toast(r.said || r.verdict, r.verdict && /left|still/.test(r.verdict) ? 'amber' : ''); loadFacts(); loadReceipts(); }
+      });
+      fill(words, h('div', { class: 'small dim', text: 'Deleting it for good deletes what it was learned from, from everywhere Puck keeps it:' }),
+        p.exchanges.map((e) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow' },
+          h('div', { class: 'tiny dim', text: `${e.day} ${e.at}` }), h('div', { class: 'pre', text: `you: ${e.heard}` }),
+          e.said ? h('div', { class: 'pre dim', text: `Puck: ${e.said}` }) : null))),
+        h('div', { class: 'split', style: { 'margin-top': '6px' } }, go, h('button', { class: 'btn quiet small', type: 'button', onclick: drawFacts }, 'Never mind')));
+    });
+    return h('div', { class: 'row dot' }, words, h('div', { class: 'split' }, change, forget, gone));
+  }
+  async function loadFacts() { try { facts = (await get('/api/v1/memory')).facts; drawFacts(); } catch (e) { fail(factsCard, e); } }
+  async function loadConversations() {
+    try {
+      const r = await get('/api/v1/conversations');
+      fill(convCard, h('h2', { text: 'Conversations now' }), r.conversations.length ? r.conversations.map((c) => h('details', {},
+        h('summary', { text: `${c.sim ? 'simulator' : c.key} · ${c.messages} messages · quiet for ${span(c.idle_s)}${c.fullness !== null ? ` · memory ${Math.round(c.fullness * 100)}% full` : ''}` }),
+        c.latest.map((m) => h('div', { class: `row dot${m.role === 'user' ? '' : ' off'}` }, h('div', { class: 'grow' },
+          h('div', { class: 'tiny dim', text: `${m.role === 'user' ? 'you' : 'Puck'}${m.marks.length ? ` · ${m.marks.join(', ')}` : ''}` }), h('div', { class: 'pre', text: m.text })))))) :
+        h('p', { class: 'empty', text: 'None: the last day is quiet.' }));
+    } catch (e) { fail(convCard, e); }
+  }
+  async function loadReceipts() {
+    try {
+      const r = await get('/api/v1/receipts');
+      fill(receiptsCard, h('h2', { text: 'Deleted for good: the receipts' }), h('p', { class: 'small dim', text: 'What was deleted, from where, and how every file was checked after. Never the words.' }),
+        r.receipts.length ? r.receipts.map((x) => {
+          const check = h('button', { class: 'btn small', type: 'button' }, 'Check again');
+          check.addEventListener('click', () => doing(check, () => post('/api/v1/receipts/check', { name: x.name }), (v) => `Checked again: ${v.verdict}`));
+          return h('div', { class: `row dot${x.verdict && /left|still|can't/.test(x.verdict) ? ' warn' : ''}` }, h('div', { class: 'grow' }, x.said || x.verdict || x.name, h('div', { class: 'tiny dim', text: `${when(x.when)} · ${x.name}` })), check);
+        }) : h('p', { class: 'empty', text: 'Nothing has been deleted for good yet.' }));
+    } catch (e) { fail(receiptsCard, e); }
+  }
+  loadFacts(); loadConversations(); loadReceipts();
+}
+
+// ── settings ──
+function settingsView(main) {
+  const tuned = card('Tuning'), persona = card('Personality'), voice = card('Voice'), only = card('Only answer me'), doors = card('Who can come in');
+  main.append(h('h1', { text: 'Settings' }), h('p', { class: 'dim small', text: 'Kept for good on the box (data/settings.json, over puck.env). Each says what it will do before it is saved.' }),
+    h('div', { class: 'stack' }, tuned, h('div', { class: 'grid' }, persona, voice, only, doors)));
+  let restart = null;
+  async function load() {
+    let s;
+    try { s = await get('/api/v1/settings'); } catch (e) { return fail(tuned, e); }
+    restart = s.restart;
+    const waiting = s.tunables.some((t) => t.waiting && t.takes === 'restart');
+    fill(tuned, h('h2', { text: 'Tuning' }), s.tunables.map(tunableView),
+      h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('div', { class: `grow small ${waiting ? 'amber' : 'dim'}`, text: `${waiting ? 'Some changes wait for a restart. ' : ''}${s.restart.how}` }),
+        s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), 'Restarting: back in a few seconds.')) setTimeout(load, 9000); }) : null));
+    if (s.personality) {
+      const slider = (key, label, about) => {
+        const out = h('span', { class: 'teal', text: `${s.personality[key]}%` });
+        const r = h('input', { type: 'range', min: '0', max: '100', step: '5', value: String(s.personality[key]), 'aria-label': label });
+        r.addEventListener('input', () => { out.textContent = `${r.value}%`; });
+        r.addEventListener('change', () => doing(null, () => post('/api/v1/settings/personality', { [key]: Number(r.value) }), `${label}: ${r.value}%, from the next reply.`));
+        return [h('label', { class: 'field' }, `${label} `, out), r, h('div', { class: 'tiny dim', text: about })];
+      };
+      fill(persona, h('h2', { text: 'Personality' }), slider('humor', 'Humor', 'How often a dry joke gets in.'), slider('honesty', 'Honesty', 'How bluntly Puck says what it thinks.'));
+    } else fill(persona, h('h2', { text: 'Personality' }), h('p', { class: 'empty', text: 'Not loaded.' }));
+    if (s.voice) {
+      const names = h('div', { class: 'chips' }, s.voice.names.map((n) => {
+        const b = h('button', { class: `btn small${n === s.voice.current ? ' on' : ''}`, type: 'button', 'aria-pressed': n === s.voice.current ? 'true' : 'false' }, n);
+        b.addEventListener('click', async () => { if (await doing(b, () => post('/api/v1/settings/voice', { name: n }), `Puck speaks as ${n} now.`)) load(); });
+        return b;
+      }));
+      const pace = h('span', { class: 'teal', text: `${s.voice.speed_percent}%` });
+      const r = h('input', { type: 'range', min: '50', max: '200', step: '5', value: String(s.voice.speed_percent), 'aria-label': 'speaking pace' });
+      r.addEventListener('input', () => { pace.textContent = `${r.value}%`; });
+      r.addEventListener('change', () => doing(null, () => post('/api/v1/settings/voice', { percent: Number(r.value) }), `Pace ${r.value}%.`));
+      fill(voice, h('h2', { text: 'Voice' }), names, h('label', { class: 'field' }, 'Pace ', pace), r,
+        h('div', { class: 'tiny dim', text: 'Changing the voice has Puck record its greetings again: a few seconds of its voice.' }));
+    } else fill(voice, h('h2', { text: 'Voice' }), h('p', { class: 'empty', text: "Speech isn't loaded yet." }));
+    if (s.only_me) {
+      const sw = switchFor(s.only_me.on, async (on, el) => {
+        el.setAttribute('aria-checked', on ? 'true' : 'false');
+        const r = await doing(null, () => post('/api/v1/settings/only-me', { on }));
+        if (r) { toast(r.said); el.setAttribute('aria-checked', r.on ? 'true' : 'false'); } else el.setAttribute('aria-checked', on ? 'false' : 'true');
+      });
+      if (!s.only_me.available || !s.only_me.known) sw.disabled = !s.only_me.on;
+      fill(only, h('div', { class: 'split' }, h('h2', { class: 'grow', text: 'Only answer me' }), sw), h('p', { class: 'small dim', text: s.only_me.said }),
+        h('p', { class: 'tiny faint', text: 'Measured weak so far: it can still answer someone else, and miss you.' }));
+    } else fill(only, h('h2', { text: 'Only answer me' }), h('p', { class: 'empty', text: "Puck can't tell voices apart here." }));
+    try {
+      const ss = (await get('/api/v1/sessions')).sessions;
+      fill(doors, h('h2', { text: 'Who can come in' }), h('p', { class: 'small dim', text: 'The token, and these browsers signed in with it.' }),
+        ss.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, x.agent || 'a browser', h('div', { class: 'tiny dim', text: `since ${when(x.made)} · seen ${when(x.seen)}` })))),
+        h('div', { class: 'split', style: { 'margin-top': '8px' } },
+          sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) signedOut(); }),
+          sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) signedOut(); }, 'small amber')));
+    } catch (e) { fail(doors, e); }
+  }
+  function tunableView(t) {
+    const preview = h('div');
+    const where = [t.puck_env !== null ? `puck.env: ${show(t, t.puck_env)}` : `default: ${show(t, t.default)}`, t.saved !== null ? `yours: ${show(t, t.saved)}` : null,
+      t.waiting ? `running with ${show(t, t.running)} until ${t.takes === 'night' ? 'tonight' : 'a restart'}` : null].filter(Boolean).join(' · ');
+    let control;
+    const propose = async (value) => {
+      try {
+        const p = await post('/api/v1/settings/preview', { key: t.key, value });
+        const save = h('button', { class: 'btn small', type: 'button' }, 'Save');
+        save.addEventListener('click', async () => { if (await doing(save, () => post('/api/v1/settings', { key: t.key, value }), (r) => `Saved: ${r.effect || t.name} (${r.takes}).`)) load(); });
+        const never = h('button', { class: 'btn quiet small', type: 'button', onclick: load }, 'Never mind');
+        fill(preview, h('div', { class: 'preview' }, h('div', { text: p.effect }), h('div', { class: 'tiny dim', text: `Takes effect ${p.takes}.${p.restart_needed ? ' Puck needs a restart for it.' : ''}${p.back_to_puck_env ? ' Back to what puck.env says.' : ''}` }),
+          h('div', { class: 'split', style: { 'margin-top': '6px' } }, save, never)));
+      } catch (e) { toast(e.message, 'amber'); }
+    };
+    if (t.kind === 'switch') control = switchFor(t.value, (on, el) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); propose(on); });
+    else {
+      control = h('input', { type: 'number', min: String(t.low), max: String(t.high), value: String(t.value), style: { width: '110px' }, 'aria-label': t.name });
+      control.addEventListener('change', () => propose(Number(control.value)));
+    }
+    const reset = t.saved !== null ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => propose(null) }, 'back to puck.env') : null;
+    return h('div', { class: `row dot${t.waiting ? ' warn' : ''}` }, h('div', { class: 'grow' }, h('div', { class: 'split' }, h('strong', { class: 'grow', text: t.name }), control),
+      h('div', { class: 'small dim', text: t.about }), h('div', { class: 'tiny faint', text: `${where}${t.unit ? ` · in ${t.unit}` : ''} · ${t.key}` }), reset, preview));
+  }
+  const show = (t, v) => (t.kind === 'switch' ? (v ? 'on' : 'off') : String(v));
+  load();
+}
+
+// ── machines ──
+function machinesView(main) {
+  const top = card(null), list = h('div', { class: 'grid' });
+  main.append(h('h1', { text: 'Machines' }), h('div', { class: 'stack' }, top, list));
+  let machines = [];
+  async function load(fresh) {
+    try {
+      const m = await get('/api/v1/machines'); machines = m.machines;
+      const sw = switchFor(m.standing_down, async (on, el) => {
+        const r = await doing(null, () => post('/api/v1/machines/stand-down', { on }), on ? 'Puck stands down: it acts on none of your machines.' : 'Puck may act on your machines again.');
+        if (r) el.setAttribute('aria-checked', r.standing_down ? 'true' : 'false');
+      }, 'amber');
+      const ask = h('button', { class: 'btn small', type: 'button' }, 'Ask them again');
+      ask.addEventListener('click', () => readings(true, ask));
+      fill(top, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', { text: m.standing_down ? 'Standing down' : 'Puck may act on them' }),
+        h('div', { class: 'small dim', text: m.standing_down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run, and nothing from this page.' })), sw),
+        h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow tiny faint', text: 'Each machine is asked when this page opens, at most once a minute.' }), ask),
+        (m.sticks || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Puck sticks connected now' }),
+          m.sticks.map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${s.stick} stick · ${s.fw || '?'} · ${(s.devices || []).map((d) => d.product || d.dev).join(', ') || 'nothing plugged in'}` })))) : null,
+        (m.prints_waiting || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Waiting to print: say "print it on the Prusa" on your watch' }),
+          m.prints_waiting.map((p) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${p.called} · ${p.minutes ?? '?'} min · ${p.grams != null ? Math.round(p.grams) : '?'} g ${p.material || ''} · for ${p.printer || 'any printer that may start prints'}` })))) : null);
+      draw({});
+      readings(fresh);
+    } catch (e) { fail(top, e); }
+  }
+  function draw(state) {
+    fill(list, machines.length ? machines.map((m) => {
+      const r = state[m.id];
+      return h('section', { class: `card${r && !r.ok ? ' warn' : ''}` }, h('div', { class: 'split' }, h('h2', { class: 'grow', text: m.called }), chip(m.kind, 'plain')),
+        h('div', { class: 'tiny faint', text: `${m.address || 'here'} · may ${m.scopes.join(' and ')} · ${m.names.slice(0, 4).join(', ')}` }),
+        r ? h('div', { style: { 'margin-top': '8px' } }, r.lines.map((l) => h('div', { class: `row dot${r.ok ? (r.busy ? ' warn' : '') : ' bad'}` }, h('div', { class: 'grow', text: l }))), r.trouble ? h('p', { class: 'amber small', text: r.trouble }) : null) :
+          h('p', { class: 'dim small', text: 'Asking…' }));
+    }) : h('section', { class: 'card' }, h('p', { class: 'empty', text: 'No machines enrolled: tools/puck machines add.' })));
+  }
+  async function readings(fresh, button) {
+    const r = await doing(button, () => get(`/api/v1/machines/status${fresh ? '?fresh=1' : ''}`));
+    if (r) draw(Object.fromEntries(r.machines.map((x) => [x.id, x])));
+  }
+  load(false);
+}
+
+// ── Puck's own ──
+function puckView(main) {
+  const fixesCard = card('Fixes to its own code'), skillsCard = card('Skills'), routinesCard = card('Routines'), wishesCard = card('Wish list');
+  main.append(h('h1', { text: "Puck's own" }), h('div', { class: 'grid' }, fixesCard, skillsCard, routinesCard, wishesCard));
+  get('/api/v1/fixes').then((r) => fill(fixesCard, h('h2', { text: 'Fixes to its own code' }),
+    h('p', { class: 'small dim', text: 'Drafted at night. Approving one happens on the watch screen only, signed with its key: never here.' }),
+    r.fixes.length ? r.fixes.slice(0, 30).map((f) => h('div', { class: `row dot${f.state === 'drafted' ? ' warn' : f.state === 'shipped' ? '' : ' off'}` }, h('div', { class: 'grow' },
+      f.title, h('div', { class: 'tiny dim', text: `${f.state}${f.state === 'drafted' ? ': waiting for you on the watch' : ''} · ${f.changed || ''} · ${when(f.made)}${f.why ? ` · ${f.why}` : ''}` })))) :
+      h('p', { class: 'empty', text: 'None drafted yet.' }))).catch((e) => fail(fixesCard, e));
+  get('/api/v1/skills').then((r) => fill(skillsCard, h('h2', { text: `Skills (${r.skills.length})` }),
+    r.skills.map((s) => h('div', { class: `row dot${s.origin === 'yours' ? '' : ' off'}` }, h('div', { class: 'grow' }, s.name, h('div', { class: 'tiny dim', text: `I can ${s.said}${s.origin === 'yours' ? ` · yours, approved ${s.approved || ''}` : s.origin === 'routine' ? ' · a routine' : ''}${s.does ? ' · changes things' : ''}` })))),
+    r.waiting.length ? [h('h3', { text: 'Waiting for your approval' }), r.waiting.map((w) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow' }, w.name, h('div', { class: 'tiny dim', text: w.why }))))] : null,
+    h('p', { class: 'tiny faint' }, 'Approve one with ', h('code', { text: 'PUCK_TTY=1 tools/puck skills approve NAME' }), ': it shows the code first.'))).catch((e) => fail(skillsCard, e));
+  get('/api/v1/routines').then((r) => fill(routinesCard, h('h2', { text: 'Routines' }), r.routines.length ? r.routines.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' },
+    `“${x.words}”`, h('div', { class: 'small dim', text: x.steps.join(' → ') }), h('div', { class: 'tiny faint', text: x.taught ? `taught ${x.taught}` : '' })))) :
+    h('p', { class: 'empty', text: 'None yet: say "when I say X, …".' }))).catch((e) => fail(routinesCard, e));
+  get('/api/v1/wishes').then((r) => fill(wishesCard, h('h2', { text: 'Wish list' }), r.wishes.length ? r.wishes.map((w) => h('div', { class: `row dot${w.done ? ' off' : w.draft ? ' warn' : ''}` }, h('div', { class: 'grow' },
+    w.text, h('div', { class: 'tiny dim', text: [w.wished ? `wished ${w.wished}` : null, w.done ? 'granted' : null, w.draft ? `drafted as ${w.draft}` : null].filter(Boolean).join(' · ') }),
+    w.notes.length ? h('details', { class: 'tiny' }, h('summary', { text: `${w.notes.length} note${w.notes.length > 1 ? 's' : ''}` }), w.notes.map((n) => h('div', { class: 'dim', text: `${n.what} ${n.day}: ${n.rest}` }))) : null))) :
+    h('p', { class: 'empty', text: 'None yet: say "I wish you could …".' }))).catch((e) => fail(wishesCard, e));
+}
+
+// ── to-do ──
+function todoView(main) {
+  const box = h('input', { type: 'text', placeholder: 'Something to do', 'aria-label': 'something to do' });
+  const add = h('button', { class: 'btn', type: 'button' }, 'Add');
+  const list = card(null);
+  main.append(h('h1', { text: 'To-do' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add)), list));
+  const go = async () => { const text = box.value.trim(); if (!text) return box.focus(); if (await doing(add, () => post('/api/v1/todo', { text }), 'Added.')) { box.value = ''; load(); } };
+  add.addEventListener('click', go); box.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  async function load() {
+    try {
+      const items = (await get('/api/v1/todo')).items, open = items.filter((i) => !i.done), done = items.filter((i) => i.done);
+      fill(list, h('h2', { text: `Open (${open.length})` }), open.length ? open.map((i) => {
+        const tick = h('button', { class: 'switch', role: 'checkbox', type: 'button', 'aria-checked': 'false', 'aria-label': `cross off ${i.text}` });
+        tick.addEventListener('click', async () => { tick.setAttribute('aria-checked', 'true'); if (await doing(null, () => post('/api/v1/todo/done', { text: i.text }), 'Crossed off.')) load(); else tick.setAttribute('aria-checked', 'false'); });
+        const drop = sure('×', 'Take it off?', async (b) => { if (await doing(b, () => post('/api/v1/todo/remove', { text: i.text }), 'Taken off.')) load(); }, 'quiet small');
+        return h('div', { class: 'row' }, tick, h('div', { class: 'grow' }, i.text, h('div', { class: 'tiny faint', text: i.dates })), drop);
+      }) : h('p', { class: 'empty', text: 'Nothing to do. Imagine that.' }),
+      done.length ? h('details', { style: { 'margin-top': '10px' } }, h('summary', { text: `Done (${done.length})` }), done.slice(-50).reverse().map((i) => h('div', { class: 'row dot off' }, h('div', { class: 'grow faint' }, i.text, h('div', { class: 'tiny', text: i.dates }))))) : null);
+    } catch (e) { fail(list, e); }
+  }
+  load();
+}
+
+// ── the log ──
+function logsView(main) {
+  const state = { day: '', stream: 'server', level: 'INFO', q: '' };
+  const dayPick = h('select', { 'aria-label': 'day' }), words = h('input', { type: 'search', placeholder: 'words', 'aria-label': 'words' });
+  const levels = h('div', { class: 'chips' }), streams = h('div', { class: 'chips' }), lines = h('div', { class: 'log' });
+  const info = h('div', { class: 'tiny faint' });
+  let follow = true;
+  const followSw = switchFor(true, (on, el) => { follow = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); });
+  main.append(h('h1', { text: 'Log' }), card(null, h('div', { class: 'split' }, h('div', { style: { width: '150px' } }, dayPick), streams, levels, h('div', { class: 'grow' }, words),
+    h('span', { class: 'small dim', text: 'follow' }), followSw), info, lines));
+  const pills = (into, values, key) => fill(into, values.map((v) => {
+    const b = h('button', { class: `btn small${state[key] === v ? ' on' : ''}`, type: 'button', 'aria-pressed': state[key] === v ? 'true' : 'false' }, v.toLowerCase());
+    b.addEventListener('click', () => { state[key] = v; pills(into, values, key); load(); });
+    return b;
+  }));
+  pills(levels, ['DEBUG', 'INFO', 'WARNING', 'ERROR'], 'level'); pills(streams, ['server', 'nightly'], 'stream');
+  let typing = 0;
+  words.addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(() => { state.q = words.value.trim(); load(); }, 300); });
+  dayPick.addEventListener('change', () => { state.day = dayPick.value; load(); });
+  async function load() {
+    const q = new URLSearchParams({ stream: state.stream, level: state.level, limit: '500' });
+    if (state.day) q.set('day', state.day); if (state.q) q.set('q', state.q);
+    try {
+      const r = await get(`/api/v1/logs?${q}`);
+      if (!dayPick.options.length || dayPick.options.length !== r.days.length) {
+        fill(dayPick, r.days.map((d) => h('option', { value: d, text: d })));
+      }
+      dayPick.value = r.day;
+      info.textContent = `${r.matched} line${r.matched === 1 ? '' : 's'}${r.matched > r.lines.length ? `, the newest ${r.lines.length} shown` : ''} · Puck keeps ${r.kept_days} days`;
+      const atEnd = lines.scrollTop + lines.clientHeight >= lines.scrollHeight - 30;
+      fill(lines, r.lines.length ? r.lines.map((l) => h('div', { class: `line ${l.level}` }, h('span', { class: 'at', text: l.at }), h('span', { class: 'lvl', text: l.level.toLowerCase() }),
+        h('span', { class: 'msg' }, h('span', { class: 'from', text: `${l.from.replace(/^puck_server\./, '')} ` }), l.message))) : h('p', { class: 'empty', text: 'No lines like that.' }));
+      if (atEnd || !lines.dataset.seen) { lines.scrollTop = lines.scrollHeight; lines.dataset.seen = '1'; }
+    } catch (e) { fail(lines, e); }
+  }
+  return every(4000, () => { if (follow || !lines.dataset.seen) load(); });
+}
+
+// ── nightly ──
+function nightlyView(main, [day]) {
+  const list = h('div', { class: 'days' }), pane = card(null), bench = card('Benchmark: Puck drafting its own fixes');
+  main.append(h('h1', { text: 'Nightly' }), h('div', { class: 'cols' }, h('div', { class: 'stack' }, card('Reports', list)), h('div', { class: 'stack' }, pane, bench)));
+  get('/api/v1/reports').then(async (r) => {
+    const pick = day || r.days[0];
+    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === pick ? ' here' : ''}`, tabindex: '0', onclick: () => { location.hash = `#/nightly/${d}`; } }, h('div', { class: 'grow', text: d }))) :
+      h('p', { class: 'empty', text: 'No reports yet.' }));
+    if (pick) { try { const rep = await get(`/api/v1/reports/${pick}`); fill(pane, h('h2', { text: `What Puck got wrong · ${pick}` }), markdown(rep.markdown)); } catch (e) { fail(pane, e); } }
+    else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
+  }).catch((e) => fail(list, e));
+  get('/api/v1/bench').then((r) => fill(bench, h('h2', { text: 'Benchmark: Puck drafting its own fixes' }), r.runs.length ? r.runs.map((run) => h('div', { class: 'stack' },
+    h('h3', { text: `${run.run}: ${run.fixed} of ${run.tasks} fixed` }), dots(run.tasks ? run.fixed / run.tasks : 0, 30),
+    run.shapes.map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, s.shape, h('span', { class: 'small dim', text: `  ${s.fixed}/${s.tasks}` })), dots(s.tasks ? s.fixed / s.tasks : 0, 12))))) :
+    h('p', { class: 'empty', text: 'No benchmark results on this machine.' }))).catch((e) => fail(bench, e));
+}
+
+// ── readings (the NanoDrop's): each spectrum drawn in Puck's own dots ──
+const KIND = { dsdna: 'dsDNA', rna: 'RNA', ssdna: 'ssDNA' };
+const SERIES = ['94,242,214', '255,181,71', '235,240,245', '154,92,255'];   // the one shown, then up to three to compare
+const fmtNg = (v) => (v === null || v === undefined ? '—' : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(1));
+
+// A spectrum, or several, as glowing dots along each line (brighter and whiter the higher, as on the watch), faint
+// dotted marks where nucleic acids are read, and nothing else: no grid. Returns how to read a point back off it.
+function spectrumChart(canvas, series, marks = [230, 260, 280]) {
+  const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  if (!series.length || W < 50) return null;
+  const pad = { l: 44, r: 12, t: 12, b: 30 };
+  const first = series[0], x0 = first.x0, x1 = first.x0 + first.dx * (first.y.length - 1);
+  let lo = 0, hi = 0.5;
+  for (const s of series) for (const v of s.y) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  hi *= 1.06;
+  const X = (x) => pad.l + (x - x0) / (x1 - x0) * (W - pad.l - pad.r);
+  const Y = (v) => H - pad.b - (v - lo) / (hi - lo) * (H - pad.t - pad.b);
+  g.font = '11px Fredoka, ui-rounded, system-ui, sans-serif'; g.textAlign = 'center';
+  for (const m of marks) {
+    if (m < x0 || m > x1) continue;
+    const x = X(m);
+    g.fillStyle = 'rgba(94,242,214,.2)';
+    for (let y = pad.t; y < H - pad.b; y += 6) g.fillRect(x - 0.5, y, 1, 1.6);
+    g.fillStyle = 'rgba(160,170,180,.75)'; g.fillText(String(m), x, H - pad.b + 17);
+  }
+  g.fillStyle = 'rgba(94,242,214,.16)';
+  for (let x = pad.l; x < W - pad.r; x += 6) g.fillRect(x, Y(0) - 0.5, 1.6, 1);
+  g.textAlign = 'right'; g.fillStyle = 'rgba(160,170,180,.75)';
+  g.fillText(hi >= 10 ? (hi / 1.06).toFixed(0) : (hi / 1.06).toFixed(2), pad.l - 8, Y(hi / 1.06) + 4);
+  g.fillText('0', pad.l - 8, Y(0) + 4);
+  series.forEach((s, k) => {
+    const pts = s.y.map((v, i) => [X(s.x0 + s.dx * i), Y(v)]);
+    const step = k ? 3.4 : 3.1, span = H - pad.t - pad.b;   // (closer, the glows add up to a neon tube)
+    g.shadowBlur = k ? 5 : 7; g.shadowColor = `rgba(${s.rgb},.8)`;
+    let left = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const [ax, ay] = pts[i - 1], [bx, by] = pts[i], len = Math.hypot(bx - ax, by - ay);
+      let d = left;
+      for (; d < len; d += step) {
+        const t = d / len, x = ax + (bx - ax) * t, y = ay + (by - ay) * t, up = Math.max(0, Math.min(1, 1 - (y - pad.t) / span));
+        if (k === 0) {   // the one shown: teal, whiter towards the top, as the watch's card
+          const w = up * up, c = [94 + (214 - 94) * w, 242 + (255 - 242) * w, 214 + (244 - 214) * w].map(Math.round);
+          g.fillStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.55 + 0.45 * up).toFixed(3)})`;
+        } else g.fillStyle = `rgba(${s.rgb},.75)`;
+        g.beginPath(); g.arc(x, y, k ? 1.3 : 1.6, 0, 6.2832); g.fill();
+      }
+      left = d - len;
+    }
+    g.shadowBlur = 0;
+  });
+  return { at: (px) => x0 + (px - pad.l) / (W - pad.l - pad.r) * (x1 - x0), x0, x1 };
+}
+
+function readingsView(main, [machine, day, stem]) {
+  const list = h('div', { class: 'days readings' }), chartCard = card(null), info = card(null);
+  // The Qubit has no network: its readings come off its USB drive (Data, then the USB icon) as a CSV, taken in here.
+  const file = h('input', { type: 'file', accept: '.csv,text/csv', 'aria-label': "the Qubit's CSV" });
+  const takeIn = h('button', { class: 'btn small', type: 'button' }, 'Take them in');
+  const importSaid = h('div', { class: 'small' });
+  takeIn.addEventListener('click', async () => {
+    const f = file.files && file.files[0]; if (!f) return file.click();
+    if (f.size > 900000) { toast('That file is too big to be a Qubit\'s.', 'amber'); return; }
+    const r = await doing(takeIn, async () => post('/api/v1/readings/qubit/import', { csv: await f.text(), name: f.name }));
+    if (!r) return;
+    toast(r.added ? `${r.added} new reading${r.added === 1 ? '' : 's'} from the Qubit${r.already ? ` (${r.already} already here)` : ''}.` : `Nothing new: all ${r.already} were already here.`);
+    fill(importSaid, r.problems.map((x) => h('div', { class: 'amber tiny', text: x })));
+    file.value = '';
+    const fresh = await get('/api/v1/readings'); all = fresh.readings;
+    if (r.readings.length) picked = r.readings[0].id;
+    drawList(); showPicked();
+  });
+  addTo(main, h('h1', { text: 'Readings' }), h('div', { class: 'cols' },
+    h('div', { class: 'stack' }, card('Add Qubit readings', h('p', { class: 'tiny dim', text: "On the Qubit: Data, then the USB icon. Then pick the .CSV from its drive here: only readings not here already are added." }),
+      file, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow' }), takeIn), importSaid), card('Readings', list)),
+    h('div', { class: 'stack' }, chartCard, info)));
+  let all = [], picked = machine && day && stem ? `${machine}/${day}/${stem}` : null, compare = [], wide = false, chart = null;
+  const got = new Map();
+  const one = async (id) => { if (!got.has(id)) got.set(id, await get(`/api/v1/readings/${id}`)); return got.get(id); };
+  const canvas = h('canvas', { class: 'spectrum', 'aria-label': 'the spectrum' });
+  const readout = h('div', { class: 'tiny dim readout', text: 'Point at the curve for a value.' });
+  const legend = h('div', { class: 'legend' });
+  const range = switchFor(false, async (on, el) => { wide = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); draw(); });
+  canvas.addEventListener('mousemove', (e) => {
+    if (!chart) return;
+    const nm = chart.at(e.offsetX); if (nm < chart.x0 || nm > chart.x1) return;
+    const parts = shown().map(([r, s]) => { const i = Math.round((nm - s.x0) / s.dx); const v = s.y[Math.max(0, Math.min(s.y.length - 1, i))];
+      return `${r.day} ${r.time.slice(0, 5)}: ${v.toFixed(3)}`; });
+    readout.textContent = `${Math.round(nm)} nm · absorbance at 10 mm · ${parts.join(' · ')}`;
+  });
+  canvas.addEventListener('mouseleave', () => { readout.textContent = 'Point at the curve for a value.'; });
+  function shown() {
+    return [picked, ...compare].filter(Boolean).map((id) => got.get(id)).filter(Boolean)
+      .map((r, k) => [r, { ...(wide ? r.wide : r.curve), rgb: SERIES[k] }]);
+  }
+  function draw() { chart = spectrumChart(canvas, shown().map(([, s]) => s)); }
+  function toggle(id) {
+    if (id === picked) return;
+    compare = compare.includes(id) ? compare.filter((x) => x !== id) : [...compare, id].slice(-3);
+    showPicked(); drawList();
+  }
+  function drawList() {
+    const rows = []; let last = null;
+    for (const r of all) {
+      if (r.day !== last) { rows.push(h('h3', { text: dayName(r.day) })); last = r.day; }
+      const inCmp = compare.includes(r.id), here = r.id === picked, qubit = r.instrument === 'qubit';
+      const add = here || qubit || (got.get(picked) && got.get(picked).instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
+        onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id); } }, inCmp ? '−' : '+');
+      const value = r.ng_ul != null ? fmtNg(r.ng_ul) : (r.notes[0] || '—');
+      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0', onclick: () => { location.hash = `#/readings/${r.id}`; } },
+        h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${r.ng_ul != null ? ' ng/µL' : ''} ${KIND[r.kind] || r.kind}` })),
+          h('div', { class: 'tiny dim', text: (qubit ? [r.time.slice(0, 5), 'Qubit', r.sample || null] :
+            [r.time.slice(0, 5), r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
+        add));
+    }
+    fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure".' }));
+  }
+  async function showPicked() {
+    if (!picked) { fill(chartCard, h('p', { class: 'empty', text: 'Pick a reading.' })); clear(info); return; }
+    try {
+      await Promise.all([picked, ...compare].map(one));
+      const r = got.get(picked), sm = r.summary || {};
+      if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
+      fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip plain', style: { '--c': `rgb(${s.rgb})` } },
+        `${x.day} ${x.time.slice(0, 5)} · ${fmtNg(x.ng_ul)}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
+      fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${fmtNg(r.ng_ul)} `, h('span', { class: 'small dim', text: `ng/µL ${KIND[r.kind] || r.kind}` })),
+        h('div', { class: 'tiny dim', text: `${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` })),
+        h('label', { class: 'split tiny dim' }, 'whole spectrum', range)), canvas, readout, legend);
+      draw();
+      const blank = sm.blank_at ? new Date(sm.blank_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : null;
+      fill(info, h('h2', { text: 'This reading' }), kv('260/280', r.r280 != null ? r.r280.toFixed(2) : '—', '260/230', r.r230 != null ? r.r230.toFixed(2) : '—',
+        'A260 (10 mm)', r.a260_10mm != null ? r.a260_10mm.toFixed(3) : '—', 'read at', r.read_at || '—',
+        sm.a260_1mm !== undefined ? 'A260 at 1 mm' : null, sm.a260_1mm, sm.ratio_used !== undefined ? 'paths\' ratio used' : null, sm.ratio_used,
+        sm.ratio_measured ? 'ratio measured here' : null, sm.ratio_measured ? Number(sm.ratio_measured).toFixed(3) : null,
+        'blank from', blank, 'exposure', sm.integration_ms ? `${sm.integration_ms} ms` : null),
+        r.notes.map((n) => h('p', { class: 'amber small', text: n })),
+        r.corrected ? h('p', { class: 'amber small', text: `Corrected ${r.corrected.on || ''}: ${r.corrected.why || ''} It was ${fmtNg(r.corrected.was && r.corrected.was.ng_ul)} ng/µL.` }) : null,
+        h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn small', href: r.csv, download: '' }, 'The raw spectrum (CSV)'),
+          h('a', { class: 'btn quiet small', href: `#/notebook/${r.day}` }, 'That day in the notebook')));
+    } catch (e) { fail(chartCard, e); }
+  }
+  function showQubit(r, sm) {
+    chart = null;
+    const tube = sm.tube || {}, stock = sm.stock || {};
+    fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' },
+      h('h2', {}, r.ng_ul != null ? `${fmtNg(r.ng_ul)} ` : `${r.notes[0] || '—'} `, h('span', { class: 'small dim', text: `${r.ng_ul != null ? 'ng/µL ' : ''}${r.kind}` })),
+      h('div', { class: 'tiny dim', text: `${dayName(r.day)}, ${r.time} · Qubit${r.sample ? ` · ${r.sample}` : ''}` })), chip('fluorescence', 'plain')),
+      r.notes.length ? h('p', { class: 'amber small', text: `The Qubit said: ${r.notes[0]}. Out of the assay's range: dilute it, or use the other kit.` }) : null,
+      h('div', { style: { 'margin-top': '12px' } }), kv('in the original sample', stock.value != null ? `${stock.value} ${stock.units || ''}` : (r.ng_ul != null ? `${fmtNg(r.ng_ul)} ng/µL (worked out)` : '—'),
+        'in the Qubit tube', tube.value != null ? `${tube.value} ${tube.units || ''}` : '—',
+        'sample volume', sm.volume_ul != null ? `${sm.volume_ul} µL` : '—', 'dilution', sm.dilution != null ? `${sm.dilution}×` : '—',
+        'taken in', sm.imported ? `${sm.imported.replace('T', ' ').slice(0, 16)}${sm.file ? ` · ${sm.file}` : ''}` : '—'));
+    const row = sm.row || {};
+    fill(info, h('h2', { text: 'What the Qubit wrote' }), h('details', {}, h('summary', { class: 'small dim', text: `every column (${Object.keys(row).length})` }),
+      h('div', { class: 'kv small' }, Object.entries(row).map(([k, v]) => [h('span', { text: k }), h('span', { text: v || '—' })]))),
+      h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn quiet small', href: `#/notebook/${(sm.imported || '').slice(0, 10) || r.day}` }, 'The import in the notebook')));
+  }
+  get('/api/v1/readings').then((r) => {
+    all = r.readings;
+    if (!picked && all.length) { picked = all[0].id; }
+    drawList(); showPicked();
+  }).catch((e) => fail(list, e));
+  let resized = 0;
+  const onResize = () => { clearTimeout(resized); resized = setTimeout(draw, 120); };
+  window.addEventListener('resize', onResize);
+  return () => window.removeEventListener('resize', onResize);
+}
+
+// ── conversations, live: each exchange as the nightly review sees it, as it happens ──
+const ROUTES_SAID = { command: 'command', local: 'worked out on the spot', model: 'the model', search: 'the model, after a search' };
+const FILTERS = [['all', 'All'], ['trouble', 'Worth a look'], ['command', 'Commands'], ['model', 'The model'], ['search', 'Searches']];
+
+function conversationsView(main, [day]) {
+  // Which day is today is the box's to say, and each exchange says its own (where its recording and its flag are):
+  // this browser's own clock, in another time zone or past midnight, asked for a day with nothing in it beside a live
+  // stream of the box's, and sent their flags to the wrong day (the audit, 2026-12-21).
+  let shownDay = day || '', today = '', stopped = false;
+  const live = h('span', { class: 'chip plain off', text: day ? 'not today: not live' : 'connecting' });
+  const dayChips = h('div', { class: 'legend' }), filterChips = h('div', { class: 'legend' });
+  const list = h('div', { class: 'stack' }), count = h('div', { class: 'tiny dim' });
+  addTo(main, h('div', { class: 'split' }, h('h1', { class: 'grow', text: 'Conversations' }), live),
+    card(null, h('div', { class: 'small dim', text: 'Every exchange with Puck as the nightly review sees it: what was heard, the way it took, what was said, the wait for the first word, and its recording. Flag one to put it in that night\'s review.' }),
+      dayChips, filterChips, count), list);
+  let turns = [], filter = 'all', es = null;
+  const cards = new Map();
+
+  function routeChip(t) {
+    const words = t.route === 'command' && t.command ? `command: ${t.command.replace(/_/g, ' ')}` : ROUTES_SAID[t.route] || t.route;
+    return chip(words, 'plain');
+  }
+  function show(t) {
+    if (filter === 'trouble') return !!(t.trouble || t.slow || t.again || t.flag || t.errors.length);
+    if (filter === 'model') return t.route === 'model';
+    if (filter === 'search') return t.route === 'search';
+    if (filter === 'command') return t.route === 'command' || t.route === 'local';
+    return true;
+  }
+  function turnCard(t) {
+    const play = t.audio ? h('button', { class: 'btn quiet small', type: 'button', title: 'what Puck heard' }, '▶ recording') : null;
+    const where = h('div');
+    if (play) play.addEventListener('click', () => {
+      fill(where, h('audio', { controls: true, autoplay: true, preload: 'none', src: `/api/v1/conversations/audio/${t.day || shownDay}/${t.audio}` }));
+      play.remove();
+    });
+    const noteBox = h('input', { type: 'text', placeholder: 'why (optional)', 'aria-label': 'why it is worth a look', maxlength: '300' });
+    const flagBtn = t.flag ? h('button', { class: 'btn quiet small', type: 'button' }, 'Unflag') : h('button', { class: 'btn small', type: 'button' }, 'Flag');
+    flagBtn.addEventListener('click', async (e) => {
+      if (t.flag) {
+        const r = await doing(flagBtn, () => post('/api/v1/conversations/unflag', { day: t.day || shownDay, turn: t.turn }), 'Flag taken off.');
+        if (r) { t.flag = null; place(t); }
+        return;
+      }
+      if (!noteBox.isConnected) { flagBtn.before(noteBox); noteBox.focus(); flagBtn.textContent = 'Flag it'; return; }
+      sparks(e.clientX, e.clientY, 'amber');
+      const r = await doing(flagBtn, () => post('/api/v1/conversations/flag', { day: t.day || shownDay, turn: t.turn, note: noteBox.value }), 'Flagged for tonight\'s review.');
+      if (r) { t.flag = { note: noteBox.value.trim() }; place(t); }
+    });
+    noteBox.addEventListener('keydown', (e) => { if (e.key === 'Enter') flagBtn.click(); });
+    const badges = [
+      t.latency != null ? chip(`first word ${t.latency.toFixed(2)} s`, t.slow ? 'warn' : 'plain') : null,
+      t.trouble_title ? chip(t.trouble_title, 'warn') : null,
+      t.again && t.trouble !== 'again' ? chip('said again', 'warn') : null,
+      t.interrupted ? chip('cut off', 'plain') : null,
+      t.stranger ? chip('a voice it didn\'t know', 'warn') : null,
+      t.flag ? chip(t.flag.note ? `flagged: ${t.flag.note}` : 'flagged', 'warn') : null];
+    const detail = [t.searches.length ? `searched: ${t.searches.join(' · ')}` : null, t.notes_searched ? 'searched your notes' : null,
+      t.trouble_note || null, ...t.warnings.map((w) => `warning: ${w}`), ...t.errors.map((x) => `error: ${x}`),
+      `${t.speech_s} s of speech at ${t.level_db} dBFS · ${t.turn || 'no id'}`].filter(Boolean);
+    return h('section', { class: `card turn${t.trouble || t.errors.length ? ' worth' : ''}`, 'data-id': t.id },
+      h('div', { class: 'split' }, h('div', { class: 'grow tiny dim', text: `${t.time} · ${t.body || '?'}` }), routeChip(t)),
+      h('p', { class: 'heard', text: t.heard ? `“${t.heard}”` : '(no words in it)' }),
+      t.said.length ? h('div', { class: 'said' }, t.said.map((line) => h('div', { class: 'row dot off' }, h('div', { class: 'grow', text: line })))) :
+        h('p', { class: 'tiny faint', text: t.cut || 'Nothing said back.' }),
+      h('div', { class: 'legend' }, badges),
+      h('details', { class: 'tiny dim' }, h('summary', { text: 'more' }), detail.map((x) => h('div', { text: x }))),
+      h('div', { class: 'split', style: { 'margin-top': '8px' } }, where, h('div', { class: 'grow' }), play, flagBtn));
+  }
+  function place(t, fresh = false) {
+    const i = turns.findIndex((x) => x.id === t.id);
+    if (i >= 0) turns[i] = t; else turns.unshift(t);
+    const el = turnCard(t), old = cards.get(t.id);
+    cards.set(t.id, el);
+    if (!show(t)) { if (old) old.remove(); return; }
+    if (old && old.isConnected) old.replaceWith(el); else list.prepend(el);
+    if (fresh) { el.classList.add('fresh'); setTimeout(() => el.classList.remove('fresh'), 1600); }
+    counted();
+  }
+  function counted() {
+    const n = turns.filter(show).length;
+    count.textContent = `${n} of ${turns.length} exchange${turns.length === 1 ? '' : 's'}${shownDay && shownDay !== today ? ` on ${shownDay}` : ' today'}`;
+  }
+  function drawAll() {
+    cards.clear();
+    fill(list, turns.filter(show).map((t) => { const el = turnCard(t); cards.set(t.id, el); return el; }));
+    if (!turns.filter(show).length) list.append(card(null, h('p', { class: 'empty', text: turns.length ? 'None of these.' : 'Nothing said to Puck yet that day.' })));
+    counted();
+  }
+  fill(filterChips, FILTERS.map(([id, name]) => h('button', { class: `btn small${id === filter ? ' here' : ' quiet'}`, type: 'button',
+    onclick: (e) => { filter = id; [...filterChips.children].forEach((b) => { b.classList.toggle('here', b === e.currentTarget); b.classList.toggle('quiet', b !== e.currentTarget); }); drawAll(); } }, name)));
+  // (no day asked for: the box's today, which it says)
+  get(`/api/v1/conversations/turns${day ? `?day=${encodeURIComponent(day)}` : ''}`).then((r) => {
+    shownDay = r.day; today = r.today || r.day;
+    turns = r.turns; drawAll();
+    fill(dayChips, r.days.slice(0, 10).map((d) => h('a', { class: `btn small${d === shownDay ? ' here' : ' quiet'}`, href: `#/conversations/${d}` }, d === today ? 'today' : d)));
+    if (shownDay === today) listen(); else live.textContent = 'not today: not live';
+  }).catch((e) => fail(list, e));
+  let wait = 3000;
+  function listen(back = false) {
+    if (es || stopped || !window.EventSource) return;
+    es = new EventSource(`/api/v1/conversations/live${back ? '?back=1' : ''}`);
+    es.addEventListener('ready', () => { live.className = 'chip live'; live.textContent = 'live'; wait = 3000; });
+    es.addEventListener('turn', (e) => { try { place(JSON.parse(e.data), true); } catch (err) { /* a broken event: the next one carries the turn whole */ } });
+    // (deleted for good meanwhile: off this page too -- it stayed here, words and all, after "nothing of it is left")
+    es.addEventListener('gone', (e) => {
+      let ids;
+      try { ids = new Set(JSON.parse(e.data).ids); } catch (err) { return; }
+      turns = turns.filter((t) => !ids.has(t.id));
+      ids.forEach((id) => { const el = cards.get(id); if (el) el.remove(); cards.delete(id); });
+      if (!turns.filter(show).length) drawAll(); else counted();
+    });
+    // (every live stream was taken, and this one, the oldest of this sign-in's, made way for a newer page; or its sign-in
+    // ended -- signed out, a new token: it stays away)
+    es.addEventListener('ended', (e) => {
+      let why = {};
+      try { why = JSON.parse(e.data) || {}; } catch (err) { /* as made way */ }
+      es.close(); es = null; live.className = 'chip plain off';
+      live.textContent = why.signed_out ? 'not live: signed out' : 'not live here: a newer page is';
+    });
+    es.onerror = () => {
+      live.className = 'chip plain off'; live.textContent = 'reconnecting';
+      // An answer that isn't the stream ends an EventSource for good -- tailscale serve's 502 while Puck restarts, a
+      // 429 -- and the page never came back, nor showed what was heard meanwhile (the audit, 2026-12-21). A new one
+      // is made, saying it is coming back: it is sent the whole day.
+      if (es && es.readyState === EventSource.CLOSED) { es = null; setTimeout(() => listen(true), wait); wait = Math.min(60000, wait * 1.5); }
+    };
+  }
+  if (!day) listen();   // (at once: what is heard while the day is asked for comes too)
+  return () => { stopped = true; if (es) es.close(); };
+}
+
+// ── voice: the voice tuner (voice-tuner/, served here by dash/voice.py from Puck's own files), framed ──
+function voiceView(main) {
+  main.append(h('h1', { text: 'Voice' }),
+    h('p', { class: 'small dim', text: 'Shape a voice by ear. It is spoken here, in this browser, by the very model Puck speaks with. "Give it to Puck" keeps it among Puck\'s voices, and Puck speaks with it from then on.' }),
+    h('iframe', { class: 'tuner', src: '/dash/voice/', title: "Puck's voice tuner", allow: 'cross-origin-isolated; autoplay' }));
+}
+
+const VIEWS = { overview, conversations: conversationsView, notebook: notebookView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
+  machines: machinesView, puck: puckView, todo: todoView, logs: logsView, nightly: nightlyView };
+route();

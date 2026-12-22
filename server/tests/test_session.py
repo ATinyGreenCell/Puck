@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import types
@@ -21,6 +22,7 @@ dictation.STATE_FILE, dictation.DRAFT_FILE = Path(_tmp.name) / "entry.json", Pat
 # Nor write a lab entry into the real notebook, or a wrist-flick sample into the real training data: two tests did,
 # on every run, from 2026-12-18 and 12-19 (found 2026-12-20). test_zz_wrote_nothing_real keeps it so.
 notebook.NOTEBOOK_DIR = Path(_tmp.name) / "notebook"
+os.environ["PUCK_MACHINES"] = str(Path(_tmp.name) / "machines.json")   # (nor read the real machines, or stand-down)
 gestures.TRAINING_DIR = training.TRAINING_DIR = Path(_tmp.name) / "training"
 from puck_server.brain import Conversation
 from puck_server.session import MIN_START_GAP, Session

@@ -30,8 +30,8 @@ WATCH_HELLO = {"application": {"version": "1.6.10", "name": "puck-watch"},
 class FakeSession:
     """Stands in for session.Session: what the voice channel does around it is what is tested here."""
 
-    def __init__(self, ws, ctx, device, **_):
-        self.ws, self.device, self.ended = ws, device, False
+    def __init__(self, ws, ctx, device, own_key=False, **_):
+        self.ws, self.device, self.ended, self.own_key = ws, device, False, own_key
 
     async def handle_text(self, raw):
         pass
@@ -80,7 +80,9 @@ class APairedBodyIsNotEveryone(Listeners):
         resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": WATCH, "X-Puck-Nonce": nonce})
         body = await resp.read()
         token = json.loads(body)["websocket"]["token"]
-        self.assertEqual(token, self.away.lan_token(WATCH))
+        # (no proof of its key: a token of its own, but the one that decides nothing only the key may -- fixes/)
+        self.assertEqual(token, self.away.lan_token(WATCH, proved=False))
+        self.assertNotEqual(token, self.away.lan_token(WATCH))
         self.assertNotEqual(token, self.ctx.settings.token)
         self.assertNotEqual(token, self.away.voice_token(WATCH), "overheard at home, it must not open Funnel too")
         mac = hmac.new(bytes.fromhex(WATCH_KEY), b"nonce:" + nonce.encode() + b"\n" + body, hashlib.sha256).hexdigest()
@@ -88,7 +90,7 @@ class APairedBodyIsNotEveryone(Listeners):
         # the bench puck, as its firmware asks (it keeps url and token from the same reply)
         puck = {"application": {"version": "2.6.0", "elf_sha256": "aa" * 32}, "board": {"type": "puck-os"}}
         resp = await self.lan.post("/xiaozhi/ota/", json=puck, headers={"Device-Id": PUCK})
-        self.assertEqual((await resp.json())["websocket"]["token"], self.away.lan_token(PUCK))
+        self.assertEqual((await resp.json())["websocket"]["token"], self.away.lan_token(PUCK, proved=False))
         # a body with no key here yet still gets the shared one (devsim, a watch not yet paired)
         resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers={"Device-Id": "02:00:00:00:00:99"})
         self.assertEqual((await resp.json())["websocket"]["token"], self.ctx.settings.token)
@@ -101,6 +103,15 @@ class APairedBodyIsNotEveryone(Listeners):
             self.assertEqual(resp.status, 401, headers)
         ws = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(own))
         self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        self.assertTrue(self.live()[WATCH].own_key)
+        await ws.close()
+
+    async def test_a_channel_opened_without_a_proof_of_the_key_talks_but_decides_nothing(self):
+        """An older watch app, or anyone at home who says the watch's Device-Id: the config check hands it the
+        unproved token, which opens the channel -- and a fix to Puck's code can't be decided over it (fixes/)."""
+        ws = await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(self.away.lan_token(WATCH, proved=False)))
+        self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        self.assertFalse(self.live()[WATCH].own_key)
         await ws.close()
 
     async def test_nor_end_its_connection_from_away(self):
@@ -247,6 +258,11 @@ class OffHome(Listeners):
     def proven(self, nonce: str = "0f" * 16, **more):
         return self.stranger(**{"Device-Id": WATCH, "X-Puck-Nonce": nonce, "X-Puck-Proof": self.proof(nonce), **more})
 
+    async def test_a_proof_of_the_key_gets_the_token_a_fix_may_be_decided_over(self):
+        self.ctx.at_home = True
+        resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.proven("1f" * 16))
+        self.assertEqual(json.loads(await resp.read())["websocket"]["token"], self.away.lan_token(WATCH))
+
     async def test_the_paired_watch_goes_on_working(self):
         self.ctx.at_home = False
         resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO, headers=self.proven())
@@ -304,7 +320,8 @@ class OffHome(Listeners):
             for _ in range(2):
                 resp = await self.lan.post("/xiaozhi/ota/", json=WATCH_HELLO,
                                            headers=self.stranger(**{"Device-Id": WATCH, "X-Puck-Nonce": "0f" * 16}))
-                self.assertEqual(json.loads(await resp.read())["websocket"]["token"], self.away.lan_token(WATCH))
+                self.assertEqual(json.loads(await resp.read())["websocket"]["token"],
+                                 self.away.lan_token(WATCH, proved=False))
         self.assertEqual(sum("sent no proof of its key" in line for line in said.output), 1)
 
     async def test_from_another_machine_with_no_proxy_header(self):

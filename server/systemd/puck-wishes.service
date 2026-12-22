@@ -1,0 +1,16 @@
+[Unit]
+Description=Puck's skills drafted from your wishes by its own model, each waiting for your approval
+Documentation=file://%h/puck/server/README.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/puck/server
+ExecStart=%h/puck/server/.venv/bin/python -m puck_server.skills._draft
+# Waits until nobody has talked to Puck for ten minutes: the model answers one at a time.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+# Nothing Puck hears or says goes to swap: swap may not be encrypted (the box's isn't), and a deleted word
+# could outlive its deletion there.
+MemorySwapMax=0
+TimeoutStartSec=3h

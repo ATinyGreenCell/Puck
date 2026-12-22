@@ -429,15 +429,16 @@ class Away:
         expected = self.voice_token(device)  # (compare_digest raises on non-ASCII text: check first)
         return bool(expected) and TOKEN.fullmatch(token) is not None and hmac.compare_digest(expected, token)
 
-    def lan_token(self, device: str) -> str:
+    def lan_token(self, device: str, proved: bool = True) -> str:
         """A paired body's voice token at home. Its own, like voice_token, and void the same way, but not that
         one: the reply that hands it over travels the LAN in plain HTTP, and what is overheard there must
-        not also open the way in through Funnel."""
+        not also open the way in through Funnel. `proved=False`: the one a config check without a proof of the key
+        gets (an older watch app's, at home): it opens the channel, but nothing only the key may do (fixes/)."""
         key = self.key_for(device)
-        return self._mac("lan voice", device, key) if key else ""
+        return self._mac("lan voice" if proved else "lan voice unproven", device, key) if key else ""
 
-    def lan_token_ok(self, device: str, token: str) -> bool:
-        expected = self.lan_token(device)
+    def lan_token_ok(self, device: str, token: str, proved: bool = True) -> bool:
+        expected = self.lan_token(device, proved)
         return bool(expected) and TOKEN.fullmatch(token) is not None and hmac.compare_digest(expected, token)
 
     def sign(self, path: str, device: str, now: float | None = None) -> str:

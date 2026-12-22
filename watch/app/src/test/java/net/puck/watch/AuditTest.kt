@@ -35,10 +35,14 @@ class AuditTest {
     private fun startTalking() { puck.tap(); waitFor("listening") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() } }
     private fun state() = "phase ${puck.phase.value}, said '${puck.said.value}', capturing ${puck.capturing}, mics ${World.mics.size}, speakers ${World.tracks.size}"
     private fun since(mark: Int, what: String) = World.log.toList().drop(mark).count { it.contains(what) }
-    /** Android saying an output has gone: earbuds into their case (one call per output, a headset has two). */
+    /** Android saying an output has gone: earbuds into their case (one call per output, a headset has two). Only through
+     *  what PuckClient registered with Android: handed straight to it, as these did until 2026-12-21, they passed while
+     *  nothing was registered at all (the callback was still null when it was registered, from 1.6.5 on). */
     private fun gone(type: Int) {
         val f = PuckClient::class.java.getDeclaredField("outputs"); f.isAccessible = true
-        (f.get(puck) as android.media.AudioDeviceCallback).onAudioDevicesRemoved(arrayOf(AudioDeviceInfo(type, true)))
+        val ours = f.get(puck) as android.media.AudioDeviceCallback
+        assertTrue("not registered with Android, which would never call it", ours in World.audioCallbacks)
+        ours.onAudioDevicesRemoved(arrayOf(AudioDeviceInfo(type, true)))
     }
     /** An answer under way: [packets] of 60 ms, the first of them played. */
     private fun answering(packets: Int) {

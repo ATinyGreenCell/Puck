@@ -75,6 +75,17 @@ LOG_BEFORE_S, LOG_AFTER_S = 120, 600   # lines of Puck's own log with its words 
 UNCHANGED_S = 24 * 3600   # a file not changed since this long before the exchange can't hold any of it (clocks drift)
 DELETED = "[deleted]"
 _busy = threading.Lock()
+# Called once exchanges have been deleted for good, or Puck reset: whatever holds some of them in memory lets go (the
+# dashboard's conversations, dash/exchanges.py, kept the deleted day's words until the day was read again).
+AFTER_DELETING: list[Callable[[], None]] = []
+
+
+def _let_go() -> None:
+    for hook in list(AFTER_DELETING):
+        try:
+            hook()
+        except Exception:  # noqa: BLE001 -- one that can't let go keeps nothing else from it
+            log.exception("couldn't let go of what was deleted")
 
 
 # ── what was said ──
@@ -579,6 +590,8 @@ class Removed:
     recordings: dict[str, int] = field(default_factory=dict)   # sha256 of each recording deleted -> which exchange
     keyed_recordings: dict[str, int] = field(default_factory=dict)
     facts: list[str] = field(default_factory=list)              # what the memory had learned from them (not kept)
+    in_code: list[str] = field(default_factory=list)            # fixes you approved that hold them: Puck's own
+    # code, or the repository's history (one pulled, then undone)
 
     def add(self, where: str, n: int) -> None:
         if n:
@@ -760,8 +773,174 @@ def delete(gone: list[Exchange], stripped: int = 0) -> tuple[Removed, Plain]:
         removed.add("the conversation (messages)", _from_conversations_file(gone, grams))
         removed.add("Puck's other notes (lines)", _from_pucks_notes(gone, finder, grams))
         removed.add("the meaning index (entries)", _from_meaning(gone, facts))
+        removed.add("flags on the dashboard (entries)", _from_flags(turns, grams))
+        removed.add("what Puck drafted from it and nobody approved (declined)", _from_drafts(gone, finder, forms, removed))
+    _let_go()
     finder.recordings = dict(removed.recordings)
     return removed, finder
+
+
+# Fixes in Puck's own code now (fixes.ship), or on their way in or out: what they taught is Puck's code, kept with
+# their copies for undoing them. The rest never were, or are no longer: drafted, declined, stale -- and failed (put
+# back, or never put in) and undone (taken out), which the receipt had called "in its own code" (2026-12-21).
+_IN_CODE = ("shipping", "shipped", "undoing")
+
+
+def _fixes_dir() -> Path:
+    """fixes.folder(), from this module's own data folder (what a test points at a folder of its own)."""
+    return Path(os.environ.get("PUCK_FIXES") or DATA_DIR / "fixes").expanduser()
+
+
+def _skills_dirs() -> tuple[Path, Path]:
+    """skills.yours_dir() and skills.approved_file(), the same way."""
+    return (Path(os.environ.get("PUCK_SKILLS_DIR") or DATA_DIR / "skills").expanduser(),
+            Path(os.environ.get("PUCK_SKILLS_APPROVED") or DATA_DIR / "skills-approved.json").expanduser())
+
+
+DRAFTED_FROM_DELETED = "drafted from words you deleted"
+
+
+def _holds(texts: list[str], finder: Plain, forms: set[str]) -> bool:
+    return any(_norm(t) in forms or finder.hits(_unescape(t)) or finder.id_hits(t) for t in texts if t)
+
+
+DRAFTED_NEAR = timedelta(seconds=120)   # a fix says the minute its sentence was said in (its review's): about then
+
+
+def _case_at(d: dict) -> datetime | None:
+    """When the sentence a fix was drafted from was said, as its fix.json says: the day, and the minute the night's
+    review gave it (fixes._night.Case). None when it doesn't say (a fix tried by hand)."""
+    try:
+        return datetime.strptime(f"{d['day']} {d['at']}", "%Y-%m-%d %H:%M")
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _near(when: datetime, spans: list[tuple[datetime, datetime]]) -> bool:
+    return any(start - DRAFTED_NEAR <= when <= end + DRAFTED_NEAR for start, end in spans)
+
+
+def _from_drafts(gone: list[Exchange], finder: Plain, forms: set[str], removed: Removed) -> int:
+    """What Puck drafted from the words being deleted that nobody has approved: a fix waiting on the watch (fixes/), a
+    skill waiting in your skills folder (skills/_draft.py). Each is declined -- "drafted from words you deleted" -- and
+    its copies of the words go: never put in, it is nothing of Puck's, only words kept (the check had found a waiting
+    fix's sentence in data/fixes and said NOT all gone). A fix you approved is Puck's own code: it stays, its copies
+    with it (undoing it needs them), and the receipt names it (Removed.in_code).
+
+    Only what was drafted from these: a fix drafted from the same sentence said another time (a misheard sentence is
+    misheard again), and a draft written before any of it was said, held the same words but came from elsewhere --
+    and were declined with them, the wish of the draft said "Declined" in your list (the second review, 2026-12-21).
+    Those words are that other time's, and the check keeps them so (_why_yours).
+
+    A fix that failed, or was undone, is in Puck's code no more: its copies of the words go as a declined one's do,
+    and it keeps its state and why it came to it (a pulled one's words are still in the repository's history: the
+    receipt says so)."""
+    from . import wishes
+    from .skills._draft import is_draft
+    n = out_of_code = 0
+    spans = [(e.at, e.end()) for e in gone]
+    first = min(start for start, _ in spans)
+    folder = _fixes_dir()
+    for base in sorted(folder.iterdir()) if folder.is_dir() else []:
+        # (one change to a fix at a time, as fixes.one_at_a_time makes every other -- a yes on the watch, the night's
+        # drafting: read before this declined it, and written back after, a fix had its words again)
+        with privlog.Locked(folder):
+            try:
+                d = json.loads((base / "fix.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            # (drafted from them: its sentence, or its wording. Its copies of Puck's code -- before/, after/ -- hold
+            # what earlier fixes taught as the code does, and say nothing of where this one came from)
+            if not isinstance(d, dict) or d.get("id") != base.name or \
+                    not _holds([str(d.get("heard", "")), str(d.get("alternative", ""))], finder, forms):
+                continue
+            if d.get("state") in _IN_CODE:
+                removed.in_code.append(f"fix {base.name}, which you approved ({d['state']}), taught Puck these words: "
+                                       "they are in its own code (tests/test_learned.py, and the repository once "
+                                       "pulled), and in the copies kept for undoing it -- code, which deleting doesn't "
+                                       "change")
+                continue
+            if (case := _case_at(d)) is not None and not _near(case, spans):
+                continue   # (drafted from the same sentence said another time)
+            why = str(d.get("why") or "")
+            if d.get("state") == "drafted":
+                d["state"], d["decided"], why = "declined", datetime.now().isoformat(timespec="seconds"), ""
+            if d.get("pulled"):
+                removed.in_code.append(f"fix {base.name} was taken into the repository before it was "
+                                       f"{d.get('state')}: the repository's history still holds these words, which "
+                                       "deleting here doesn't change")
+            if DRAFTED_FROM_DELETED not in why:   # (why it came to its state is kept, and this said after it)
+                why = f"{why}; {DRAFTED_FROM_DELETED}" if why else DRAFTED_FROM_DELETED
+            d.update(why=why, heard=DELETED, alternative="")
+            _replace(base / "fix.json", json.dumps(d, indent=1, ensure_ascii=False).encode("utf-8"))
+            for p in (base / "before", base / "after"):
+                shutil.rmtree(p, ignore_errors=True)
+            for p in (base / "patch.diff", base / "notes.txt"):
+                p.unlink(missing_ok=True)
+            log.info("fix %s (%s): drafted from words deleted for good, and its copies of them gone", base.name,
+                     d["state"])
+            if d["state"] in ("failed", "undone"):
+                out_of_code += 1
+            else:
+                n += 1
+    removed.add("fixes that failed or were undone (their copies)", out_of_code)
+    skills_dir, approvals = _skills_dirs()
+    try:
+        approved = json.loads(approvals.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        approved = {}
+    for p in sorted(skills_dir.glob("*.py")) if skills_dir.is_dir() else []:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if p.stem in approved or not is_draft(text) or not _holds([text], finder, forms):
+            continue
+        try:   # (written before any of it was said: it can't hold a copy of it)
+            if datetime.fromtimestamp(p.stat().st_mtime) < first - DRAFTED_NEAR:
+                continue
+        except OSError:
+            pass
+        wish = wishes.draft_of(p.stem)
+        try:
+            p.unlink()
+        except OSError as e:
+            log.error("couldn't delete the draft %s: %s", p.stem, e)
+            continue
+        if wish is not None:
+            wishes.note(wish.key, "Declined", DRAFTED_FROM_DELETED)
+        log.info("the draft %s: drafted from words deleted for good, so declined and deleted", p.stem)
+        n += 1
+    return n
+
+
+def _from_flags(turns: set[str], grams: dict | None = None) -> int:
+    """An exchange's flags on the dashboard (review.FLAGS_DIR): its id, and a note in the user's own words that may
+    quote it. Each day's file is written again without them -- and with its words taken out of the notes of other
+    exchanges' flags, as out of any other line that mentions it ("same as when I asked ..." had kept them whole)."""
+    from .review import FLAGS_DIR
+    n = 0
+    for p in sorted(FLAGS_DIR.glob("*.jsonl")) if (turns or grams) and FLAGS_DIR.exists() else []:
+        with privlog.Locked(FLAGS_DIR):   # (review.set_flag appends under it: a flag set meanwhile stays)
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            keep = []
+            for line in lines:
+                if any(t in line for t in turns):
+                    continue
+                d = _json_line(line)
+                if grams and d is not None and isinstance(d.get("note"), str):
+                    d["note"], m = _redact(d["note"], grams)
+                    if m:
+                        line = json.dumps(d, ensure_ascii=False)
+                        n += 1
+                keep.append(line)
+            if keep != lines:
+                n += len(lines) - len(keep)
+                _replace(p, "".join(line + "\n" for line in keep).encode("utf-8"))
+    return n
 
 
 def _could_hold(gone: list[Exchange], turns: set[str], finder: Plain) -> Callable[[bytes], bool]:
@@ -1066,6 +1245,29 @@ def _from_meaning(gone: list[Exchange], facts: list[str]) -> int:
     return max(n, 0)
 
 
+def norm(text: str) -> str:
+    """Words only, lower case, one space between them: how forget.py matches words (for the dashboard)."""
+    return _norm(text)
+
+
+def users_own_texts(e: Exchange) -> set[str]:
+    """What the user said in an exchange, normalised, as a fact learned from it names its source: as heard, as asked,
+    as a command took it. Never what Puck said back: the dashboard's "delete for good" matched those too, and a fact
+    whose source was "yes" took every exchange Puck had answered "Yes." in (the review, 2026-12-21)."""
+    from . import commands
+    out = set()
+    for t in e.asked():
+        out.add(_norm(t))
+        try:
+            cmd = commands.parse(t)
+        except Exception:  # noqa: BLE001 -- the words themselves are still theirs
+            cmd = None
+        if cmd is not None and isinstance(getattr(cmd, "text", ""), str) and cmd.text:
+            out.add(_norm(cmd.text))
+    out.discard("")
+    return out
+
+
 def _own_texts(e: Exchange) -> set[str]:
     """An exchange's own words, normalised, as a fact learned from it names its source: as heard, as asked, as a
     command took them ("remember that the tips are in drawer two": "the tips are in drawer two"), and what was said
@@ -1207,12 +1409,17 @@ def places() -> list[Path]:
     return [p for p in (DATA_DIR, notebook.NOTEBOOK_DIR) if p.exists()]
 
 
-def _files() -> Iterable[Path]:
-    """Every file in Puck's folders, through any link in them (each file once, whatever leads to it)."""
+def _files(unreadable: list[str] | None = None) -> Iterable[Path]:
+    """Every file in Puck's folders, through any link in them (each file once, whatever leads to it). A folder that
+    can't be read is named in `unreadable`: os.walk passes over one in silence."""
     seen_dirs, seen = set(), set()
     receipts = RECEIPTS_DIR.resolve()
+
+    def cant(e: OSError) -> None:
+        if unreadable is not None and not isinstance(e, FileNotFoundError):   # (gone meanwhile: nothing in it)
+            unreadable.append(_shown(Path(e.filename)) if e.filename else type(e).__name__)
     for root in places():
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=cant):
             here = Path(dirpath).resolve()
             if here in seen_dirs or here == receipts or receipts in here.parents:
                 dirnames[:] = []
@@ -1225,7 +1432,10 @@ def _files() -> Iterable[Path]:
                     key = p.resolve()
                     if key in seen or not key.is_file():
                         continue
-                except OSError:
+                except (OSError, RuntimeError):
+                    # (RuntimeError: a link that leads back to itself, as Python 3.12 says it. It leads to nothing that
+                    # can hold a copy, as a dangling link doesn't -- and raised, it ended the check after the deleting:
+                    # no receipt, and an error said in place of the answer, 2026-12-21)
                     continue
                 seen.add(key)
                 yield p
@@ -1250,26 +1460,65 @@ def _yours(p: Path) -> bool:
     return not rel.parts or rel.parts[0] not in _PUCKS_NOTEBOOK
 
 
+def _why_yours(p: Path, rules: "Rules | None" = None) -> str:
+    """Why a file is yours to keep, as the receipt says it, or '' for one of Puck's: your own notebook (your routines and
+    your wish list among it), or your skills -- code you approved by its hash, which a deletion must never edit, and
+    the drafts that quote a wish of yours in their heading (skills/_draft.py) -- or Puck's own code, as the fixes keep
+    it (a fix you approved, and every fix's copies of the code), or a fix drafted from the same words said at another
+    time than what was deleted (`rules`: its times), which are that time's own.
+
+    Only the skills themselves, the NAME.py files of the folder: a skill's process runs in that folder, so what one
+    writes down lands there too, and its store of what it was asked is nobody's code. Counted as yours, a store.json
+    there that held a deleted sentence made the receipt say nothing was left (2026-12-21) -- where the README says a
+    skill's own store of words is found, and left behind."""
+    if _yours(p):
+        return "in your notebook, which you keep"
+    try:   # (a fix: what one you approved taught is Puck's own code, and its copies are for undoing it; before/,
+        # after/ and the patch between them are copies of Puck's code, which holds what earlier fixes taught -- unless
+        # this fix came from the words, and they went with it: _from_drafts)
+        rel = p.resolve().relative_to(_fixes_dir().resolve())
+        fix = json.loads((_fixes_dir() / rel.parts[0] / "fix.json").read_text(encoding="utf-8"))
+        if fix.get("state") in _IN_CODE:
+            return f"kept with fix {rel.parts[0]}, which you approved: Puck's own code holds the words it taught"
+        code = (len(rel.parts) > 2 and rel.parts[1] in ("before", "after")) or rel.parts[1:] == ("patch.diff",)
+        if code and DRAFTED_FROM_DELETED not in str(fix.get("why") or ""):
+            return f"a copy of Puck's own code, kept with fix {rel.parts[0]}"
+        if rules is not None and (case := _case_at(fix)) is not None and not _near(case, rules.spans):
+            return f"kept with fix {rel.parts[0]}, drafted from the same words said at {case:%Y-%m-%d %H:%M}"
+    except (ValueError, OSError, IndexError, AttributeError):
+        pass
+    from .skills import yours_dir   # (it reads the parser, which this module doesn't need)
+    try:
+        rel = p.resolve().relative_to(yours_dir().resolve())
+    except (ValueError, OSError):
+        return ""
+    return "in your skills, which you keep" if len(rel.parts) == 1 and rel.suffix == ".py" else ""
+
+
 def check(finder, rules: Rules, journal: bool = True, since: datetime | None = None) -> tuple[list[Found], dict]:
     """Every file Puck keeps, read for anything of what `finder` looks for. Returns what was found and how much was
     read. `since`: the first of it happened then -- a file unchanged since well before can't hold any of it."""
     found: list[Found] = []
     files, size, unchanged = 0, 0, 0
-    cutoff = since.timestamp() - UNCHANGED_S if since is not None else None
-    for p in _files():
+    unreadable: list[str] = []   # (named, and the verdict says so: a file passed over in silence made "I checked
+    cutoff = since.timestamp() - UNCHANGED_S if since is not None else None   # every file" untrue, 2026-12-21)
+    for p in _files(unreadable):
         try:
             st = p.stat()
             if cutoff is not None and _unchanged(p, st, cutoff):
                 unchanged += 1
                 continue
             raw = p.read_bytes()
+        except FileNotFoundError:
+            continue   # (gone since it was listed: nothing there to hold a copy)
         except OSError:
+            unreadable.append(_shown(p))
             continue
         files += 1
         size += len(raw)
         rel = _shown(p)
         for _ in finder.recording(raw):
-            found.append(Found(rel, 0, "recording", "in your notebook, which you keep" if _yours(p) else ""))
+            found.append(Found(rel, 0, "recording", _why_yours(p)))
         if _is_audio(raw[:4]):
             continue
         text = raw.decode("utf-8", "replace")
@@ -1287,7 +1536,25 @@ def check(finder, rules: Rules, journal: bool = True, since: datetime | None = N
                     break
     return found, {"files": files, "bytes": size, "unchanged_since_before_it": unchanged,
                    "journal_lines": lines if journal else None,
-                   "journal": ("read" if entries is not None else "couldn't be read") if journal else "not asked"}
+                   "journal": ("read" if entries is not None else "couldn't be read") if journal else "not asked",
+                   "unreadable": unreadable}
+
+
+UNREAD = "gone from every file that could be read; some couldn't be, and may still have it"   # (a verdict)
+JOURNAL_LEFT = "the system journal still has it"
+IN_JOURNAL = f"gone from Puck's files; {JOURNAL_LEFT}"   # (a verdict: nothing left in Puck's files but the journal)
+
+
+def _unread_verdict(verdict: str, read: dict, gone: str = "gone") -> str:
+    """The verdict, unless nothing was left in what was read and some of Puck's files couldn't be read at all -- the
+    journal still holding it or not: "gone from Puck's files" was said with some of them unread (2026-12-21)."""
+    if not read.get("unreadable"):
+        return verdict
+    if verdict == gone:
+        return UNREAD if gone == "gone" else f"still {UNREAD}"
+    if verdict == IN_JOURNAL:
+        return f"{UNREAD}; {JOURNAL_LEFT}"
+    return verdict
 
 
 # Filesystems that keep a change time of their own, which no copy can set: on others (vfat, exFAT, FUSE, the network's)
@@ -1338,7 +1605,7 @@ def _scan(p: Path, rel: str, text: str, finder, rules: Rules) -> list[Found]:
     if p.name == "conversations.json":
         return _scan_conversations(rel, text, finder, rules)
     covered: set[int] = set()
-    yours = _yours(p)
+    yours = _why_yours(p, rules)
     archive = (DATA_DIR / "archive") in p.parents   # (older installs' and benchmarks' material: Puck's, never kept by right)
     structured = p.suffix == ".jsonl" or p.suffix == ".tsv" or p.parent.name == "puck-review" or p.name == "memory.md"
     day = _day_of(p) or _day_of(p.parent)
@@ -1355,7 +1622,7 @@ def _scan(p: Path, rel: str, text: str, finder, rules: Rules) -> list[Found]:
             continue
         covered |= ids | hit
         if yours:
-            kept = "in your notebook, which you keep"
+            kept = yours
         elif ids or archive:
             kept = ""
         elif d is not None:
@@ -1377,7 +1644,7 @@ def _scan(p: Path, rel: str, text: str, finder, rules: Rules) -> list[Found]:
         # words that run on from one line to the next
         whole = finder.hits(_unescape(text)) - covered
         if whole:
-            out.append(Found(rel, 0, "words", "in your notebook, which you keep" if yours else ""))
+            out.append(Found(rel, 0, "words", yours))
     return out
 
 
@@ -1485,8 +1752,8 @@ def receipt(gone: list[Exchange], removed: Removed, f: Plain, found: list[Found]
     key = _secret()
     left = [x for x in found if not x.kept]
     short = sum(1 for w in f.wins if not w)
-    verdict = "gone" if not left else ("gone from Puck's files; the system journal still has it"
-                                       if all(x.where == "the system journal" for x in left) else "NOT all gone")
+    verdict = _unread_verdict("gone" if not left else (IN_JOURNAL if all(x.where == "the system journal" for x in left)
+                                                       else "NOT all gone"), read)
     r = {
         "receipt": "puck-forget/2",
         "made": datetime.now().isoformat(timespec="seconds"),
@@ -1500,7 +1767,7 @@ def receipt(gone: list[Exchange], removed: Removed, f: Plain, found: list[Found]
         "left_behind": [x.__dict__ for x in left],
         "kept_elsewhere": [x.__dict__ for x in found if x.kept],
         "verdict": verdict,
-        "limits": _limits(f, gone),
+        "limits": _limits(f, gone) + removed.in_code,
         "about": ("Every file Puck keeps was read for these exchanges' ids, recordings and every five words in a row "
                   "of what was heard, said and searched for. A match is left behind unless it is in your own "
                   "notebook, was written before the exchange happened, or is another exchange's own words. The hashes "
@@ -1609,7 +1876,7 @@ def verify(path: Path, journal: bool = True) -> dict:
     left = [x for x in found if not x.kept]
     out = {"receipt": str(path), "checked": read, "left_behind": [x.__dict__ for x in left],
            "kept_elsewhere": [x.__dict__ for x in found if x.kept],
-           "verdict": "still gone" if not left else "found again: see 'left_behind'"}
+           "verdict": _unread_verdict("still gone" if not left else "found again: see 'left_behind'", read, "still gone")}
     if any("windows_taken_out" in e for e in fp.get("exchanges", []) if isinstance(e, dict)):
         out["only"] = "its ids and recordings: the hashes of its words were taken out (made before 1.15's release)"
     return out
@@ -1624,16 +1891,20 @@ def _verify_reset(path: Path, r: dict, fp: dict) -> dict:
         digest = lambda raw: _hb(key, raw)  # noqa: E731
     else:   # (a reset's receipt from 1.13-1.14: plain sha256)
         digest = lambda raw: hashlib.sha256(raw).hexdigest()  # noqa: E731
-    found = []
-    for p in _files():
+    found, unreadable = [], []
+    for p in _files(unreadable):
         try:
             raw = p.read_bytes()
+        except FileNotFoundError:
+            continue
         except OSError:
+            unreadable.append(_shown(p))
             continue
         if raw and digest(raw) in files:
             found.append(_shown(p))
-    return {"receipt": str(path), "verdict": "still gone" if not found else "found again: see 'found'",
-            "found": found}
+    return {"receipt": str(path), "found": found, "unreadable": unreadable,
+            "verdict": _unread_verdict("still gone" if not found else "found again: see 'found'",
+                                       {"unreadable": unreadable}, "still gone")}
 
 
 def spoken(r: dict) -> str:
@@ -1649,6 +1920,13 @@ def spoken(r: dict) -> str:
             return (f"Deleted from {places_}. It was too short to look for by its words, so I looked for its "
                     "recording and its id instead, in every file I keep: neither is left.")
         return f"Deleted from {places_}, and I checked every file I keep: nothing of it is left."
+    if r["verdict"].startswith(UNREAD):
+        k = len((r.get("checked") or {}).get("unreadable") or [])
+        journal = (" And the system's own log still has it from before; the receipt says how to clear that."
+                   if r["verdict"].endswith(JOURNAL_LEFT) else "")
+        return (f"Deleted from {places_}, and nothing of it is left in any file I could read. But "
+                f"{'one of my files' if k == 1 else f'{k} of my files'} couldn't be read, so I can't say for "
+                f"{'that one' if k == 1 else 'those'}: the receipt says which.{journal}")
     if r["verdict"].startswith("gone from Puck's files"):
         return "Deleted from every file I keep. The system's own log still has it from before; the receipt says how to clear that."
     return "I deleted it, but my check still found some of it. The receipt says where."
@@ -1659,6 +1937,7 @@ def spoken(r: dict) -> str:
 BRAIN = {   # what Puck heard, worked out and learned; the rest of the data folder is settings, pairings, the keys of the
             # receipts and tombstones (no words in them), and notes on their way to the notebook
     "data": ["log", "rich", "record", "audio", "memory", "training", "wake-checks", "voices/others", "snapshots",
+             "review-flags",
              "body", "logs", "asr", "archive", "conversations.json", "protocol-runs.json", "voiceprint.json",
              "voiceprint_history.jsonl", "voiceprint.learned-*.json", "server.log"],
     "notebook": ["memory.md", "memory-map.md", "puck-review", "puck-room", "puck-hearing"],
@@ -1675,7 +1954,7 @@ def _expand(root: Path, patterns: list[str]) -> list[Path]:
 def _inside(p: Path) -> bool:
     try:
         real = p.resolve()
-    except OSError:
+    except (OSError, RuntimeError):   # (RuntimeError: a link to itself, in Python 3.12)
         return False
     return any(real == r.resolve() or r.resolve() in real.parents for r in places())
 
@@ -1775,14 +2054,18 @@ def reset(level: str, journal: bool = True) -> dict:
                 before[_shown(p)] = _hb(key, raw)
     for t in targets:
         _remove(t)
+    _let_go()
     if level == "factory":
         _write_key(key)
     gone_hashes = set(before.values())
-    left, kept = [], []
-    for p in _files():
+    left, kept, unreadable = [], [], []
+    for p in _files(unreadable):
         try:
             raw = p.read_bytes()
+        except FileNotFoundError:
+            continue
         except OSError:
+            unreadable.append(_shown(p))
             continue
         name = _shown(p)
         (left if raw and (_hb(key, raw) in gone_hashes) else kept).append(name)
@@ -1796,11 +2079,11 @@ def reset(level: str, journal: bool = True) -> dict:
         "deleted": {"kind": f"reset: {level}", "files": len(before)},
         "removed": {"files": len(before)},
         "checked": {"places": [str(p) for p in places()], "files_now": len(kept) + len(left),
-                    "journal_lines_with_words": with_words},
+                    "journal_lines_with_words": with_words, "unreadable": unreadable},
         "fingerprints": {"key_id": _key_id(key), "files": sorted(gone_hashes)},
         "left_behind": left,
         "kept": sorted(kept),
-        "verdict": "gone" if not left else "NOT all gone",
+        "verdict": _unread_verdict("gone" if not left else "NOT all gone", {"unreadable": unreadable}),
         "about": ("Every file deleted was fingerprinted first (keyed with data/forget.key); afterwards every file left in "
                   "Puck's folders was read and none is one of them, under any name. 'kept' is everything still there. "
                   "From now on the nightly jobs read nothing from before this reset (data/reset.json)."
@@ -1948,7 +2231,8 @@ def main(argv: list[str] | None = None) -> int:
     if r.get("not_found"):
         print(f"{r['not_found']} of the {len(gone)} weren't found to delete: see the receipt.", file=sys.stderr)
         return 1
-    return 0 if r["verdict"].startswith("gone") else 1
+    # (some of Puck's files unread is no success, as --reset and --verify say it: "gone" begins that verdict too)
+    return 0 if r["verdict"].startswith("gone") and not r["verdict"].startswith(UNREAD) else 1
 
 
 if __name__ == "__main__":

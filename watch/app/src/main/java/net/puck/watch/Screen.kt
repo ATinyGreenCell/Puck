@@ -1,6 +1,8 @@
 package net.puck.watch
 
 import android.os.SystemClock
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -9,8 +11,10 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,6 +25,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,9 +35,12 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +63,13 @@ object Looks {
     private const val VIOLET = 0x9A5CFF; private const val PINK = 0xFF6BD0; private const val MINT = 0x6BFFB8
     const val AMBER = 0xFFB547; private const val RED = 0xFF4D5E; private const val GREY = 0x8A8F98; private const val WHITE = 0xFFFFFF
     const val TOPIC_MS = 5000L
+    /** A fix to Puck's code on the screen: the dots make way for its words, a ring at the edge, as for a protocol's steps. */
+    val FIX = Scene(Shape.Ring, TEAL, WHITE, ring = 1f, edge = TEAL)
+    private const val PEAK = 0xD6FFF4
+
+    /** A machine's reading on the screen: the dots become its curve, whiter the higher they are; with no curve sent they
+     *  make way at the edge, as for a fix, and the number has the middle. */
+    fun reading(card: Readings.Card): Scene = card.path?.let { Scene(Shape.Curve, TEAL, PEAK, path = it) } ?: FIX
 
     /** [left]: the share of the first timer still to run, or below 0. [now]: uptime. */
     fun scene(phase: Phase, topic: PuckClient.Topic?, open: Protocol.Open?, gauge: Gauges.Gauge?, left: Float, hushed: Boolean, now: Long,
@@ -118,9 +133,11 @@ private fun labelFor(phase: Phase, note: Note = Note.None) = when (phase) {
 private val DIM = Color(0xFF7A8088)
 private fun rgb(c: Int) = Color(0xFF000000L or c.toLong())
 
+/** [alertOnly]: a printer alert's own conversation, over the lock screen (MainActivity, OverLock): that conversation and
+ *  nothing else of Puck -- no fix, reading, protocol, lab note or pairing code, and no stopping Puck. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -> Unit, stop: () -> Unit) {
+fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -> Unit, alertOnly: Boolean = false, stop: () -> Unit) {
     val phase by client.phase.collectAsState()
     val note by client.note.collectAsState()
     val heard by client.heard.collectAsState()
@@ -130,15 +147,74 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
     val blackout by client.device.blackout.collectAsState()
     val red = Device.red(torch, blackout)
     val topic by client.topic.collectAsState()
-    val open by client.protocol.open.collectAsState()
+    val protocolOpen by client.protocol.open.collectAsState()
+    val open = protocolOpen.takeIf { !alertOnly }
     val gauge by client.gauges.gauge.collectAsState()
+    val fixes by client.fixes.waiting.collectAsState()
+    val sending by client.fixes.sending.collectAsState()
+    val fixAnswer by client.fixes.answer.collectAsState()
+    var fixOpen by remember { mutableStateOf(false) }   // opened from its line at the top, or when Puck says one waits
+    val openWanted by client.fixes.openWanted.collectAsState()   // Puck said one is on this screen: open it once it's quiet
+    val reading by client.readings.shown.collectAsState()
+    var putAway by remember { mutableStateOf(0L) }   // the reading a tap is putting away (its id), while its words fade
 
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var flash by remember { mutableStateOf("") }
     var cloud by remember { mutableStateOf<CloudView?>(null) }
     val opening = remember { java.util.concurrent.atomic.AtomicBoolean(true) }   // the first cloud since Puck opened, not one back from dimmed
-    LaunchedEffect(flash) { if (flash.isNotEmpty()) { delay(2500); flash = "" } }
+    // Long enough to read: "The fix is in: I understand ... now." went by in 2.5 s like "Quiet" does.
+    LaunchedEffect(flash) { if (flash.isNotEmpty()) { delay(flashMs(flash)); flash = "" } }
+    val answered by client.fixes.answered.collectAsState()
+    // Puck's answer, each time: once nobody is talking ("The fix is in" came over a connection they had just opened to
+    // ask something, and covered "Listening": a review, 2026-12-21).
+    var answersShown by remember { mutableIntStateOf(client.fixes.answered.value) }
+    LaunchedEffect(answered, phase) {
+        if (answered > answersShown && (phase == Phase.Idle || phase == Phase.Error)) {
+            if (fixAnswer.isNotEmpty()) flash = fixAnswer
+            answersShown = answered
+        }
+    }
+    LaunchedEffect(fixOpen) { client.fixView(fixOpen) }   // (Puck holds the conversation open while it is up: with none open, one is made)
+    LaunchedEffect(sending) { if (sending != null) { delay(Fixes.ANSWER_MS); client.fixes.unanswered() } }
+    // Closed by a conversation, a protocol or a gauge coming up (each has the screen, and the taps, of its own).
+    LaunchedEffect(fixes, phase, open, gauge) {
+        if (fixes.isEmpty() || (phase != Phase.Idle && phase != Phase.Error) || open != null || gauge != null) fixOpen = false
+    }
+    // "It's waiting for you on your watch's screen": there it is, as soon as Puck has said so (session._fixes_to_watch).
+    // Not over a question they have started asking meanwhile, nor a protocol or a gauge: then the line at the top waits,
+    // and Puck needn't hold the conversation open for it.
+    LaunchedEffect(openWanted, phase, fixes, open, gauge) {
+        if (!openWanted) return@LaunchedEffect
+        if (phase == Phase.Listening || phase == Phase.Connecting || open != null || gauge != null) {
+            client.fixes.dropOpen()
+            if (!fixOpen) client.fixView(false)
+        } else if (fixes.isNotEmpty() && (phase == Phase.Idle || phase == Phase.Error)) {
+            fixOpen = true
+            client.fixes.dropOpen()
+        }
+    }
+
+    // A reading is for the moment: its time running out puts it away, and so does a new question (the dots go back to
+    // Puck to listen). Only that one: a newer reading that came meanwhile stays.
+    LaunchedEffect(reading) {
+        val r = reading ?: return@LaunchedEffect
+        delay((r.untilMs - System.currentTimeMillis()).coerceAtLeast(0L))
+        client.readings.dismiss(r.id)
+    }
+    LaunchedEffect(phase, reading) {
+        val r = reading ?: return@LaunchedEffect
+        if (phase == Phase.Listening || phase == Phase.Connecting) client.readings.dismiss(r.id)
+    }
+    // Tapped: the dots scatter and the words fade at once, then it goes and the dots fly back into Puck (gone in the
+    // same frame as the tap, it would read as the tap not having been felt).
+    LaunchedEffect(putAway) {
+        val id = putAway
+        if (id == 0L) return@LaunchedEffect
+        delay(PUT_AWAY_MS)
+        client.readings.dismiss(id)
+        putAway = 0L
+    }
 
     // The share of the first timer still to run, for the cloud; once a second is plenty.
     var left by remember { mutableFloatStateOf(-1f) }
@@ -182,6 +258,17 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
         onDispose { wrist?.stop() }
     }
 
+    // The fix's face: shown only while nothing else is going on -- never over a conversation, a protocol, a gauge, the
+    // flashlight, a dimmed screen or a message. Over an error it is (the line that opens it is shown with one), and
+    // reaching Puck for it ends the error (PuckClient.connectQuietly).
+    val fix = fixes.firstOrNull()
+    val fixShown = fix != null && fixOpen && !ambient && torch.isEmpty() && flash.isEmpty() &&
+        (phase == Phase.Idle || phase == Phase.Error) && open == null && gauge == null && !alertOnly
+    // A machine's reading (self.screen.reading): over Puck's answer about it, dimmed or not, but never over a fix
+    // that was opened, a protocol, a gauge or the flashlight, nor while they are asking something new.
+    val card = reading
+    val readingShown = card != null && !fixShown && open == null && gauge == null && torch.isEmpty() &&
+        phase != Phase.Listening && phase != Phase.Connecting && !alertOnly
     val taps = remember { Taps() }
     Box(Modifier.fillMaxSize().combinedClickable(
             interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
@@ -190,30 +277,49 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
                 when (taps.tap(SystemClock.uptimeMillis())) {
                     Taps.Means.Act -> when {
                         Timers(context).dismissRinging() -> Unit
+                        fixShown -> { fixOpen = false; cloud?.kick(0.6f) }   // a tap beside a fix's buttons: later, not talk
                         torch.isNotEmpty() -> client.device.torch.value = ""
                         client.gauges.close() -> Unit
+                        // A reading up: the tap puts it away (and, while Puck is still telling it, stops it, as a tap
+                        // then always does), never starts a new question.
+                        readingShown && card != null -> {
+                            if (putAway != card.id) { cloud?.kick(1.5f); putAway = card.id }
+                            if (phase == Phase.Speaking || phase == Phase.Thinking) tap()
+                        }
                         else -> { cloud?.kick(1f); tap() }
                     }
                     Taps.Means.Nothing -> Unit
                     Taps.Means.Quiet -> {
+                        fixOpen = false
                         client.hush("three taps")
                         Timers(context).dismissRinging()
                         client.device.torch.value = ""
                         client.gauges.close()
+                        client.readings.clear()
                         flash = QUIET
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
                 }
             },
-            onLongClick = {   // Puck off: until it is opened again
-                flash = "Puck stopped"
-                stop()
+            onLongClick = {   // Puck off: until it is opened again (not from over the lock screen)
+                if (!alertOnly) {
+                    flash = "Puck stopped"
+                    stop()
+                }
             }),
         contentAlignment = Alignment.Center) {
 
-        val scene = Looks.scene(phase, topic, open, gauge, left, flash == QUIET, SystemClock.uptimeMillis(), note)
+        val scene = when {
+            fixShown -> Looks.FIX
+            readingShown && card != null -> Looks.reading(card)
+            else -> Looks.scene(phase, topic, open, gauge, left, flash == QUIET, SystemClock.uptimeMillis(), if (alertOnly) Note.None else note)
+        }
         if (ambient) Box(Modifier.fillMaxSize().redOnly(red)) {
-            StillCloud(if (open != null || gauge != null) null else scene.copy(shape = Shape.Phage, ring = -1f))
+            StillCloud(when {
+                open != null || gauge != null -> null
+                readingShown -> scene   // the curve, held still in grey: a glance at the wrist still reads it
+                else -> scene.copy(shape = Shape.Phage, ring = -1f)
+            })
         }
         else AndroidView(factory = { CloudView(it, opening = opening.getAndSet(false)).also { v -> cloud = v } }, modifier = Modifier.fillMaxSize(), onRelease = { it.run(false); cloud = null }, update = {
             it.scene = scene
@@ -234,7 +340,16 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
                 when {
                     g != null -> GaugeFace(g, ambient)
                     o != null -> ProtocolFace(o, phase, note, heard, said, flash, ambient, client, ::turned)
-                    else -> Words(phase, note, heard, said, flash, code, rgb(scene.colour), ambient) { cloud?.kick(1f); client.goOn() }
+                    fixShown && fix != null -> FixFace(fix, fixes.size, sending == fix.id, armed = { cloud?.kick(1f) }) { approve ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cloud?.kick(1.6f)
+                        client.decideFix(fix.id, approve).let { if (it.isNotEmpty()) flash = it }
+                    }
+                    readingShown && card != null -> ReadingFace(card, ambient, leaving = putAway == card.id)
+                    else -> Words(phase, if (alertOnly) Note.None else note, heard, said, flash, if (alertOnly) "" else code, rgb(scene.colour), ambient,
+                        fixesWaiting = if (torch.isEmpty() && !alertOnly) fixes.size else 0, openFix = { cloud?.kick(1f); fixOpen = true }) {
+                        cloud?.kick(1f); client.goOn()
+                    }
                 }
             }
         }
@@ -263,12 +378,16 @@ internal fun Modifier.redOnly(on: Boolean): Modifier = if (!on) this else drawWi
 /** Puck's own words and the ones it heard, above and below the cloud. */
 @Composable
 private fun Words(phase: Phase, note: Note, heard: String, said: String, flash: String, code: String, colour: Color, ambient: Boolean,
-                  goOn: () -> Unit) {
+                  fixesWaiting: Int = 0, openFix: () -> Unit = {}, goOn: () -> Unit) {
     val k = screenScale()
     Column(Modifier.fillMaxSize().padding(horizontal = 38.dp * k, vertical = 18.dp * k), horizontalAlignment = Alignment.CenterHorizontally) {
         TimerLine(ambient)
         if (code.isNotEmpty() && (phase == Phase.Idle || phase == Phase.Error)) {
             Text("puck-net pair $code", fontSize = 12.sp * k, color = if (ambient) DIM else Color(0xFFFFB547))
+        } else if (fixesWaiting > 0 && !ambient && (phase == Phase.Idle || phase == Phase.Error)) {
+            // At the top, away from "Tap to talk": opening it is a tap of its own, never a stray one.
+            Text(if (fixesWaiting > 1) "$fixesWaiting fixes are waiting \u203a" else "A fix is waiting \u203a", fontSize = 12.sp * k,
+                color = Color(0xFFFFB547), modifier = Modifier.clickable(onClick = openFix).padding(horizontal = 8.dp * k, vertical = 4.dp * k))
         }
         if (heard.isNotEmpty()) {
             Text(heard, fontSize = 11.sp * k, color = if (ambient) DIM else Color(0xFF9DB0AA), maxLines = 2,
@@ -282,7 +401,7 @@ private fun Words(phase: Phase, note: Note, heard: String, said: String, flash: 
         Text(words.ifEmpty { labelFor(phase, note) }, fontSize = (if (words.isNotEmpty()) 12.sp else 13.sp) * k,
             color = if (ambient) DIM else if (words.isNotEmpty()) Color.White else colour, maxLines = if (cutOff) 2 else 3,
             overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-        if (cutOff && !ambient) Button("Go on", Modifier.padding(top = 4.dp * k), goOn)
+        if (cutOff && !ambient) Button("Go on", Modifier.padding(top = 4.dp * k), act = goOn)
     }
 }
 
@@ -296,11 +415,66 @@ private fun Words(phase: Phase, note: Note, heard: String, said: String, flash: 
 internal fun screenScale(): Float = TileFace.scale(LocalConfiguration.current.screenWidthDp.toFloat())
 
 @Composable
-private fun Button(words: String, modifier: Modifier = Modifier, act: () -> Unit) {
+private fun Button(words: String, modifier: Modifier = Modifier, colour: Color = Color(0xFFFFB547), small: Boolean = false, act: () -> Unit) {
     val k = screenScale()
-    Text(words, fontSize = 14.sp * k, color = Color.Black, modifier = modifier.background(Color(0xFFFFB547), RoundedCornerShape(14.dp * k))
-        .clickable(onClick = act).padding(horizontal = 12.dp * k, vertical = 6.dp * k))
+    Text(words, fontSize = (if (small) 13.sp else 14.sp) * k, color = Color.Black, modifier = modifier.background(colour, RoundedCornerShape(14.dp * k))
+        .clickable(onClick = act).padding(horizontal = (if (small) 9.dp else 12.dp) * k, vertical = 6.dp * k))
 }
+
+/**
+ * A fix to Puck's own code, waiting for a yes or no: the words it will understand, what it will do for them, and how it
+ * was checked. Opened from its line at the top, or by itself when Puck says one is waiting; a tap anywhere else closes
+ * it. Approve and Decline each ask for a second tap at the top, half a second later at the earliest: a tap meant to talk,
+ * or a double tap, must never ship code, and now that the face can open by itself, never set a good fix aside either.
+ * The cloud makes way, as a ring at the edge (Looks.FIX), and each part keeps to a band of its own, one under the other:
+ * laid over each other, the words ran through the cloud and their last line sat on the buttons (a photo, 2026-12-21).
+ * Puck's words, what it will do and the tests are what matters; which file changed is in the fix's own record.
+ */
+@Composable
+private fun FixFace(f: Fixes.Fix, of: Int, sending: Boolean, armed: () -> Unit, decide: (Boolean) -> Unit) {
+    val k = screenScale()
+    var sureAt by remember(f.id) { mutableStateOf(0L) }
+    var approving by remember(f.id) { mutableStateOf(true) }   // which of the two the tap at the top is for
+    LaunchedEffect(sureAt) { if (sureAt > 0) { delay(3000); sureAt = 0 } }
+    // (the buttons well above the bottom edge, where the round screen is wide enough for both, and away from "Tap to talk")
+    Column(Modifier.fillMaxSize().padding(top = 16.dp * k, bottom = 40.dp * k), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.height(34.dp * k), contentAlignment = Alignment.Center) {   // the same height either way: nothing below moves
+            if (sureAt > 0 && !sending) {
+                Button(if (approving) "Tap to approve" else "Tap to decline", colour = if (approving) Color.White else Color(0xFF9DB0AA)) {
+                    val at = sureAt   // (0: its three seconds are over, whatever the screen still shows)
+                    if (at > 0 && SystemClock.uptimeMillis() - at >= SURE_AFTER_MS) { sureAt = 0; decide(approving) }
+                    else if (at > 0) armed()   // (too soon after the first tap: it answers, and waits for a deliberate one)
+                }
+            } else {
+                Text(if (of > 1) "A fix to my code \u00b7 1 of $of" else "A fix to my code", fontSize = 12.sp * k, color = Color(0xFFFFB547))
+            }
+        }
+        // (the theme's 20 sp between lines stood the small words twice as far apart as they are tall)
+        Column(Modifier.weight(1f).padding(horizontal = 30.dp * k), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("\u201c${f.heard}\u201d", fontSize = 13.sp * k, lineHeight = 16.sp * k, color = Color.White, textAlign = TextAlign.Center,
+                maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text("I'll ${f.does}", fontSize = 11.sp * k, lineHeight = 14.sp * k, color = Color(0xFF5EF2D6), textAlign = TextAlign.Center,
+                maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp * k))
+            if (f.checked.isNotEmpty()) {
+                Text(f.checked, fontSize = 9.sp * k, lineHeight = 12.sp * k, color = DIM, textAlign = TextAlign.Center, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp * k))
+            }
+        }
+        Box(Modifier.height(30.dp * k), contentAlignment = Alignment.Center) {
+            if (sending) Text("Sending\u2026", fontSize = 12.sp * k, color = DIM)
+            else Row(horizontalArrangement = Arrangement.spacedBy(6.dp * k)) {
+                Button("Decline", colour = Color(0xFF9DB0AA), small = true) { approving = false; sureAt = SystemClock.uptimeMillis(); armed() }
+                Button("Approve", colour = Color(0xFF5EF2D6), small = true) { approving = true; sureAt = SystemClock.uptimeMillis(); armed() }
+            }
+        }
+    }
+}
+
+private const val SURE_AFTER_MS = 500L
+
+/** How long a message stays on the screen: 2.5 s, and a moment more for each word past the first few. */
+internal fun flashMs(words: String): Long = (2500L + 55L * (words.length - 40).coerceAtLeast(0)).coerceAtMost(7000L)
 
 /** A protocol's step, big enough for an arm's length, its timer, and an arrow each way for a bare finger. */
 @Composable
@@ -363,11 +537,71 @@ private fun GaugeFace(g: Gauges.Gauge, ambient: Boolean) {
     }
 }
 
+private const val PUT_AWAY_MS = 220L
+
+/**
+ * A machine's reading: what was measured and the number, above the curve the cloud's dots have become (Looks.reading,
+ * where Readings.LEFT..TOP puts it), its marks' labels under the curve's foot, then the short lines and, in amber, a
+ * warning. Each in a band of its own on the round screen, nothing written over the dots. With no curve the number has
+ * the middle. Put away by a tap, the words fade while the dots scatter ([leaving]).
+ */
+@Composable
+private fun ReadingFace(card: Readings.Card, ambient: Boolean, leaving: Boolean) {
+    val k = screenScale()
+    val fade by animateFloatAsState(if (leaving) 0f else 1f, tween(PUT_AWAY_MS.toInt()), label = "reading")
+    val teal = if (ambient) DIM else Color(0xFF5EF2D6)
+    val curved = card.path != null
+    Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade }) {
+        Column(Modifier.fillMaxSize().padding(top = (if (curved) 17.dp else 0.dp) * k, start = 36.dp * k, end = 36.dp * k),
+            verticalArrangement = if (curved) Arrangement.Top else Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            if (card.title.isNotEmpty()) {
+                Text(card.title, fontSize = 11.sp * k, lineHeight = 14.sp * k, color = if (ambient) DIM else Color(0xFF9DB0AA),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (card.value.isNotEmpty()) Row(verticalAlignment = Alignment.Bottom) {
+                Text(card.value, fontSize = (if (curved) 30.sp else 36.sp) * k, fontWeight = FontWeight.Medium, maxLines = 1,
+                    color = if (ambient) Color(0xFFA0A6AE) else Color.White, modifier = Modifier.alignByBaseline())
+                if (card.unit.isNotEmpty()) {
+                    Text(" " + card.unit, fontSize = 12.sp * k, color = teal, maxLines = 1, modifier = Modifier.alignByBaseline())
+                }
+            }
+        }
+        if (curved && card.marks.isNotEmpty()) {
+            val density = LocalDensity.current
+            val paint = remember(k, ambient, density) {
+                android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    textAlign = android.graphics.Paint.Align.CENTER
+                    textSize = with(density) { (8.5f * k).sp.toPx() }
+                    color = (if (ambient) 0xFF5A5F66 else 0xFF7A8088).toInt()
+                }
+            }
+            Canvas(Modifier.fillMaxSize()) {   // the cloud's space on this screen: x right, y up, -1..1 edge to edge
+                val y = (1f - (Readings.BOTTOM - MARKS_BELOW)) / 2f * size.height
+                for (m in card.marks) drawContext.canvas.nativeCanvas.drawText(m.label, (m.x + 1f) / 2f * size.width, y, paint)
+            }
+        }
+        Column(Modifier.fillMaxSize().padding(start = 44.dp * k, end = 44.dp * k, bottom = 20.dp * k), verticalArrangement = Arrangement.Bottom,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            for (line in card.lines) {
+                Text(line, fontSize = 12.sp * k, lineHeight = 15.sp * k, color = teal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (card.note.isNotEmpty()) {
+                Text(card.note, fontSize = 10.sp * k, lineHeight = 13.sp * k, color = if (ambient) DIM else Color(0xFFFFB547),
+                    maxLines = if (card.lines.size < 3) 2 else 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 2.dp * k))
+            }
+        }
+    }
+}
+
+/** How far under the curve's foot its marks' labels stand, in the cloud's space (the dotted marks end just below the foot). */
+private const val MARKS_BELOW = 0.085f
+
 /** Dimmed: the cloud holds still, few dots, all grey (AMOLED: only lit pixels cost anything). */
 @Composable
 private fun StillCloud(scene: Scene?) {
     if (scene == null) return
-    val still = remember(scene.shape) { Cloud(500).apply { step(0f, scene, 0f) } }
+    val still = remember(scene.shape, scene.path) { Cloud(500).apply { step(0f, scene, 0f) } }
     Canvas(Modifier.fillMaxSize()) {
         for (i in 0 until still.count) {
             val k = i * Cloud.FLOATS

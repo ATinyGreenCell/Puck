@@ -62,7 +62,11 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
 
     /** Where the voice goes, and with what. [pin]: at home, when [url] names its host by name, the address that answered
      *  for it: the voice goes there and nowhere else (PuckClient.openSocket), not wherever the name leads by then. */
-    class Voice(val url: String, val token: String, val pin: String? = null)
+    class Voice(val url: String, val token: String, val pin: String? = null,
+                val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1)
+    /** Something Puck has to say unasked (a printer that needs you: the server's machines/alerts.py). [atS]: when the
+     *  server made it (seconds since 1970; 0: not said). */
+    class Note(val id: Int, val text: String, val atS: Long = 0)
     class NotPaired : IOException("not paired with the server")
 
     /** The code to approve with tools/puck-net pair; "" when there is nothing to approve. */
@@ -98,11 +102,13 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         return voice(answer, "ws://", lan, answer.peer)
     }
 
-    suspend fun away(http: OkHttpClient): Voice {
+    /** [alerts]: the background check (PuckService), which asks for what Puck has to say unasked, and when to ask
+     *  again. A conversation's own check never does: it would use them up unsaid. */
+    suspend fun away(http: OkHttpClient, alerts: Boolean = false): Voice {
         val awayUrl = awayUrl()
         if (awayUrl.isEmpty()) throw NoAway()
         if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
-        val answer = ask(http, request(awayUrl).header("X-Puck-Key", who.key), 10_000)
+        val answer = ask(http, request(awayUrl, alerts).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
             // refusal on the way (Funnel's own, say) must not undo the pairing: unpaired, the watch
@@ -125,31 +131,43 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         code.value = ""
     }
 
-    private fun request(base: String): Request.Builder = Request.Builder()
+    private fun request(base: String, alerts: Boolean = false): Request.Builder = Request.Builder()
         .url("$base/xiaozhi/ota/")
         .header("Device-Id", who.deviceId)
         .header("Client-Id", who.clientId)
         .post(JSONObject()
             .put("application", JSONObject().put("version", version).put("name", "puck-watch"))
             .put("board", JSONObject().put("type", "puck-watch").put("name", "puck-watch"))
+            .apply { if (alerts) put("alerts", true) }
             .toString().toRequestBody("application/json".toMediaType()))
 
     /** The voice channel an answer names: of [scheme], and on the host that was asked ([asked]), or at home on the address
      *  that answered ([peer]: a name was asked, and the server names itself by its address). Anywhere else, nothing goes:
      *  plain connections may go to any address now (network_security_config), so this is where they are held to Puck. */
     private fun voice(answer: Answer, scheme: String, asked: String, peer: String?): Voice {
+        val json = try { JSONObject(String(answer.body)) } catch (e: org.json.JSONException) {
+            throw IOException("an answer that isn't Puck's: $e")
+        }
         val (url, token) = try {
-            JSONObject(String(answer.body)).getJSONObject("websocket").let { it.getString("url") to it.getString("token") }
+            json.getJSONObject("websocket").let { it.getString("url") to it.getString("token") }
         } catch (e: org.json.JSONException) {
             throw IOException("an answer that isn't Puck's: $e")
         }
+        val given = json.optJSONArray("alerts")
+        val notes = (0 until (given?.length() ?: 0)).mapNotNull { i ->
+            val o = given?.optJSONObject(i) ?: return@mapNotNull null
+            val id = o.optInt("id", -1)
+            val text = o.optString("text").trim().take(400)
+            if (id > 0 && text.isNotEmpty()) Note(id, text, o.optLong("at", 0)) else null
+        }.take(5)
+        val every = json.optInt("alerts_every", -1)
         if (!url.startsWith(scheme)) throw IOException("a voice channel of the wrong kind")
         val host = ("http" + url.removePrefix("ws")).toHttpUrlOrNull()?.host
         val askedHost = asked.toHttpUrlOrNull()?.host
         if (host == null || host != askedHost && host != peer) throw IOException("a voice channel somewhere else ($host)")
         // Named by name, as asked: held to the address that just answered for that name (at home; away, TLS holds it).
         val byName = !host.all { it.isDigit() || it == '.' } && ':' !in host
-        return Voice(url, token, pin = if (byName && peer != null) peer else null)
+        return Voice(url, token, pin = if (byName && peer != null) peer else null, alerts = notes, alertsEvery = every)
     }
 
     private fun keyed(): Mac = Mac.getInstance("HmacSHA256").apply {
@@ -166,15 +184,25 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
      *  of "proof:" + nonce + "\n" + Device-Id, in lowercase hex. */
     private fun proof(nonce: String): String = hex(keyed().doFinal("proof:$nonce\n${who.deviceId}".toByteArray()))
 
+    /** A yes or no to a fix of Puck's code, signed with this watch's key: HMAC-SHA256 of "fix:" + nonce + "\n" +
+     *  Device-Id + "\n" + id + "\n" + decision, in lowercase hex, with the nonce the server sent with its list. The
+     *  server takes a fix's decision only signed so (session._fix_proof_ok): a Device-Id alone isn't enough. */
+    fun fixProof(nonce: String, id: String, decision: String): String =
+        hex(keyed().doFinal("fix:$nonce\n${who.deviceId}\n$id\n$decision".toByteArray()))
+
     /** [peer]: the address the answer came from (at home, where a name may have been asked). */
     private class Answer(val status: Int, val signature: String, val body: ByteArray, val peer: String?)
 
     /** One question, and its whole answer. A limit on all of it: the client has no read timeout (a
-     *  conversation can be quiet), and a name lookup doesn't listen to the client's own limits. */
+     *  conversation can be quiet), and a name lookup doesn't listen to the client's own limits.
+     *
+     *  Never pinged: the client pings every 8 s for the voice channel's sake, and an HTTP/2 connection made for a
+     *  question was pinged as well for as long as it was kept, 5 minutes after each: with the printer alerts' check
+     *  asking every 20 s to 5 minutes, the watch's radio was never left alone (review, 2026-12-21). */
     private suspend fun ask(http: OkHttpClient, request: Request.Builder, limitMs: Long): Answer = withTimeout(limitMs) {
         suspendCancellableCoroutine { cont ->
             var peer: String? = null
-            val call = http.newBuilder().addNetworkInterceptor { chain ->
+            val call = http.newBuilder().pingInterval(0, java.util.concurrent.TimeUnit.MILLISECONDS).addNetworkInterceptor { chain ->
                 peer = chain.connection()?.route()?.socketAddress?.address?.hostAddress
                 chain.proceed(chain.request())
             }.build().newCall(request.build())

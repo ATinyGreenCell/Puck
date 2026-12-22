@@ -6,6 +6,8 @@
 #   tools/puck homenet --here            this network is home too (homenet.py)
 #   tools/puck ask add "My iPhone"       a Siri Shortcut's token (ask.py)
 #   tools/puck hardware                  can this machine run Puck
+#   tools/puck dash [--copy | --show]    the dashboard: fetch its token from the box, and where to open it
+#   tools/puck api [METHOD PATH [JSON]]  its API, for agents: tools/puck api GET /api/v1/status (no args: the index)
 #   tools/puck NAME ARGS...              python -m puck_server.NAME ARGS..., any of them
 # (Run as `python -m puck_server.NAME` from the server folder instead, they would use data/ beside the code: not
 # where an installed Puck keeps its tokens and home networks.)
@@ -18,6 +20,8 @@ case $name in
     *[!a-z0-9_]*) echo "tools/puck: there is no command called '$name' (python -m puck_server.<name>)" >&2; exit 2;;
 esac
 shift
+# The dashboard's two run here, on this machine: they reach the box's dashboard over the network (tools/puck-dash).
+if [ "$name" = dash ] || [ "$name" = api ]; then exec python3 "$(dirname "$0")/puck-dash" "$name" "$@"; fi
 if [ -n "${BOX:-}" ]; then
     # Quoted for the shell over there, whichever it is (dash too): in single quotes, each ' as '\''.
     q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }

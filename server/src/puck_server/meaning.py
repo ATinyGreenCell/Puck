@@ -163,10 +163,13 @@ def _from_file(keys: list[str]) -> dict[str, np.ndarray]:
 
 
 def _keep(new: dict[str, np.ndarray]) -> None:
-    new = {k: v for k, v in new.items() if k not in _forbidden}
-    if not new:
-        return
     with _lock:
+        # (looked at with the lock held, as forbid() adds to it: looked at before, a text worked out just as it was
+        # deleted for good passed, waited for the lock while forget.py deleted it, and was written back after,
+        # under a hash its check can't see -- 2026-12-21)
+        new = {k: v for k, v in new.items() if k not in _forbidden}
+        if not new:
+            return
         _load().update(new)
         try:
             with _db() as db:
@@ -219,14 +222,29 @@ def later(texts: list[str]) -> None:
     for text in texts:
         _later.put(text)
     with _starting:   # (not _lock: that one may wait for the disk, and this is called on the event loop)
-        if _worker is None:
+        if (_worker is None or not _worker.is_alive()) and not _closing.is_set():   # (one that died: again)
             _worker = threading.Thread(target=_work, name="meaning", daemon=True)
             _worker.start()
 
 
+RETRY_S = (1.0, 5.0, 30.0, 120.0, 600.0)   # after a text that couldn't be taken in: a wait, longer each time in a row
+
+
 def _work() -> None:
+    """Behind the scenes, one text at a time. A text that can't be taken in -- a damaged row (numpy's ValueError), a
+    full disk -- had ended this thread, and nothing was taken in again until Puck restarted (2026-12-21): it is left,
+    said without its words, and the rest goes on after a wait."""
+    failed = 0
     while (text := _later.get()) is not None and not _closing.is_set():
-        learn([text])
+        try:
+            learn([text])
+            failed = 0
+        except Exception as e:  # noqa: BLE001 -- whatever it was, the texts after it are still taken in
+            wait = RETRY_S[min(failed, len(RETRY_S) - 1)]
+            failed += 1
+            log.error("couldn't take a text in (%s): going on in %.0f s", type(e).__name__, wait, exc_info=True)
+            if _closing.wait(wait):
+                return
 
 
 @atexit.register

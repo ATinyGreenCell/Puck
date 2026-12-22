@@ -38,7 +38,13 @@ class MainActivity : ComponentActivity() {
     private fun mayListen() = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
 
+    private fun locked() = getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true
+    private fun askToUnlock() { getSystemService(android.app.KeyguardManager::class.java)?.requestDismissKeyguard(this, null) }
+
     private fun tap() {
+        // On a locked watch, only a printer alert's own conversation: a tap that would start another asks for the watch
+        // to be unlocked instead. (Over the lock screen, taps chained one conversation after another: review, 2026-12-21.)
+        if (!OverLock.mayTalk(locked(), client.phase.value)) return askToUnlock()
         if (mayListen()) {
             client.tap()
         } else {
@@ -79,6 +85,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         client = PuckClient(applicationContext)
+        // (An alert's own conversation tells the server whether the watch is locked: PuckClient.lockedNow. The app's
+        // KeyguardManager: asked from the conversation's own thread, and nothing of this screen held by it.)
+        val keyguard = applicationContext.getSystemService(android.app.KeyguardManager::class.java)
+        client.lockedNow = { keyguard?.isKeyguardLocked == true }
         lifecycle.addObserver(androidx.wear.ambient.AmbientLifecycleObserver(this, ambientCallback))
         ContextCompat.registerReceiver(this, finish, android.content.IntentFilter(PuckService.ACTION_FINISH),
             ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -105,11 +115,13 @@ class MainActivity : ComponentActivity() {
         }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         // Not when Android only makes this screen again, or shows it from the recent apps: the old intent still says
         // "talk", and the microphone came on by itself. With something still to allow, after that (its question
-        // covers the screen, which counts as leaving).
-        if (savedInstanceState == null && intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
-            if (wanted.isEmpty()) talkIfAsked(intent) else talkOnceAllowed = intent.getBooleanExtra(EXTRA_TALK, false)
+        // covers the screen, which counts as leaving). A printer alert, at once (opening()).
+        val fresh = savedInstanceState == null && intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        val opening = opening(wanted = wanted.isNotEmpty(), alert = fresh && intent.getIntArrayExtra(EXTRA_ALERT) != null)
+        if (fresh) {
+            if (opening.now) talkIfAsked(intent) else talkOnceAllowed = intent.getBooleanExtra(EXTRA_TALK, false)
         }
-        if (wanted.isNotEmpty()) askMic.launch(wanted.toTypedArray()) else Body.register(applicationContext)
+        if (opening.ask) askMic.launch(wanted.toTypedArray()) else if (wanted.isEmpty()) Body.register(applicationContext)
         setContent {
             MaterialTheme {
                 val phase by client.phase.collectAsState()
@@ -120,8 +132,20 @@ class MainActivity : ComponentActivity() {
                 val blackout by client.device.blackout.collectAsState()
                 val dark by client.device.dark.collectAsState()
                 val gauge by client.gauges.gauge.collectAsState()
-                // An instrument may be off the wrist, and locked: it shows all the same (a tap then only closes it).
-                LaunchedEffect(gauge != null) { setShowWhenLocked(gauge != null) }
+                // Over the lock screen: an instrument (it may be off the wrist, and locked: a tap then only closes it), and a
+                // printer alert's own conversation until it ends, then the lock screen at once (OverLock).
+                LaunchedEffect(gauge != null, phase) {
+                    overLock.moved(phase)
+                    showOverLock()
+                }
+                // Only the alert's conversation while the watch is locked (OverLock.only): looked at again while it lasts,
+                // twice a second, for a watch taken off the wrist in the middle of it, or unlocked to answer it.
+                LaunchedEffect(overLockOn.value) {
+                    while (overLockOn.value) {
+                        delay(500)
+                        onlyTheAlert.value = overLock.only(locked())
+                    }
+                }
                 LaunchedEffect(phase, torch, gauge != null) {
                     if ((phase == Phase.Idle || phase == Phase.Error) && torch.isEmpty() && gauge == null) {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -139,7 +163,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 LaunchedEffect(ambient.value) { if (ambient.value) client.device.torch.value = "" }
-                PuckScreen(client, ambient.value, inFront.value, ::tap) { PuckService.stopEverything(applicationContext) }
+                PuckScreen(client, ambient.value, inFront.value, ::tap, alertOnly = onlyTheAlert.value) { PuckService.stopEverything(applicationContext) }
             }
         }
     }
@@ -151,8 +175,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun talkIfAsked(intent: android.content.Intent?) {
+        val alert = intent?.getIntArrayExtra(EXTRA_ALERT)
+        if (alert != null) {   // a printer alert (PrinterAlert): over the lock screen, and said in a conversation of its own
+            intent.removeExtra(EXTRA_ALERT)
+            // Every alert still waiting, not only this notification's: one before it that wasn't opened is said too. Its
+            // notification stays until Puck says them (PuckClient -> PrinterAlert.said): put away here, an alert that
+            // couldn't be said was gone, text and all.
+            val ids = PrinterAlert.waiting(this).map { it.id }
+            if (ids.isEmpty()) return   // (said already, or the server has forgotten it)
+            client.alerted(ids)
+            overLock.alerted(client.phase.value)   // (its conversation is on its way: over the lock screen while it lasts)
+            showOverLock()
+            return
+        }
         if (intent?.getBooleanExtra(EXTRA_TALK, false) != true) return
         intent.removeExtra(EXTRA_TALK)
+        if (!OverLock.mayTalk(locked(), client.phase.value)) return askToUnlock()
         if (!mayListen()) {
             talkOnceAllowed = true   // the question is on its way to the screen (onCreate)
             return
@@ -160,14 +198,38 @@ class MainActivity : ComponentActivity() {
         if (client.phase.value == Phase.Idle || client.phase.value == Phase.Error) client.tap()
     }
 
+    private val overLock = OverLock()
+    private val overLockOn = androidx.compose.runtime.mutableStateOf(false)   // (overLock.on, for the screen to watch)
+    /** Puck's screen shows only the alert's own conversation (Screen.kt, alertOnly): over the lock screen, nothing else. */
+    private val onlyTheAlert = androidx.compose.runtime.mutableStateOf(false)
+
+    private fun showOverLock() {
+        overLockOn.value = overLock.on
+        onlyTheAlert.value = overLock.only(locked())
+        setShowWhenLocked(overLock.on || client.gauges.gauge.value != null)
+        setTurnScreenOn(overLock.on)
+    }
+
     companion object {
         const val EXTRA_TALK = "talk"
+        const val EXTRA_ALERT = "alert"
+        /** Puck's screen is in front (a printer alert goes straight to it: PrinterAlert). */
+        fun inFront() = front != null
         @Volatile private var front: PuckClient? = null
 
         /** Puck is on the screen, in the middle of a conversation. */
         fun talking() = front?.phase?.value.let { it != null && it != Phase.Idle && it != Phase.Error }
         private const val TORCH_MS = 10 * 60_000L
+
+        /** A screen made afresh, with permissions still [wanted], opened for a printer [alert] or not: whether what it
+         *  was opened for is done [Opening.now], and whether the permissions are asked for now. Their question covers
+         *  the screen (and counts as leaving), so otherwise what it was opened for waits for the answers. A printer alert
+         *  can't wait: at once, and that opening asks for nothing (asked the next time). It was dropped: with any
+         *  permission declined for good, every alert that had to make the screen was lost (review, 2026-12-21). */
+        internal fun opening(wanted: Boolean, alert: Boolean) = Opening(now = !wanted || alert, ask = wanted && !alert)
     }
+
+    internal data class Opening(val now: Boolean, val ask: Boolean)
 
     // Puck left for something else (the crown, another app): it goes quiet. It used to talk on from
     // behind the watch face, where no tap could reach it, about something it had overheard
@@ -196,6 +258,37 @@ class MainActivity : ComponentActivity() {
         runCatching { unregisterReceiver(lit) }
         client.close()
         super.onDestroy()
+    }
+}
+
+/**
+ * Over the lock screen, Puck shows only a printer alert's own conversation: from the moment the alert opens it until
+ * it first ends (idle, or an error), and then the lock screen is back at once. Said and answered ("pause the Prusa") is
+ * one conversation; anything after it needs the watch unlocked. It ended 1.5 s after going idle, and a tap within that
+ * started another, which kept it over the lock screen in turn: one after another, without unlocking (review,
+ * 2026-12-21). Only a new alert turns it on again.
+ */
+internal class OverLock {
+    var on = false
+        private set
+
+    /** An alert has opened its conversation (or sent itself into one): over the lock screen while that lasts. */
+    fun alerted(phase: Phase) { on = live(phase) }
+
+    /** Where the conversation is now: once it is over, so is this, and nothing brings it back. */
+    fun moved(phase: Phase) { if (!live(phase)) on = false }
+
+    /** What the screen shows of Puck: only the alert's own conversation while it is on and the watch is [locked]. On an
+     *  unlocked watch, the screen as ever: an alert in the middle of a protocol hid it, its flicks too, until that
+     *  exchange was over (the decision, 2026-12-21). */
+    fun only(locked: Boolean) = on && locked
+
+    companion object {
+        fun live(phase: Phase) = phase != Phase.Idle && phase != Phase.Error
+
+        /** A tap that would talk, on a locked watch: only within the conversation that is on (the alert's: it stops
+         *  Puck, or says that was all); a new one asks for the watch to be unlocked. */
+        fun mayTalk(locked: Boolean, phase: Phase) = !locked || live(phase)
     }
 }
 

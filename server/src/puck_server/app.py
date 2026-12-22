@@ -22,12 +22,16 @@ from . import announce
 from . import ask as ask_mod
 from . import away as away_mod
 from . import forget as forget_mod
-from . import bodies, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
+from . import talking
+from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
+from . import dash, fixes, machines, skills
+from .machines import sticks as stick_hub
 from .away import Away, Links
 from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings
 from .lookup import Web
 from .session import ENTRY_REMEMBERED, GREETINGS, Session  # noqa: F401 (GREETINGS: the ones tests check are cached)
+from .session import drop_print_offer
 from .speech import TextToSpeech, make_stt
 from .tiiny_brain import LOOKING, LOOKING_HERE, TiinyBrain
 
@@ -600,24 +604,28 @@ class Context:
             return False
 
     def describe_firmware(self, device: str) -> str:
-        """For "what firmware are you running?": which build, and whether it is the newest."""
+        """For "what version are you running?": Puck's own version (its newest release notes, which go out with its code),
+        and the watch app's, or the puck's build and whether it is the newest. "What's your current version?" got the
+        watch app's alone, which says little of what Puck can do (2026-12-20)."""
+        release = changelog.latest()
+        mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
         if device in self.watch_apps:
-            return f"I'm running version {self.watch_apps[device]} of the watch app."
+            return f"{mine}, and your watch app is version {self.watch_apps[device]}."
         info = self.devices.get(device) or {}
         running = info.get("elf_sha256") or ""
         if not running:
-            return "I can't tell which build I'm running: I haven't checked in with my server yet."
+            return f"{mine}. I can't tell which build this puck runs: it hasn't checked in with me yet."
         # The build id ends with the start of the app's own hash: say six of its characters.
         ident = f"version {info['version']}, build {running[:6]}" if info.get("version") else f"build {running[:6]}"
-        release = current_release()
-        if release is None:
-            return f"I'm running Puck OS, {ident}. My server has no build published to compare it with."
-        if running != release["app"]["elf_sha256"]:
-            return (f"I'm running an older build of Puck OS, {ident}. A newer one is waiting on my "
+        build = current_release()
+        if build is None:
+            return f"{mine}. This puck runs Puck OS, {ident}. My server has no build published to compare it with."
+        if running != build["app"]["elf_sha256"]:
+            return (f"{mine}. This puck runs an older build of Puck OS, {ident}. A newer one is waiting on my "
                     "server; I install it after a question when no timer is running.")
-        m = re.fullmatch(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d-[0-9a-f]+", release.get("build_id", ""))
+        m = re.fullmatch(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d-[0-9a-f]+", build.get("build_id", ""))
         when = commands.say_when(f"{m[1]}-{m[2]}-{m[3]} {m[4]}:{m[5]}") if m else ""
-        return f"I'm running the newest Puck OS build{', made ' + when if when else ''}: {ident}."
+        return f"{mine}. This puck runs the newest Puck OS build{', made ' + when if when else ''}: {ident}."
 
     def pucks_at(self, ip: str | None) -> list[str]:
         """The pucks whose last config check came from `ip`."""
@@ -1057,8 +1065,10 @@ def _unproven(request: web.Request, away: Away, device: str) -> web.Response | N
     the air. At home a watch app that doesn't send one yet is let in, as before (said once a device); a wrong one
     never is."""
     proof = request.headers.get("X-Puck-Proof", "")
+    request["puck_proved"] = False
     if proof:
         if away.proof_ok(device, request.headers.get("X-Puck-Nonce", ""), proof):
+            request["puck_proved"] = True   # (its own token, then: the one a fix may be decided over)
             return None
         _warn_rarely("proof", "refused a config check from %s as %s: its proof of the key is wrong", request.remote, device)
         return web.json_response({"error": "wrong proof"}, status=403)
@@ -1148,7 +1158,8 @@ async def ota(request: web.Request) -> web.Response:
     application = body.get("application") if isinstance(body.get("application"), dict) else {}
     board = body.get("board") if isinstance(body.get("board"), dict) else {}
     reported = body.get("puck_net") if isinstance(body.get("puck_net"), dict) else {}
-    log.info(
+    # (a watch asking for alerts asks every 20 s while something prints: not a line each time)
+    (log.debug if body.get("alerts") is True else log.info)(
         "config check from %s%s (%s, firmware %s, ip %s, wifi %s dBm)",
         request.headers.get("Device-Id", request.remote),
         f" away from home, on {_forwarded_for(request)}" if from_away else "",
@@ -1169,7 +1180,8 @@ async def ota(request: web.Request) -> web.Response:
         links = Links(f"http://{server_host(request, settings)}:{settings.port}")
         # A paired body gets a token of its own at home too, in a reply signed with its key (below), and it
         # is the only one that opens its channel here: the shared token is for bodies with no key here yet.
-        voice_token = away.lan_token(device) if _paired_as(ctx, device) == device else settings.token
+        voice_token = away.lan_token(device, proved=request.get("puck_proved", False)) \
+            if _paired_as(ctx, device) == device else settings.token
     firmware = {"version": application.get("version", "0.0.0"), "url": ""}
     version = application.get("version")
     if board_type == "puck-watch" and isinstance(version, str) and re.fullmatch(r"[\w.-]{1,32}", version) and (
@@ -1239,6 +1251,15 @@ async def ota(request: web.Request) -> web.Response:
                 ctx.save_devices()
         except Exception:  # never let this cost the puck its config check
             log.exception("couldn't prepare the Wi-Fi update for %s", device)
+    # Printer alerts (machines/alerts.py), for your own paired watch's background check, which asks for them: the
+    # ones it hasn't had (each once), and when to ask again. Not in the check before a conversation, which would use
+    # them up unsaid: a conversation open is told them itself (alerts.tell_open).
+    if body.get("alerts") is True and (from_away or (_paired_as(ctx, device) == device and request.get("puck_proved"))):
+        from .machines import alerts as alerts_mod
+        # (no more than the watch keeps of one answer: the rest were marked as had, and never heard -- the review)
+        reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN)] \
+            if alerts_mod.enabled() else []
+        reply["alerts_every"] = alerts_mod.WATCHER.every(device)
     if not from_away and away is not None and away_mod.MAC.fullmatch(device):
         body = json.dumps(reply).encode()
         nonce = request.headers.get("X-Puck-Nonce", "")
@@ -1610,9 +1631,13 @@ def _away_sessions(ctx) -> dict[str, set]:
 
 async def _end_away_sessions(ctx, device: str) -> None:
     """Its key changed or was revoked: a voice channel opened with the old one ends now, from away or at home
-    (where a paired body opens its channel with a token from its key too)."""
-    for ws in list(_away_sessions(ctx).pop(device, set())):
-        await ws.close(code=4001, message=b"pairing changed")
+    (where a paired body opens its channel with a token from its key too) -- and a print offer it heard is over."""
+    try:
+        for ws in list(_away_sessions(ctx).pop(device, set())):
+            await ws.close(code=4001, message=b"pairing changed")
+    finally:
+        # (once they are closing: one of them can't make an offer heard after this -- Session.play)
+        drop_print_offer(device)
 
 
 def _local_away(request: web.Request) -> Away:
@@ -1658,6 +1683,18 @@ def _voice_from(body: dict, book: "voices.VoiceBook", name: str = "preview") -> 
         return voices.from_recipe(body.get("name", name), body, known=book.kokoro_ids)
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e}\n")
+
+
+async def alert_test(request: web.Request) -> web.Response:
+    """POST /puck/debug/alert {"text"?}: a test printer alert (machines/alerts.py), said in a conversation open on your
+    watch at once, or given to it when it next asks -- the whole way a real one goes, without a print to spoil."""
+    _require_local_debug(request)
+    from .machines import alerts
+    body = await _body(request)
+    text = " ".join(str(body.get("text") or "This is a test of the printer alert. Nothing is wrong.").split())[:300]
+    alert = alerts.WATCHER.add("test", "test", text)
+    await alerts.tell_open(request.app["ctx"])
+    return web.json_response({**alert.public(), "given_to": sorted(alert.given)})
 
 
 async def voices_list(request: web.Request) -> web.Response:
@@ -1889,6 +1926,7 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         if links is None:  # as the config check says: without its public name it can't be ended by unpairing
             raise web.HTTPServiceUnavailable(text="this server doesn't know its public name yet\n")
         own_key, address = True, _forwarded_for(request)
+        proved = True   # (from away, its config check showed the key itself, over https: _away_refusal)
     else:
         device = request.headers.get("Device-Id", request.remote or "unknown")
         address = request.remote or ""
@@ -1897,7 +1935,10 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
             # its channel at home. The one every LAN client is handed opened it, and so ended its
             # connection from away, and wrote readings under its name (audit, 2026-12-19).
             own_key = True
-            if paired != device or not ctx.away.lan_token_ok(device, _bearer(request)):
+            # (proved: its config check proved it holds its key. Without that -- an older watch app, or anyone at
+            # home who says its Device-Id -- it talks, but decides nothing only its key may: session.own_key)
+            proved = ctx.away.lan_token_ok(device, _bearer(request))
+            if paired != device or not (proved or ctx.away.lan_token_ok(device, _bearer(request), proved=False)):
                 _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
                 raise web.HTTPUnauthorized()
         elif away_mod.same(request.headers.get("Authorization", ""), f"Bearer {ctx.settings.token}"):
@@ -1905,7 +1946,7 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
                 _warn_rarely("voice-not-home", "rejected voice connections from %s: the shared token, off home",
                              request.remote)
                 raise web.HTTPForbidden(text="not a home network: only paired devices connect here\n")
-            own_key = False
+            own_key = proved = False
         else:
             _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
             raise web.HTTPUnauthorized()
@@ -1930,8 +1971,10 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         _spawn(ctx, before.close())
         _spawn(ctx, before.ws.close())
     try:
+        talking.touch()   # (now: a night job asking the box stops before the first word is said)
         live[device] = session = Session(ws, ctx, device, host=server_host(request, ctx.settings), links=links,
-                                         via=_forwarded_for(request) if links is not None else "")
+                                         via=_forwarded_for(request) if links is not None else "",
+                                         own_key=own_key and proved)
     except BaseException:   # (or the room it was counted in would stay taken)
         _open_channels(ctx).discard(ws)
         _channel_info(ctx).pop(ws, None)
@@ -1981,6 +2024,36 @@ async def _load_voice_until_ready(ctx: Context) -> None:
             return
 
 
+async def _say_when_talking(ctx) -> None:
+    """While a conversation is open, data/talking says so, for the night's jobs, which stop asking the box then
+    (talking.py): every TOUCH_S, and cleared once none is. A typed question (ask.py) touches it itself."""
+    talking.clear()
+    was = False
+    while True:
+        await asyncio.sleep(talking.TOUCH_S)
+        now = bool(_live_sessions(ctx))
+        if now:
+            await asyncio.to_thread(talking.touch)
+        elif was:
+            await asyncio.to_thread(talking.clear)
+        was = now
+
+
+async def _printer_alerts_later(ctx) -> None:
+    """The printer alerts' watch, a little after the start (a server up for a test's few seconds never looks)."""
+    from .machines import alerts
+    await asyncio.sleep(30)
+    await alerts.watch_forever(ctx)
+
+
+async def _confirm_fix_later() -> None:
+    await asyncio.sleep(fixes.CONFIRM_AFTER_S)
+    try:
+        await asyncio.to_thread(fixes.confirm_started)
+    except Exception:  # noqa: BLE001 -- the guard decides at the next start, as if Puck hadn't come up
+        log.exception("couldn't confirm the fix being shipped")
+
+
 def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app = web.Application()
     app["ctx"] = ctx
@@ -2003,11 +2076,20 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/debug/net/wifi", net_wifi)
     app.router.add_post("/puck/debug/personality", personality_settings)
     app.router.add_post("/puck/debug/voices", voices_list)
+    app.router.add_post("/puck/debug/alert", alert_test)
     app.router.add_post("/puck/debug/voices/try", voices_try)
     app.router.add_post("/puck/debug/voices/save", voices_save)
     app.router.add_post("/puck/debug/voices/use", voices_use)
     app.router.add_post("/puck/debug/voices/speed", voices_speed)
     app.router.add_post("/puck/debug/voices/remove", voices_remove)
+    # Puck sticks, beside machines that only speak USB (machines/sticks.py): home only, never on the away listener.
+    app.router.add_get(stick_hub.PATH, stick_hub.HUB.handle)
+    # The dashboard (dash/): one API for agents and the page built on it, with its own token. On a listener of its own
+    # (start_dash_listener), which `tailscale serve` puts on https://<box>.<tailnet>.ts.net:8444 for the tailnet only;
+    # on this one as well only with PUCK_DASH_LAN=on: plain HTTP, so its token could be read off the home Wi-Fi.
+    # build_away_app never has it.
+    if getattr(getattr(ctx, "settings", None), "dash_lan", True):
+        dash.add_routes(app)
 
     async def forget_ended_conversations() -> None:
         while True:
@@ -2027,10 +2109,27 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         # The ways of asking that meant.py matches against, taken in behind the scenes: without this
         # the first guess of the day waits for a hundred of them.
         app["meant"] = asyncio.create_task(asyncio.to_thread(meant.prepare))
+        # Skills (skills/): Puck's own now, and yours -- approved ones only -- from a thread that keeps looking.
+        try:
+            skills.start()
+        except Exception:  # noqa: BLE001 -- never a reason not to start
+            log.exception("couldn't start the skills")
         # The meaning model itself. What it knows is read from disk without it, so it used to load only when a
         # new sentence came: the first command guess or notes search after a start waited for it (1.8 s, box).
         app["meaning_model"] = asyncio.create_task(asyncio.to_thread(meaning.load))
         app["forgetting"] = asyncio.create_task(forget_ended_conversations())
+        # Your machines that need a look now and then to stay well (machines.tend: an OT-2 left alone ten days).
+        app["tending"] = asyncio.create_task(machines.tend_forever())
+        # A print that stops for you, or ends, said on your watch at once (machines/alerts.py)
+        app["printer_alerts"] = asyncio.create_task(_printer_alerts_later(ctx))
+        # A fix to Puck's own code that it was restarted to take in: up this long, and it stays (fixes/guard.py undoes
+        # one Puck can't start with).
+        app["fix_confirmed"] = asyncio.create_task(_confirm_fix_later())
+        # Whether someone is talking to Puck, for the night's jobs (talking.py): they give the box way.
+        app["talking"] = asyncio.create_task(_say_when_talking(ctx))
+        # The ordinary words that tell a name heard wrong from a word heard right (machines.ordinary_words): read
+        # now, so the first sentence that needs them doesn't wait for them.
+        app["machine_words"] = asyncio.create_task(asyncio.to_thread(machines.known_words))
         # Where it is, for watches on the home network to find (mDNS; announce.py, PUCK_ANNOUNCE=off: not), and whether
         # this network is home at all (homenet.py: off home, no announcement and no shared token), every minute.
         settings = getattr(ctx, "settings", None)
@@ -2058,6 +2157,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         except OSError as e:
             log.warning("puck log not received (UDP port %d): %s", devicelog.PORT, e)
         await start_away_listener(app, ctx)
+        await start_dash_listener(app, ctx)
 
     if warm_up:  # tests build the routes alone
         app.on_startup.append(on_startup)
@@ -2078,6 +2178,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await app["announcer"].stop()
         if "away_runner" in app:
             await app["away_runner"].cleanup()
+        if "dash_runner" in app:
+            await app["dash_runner"].cleanup()
         if getattr(ctx, "locator", None) is not None:
             await ctx.locator.close()
         if getattr(ctx, "weather", None) is not None:
@@ -2086,7 +2188,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await ctx.papers.close()
         if "voice_loader" in app:
             app["voice_loader"].cancel()
-        for name in ("forgetting", "pinning"):
+        for name in ("forgetting", "pinning", "tending", "printer_alerts", "fix_confirmed", "talking"):
             if name in app:
                 app[name].cancel()
         if "vault_warm" in app:
@@ -2144,6 +2246,34 @@ async def start_away_listener(app: web.Application, ctx: Context) -> None:
     app["away_runner"] = runner
     log.info("away listener on 127.0.0.1:%d, for Tailscale Funnel (sudo tailscale funnel --bg %d)",
              port, port)
+
+
+def build_dash_app(ctx: Context) -> web.Application:
+    """What `tailscale serve` reaches: https://<this machine>.<tailnet>.ts.net:8444 -> 127.0.0.1:PUCK_DASH_PORT, for
+    the tailnet only (Funnel can't take 8444: only 443, 8443 and 10000). The dashboard and nothing else, every route
+    behind its token: its requests come from localhost, and nothing is trusted for that (the debug endpoints are on the
+    home listener, which serve must never be pointed at)."""
+    app = web.Application()
+    app["ctx"] = ctx
+    dash.add_routes(app)
+    return app
+
+
+async def start_dash_listener(app: web.Application, ctx: Context) -> None:
+    """Loopback only: nothing but `tailscale serve` (or this machine) reaches it."""
+    port = getattr(ctx.settings, "dash_port", 0)
+    if not port:
+        return
+    runner = web.AppRunner(build_dash_app(ctx), **LISTENER)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+    except OSError as e:
+        log.warning("the dashboard's listener couldn't start on 127.0.0.1:%d (%s)", port, e)
+        await runner.cleanup()
+        return
+    app["dash_runner"] = runner
+    log.info("dashboard on 127.0.0.1:%d, for tailscale serve (--https=8444)", port)
 
 
 class OneLine(logging.Formatter):

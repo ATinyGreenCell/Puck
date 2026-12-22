@@ -206,11 +206,13 @@ class Timers(private val context: Context) {
     }
 }
 
-/** The watch restarted, or Puck was updated: the alarms and the background readings, set up again. */
+/** The watch restarted, or Puck was updated: the alarms and the background readings, set up again, and Puck itself if
+ *  it was on (its printer alerts). */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         Timers(context).restore(rebooted = true)   // an update ends the buzzing too
+        PuckService.cameBack(context)
         val done = goAsync()   // Health Services answers in its own time: stay alive until it has
         Thread {
             runCatching { Body.register(context.applicationContext)?.get(8, java.util.concurrent.TimeUnit.SECONDS) }

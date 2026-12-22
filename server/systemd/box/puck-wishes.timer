@@ -1,0 +1,10 @@
+[Unit]
+Description=Puck's skills drafted from your wishes, at 03:45 (on the Tiiny box)
+
+[Timer]
+OnCalendar=*-*-* 03:45:00
+Persistent=true
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

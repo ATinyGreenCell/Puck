@@ -154,6 +154,37 @@ class OwnLog(unittest.TestCase):
         self.assertNotIn("4471", err.getvalue())
         self.assertNotIn("heard", err.getvalue())
 
+    def test_an_exception_nothing_caught_goes_to_the_journal_without_its_words(self):
+        # A Puck program as systemd runs it, whose stderr is the journal: a plain thread, the main thread and a __del__
+        # each raise with what was said in the message. Python's own hooks printed it all there (2026-12-21).
+        import subprocess
+        import sys
+        import textwrap
+        code = textwrap.dedent(f"""
+            import logging, threading
+            from pathlib import Path
+            from puck_server import privlog
+            privlog.LOG_DIR = Path({str(self.folder)!r})
+            privlog.setup(logging.Formatter("%(message)s"))
+            def boom():
+                raise ValueError("couldn't read 'my bank PIN is 4471'")
+            t = threading.Thread(target=boom, name="reader")
+            t.start()
+            t.join()
+            class Late:
+                def __del__(self):
+                    raise ValueError("couldn't read 'my bank PIN is 4471'")
+            Late()
+            raise ValueError("couldn't read 'my bank PIN is 4471'")
+            """)
+        env = {**os.environ, "PYTHONPATH": str(SRC.parent), "PUCK_DATA_DIR": str(self.folder)}
+        env.pop("PUCK_JOURNAL_DETAIL", None)
+        done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotIn("4471", done.stderr)
+        self.assertEqual(done.stderr.count("[ValueError: see Puck's own log]"), 3, done.stderr)
+        self.assertEqual(privlog.path(date.today(), self.folder).read_text().count("4471"), 3,
+                         "whole in Puck's own log, which forget.py can delete from")
+
     def test_a_line_cut_short_before_it_is_not_glued_to_the_next(self):
         p = privlog.path(date.today(), self.folder)
         p.write_bytes(b'{"__REALTIME_TIMESTAMP": "1", "MESSAGE": "cut sho')   # (a crash, or a disk that filled up)
@@ -215,8 +246,13 @@ class OwnLog(unittest.TestCase):
     def test_a_nightly_job_says_it_is_running(self):
         import fcntl
         lock = self.folder / ".nightly-running"
+        import sys
+        import threading
         with mock.patch.object(privlog, "NIGHTLY_LOCK", lock), mock.patch.object(privlog, "_nightly", None), \
-                mock.patch.object(privlog, "LOG_DIR", self.folder), mock.patch.object(logging, "basicConfig"):
+                mock.patch.object(privlog, "LOG_DIR", self.folder), mock.patch.object(logging, "basicConfig"), \
+                mock.patch.object(threading, "excepthook", threading.excepthook), \
+                mock.patch.object(sys, "excepthook", sys.excepthook), \
+                mock.patch.object(sys, "unraisablehook", sys.unraisablehook):   # (setup sets them: put back after)
             privlog.setup(logging.Formatter("%(message)s"), stream="nightly")
             fd = os.open(lock, os.O_RDWR)
             with self.assertRaises(OSError):

@@ -596,9 +596,9 @@ class TwoPasses(test_lookup.Lookups):
 
 ## 17:55
 
-Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 1100 psi.
+Spectinomycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 1100 psi.
 """
-    FILES = [{"source": "floral-dip.md", "text": "Hygromycin selection plates: 25 ug/mL."}]
+    FILES = [{"source": "floral-dip.md", "text": "Spectinomycin selection plates: 25 ug/mL."}]
 
     async def start_two(self, *scripts, notes=None, files=None, slow=0.0, status=200):
         await self.start(*scripts)
@@ -628,7 +628,7 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
         self.addAsyncCleanup(self.brain.own.close)
         self.started = time.monotonic()
 
-    async def search_own(self, text="search my notes for the hygromycin", query="hygromycin"):
+    async def search_own(self, text="search my notes for the spectinomycin", query="spectinomycin"):
         """What was said, and when each of it was said."""
         said, when = [], []
         async for line in self.brain.look_up_own(self.convo, text, query):
@@ -650,7 +650,7 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
         """It is the slow one, so it starts first and the disk is read while it works."""
         await self.start_two(["Your notes say the shortest column."], ["Nothing to add."])
         await self.search_own()
-        self.assertEqual(self.vault_asked, [{"question": "hygromycin", "top_k": own.VAULT_HITS}])
+        self.assertEqual(self.vault_asked, [{"question": "spectinomycin", "top_k": own.VAULT_HITS}])
 
     async def test_what_their_files_say_is_added_as_its_own_sentence(self):
         await self.start_two(["Your notes say 50 micrograms per milliliter."],
@@ -658,7 +658,7 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
         said = await self.search_own()
         self.assertEqual(said, [HERE, "Your notes say 50 micrograms per milliliter.",
                                 "Your floral-dip file says 25 micrograms per milliliter for selection plates."])
-        self.assertIn("Hygromycin selection plates: 25 ug/mL.", self.prompt())
+        self.assertIn("Spectinomycin selection plates: 25 ug/mL.", self.prompt())
         self.assertIn("You have just told them:", self.prompt())
         self.assertIn("Your notes say 50 micrograms per milliliter.", self.prompt())
 
@@ -753,7 +753,7 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
                 self.assertEqual(await self.search_own(), [HERE, "Your notes say 50 micrograms per milliliter."])
 
     async def test_the_files_may_not_start_a_web_search(self):
-        await self.start_two(["Your notes say 50 micrograms per milliliter."], ["SEARCH: hygromycin selection concentration"])
+        await self.start_two(["Your notes say 50 micrograms per milliliter."], ["SEARCH: spectinomycin selection concentration"])
         with self.assertLogs("puck_server.tiiny_brain", "INFO"):
             said = await self.search_own()
         self.assertEqual(said, [HERE, "Your notes say 50 micrograms per milliliter."])
@@ -804,7 +804,7 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
             return pages, asking
 
         with mock.patch.object(own.Own, "in_two_passes", watched):
-            answering = self.brain.look_up_own(self.convo, "search my notes for the hygromycin", "hygromycin")
+            answering = self.brain.look_up_own(self.convo, "search my notes for the spectinomycin", "spectinomycin")
             said = [await anext(answering), await anext(answering)]
             await answering.aclose()
         await asyncio.sleep(0.05)   # cancel() asks; the task still has to come round to it
@@ -816,13 +816,13 @@ Hygromycin selection on the orchid plates tonight, 50 ug/mL, shortest column, 11
         them is in `their_words` and nothing out of them can be sent to a search engine."""
         await self.start_two(["Your notes say 50 micrograms per milliliter."],
                              ["Your floral-dip file says 25 micrograms per milliliter."],
-                             ["SEARCH: hygromycin selection plates 25 ug/mL floral dip"])
+                             ["SEARCH: spectinomycin selection plates 25 ug/mL floral dip"])
         await self.search_own()
         said = await self.ask("And what does everyone else use?")
         self.assertNotIn("floral-dip", " ".join(self.web.asked))
         self.assertNotIn("25", " ".join(self.web.asked))
         for text in (self.convo.their_words(), " ".join(self.web.asked)):
-            self.assertNotIn("Hygromycin selection plates", text)
+            self.assertNotIn("Spectinomycin selection plates", text)
         self.assertTrue(said)
 
     # ── and the places that have no vault to wait for ──

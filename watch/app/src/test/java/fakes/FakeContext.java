@@ -13,7 +13,7 @@ public class FakeContext extends Context {
     @Override public SharedPreferences getSharedPreferences(String n, int mode) { return prefs.computeIfAbsent(n, k -> new Prefs()); }
     @Override public <T> T getSystemService(Class<T> c) { if (own.containsKey(c)) return c.cast(own.get(c)); return c.cast(World.services.computeIfAbsent(c, k -> { try { java.lang.reflect.Constructor<?> x = k.getDeclaredConstructor(); x.setAccessible(true); return x.newInstance(); } catch (Exception e) { throw new RuntimeException(k + ": " + e); } })); }
     @Override public Context getApplicationContext() { return this; }
-    @Override public int checkSelfPermission(String p) { return 0; }
+    @Override public int checkSelfPermission(String p) { return World.denied.contains(p) ? -1 : 0; }
     @Override public File getFilesDir() { return dir; }
     @Override public String getPackageName() { return "net.puck.watch"; }
 }

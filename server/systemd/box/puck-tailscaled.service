@@ -1,0 +1,24 @@
+# Tailscale for Puck on the Tiiny box, for reaching Puck from away (Funnel). Installed by tools/box-install.
+#
+# Kernel networking on a device of its own (puckts0), with DNS and firewall rules left alone (its prefs:
+# accept-dns=false, netfilter-mode=off): the box runs a Tailscale of Tiiny's own inside the aibox container on the
+# host's network, signed out, holding "tailscale0", and the box's resolver is its own (127.0.0.1).
+# Not userspace networking: there every connection from the tailnet reached the box's loopback services as if from
+# the box itself -- Puck's debug API, the brain's bridge, Tiiny's own -- and shields-up can't be had with Funnel
+# (an audit, 2026-12-19). Its binaries and state are root's, in a folder Puck's user can't write: it runs as root.
+[Unit]
+Description=Tailscale for Puck on the Tiiny box
+After=data-unlocked.target network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data
+ConditionPathIsMountPoint=/data
+
+[Service]
+Environment=TS_LOGS_DIR=/data/puck-root/tailscale/logs
+ExecStart=/data/puck-root/tailscale/tailscaled --tun=puckts0 --statedir=/data/puck-root/tailscale/state --socket=/run/puck-tailscale/tailscaled.sock --port=41642
+RuntimeDirectory=puck-tailscale
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=data-unlocked.target

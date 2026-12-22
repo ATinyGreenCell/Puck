@@ -104,8 +104,10 @@ class About(unittest.TestCase):
         for text in ("What mouse model are they using?", "What model organism do you use?", "What model is this?"):
             with self.subTest(text):
                 self.assertIsNone(commands.parse(text))
-        self.assertEqual(Settings.load().about, "I'm Puck, running Puck OS on an ESP32-S3 with a round screen. I think "
-                         "with Qwen 4, the 35B A3B model on your Tiiny box, hear with Cohere Transcribe, and speak with Kokoro.")
+        # (one sentence for every body, since one prompt serves them all: no ESP32 on the watch, 2026-12-21)
+        self.assertEqual(Settings.load().about, "I'm Puck: I live on your Tiiny box, and talk to you through your watch or "
+                         "the puck on your bench. I think with Qwen 4, the 35B A3B model on your Tiiny box, hear with "
+                         "Cohere Transcribe, and speak with Kokoro.")
 
     def test_asked_other_ways(self):
         # Said to Puck on 2026-12-13; each went to the model, which made something up.
@@ -130,7 +132,8 @@ class About(unittest.TestCase):
     def test_the_model_knows_what_it_runs_on(self):
         from puck_server.tiiny_brain import TiinyBrain
         brain = TiinyBrain(Settings.load())
-        self.assertIn('the whole truth is: "I\'m Puck, running Puck OS on an ESP32-S3', brain.system)
+        self.assertIn('the whole truth is: "I\'m Puck: I live on your Tiiny box', brain.system)
+        self.assertNotIn("ESP32", brain.system)
         self.assertIn("Qwen 4, the 35B A3B model", brain.system)
         self.assertEqual(brain.system, brain.system, "the same all day: the box's prompt cache keeps hitting")
 
@@ -465,7 +468,7 @@ class OnThePuck(test_realtime.Realtime):
         self.assertEqual([c[1] for c in self.calls if c[0] == "self.screen.mode"], [{"mode": "blackout"}, {"mode": "normal"}])
 
     async def test_a_light_that_came_on_is_not_announced(self):
-        """ "Sometimes I don't want my flashlight to yell FLASHLIGHT ON" (the user, 2026-12-19). The light and
+        """A flashlight need not announce itself (decided 2026-12-19). The light and
         the red screen are their own answers: what was done is kept, and none of it is given a voice."""
         s = self.screen_puck()
         for asked in ("Flashlight on", "Red flashlight", "Flashlight off", "Blackout mode", "Back to normal"):

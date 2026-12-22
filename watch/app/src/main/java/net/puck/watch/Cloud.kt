@@ -13,17 +13,29 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /** What the dots can be. */
-enum class Shape { Phage, Swirl, Sphere, Helix, Wave, Ring, Hourglass, Heart, Battery, Signal, Flask, Vortex, Sun, Globe, Book, Dust, Dot }
+enum class Shape { Phage, Swirl, Sphere, Helix, Wave, Ring, Hourglass, Heart, Battery, Signal, Flask, Vortex, Sun, Globe, Book, Dust, Dot, Curve }
 
 /**
  * What to show: a shape in two colours. [fill] is how full it is (a battery, sand left, a signal),
  * [pace] is in turns or beats a minute, [ring] puts part of the dots around the edge of the screen, lit up
  * to that share in the colour [edge] (a timer running down; below 0: no ring), in [parts] pieces (a protocol's
- * steps). [under]: smaller and lower, below a big number.
+ * steps). [under]: smaller and lower, below a big number. [path]: the line a [Shape.Curve] is (a reading's spectrum).
  */
 data class Scene(val shape: Shape, val colour: Int, val accent: Int, val fill: Float = 1f, val pace: Float = 0f,
                  val ring: Float = -1f, val parts: Int = 0, val edge: Int = accent,
-                 val under: Boolean = false)
+                 val under: Boolean = false, val path: CurvePath? = null)
+
+/**
+ * A line for the dots to lie along, worked out once for each reading (Readings.pathOf): [xy] is the line as points
+ * equally far apart along it (x, y, x, y..., in the cloud's own space, -1..1 with y up), so the dots, spread evenly
+ * over it, light a steep rise as brightly as a flat stretch; [heights] is the line's height at evenly spaced x from
+ * [left] to [right], for the faint dust under it; [marks] are the x of faint dotted lines straight up the height
+ * [bottom]..[top] of it (260 nm and the rest). Compared by identity: the same reading is the same line.
+ */
+class CurvePath(val xy: FloatArray, val heights: FloatArray, val marks: FloatArray,
+                val left: Float, val right: Float, val bottom: Float, val top: Float) {
+    val points get() = xy.size / 2
+}
 
 /**
  * Puck on the watch: a cloud of dots, each on its own spring to its place in the shape of the moment, so
@@ -277,7 +289,50 @@ class Cloud(private val n: Int = 1100, seed: Int = 7) {
             }
             Shape.Dust -> { val q = a * 2 - 1; at(q * 0.5f + 0.02f * sin(t + 9 * b), -0.42f + 0.24f * b * (1 - q * q) + 0.04f * sin(0.7f * t + 7 * c) * c, (c - .5f) * .5f); pLight = 0.6f }
             Shape.Dot -> { val r = 0.05f * sqrt(a); at(r * cos(b * full), r * sin(b * full), (c - .5f) * .06f); pLight = 0.4f }
+            Shape.Curve -> curve(i, s.path, a, b, c)
         }
+    }
+
+    /**
+     * A reading's curve, flat to the screen, where the words leave room for it (Readings.LEFT..TOP): half the dots
+     * along the line, a string of beads, brighter and whiter the higher they are, so its peak reads at a glance; every
+     * ninth on a faint dotted line up at one of its marks; the rest a faint dust under the line, thickest near it, so
+     * the peak glows from below. Every dot alone, as in Puck's own cloud: all of them on the line, their glows added up
+     * to a white tube. With no line, a little heap in the middle.
+     */
+    private fun curve(i: Int, path: CurvePath?, a: Float, b: Float, c: Float) {
+        if (path == null || path.points < 2 || path.heights.size < 2) {
+            val r = 0.05f * sqrt(a); at(r * cos(b * 6.2832f), r * sin(b * 6.2832f), 0f); pLight = 0.4f; return
+        }
+        val span = (path.top - path.bottom).coerceAtLeast(0.01f)
+        if (path.marks.isNotEmpty() && i % 9 == 0) {
+            val x = path.marks[(b * path.marks.size).toInt().coerceAtMost(path.marks.size - 1)]
+            at(x + (c - .5f) * 0.006f, path.bottom - 0.02f + (span + 0.04f) * (floor(a * 14f) / 13f), 0f)
+            pLight = 0.25f
+            return
+        }
+        if (i % 20 < 10) {   // the line
+            val q = a * (path.points - 1)
+            val k = floor(q).toInt().coerceIn(0, path.points - 2)
+            val f = q - k
+            val xy = path.xy
+            val x = xy[2 * k] + (xy[2 * k + 2] - xy[2 * k]) * f
+            val y = xy[2 * k + 1] + (xy[2 * k + 3] - xy[2 * k + 1]) * f
+            at(x + (b - .5f) * 0.007f, y + (c - .5f) * 0.011f, 0f)
+            val high = ((y - path.bottom) / span).coerceIn(0f, 1f)
+            pTint = high * high
+            pLight = 0.75f * (0.75f + 0.6f * high)
+            return
+        }
+        // the dust: evenly across, anywhere from the foot up to the line, brighter towards it
+        val h = path.heights
+        val q = a * (h.size - 1)
+        val k = floor(q).toInt().coerceIn(0, h.size - 2)
+        val line = h[k] + (h[k + 1] - h[k]) * (q - k)
+        at(path.left + (path.right - path.left) * a, path.bottom + (line - path.bottom) * b.pow(0.6f), 0f)
+        val high = ((line - path.bottom) / span).coerceIn(0f, 1f)
+        pTint = high * high * 0.5f
+        pLight = 0.35f * (0.4f + 0.6f * b * b)
     }
 
     private fun at(x: Float, y: Float, z: Float) { px = x; py = y; pz = z }

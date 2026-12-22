@@ -15,6 +15,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -65,7 +66,143 @@ class ClientTest {
     private fun waitFor(what: String, ms: Long = 5000, ok: () -> Boolean) { val end = System.nanoTime() + ms * 1_000_000; while (!ok()) { if (System.nanoTime() > end) throw AssertionError("never: $what (phase ${puck.phase.value})"); Thread.sleep(2) } }
     private fun tap() { World.say("TAP (screen says ${puck.phase.value})"); puck.tap() }
     private fun startTalking() { tap(); waitFor("listening") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() } }
+    /** Puck has answered, and the watch is idle, connection still open: as the server leaves it before its 20 s are up. */
+    private fun answered() { server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"stop"}"""); waitFor("idle") { puck.phase.value == Phase.Idle }; Thread.sleep(300) }
     private fun state() = "phase ${puck.phase.value}, said '${puck.said.value}', microphones on ${World.mics.size}, speakers ${World.tracks.size}, Wi-Fi held ${World.wifiHeld}"
+
+    @Test fun `a fix the server sends can be decided while connected, and only then`() {
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"where are you running","does":"say where I run","changed":"1 line of commands.py","checked":"all of my tests pass with it"}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        assertEquals("", puck.decideFix("20261221-0450-1", approve = false))
+        waitFor("the decline sent") { server.got.any { it.contains("\"decision\":\"decline\"") } }
+        val sent = JSONObject(server.got.first { it.contains("\"decision\"") })
+        assertTrue(sent.getString("proof").matches(Regex("[0-9a-f]{64}")))   // (signed with the watch's key)
+        assertEquals("Still waiting for Puck's answer.", puck.decideFix("20261221-0450-1", approve = true))
+        server.say("""{"type":"fix","id":"20261221-0450-1","state":"declined","said":"Set aside."}""")
+        waitFor("the answer heard") { puck.fixes.answer.value == "Set aside." }
+        assertEquals(Fixes.LIST_AGAIN, puck.decideFix("20261221-0450-1", approve = true))   // (its nonce is spent)
+        waitFor("a fresh list asked for") { server.got.any { it.contains("\"fix_view\"") && it.contains("true") } }
+        assertEquals(emptyList<Fixes.Fix>(), puck.fixes.waiting.value)
+        server.say("""{"type":"fixes","nonce":"fedcba9876543210fedcba9876543210","fixes":[{"id":"20261221-0450-2","heard":"x","does":"y","changed":"","checked":""}]}""")
+        waitFor("the next shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        Thread.sleep(400)
+        assertEquals(listOf("20261221-0450-2"), puck.fixes.waiting.value.map { it.id })   // still there to open
+    }
+
+    @Test fun `a fix still waiting after the conversation - opening it reaches Puck without the microphone, and it can be decided`() {
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"where are you running","does":"say where I run","changed":"1 line of commands.py","checked":"all of my tests pass with it"}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")   // the server ends the conversation: nothing said for 20 s
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        Thread.sleep(400)
+        val before = server.sockets
+        server.got.clear()
+        puck.fixView(true)   // "A fix is waiting", tapped on the idle screen
+        waitFor("a connection for the fix") { server.sockets == before + 1 && server.got.any { it.contains("\"fix_view\"") && it.contains("true") } }
+        assertEquals(Phase.Idle, puck.phase.value)
+        assertTrue("no microphone for a fix: ${state()}", World.mics.isEmpty())
+        assertTrue(server.got.none { it.contains("\"listen\"") })
+        assertEquals(Fixes.LIST_AGAIN, puck.decideFix("20261221-0450-1", approve = true))   // (no nonce over this one yet)
+        server.say("""{"type":"fixes","nonce":"fedcba9876543210fedcba9876543210","fixes":[{"id":"20261221-0450-1","heard":"where are you running","does":"say where I run","changed":"1 line of commands.py","checked":"all of my tests pass with it"}]}""")
+        waitFor("the fresh list") { puck.fixes.whyNot().isEmpty() }
+        assertEquals("", puck.decideFix("20261221-0450-1", approve = true))
+        waitFor("the yes sent") { server.got.any { it.contains("\"decision\":\"approve\"") && it.contains("fedcba9876543210fedcba9876543210") } }
+        server.say("""{"type":"fix","id":"20261221-0450-1","state":"shipping","said":"Putting the fix in: back in a few seconds."}""")
+        waitFor("gone once shipping") { puck.fixes.waiting.value.isEmpty() }
+        tap()   // and a tap to talk still talks, over the same connection
+        waitFor("listening") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() }
+        assertEquals(before + 1, server.sockets)
+    }
+
+    @Test fun `a fix approved and put in - the watch looks back quietly once Puck is up, and hears it is in`() {
+        puck.lookBackMs = listOf(300L, 300L, 300L)
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"where are you running","does":"say where I run","changed":"","checked":""}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        assertEquals("", puck.decideFix("20261221-0450-1", approve = true))
+        server.say("""{"type":"fix","id":"20261221-0450-1","state":"shipping","said":"Putting the fix in: back in a few seconds."}""")
+        waitFor("going in") { puck.fixes.goingIn == "20261221-0450-1" }
+        val before = server.sockets
+        server.got.clear()
+        server.ws!!.close(1000, "restarting")   // Puck restarts to take it in
+        waitFor("a quiet look back", ms = 5000) { server.sockets == before + 1 }
+        assertTrue("no microphone to look back: ${state()}", World.mics.isEmpty())
+        assertTrue(server.got.none { it.contains("\"listen\"") || it.contains("\"fix_view\"") })
+        server.say("""{"type":"fix","id":"20261221-0450-1","state":"in","said":"The fix is in: I understand \u201cwhere are you running\u201d now."}""")
+        waitFor("told") { puck.fixes.goingIn == null && puck.fixes.answer.value.startsWith("The fix is in") }
+        Thread.sleep(1200)
+        assertEquals("no more looking back once it was heard", before + 1, server.sockets)
+        assertEquals(Phase.Idle, puck.phase.value)
+    }
+
+    @Test fun `a tap to talk while a fix's connection is on its way - the microphone at once, and one conversation`() {
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"x","does":"y","changed":"","checked":""}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        Thread.sleep(400)
+        puck.fixView(true)   // the face opened: a quiet connection sets off...
+        tap()                // ...and they tap to talk before it is there
+        waitFor("the microphone on", ms = 300) { World.mics.isNotEmpty() }
+        waitFor("listening") { puck.phase.value == Phase.Listening }
+        Thread.sleep(600)
+        assertEquals("talking, over one connection", Phase.Listening, puck.phase.value)
+    }
+
+    @Test fun `quieted while a fix's connection is on its way - nothing is held open`() {
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"x","does":"y","changed":"","checked":""}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        Thread.sleep(400)
+        server.got.clear()
+        puck.fixView(true)
+        puck.hush("three taps")
+        Thread.sleep(1500)
+        assertTrue("no face to hold open after quiet: ${server.got}", server.got.none { it.contains("\"fix_view\"") && it.contains("true") })
+        assertEquals(Phase.Idle, puck.phase.value)
+    }
+
+    @Test fun `a connection whose server sends no list - what waited goes`() {
+        puck.listWaitMs = 300L
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"x","does":"y","changed":"","checked":""}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        Thread.sleep(400)
+        assertEquals(1, puck.fixes.waiting.value.size)
+        tap()
+        waitFor("listening") { puck.phase.value == Phase.Listening }
+        waitFor("gone: this server keeps no list for this watch", ms = 2000) { puck.fixes.waiting.value.isEmpty() }
+    }
+
+    @Test fun `a fix opened with Puck out of reach - the screen says so, and stays as it was`() {
+        startTalking()
+        server.say("""{"type":"fixes","nonce":"0123456789abcdef0123456789abcdef","fixes":[{"id":"20261221-0450-1","heard":"x","does":"y","changed":"","checked":""}]}""")
+        waitFor("the fix shown") { puck.fixes.waiting.value.isNotEmpty() }
+        answered()
+        server.ws!!.close(1000, "done")
+        waitFor("the conversation over") { puck.phase.value == Phase.Idle && World.mics.isEmpty() }
+        server.http.shutdown()
+        puck.fixView(true)
+        waitFor("told", ms = 20_000) { puck.fixes.answered.value > 0 }
+        assertTrue(puck.fixes.answer.value, puck.fixes.answer.value.startsWith("Can't reach") || puck.fixes.answer.value.startsWith("No Wi-Fi"))
+        assertEquals(Phase.Idle, puck.phase.value)
+        assertEquals(1, puck.fixes.waiting.value.size)
+    }
 
     @Test fun `a second tap before a word is said - the screen must not go on saying Listening`() {
         startTalking(); Thread.sleep(900)

@@ -242,7 +242,7 @@ class OnlyTheLabWordsComeFromParakeet(unittest.TestCase):
                 ("Pour fifty kanomycin plates", "Pour fifteen kanamycin plates", "Pour fifty kanamycin plates"),
                 ("How much 1000X kanomycin stock for 250 mL?", "How much 100X kanamycin stock for 250 mL?",
                  "How much 1000X kanamycin stock for 250 mL?"),
-                ("I need sixty hygromicin plates", "I need sixteen hygromycin plates", "I need sixty hygromycin plates"),
+                ("I need sixty spectinomicin plates", "I need sixteen spectinomycin plates", "I need sixty spectinomycin plates"),
                 ("Make 200 mL with 100 ampacillin", "Make 200 mL with 1000 ampicillin", "Make 200 mL with 100 ampicillin")):
             self.assertEqual(cohere.with_lab_words(heard, parakeet, self.LAB), right)
 

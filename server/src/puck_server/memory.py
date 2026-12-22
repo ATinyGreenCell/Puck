@@ -207,12 +207,15 @@ def same(a: str, b: str) -> bool:
 
 
 def add(text: str, on: date | None = None, words: list[str] | None = None, instead_of: Fact | list[Fact] | None = None,
-        told: bool = False) -> bool:
+        told: bool = False, unless=None) -> bool:
     """Keep a fact. False if it was known already. `words`: what it is from; `told`: they asked for it to be
-    remembered. Raises OSError."""
+    remembered; `unless`: asked with the lock held, True keeps nothing (what it came from was deleted for good:
+    forget.py tombstones an exchange first, then takes what was learned from it out under this lock). Raises OSError."""
     old = [instead_of] if isinstance(instead_of, Fact) else instead_of or []
     fact = Fact(tidy(text, MAX_TOLD_CHARS if told else MAX_FACT_CHARS), f"{on or date.today():%Y-%m-%d}")
     with _locked():
+        if unless is not None and unless():
+            return False
         _by_hand()
         facts, known = read(), links()
         # What they say to remember is known only if every word of it is: "the red incubator" isn't "the blue".
@@ -309,6 +312,25 @@ def forget(about: str) -> Fact | None:
         state["forgotten"] = [*state["forgotten"], {"on": f"{date.today():%Y-%m-%d}", "text": fact.text}][-200:]
         _save(state)
         _logged(forgotten=fact.line())
+    return fact
+
+
+def forget_exactly(text: str, on: str = "") -> Fact | None:
+    """forget(), for the fact with exactly these words (and that day, when given): the dashboard names the one it
+    shows, where "forget that ..." has to find it. None when it isn't there (any more)."""
+    with _locked():
+        _by_hand()
+        facts = read()
+        fact = next((f for f in facts if f.text == text and (not on or f.on == on)), None)
+        if fact is None:
+            return None
+        left = [f for f in facts if f != fact]
+        _write(left)
+        _save_links(links(), left)
+        state = _state()
+        state["forgotten"] = [*state["forgotten"], {"on": f"{date.today():%Y-%m-%d}", "text": fact.text}][-200:]
+        _save(state)
+        _logged(forgotten=fact.line(), why="taken out from the dashboard")
     return fact
 
 
@@ -545,6 +567,30 @@ def _names(text: str) -> list[str]:
             if any(c.isdigit() for c in w) or (any(c.isupper() for c in w) and (i > 0 or w[1:] != w[1:].lower()))]
 
 
+# A unit as a fact writes it, and the words it is said in: "mg/L" is said "milligrams per liter", and a true fact about
+# selection plates "at 100 mg/L" was dropped because "L" wasn't in their words (the night of 2026-12-21).
+# Whole words only, and each unit its own: a review found "um" (for uM) in "medium", and "M" taking "nanomolar" -- a
+# fact a thousand times off, kept. (µ is read as u: "µM" is "uM", not "M".)
+_UNIT_SAID = {
+    "L": {"liter", "liters", "litre", "litres"},
+    "mL": {"milliliter", "milliliters", "millilitre", "millilitres", "ml", "mls"},
+    "uL": {"microliter", "microliters", "microlitre", "microlitres", "ul"},
+    "M": {"molar"}, "mM": {"millimolar"}, "uM": {"micromolar"}, "nM": {"nanomolar"}, "pM": {"picomolar"},
+    "C": {"celsius", "centigrade", "degree", "degrees"},
+    "V": {"volt", "volts"}, "kV": {"kilovolt", "kilovolts"}, "W": {"watt", "watts"},
+    "Da": {"dalton", "daltons"}, "kDa": {"kilodalton", "kilodaltons"},
+    "Hz": {"hertz"}, "kHz": {"kilohertz"}, "Pa": {"pascal", "pascals"}, "kPa": {"kilopascal", "kilopascals"},
+    "MPa": {"megapascal", "megapascals"}, "mA": {"milliamp", "milliamps", "milliampere", "milliamperes"},
+}
+
+
+def _a_unit_they_said(name: str, words: set[str]) -> bool:
+    forms = _UNIT_SAID.get(name)
+    if forms is None or (name == "C" and "fahrenheit" in words):
+        return False
+    return bool(forms & words)
+
+
 # What a fact is put together with rather than what it says ("Was looking into...", "Uses ... for ..."): these need not
 # have been said by them. (Stems, as _stems makes them.)
 _SCAFFOLD = frozenset(w[:7] for w in """use uses used using look looks looking looked into work works working worked study
@@ -564,11 +610,13 @@ def why_not(fact: str, lines: list[int], talk: list[dict]) -> str:
     said += " " + normalize(said) + " " + _DIGIT.sub(lambda m: str(_DIGITS.index(m[0].lower())), said)   # "two four D" is 2,4-D
     plain = set(re.findall(r"[a-z0-9]+(?:[.,]\d+)*", said.lower()))
     numbers = numbers_in(said)
-    for name in _names(fact):
+    for name in _names(fact.replace("\u00b5", "u").replace("\u03bc", "u")):   # (µM is uM: the unit, not M)
         low = name.lower()
         if re.fullmatch(r"[\d.,]+%?", low):   # by value: 100 is not in "1100 psi", nor 2.5 in "25 liters"
             if numbers_in(low.rstrip("%")) - numbers:
                 return f"{name!r} isn't in their words"
+            continue
+        if _a_unit_they_said(name, plain):
             continue
         near = difflib.get_close_matches(low, plain, n=1, cutoff=0.8) if not any(c.isdigit() for c in low) else []
         # As a word of its own, however it was spaced ("p CAMBIA 1301"): "Eva" is not in "evaluation".
@@ -618,9 +666,27 @@ def learn(day: date, settings: Settings, only_try: bool = False) -> list[str]:
     talk = worth_reading(record.read(day))
     gone = [f["text"] for f in _state()["forgotten"] if f.get("on", "") >= f"{day:%Y-%m-%d}" and f.get("text")]
     new: list[str] = []
+
+    def deleted(part: list[dict]) -> list[dict]:
+        """What of it was deleted for good (forget.py's tombstones) since the record was read."""
+        from . import forget   # (it imports this module)
+        return [e for e in part if forget.forgotten(day, e["heard"], datetime.fromisoformat(e["at"]),
+                                                    str(e.get("turn") or ""))]
     for part in conversations(talk):
-        known = read()[-100:]
-        for p in _ask_the_box(settings, part, known):
+        # The model reads a part for minutes. An exchange deleted for good meanwhile -- from the dashboard, from a
+        # computer -- had what was learned from it written down after the deletion (2026-12-21): its answer is
+        # thrown away, unread and unlogged, and the rest asked again without it.
+        for _ in range(3):
+            known = read()[-100:]
+            facts = _ask_the_box(settings, part, known)
+            if not (gone_now := deleted(part)):
+                break
+            log.info("%s: %d of what the model read was deleted for good meanwhile: asked again without it",
+                     day, len(gone_now))
+            part, facts = [e for e in part if e not in gone_now], []
+            if not part:
+                break
+        for p in facts:
             fact, lines = tidy(p["fact"]), p.get("lines") if isinstance(p.get("lines"), list) else []
             if why_not(fact, lines, part) and (bare := re.sub(r"\s*\([^()]*\)", "", fact)) != fact:
                 fact = bare   # often only the explanation it put in brackets is its own
@@ -635,7 +701,8 @@ def learn(day: date, settings: Settings, only_try: bool = False) -> list[str]:
                 old = None   # about something else: both stay
             if old is not None and (not old.on or links().get(old.text, {}).get("told")):
                 old = None   # what they wrote or said to remember is never replaced by what it made of a day
-            if only_try or add(fact, day, [part[i - 1]["heard"] for i in lines if isinstance(i, int) and 1 <= i <= len(part)], old):
+            if only_try or add(fact, day, [part[i - 1]["heard"] for i in lines if isinstance(i, int) and 1 <= i <= len(part)],
+                               old, unless=lambda part=part: bool(deleted(part))):
                 new.append(fact)
                 log.info("%s: %s%s", day, fact, f"   (instead of: {old.text})" if old else "")
     return new
@@ -697,16 +764,21 @@ def link(settings: Settings, only_try: bool = False) -> dict[str, list[str]]:
     return named
 
 
-def _wait_for_quiet() -> None:
-    """The box answers one at a time: a question asked while it reads a day would wait for that."""
+def _wait_for_quiet(give_up=None) -> None:
+    """The box answers one at a time: a question asked while it reads a day would wait for that. Quiet: nobody has
+    said anything for IDLE_S, and no conversation is open now (talking.py: one opened with a tap, nothing said yet).
+    give_up(): the night's time for what waits is over (a cut-off, "stand down"): no more waiting for it."""
+    from . import talking
     until = time.monotonic() + WAIT_S
     while time.monotonic() < until:
+        if give_up is not None and give_up():
+            return
         try:
             saved = json.loads((DATA_DIR / "conversations.json").read_text(encoding="utf-8"))
             last = max((float(c["at"]) for c in saved.values()), default=0.0)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return
-        if time.time() - last > IDLE_S:
+            last = 0.0   # (no conversation kept: only an open one counts)
+        if time.time() - last > IDLE_S and not talking.now():
             return
         time.sleep(60)
 

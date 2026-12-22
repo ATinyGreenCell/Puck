@@ -34,6 +34,27 @@ one person: read **Limits** before relying on it.
   the voice tuner is a web page that runs Puck's speech model in your browser, with dials for pitch, inflection,
   formant, speed and tone: https://atinygreencell.github.io/Puck/ (or `voice-tuner/` here). It saves the voice as
   a small file, and `tools/puck-voice apply` gives it to Puck.
+- **Your machines.** Puck checks on the machines you enroll -- an Opentrons OT-2, Prusa and Elegoo printers, a
+  reShape incubator, your computers (through an agent that can run its named actions and nothing else) -- and does a
+  few safe things where you allow it: an OT-2's deck lights, pausing a print. "How's the Prusa?", "how long left?",
+  "how are my machines?". A NanoDrop ND-1000 is blanked and read by voice, its spectrum drawn on the watch, through a
+  small "Puck stick" beside it: a computer that puts the instrument's USB on the network for Puck.
+- **Prints that start when you say, and alerts when they stop.** Put a sliced file in a printer's queue and say
+  "print the case on the Prusa": Puck says how long it takes and how much filament (read from the file), checks the
+  printer is idle with the right filament and nozzle, asks "Is the bed clear?", and starts exactly that file on your
+  yes. When a print stops for you -- the printer needs you at its screen, an error, a pause, or it finishes -- your
+  watch buzzes like an alarm and Puck says so, over whatever it was doing.
+- **A dashboard, for you and for your agents.** One JSON API, and a page built on it alone: how Puck is, the
+  notebook (every version of an entry kept), the memory, settings, your machines and the prints waiting, NanoDrop
+  and Qubit readings, conversations as they happen (with their recordings), Puck's skills and fixes, its log and
+  nightly reports. Its Voice tab is the voice tuner, run from Puck's own model files.
+- **Skills, routines and wishes.** Abilities are drop-in Python files; yours run only once you approve them, and
+  only as approved (by their hash). Teach a routine by voice ("when I say gel time, set a 35-minute timer and note
+  that the gel started"); wish for something and Puck drafts a skill overnight for you to approve.
+- **Fixes to its own code**, drafted overnight from what it didn't understand, approved only on the watch's screen
+  with a signature from the watch's key, and undone in one step.
+- **Hardware for the stick**: `hardware/p4nano-case`, an OpenSCAD case for the ESP32-P4-NANO board, with its fit
+  checks; Puck printed its first one itself.
 - **On the watch:** heart rate and steps on request, a flashlight, a red night mode for dark rooms,
   a three-tap way to make it stop talking, and a tile that is Puck itself, with your timers around it.
 - **From an iPhone or an Apple Watch**, through a Siri Shortcut that asks the same Puck.
@@ -69,6 +90,10 @@ The honest minimum for Puck to be good at its job, not just to start. `python -m
 | The rest of the server (hearing, voice, memory) | A Linux laptop (8 cores, 32 GB, an 8 GB RTX 3080); and on its own, the Tiiny box's ARM cores | A few processor cores and about 3 GB of memory beside the model | No graphics card: speech recognition (Parakeet) on the processor, 0.2 to 0.3 s a sentence on the Tiiny box's ARM cores |
 | Something to talk to | Pixel Watch 4 (Wear OS 7) | Any Wear OS 3+ watch: a Galaxy Watch 4 or later, any Pixel Watch | An iPhone or Apple Watch through a Siri Shortcut (no Puck voice, Siri's); `devsim`, a simulated device, for trying it at a desk |
 | Network | Watch and server on one home Wi-Fi | The same | From away: Tailscale, set up separately (read its warning first) |
+
+Everything here runs on any Linux machine with such a model. A Tiiny AI Pocket Lab can be the whole of Puck:
+`tools/box-install` sets it up, with the speech model on its NPU (`server/box/`), but it needs Tiiny's own SDK and
+toolkit, which are not part of this repository and not public; `tools/box-switch-over` moves a running Puck onto it.
 
 Measured on the tested setups: the first spoken word comes 0.3 to 0.45 s after you stop talking with a
 graphics card and the model's read-ahead, and 0.9 to 2.3 s with everything on the Tiiny box. Web search uses

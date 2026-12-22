@@ -1,0 +1,10 @@
+[Unit]
+Description=Puck's nightly voice, at 04:15 (on the Tiiny box)
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

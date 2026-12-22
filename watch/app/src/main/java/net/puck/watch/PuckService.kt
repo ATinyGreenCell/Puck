@@ -12,11 +12,65 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.wear.ongoing.OngoingActivity
 import androidx.wear.ongoing.Status
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
+
+/**
+ * The printer alerts' check, woken by an alarm while a print is on (PuckService.watch): an exact one that Android lets
+ * through in doze ("allow while idle"; deep in doze it spaces them out, at most one every few minutes, and that is
+ * accepted). No wake lock is held between checks: only from the alarm (PrinterCheck) until its check is done.
+ */
+class PrinterWake(private val context: Context) {
+    private val alarms get() = context.getSystemService(android.app.AlarmManager::class.java)
+    private fun pending() = PendingIntent.getBroadcast(context, CODE, Intent(context, PrinterCheck::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+    /** The next check in [inMs], by the clock that runs in sleep too (each call takes the last one's place). */
+    fun at(inMs: Long) {
+        val at = android.os.SystemClock.elapsedRealtime() + inMs
+        runCatching {
+            val am = alarms
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending())
+            } else {
+                am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending())   // late beats never
+            }
+        }.onFailure { android.util.Log.w("PuckService", "no alarm for the printer check: $it") }
+    }
+
+    fun off() { runCatching { alarms.cancel(pending()) } }
+
+    private companion object { const val CODE = 401 }
+}
+
+/** The printer check's alarm went off: the watch is kept awake (for WAKE_MS at most) until the check has been made. */
+class PrinterCheck : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val lock = context.getSystemService(android.os.PowerManager::class.java)
+            .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "puck:printer check")
+        lock.acquire(WAKE_MS)
+        PuckService.checkNow { runCatching { if (lock.isHeld) lock.release() } }
+    }
+
+    private companion object { const val WAKE_MS = 30_000L }   // the check's own limit is 10 s
+}
 
 /**
  * Puck stays on the watch until it is stopped: an "ongoing activity" (Puck's icon on the watch
- * face, one tap back) held by this foreground service, which does nothing while idle (no mic, no
- * Wi-Fi until a tap). Stop: the notification's Stop, or a long press on Puck's screen.
+ * face, one tap back) held by this foreground service, which does next to nothing while idle (no mic,
+ * no Wi-Fi until a tap): only the printer alerts' check (watchPrinters), over whatever network is up,
+ * every 20 s while a print is on and every 5 minutes otherwise, as the server says.
+ * Stop: the notification's Stop, or a long press on Puck's screen.
  */
 class PuckService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -53,8 +107,18 @@ class PuckService : Service() {
             .apply(applicationContext)
         note = builder.build().also { foreground(it, microphone = false) }
         running = true
+        if (watching?.isActive != true) watching = scope.launch {
+            watchPrinters(PuckClient(applicationContext), { PrinterAlert.raise(applicationContext, it) }, PrinterWake(applicationContext))
+        }
         return START_STICKY
     }
+
+    /** What the service runs (the printer alerts' check). Anything thrown in it is logged here: with no handler, a
+     *  fault in the background took the whole app down, screen and all (review, 2026-12-21). (Internal: tests.) */
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
+        android.util.Log.e("PuckService", "unexpected, in the background", e)
+    })
+    private var watching: Job? = null
 
     private var note: android.app.Notification? = null
 
@@ -71,6 +135,7 @@ class PuckService : Service() {
 
     override fun onDestroy() {
         running = false
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -82,6 +147,95 @@ class PuckService : Service() {
         private const val ACTION_MIC_ON = "net.puck.watch.MIC_ON"
         private const val ACTION_MIC_OFF = "net.puck.watch.MIC_OFF"
         @Volatile private var running = false
+        /** Asked for by askSoon, taken by watchPrinters. (Internal: the tests see what was asked.) */
+        internal val soon = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+        /** The printer alerts' check (PrinterAlert), for as long as the service runs: asked of the server's way from away
+         *  through [client] (PuckClient.alerts), as often as it says -- every 20 s while a print is on, every 5 minutes
+         *  otherwise; with alerts off there, every half hour, in case they come on. What it says is [raise]d. [wake]:
+         *  the alarm that keeps the pace while a print is on, in doze too. [secondMs]: how long a second is (less in a
+         *  test). */
+        internal suspend fun watchPrinters(client: PuckClient, raise: (List<ServerCheck.Note>) -> Unit, wake: PrinterWake? = null,
+                                           secondMs: Long = 1000L) {
+            try {
+                watch({ client.alerts() }, raise, wake, secondMs)
+            } finally {
+                // Its client goes with it. Left open, it stayed registered with Android (it watches which speaker is
+                // there), one more each time Puck was opened again after being stopped (review, 2026-12-21).
+                client.close()
+            }
+        }
+
+        /** The loop itself, with what it asks ([ask]: what to say, and when to ask again, in seconds) given to it. */
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        internal suspend fun watch(ask: suspend () -> Pair<List<ServerCheck.Note>, Int>, raise: (List<ServerCheck.Note>) -> Unit,
+                                   wake: PrinterWake? = null, secondMs: Long = 1000L) {
+            try {
+                var waitS = 30
+                var armed = false
+                var failed = 0   // checks in a row that couldn't be made
+                while (true) {
+                    // The time comes; or soon after a conversation ends (a print may just have been started, and its
+                    // first minutes are when it fails -- the server's answer then says 20 s, where the last one may have
+                    // said 5 minutes); or the alarm goes off (PrinterCheck), which holds the watch awake until the check
+                    // is done. (With the alarm set the wait is only in case it never comes.)
+                    val woke: Any? = select {
+                        soon.onReceive { SOON }
+                        now.onReceive { it }
+                        onTimeout((waitS + if (armed) 5 else 0) * secondMs) { null }
+                    }
+                    if (woke === SOON) delay(5 * secondMs)
+                    @Suppress("UNCHECKED_CAST") val letGo = woke as? () -> Unit
+                    try {
+                        val (notes, every) = try {
+                            ask()
+                        } catch (e: Exception) {
+                            // Only the service's own end ends this. A server that takes the connection and doesn't answer
+                            // comes out of ServerCheck's time limit as a CancellationException, and passed on as one it
+                            // ended the check for good, without a word: no printer alerts until Puck's screen was made
+                            // again (review, 2026-12-21).
+                            currentCoroutineContext().ensureActive()
+                            android.util.Log.i("PuckService", "printer alerts: couldn't ask ($e)")
+                            emptyList<ServerCheck.Note>() to -1
+                        }
+                        waitS = when {
+                            every > 0 -> every.coerceIn(10, 3600)
+                            every == 0 -> 1800
+                            else -> 120   // (no network, or no answer: soon again)
+                        }
+                        // While a print is on, the next check comes by an alarm: a coroutine's wait stops while the
+                        // watch sleeps, and the 20 s were minutes, or the next raise of the wrist (review, 2026-12-21).
+                        // A check that couldn't be made (-1: the box restarting for a deploy or a fix, Funnel not
+                        // answering in time, no network) says nothing of the print: one that was on is still taken to
+                        // be, and the next check, in two minutes, comes by an alarm too. Cancelled at the first failure,
+                        // the pace in doze was gone for the rest of the print (second review, 2026-12-21). But not for
+                        // ever: after MOST_FAILED in a row (no network for the night, say) only the coroutine's wait,
+                        // until a check is answered again (the decision, 2026-12-21).
+                        failed = if (every < 0) failed + 1 else 0
+                        armed = wake != null && (every in 1..PRINTING_S || every < 0 && armed && failed < MOST_FAILED)
+                        if (armed) wake?.at(waitS * secondMs) else wake?.off()
+                        if (notes.isNotEmpty()) raise(notes)
+                    } finally {
+                        letGo?.invoke()   // (the watch may sleep again)
+                    }
+                }
+            } finally {
+                wake?.off()
+            }
+        }
+
+        /** The alarm went off (PrinterCheck): the check now. [letGo] lets the watch sleep again, once it is done. */
+        internal fun checkNow(letGo: () -> Unit) { if (now.trySend(letGo).isFailure) letGo() }
+        /** (Internal: the tests wake it as the alarm does.) */
+        internal val now = kotlinx.coroutines.channels.Channel<() -> Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        private val SOON = Any()
+        /** The server's pace, in seconds, at or under which a print is on (machines/alerts.py: 20 then, 300 otherwise). */
+        const val PRINTING_S = 60
+        /** Checks in a row that couldn't be made, after which the alarm is no longer set (until one is answered). */
+        const val MOST_FAILED = 5
+
+        /** A conversation ended: the printer alerts' check comes soon, not at its next turn. */
+        fun askSoon() { soon.trySend(Unit) }
 
         /** While a question is being asked the service says it uses the microphone: without it Android hands an
          *  app silence as soon as the screen is off, and a lowered wrist is in the middle of many questions. */
@@ -91,14 +245,36 @@ class PuckService : Service() {
                 .onFailure { android.util.Log.w("PuckService", "$it") }
         }
 
+        /** Puck on, until the user stops it: kept, so that it comes back after the watch restarts or Puck is updated. */
         fun start(context: Context) {
+            on(context, true)
             context.startForegroundService(Intent(context, PuckService::class.java))
         }
 
-        /** Puck off: the service, its icon on the watch face, and the screen. */
+        /** Puck off: the service, its icon on the watch face, and the screen. Until it is opened again, also across a
+         *  restart. */
         fun stopEverything(context: Context) {
+            on(context, false)
             context.stopService(Intent(context, PuckService::class.java))
             context.sendBroadcast(Intent(ACTION_FINISH).setPackage(context.packageName))
         }
+
+        /**
+         * The watch restarted, or Puck was updated (BootReceiver): Puck comes back if it was on, as the user left it. Gone
+         * until it was opened again, there were no printer alerts after every restart and every update (review,
+         * 2026-12-21). Allowed from those two broadcasts (Android's exemptions from the limits on starting a foreground
+         * service from the background); and Android 14/15 forbid only other types from BOOT_COMPLETED (camera, data sync,
+         * media, phone call, microphone): this one starts as specialUse, and takes the microphone only from the screen.
+         */
+        fun cameBack(context: Context) {
+            if (!context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ON, false)) return
+            runCatching { context.startForegroundService(Intent(context, PuckService::class.java)) }
+                .onFailure { android.util.Log.w("PuckService", "not back after the restart: $it") }
+        }
+
+        private fun on(context: Context, on: Boolean) =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(ON, on).apply()
+        private const val PREFS = "puck"
+        private const val ON = "service_on"   // Puck was started, and not stopped by the user since
     }
 }

@@ -6,5 +6,6 @@ public class AlarmManager {
     public boolean canScheduleExactAlarms() { return true; }
     public void setAlarmClock(AlarmClockInfo i, PendingIntent p) { World.alarms.put(p.key, i.at); World.say("alarm set " + p.key + " in " + (i.at - System.currentTimeMillis()) + " ms"); }
     public void setAndAllowWhileIdle(int t, long at, PendingIntent p) { World.alarms.put(p.key, at); }
+    public void setExactAndAllowWhileIdle(int t, long at, PendingIntent p) { World.alarms.put(p.key, at); World.say("exact alarm " + p.key + " at " + at); }
     public void cancel(PendingIntent p) { if (World.alarms.remove(p.key) != null) World.say("alarm cancelled " + p.key); }
 }

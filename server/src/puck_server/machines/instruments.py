@@ -1,0 +1,583 @@
+"""Instruments, through the interface each already has: what Puck reads from each, and the few things it may do.
+
+- **Opentrons OT-2** (robot server, http://ADDRESS:31950, no login on the local network): its runs, what each
+  protocol is called, the deck lights, and its own health check. May: switch the deck lights.
+- **Prusa** (PrusaLink, http://ADDRESS, HTTP Digest as "maker" with the printer's PrusaLink password -- the same
+  credentials the `prusalink` tool keeps): state, the job, time left, temperatures.
+  May: pause the print; with the "start" scope, start a print waiting for it (prints.py), once you said the bed is
+  clear -- uploaded to its USB drive and started in one request, then watched until it is under way.
+- **Elegoo resin printer** (SDCP 3, ws://ADDRESS:3030/websocket, no login): what it is doing, the layer, time left,
+  its own error number. May: pause the print.
+- **reShape incubator** (reShape's cloud API, https://api.reshapebiotech.com/v2, `Authorization: Bearer TOKEN`):
+  its latest imaging jobs and whether their analyses are done. The one machine reached through the internet; it
+  never acts, and a read-only key is all it needs.
+
+Nothing here starts a run, and a print only on a printer you gave the "start" scope, with a file you put in its
+queue. What is sent is fixed here: no part of what was said is ever passed on to a machine.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+from . import Machine, Reading
+
+HTTP_S = 5.0
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} minutes ago"
+    if seconds < 2 * 86400:
+        h = seconds // 3600
+        return f"{h} hour{'s' if h != 1 else ''} ago"
+    return f"{seconds // 86400} days ago"
+
+
+def _left(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    h, rest = divmod(seconds, 3600)
+    m = rest // 60
+    if h and m:
+        return f"{h} hour{'s' if h != 1 else ''} {m} minute{'s' if m != 1 else ''}"
+    if h:
+        return f"{h} hour{'s' if h != 1 else ''}"
+    return f"{max(1, m)} minute{'s' if m != 1 else ''}"
+
+
+def _when(stamp: str) -> float | None:
+    """Seconds since an ISO time ("2026-01-01T12:00:00.00Z"), or None."""
+    try:
+        at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - at).total_seconds()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is answered, never followed: urllib would carry every header -- reShape's key included -- to wherever
+    an answer points (the review), and an instrument on the local network has no business sending Puck elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def opener(*handlers):
+    return urllib.request.build_opener(*handlers, _NoRedirect)
+
+
+def digest_header(method: str, uri: str, user: str, password: str, challenge: str) -> str:
+    """An HTTP Digest Authorization header (RFC 7616 with MD5, and RFC 2069's without qop, which PrusaLink asks for)
+    for one request, from the server's WWW-Authenticate challenge."""
+    f = urllib.request.parse_keqv_list(urllib.request.parse_http_list(challenge[len("Digest "):]))
+    realm, nonce = f.get("realm", ""), f.get("nonce", "")
+    algorithm = f.get("algorithm", "MD5")
+    if algorithm.upper() not in ("MD5", ""):
+        raise ConnectionError(f"the printer asked for Digest with {algorithm}, which Puck doesn't speak")
+
+    def md5(text: str) -> str:
+        return hashlib.md5(text.encode()).hexdigest()
+
+    ha1, ha2 = md5(f"{user}:{realm}:{password}"), md5(f"{method}:{uri}")
+    parts = [f'username="{user}"', f'realm="{realm}"', f'nonce="{nonce}"', f'uri="{uri}"']
+    qops = [q.strip() for q in f.get("qop", "").split(",") if q.strip()]
+    if "auth" in qops:
+        cnonce, nc = uuid.uuid4().hex[:16], "00000001"
+        parts += [f'response="{md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")}"', "qop=auth", f"nc={nc}",
+                  f'cnonce="{cnonce}"']
+    elif qops:
+        raise ConnectionError(f"the printer asked for Digest with qop {f.get('qop')}, which Puck doesn't speak")
+    else:
+        parts.append(f'response="{md5(f"{ha1}:{nonce}:{ha2}")}"')
+    if "opaque" in f:
+        parts.append(f'opaque="{f["opaque"]}"')
+    if "algorithm" in f:
+        parts.append(f"algorithm={algorithm}")
+    return "Digest " + ", ".join(parts)
+
+
+def _stale(challenge: str) -> bool:
+    """Does this Digest challenge say the nonce sent was stale (RFC 7616: stale=true), the password right?"""
+    try:
+        f = urllib.request.parse_keqv_list(urllib.request.parse_http_list(challenge[len("Digest "):]))
+    except ValueError:
+        return False
+    return str(f.get("stale", "")).strip().lower() == "true"
+
+
+def _get_json(url: str, headers: dict | None = None, opener=None, method: str = "GET", body: dict | None = None):
+    """(status, decoded JSON or None) for one request; raises only for the network. Never follows a redirect: its
+    status (3xx) is the answer."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={**(headers or {}),
+                                                                          **({"Content-Type": "application/json"}
+                                                                             if data is not None else {})})
+    try:
+        with (opener or _PLAIN).open(req, timeout=HTTP_S) as r:
+            raw = r.read(2_000_000)
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(200_000), e.code
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, None
+
+
+# ---- Opentrons OT-2 ----
+
+class _OT2:
+    ACTS = {"lights_on", "lights_off"}
+    HEADERS = {"Opentrons-Version": "3"}
+    _RUN = {"idle": "is set up and waiting to start", "running": "is running", "paused": "is paused",
+            "stop-requested": "is stopping", "stopped": "was stopped", "failed": "failed",
+            "finishing": "is finishing", "succeeded": "finished", "blocked-by-open-door": "is waiting for its door",
+            "awaiting-recovery": "is waiting for you to recover from an error"}
+
+    def _base(self, m: Machine) -> str:
+        address = m.address if ":" in m.address else f"{m.address}:31950"
+        return f"http://{address}"
+
+    def _read(self, m: Machine) -> Reading:
+        base = self._base(m)
+        status, health = _get_json(f"{base}/health", self.HEADERS)
+        runs_status, runs = _get_json(f"{base}/runs?pageLength=1", self.HEADERS)
+        if runs_status != 200 or not isinstance(runs, dict):
+            return Reading([f"{m.said} answered with an error ({runs_status}), so I can't say what it's doing."], ok=False)
+        _, lights = _get_json(f"{base}/robot/lights", self.HEADERS)
+        run = (runs or {}).get("data") or []
+        run = run[-1] if isinstance(run, list) and run else None
+        lines, busy = [], False
+        if run is None:
+            lines.append(f"{m.said} hasn't run anything since it started.")
+        else:
+            name = ""
+            if run.get("protocolId"):
+                _, protocol = _get_json(f"{base}/protocols/{run['protocolId']}", self.HEADERS)
+                meta = ((protocol or {}).get("data") or {}).get("metadata") or {}
+                files = ((protocol or {}).get("data") or {}).get("files") or [{}]
+                name = str(meta.get("protocolName") or files[0].get("name") or "")[:80]
+            state = str(run.get("status", ""))
+            busy = state in ("running", "paused", "finishing", "blocked-by-open-door", "awaiting-recovery")
+            what = f"{m.said}'s last run" + (f", {name}," if name else "")
+            if busy or (run.get("current") and state == "idle"):
+                what = f"{m.said}" + (f" is on {name}: it" if name else "")
+            said = self._RUN.get(state, f"is {state}")
+            ago = _when(run.get("completedAt") or run.get("startedAt") or run.get("createdAt") or "")
+            lines.append(f"{what} {said}" + (f", {_ago(ago)}" if ago is not None and not busy else "") + ".")
+        trouble = ""
+        if status != 200:   # (seen on Jacques after 15 idle days: the folder its server reads was gone -- see
+            #                 machines.tend -- and a restart makes a new one)
+            trouble = f"{m.said}'s own health check is failing right now. Restarting it usually clears that."
+            lines.append(trouble)
+        if isinstance(lights, dict) and "on" in lights:
+            lines.append(f"Its deck lights are {'on' if lights['on'] else 'off'}.")
+        return Reading(lines, busy=busy, printing=busy, trouble=trouble)
+
+    async def status(self, m: Machine, secret: dict) -> Reading:
+        return await asyncio.to_thread(self._read, m)
+
+    def _lights(self, m: Machine, on: bool) -> Reading:
+        status, _ = _get_json(f"{self._base(m)}/robot/lights", self.HEADERS, method="POST", body={"on": on})
+        if status == 200:
+            return Reading([f"{m.said}'s lights are {'on' if on else 'off'}."])
+        return Reading([f"{m.said} didn't take it: it answered {status}."], ok=False)
+
+    async def act(self, m: Machine, secret: dict, action: str) -> Reading:
+        return await asyncio.to_thread(self._lights, m, action == "lights_on")
+
+    def tend(self, m: Machine) -> bool:
+        """Its health read, and nothing asked of it (machines.tend): True if it answered well. Raises only for the
+        network."""
+        status, _ = _get_json(f"{self._base(m)}/health", self.HEADERS)
+        return status == 200
+
+
+# ---- Prusa (PrusaLink) ----
+
+class _Prusa:
+    ACTS = {"pause"}
+    # PrusaLink's states in the words every printer shares (Reading.state)
+    _SHARED = {"PRINTING": "printing", "PAUSED": "paused", "ATTENTION": "attention", "ERROR": "error",
+               "FINISHED": "finished", "STOPPED": "stopped", "BUSY": "busy", "IDLE": "idle", "READY": "idle"}
+    _STATE = {"IDLE": "is idle", "READY": "is ready", "BUSY": "is busy", "PRINTING": "is printing",
+              "PAUSED": "is paused", "FINISHED": "has finished its print", "STOPPED": "had its print stopped",
+              "ERROR": "has an error", "ATTENTION": "needs your attention"}
+
+    def _opener(self, m: Machine, secret: dict):
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, f"http://{m.address}/", secret.get("user", "maker"), secret.get("password", ""))
+        return opener(urllib.request.HTTPDigestAuthHandler(mgr))
+
+    def _read(self, m: Machine, secret: dict) -> Reading:
+        opener = self._opener(m, secret)
+        status, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
+        if status == 401:
+            return Reading([f"{m.said} turned my password away: PrusaLink's password may have changed."], ok=False)
+        if status != 200 or not isinstance(st, dict) or not (st.get("printer") or {}).get("state"):
+            return Reading([f"{m.said} answered with an error ({status}), so I can't say what it's doing."], ok=False)
+        printer, job = st.get("printer") or {}, st.get("job") or {}
+        state = str(printer.get("state", ""))
+        busy = state in ("PRINTING", "PAUSED", "BUSY", "ATTENTION") and bool(job)
+        name, done = "", ""
+        if job.get("id"):
+            _, info = _get_json(f"http://{m.address}/api/v1/job", opener=opener)
+            file = (info or {}).get("file") if isinstance(info, dict) else None
+            name = str((file or {}).get("display_name") or (file or {}).get("name") or "").rsplit(".", 1)[0][:60]
+            done = f"{int(job['progress'])} percent" if isinstance(job.get("progress"), (int, float)) else ""
+        if state == "PRINTING" and job.get("id"):
+            first = f"{m.said} is printing{' ' + name if name else ''}" + (f": {done}" if done else "")
+            if job.get("time_remaining"):
+                first += f", {_left(job['time_remaining'])} left"
+        elif state == "PAUSED" and job.get("id"):
+            first = f"{m.said}'s print{', ' + name + ',' if name else ''} is paused" + (f" at {done}" if done else "")
+        elif state == "ATTENTION":
+            first = f"{m.said} needs your attention" + (f", {done} into {name}" if name and done else "")
+        else:
+            first = f"{m.said} {self._STATE.get(state, f'is {state.lower()}')}"
+        lines = [first + "."]
+        if printer.get("temp_nozzle") is not None:
+            lines.append(f"Nozzle {round(printer['temp_nozzle'])} degrees, bed {round(printer.get('temp_bed') or 0)}.")
+        trouble = lines[0] if state in ("ERROR", "ATTENTION") else ""
+        return Reading(lines, busy=busy, printing=state == "PRINTING" and bool(job.get("id")), trouble=trouble,
+                       state=self._SHARED.get(state, state.lower()), job=name,
+                       percent=int(job["progress"]) if isinstance(job.get("progress"), (int, float)) else None)
+
+    async def status(self, m: Machine, secret: dict) -> Reading:
+        return await asyncio.to_thread(self._read, m, secret)
+
+    def _pause(self, m: Machine, secret: dict) -> Reading:
+        opener = self._opener(m, secret)   # (asked again here: what it was doing when the pause was decided may be over)
+        _, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
+        job = (st or {}).get("job") or {}
+        if ((st or {}).get("printer") or {}).get("state") != "PRINTING" or not job.get("id"):
+            return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
+        status, _ = _get_json(f"http://{m.address}/api/v1/job/{int(job['id'])}/pause", opener=opener, method="PUT")
+        if status == 204:
+            return Reading([f"Paused. Resume it on the printer, or with prusalink resume."])
+        return Reading([f"{m.said} didn't pause: it answered {status}."], ok=False)
+
+    async def act(self, m: Machine, secret: dict, action: str) -> Reading:
+        return await asyncio.to_thread(self._pause, m, secret)
+
+    # ---- starting a print (the "start" scope; machines._start says it, asks, and calls these) ----
+
+    START_S = 240.0     # the upload (the MK4 takes a few hundred kB a second) and seeing it under way, at least
+    UPLOAD_S = 180.0
+    UPLOAD_BPS = 150_000         # ...and for a big file, its upload at a conservative 150 kB/s (start_s)
+    AROUND_UPLOAD_S = 60.0       # asking first, signing in, and watching it get under way (WATCH_S)
+    WATCH_S, WATCH_EVERY_S = 30.0, 1.0   # after the upload, how long it is watched to see the print under way
+    STARTABLE = ("IDLE", "READY", "FINISHED", "STOPPED")
+    UNKNOWN_MATERIAL = ("", "---", "NONE", "UNKNOWN")
+
+    def start_s(self, job) -> float:
+        """How long a start may take, from the file: START_S, or more for a big one -- 128 MB at a few hundred kB/s is
+        minutes, and with START_S alone Puck said "I can't say whether it started" for every big print, while it
+        went up (the decision, 2026-12-21)."""
+        try:
+            size = job.path.stat().st_size
+        except OSError:
+            size = 0
+        return max(self.START_S, size / self.UPLOAD_BPS + self.AROUND_UPLOAD_S)
+
+    def ready(self, m: Machine, secret: dict, job) -> tuple[bool, str, str]:
+        """Whether this printer can take this print now: (ok, what to say if not, a note to say if so). Asked before
+        it is offered, and again on the yes: what it was doing then may have changed."""
+        opener = self._opener(m, secret)
+        status, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
+        if status == 401:
+            return False, f"{m.said} turned my password away: PrusaLink's password may have changed.", ""
+        printer = (st or {}).get("printer") if isinstance(st, dict) else None
+        if status != 200 or not isinstance(printer, dict) or not printer.get("state"):
+            return False, f"{m.said} answered with an error ({status}), so I won't start anything on it.", ""
+        state = str(printer["state"])
+        if state not in self.STARTABLE:
+            doing = {"PRINTING": "is printing", "PAUSED": "has a print paused", "BUSY": "is busy",
+                     "ATTENTION": "needs your attention", "ERROR": "has an error"}.get(state, f"is {state.lower()}")
+            return False, f"{m.said} {doing}, so I won't start another print on it.", ""
+        _, legacy = _get_json(f"http://{m.address}/api/printer", opener=opener)
+        loaded = str(((legacy or {}).get("telemetry") or {}).get("material") or "").strip() \
+            if isinstance(legacy, dict) else ""
+        if job.material and loaded.upper() not in self.UNKNOWN_MATERIAL and loaded.upper() != job.material.upper():
+            return False, (f"{m.said} has {loaded} loaded, and {job.called} was sliced for {job.material}. Load "
+                           f"{job.material}, then ask me again."), ""
+        _, info = _get_json(f"http://{m.address}/api/v1/info", opener=opener)
+        nozzle = (info or {}).get("nozzle_diameter") if isinstance(info, dict) else None
+        if job.nozzle and isinstance(nozzle, (int, float)) and abs(float(nozzle) - job.nozzle) > 0.01:
+            return False, (f"{m.said} has a {nozzle:g} millimetre nozzle, and {job.called} was sliced for "
+                           f"{job.nozzle:g}."), ""
+        notes = []
+        if state in ("FINISHED", "STOPPED"):
+            notes.append("Its last print may still be on the bed.")
+        if job.material and loaded.upper() in self.UNKNOWN_MATERIAL:
+            notes.append(f"I can't tell what filament it has loaded: this one wants {job.material}.")
+        return True, "", " ".join(notes)
+
+    def _challenge(self, m: Machine) -> str:
+        """The printer's Digest challenge, from a request with no credentials (it answers 401 with it)."""
+        req = urllib.request.Request(f"http://{m.address}/api/v1/status", method="GET")
+        try:
+            with _PLAIN.open(req, timeout=HTTP_S) as r:
+                r.read(1000)
+        except urllib.error.HTTPError as e:
+            e.read(1000)
+            return str(e.headers.get("WWW-Authenticate") or "")
+        return ""
+
+    def _put(self, m: Machine, secret: dict, path: str, data: bytes, headers: dict) -> int:
+        """One PUT of a whole file, signed in by Digest with the challenge asked for first: urllib's handler sends the
+        body, takes the 401, and sends it all again -- twice the upload, if the printer even reads the first one
+        to its end before it answers."""
+        challenge = self._challenge(m)
+        for tried in range(2):
+            if not challenge.lower().startswith("digest "):
+                raise ConnectionError("the printer asked for no Digest sign-in")
+            auth = digest_header("PUT", path, secret.get("user", "maker"), secret.get("password", ""), challenge)
+            req = urllib.request.Request(f"http://{m.address}{path}", data=data, method="PUT",
+                                         headers={**headers, "Authorization": auth,
+                                                  "Content-Type": "application/octet-stream"})
+            try:
+                with _PLAIN.open(req, timeout=self.UPLOAD_S) as r:
+                    r.read(10_000)
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.read(10_000)
+                if e.code != 401:
+                    return e.code
+                challenge = str(e.headers.get("WWW-Authenticate") or "")
+                # Sent again only for a nonce that went stale on the way, and only once: any other 401 is the password,
+                # and the whole file went up a second time for it (the decision, 2026-12-21).
+                if tried or not _stale(challenge):
+                    return 401
+        return 401
+
+    def start(self, m: Machine, secret: dict, job) -> Reading:
+        """Send the waiting print to the printer's USB drive and start it, in one request, then watch until it is under
+        way. Asked again first whether it can (ready): the yes may have come a while after the question."""
+        ok, why, _ = self.ready(m, secret, job)
+        if not ok:
+            return Reading([why], ok=False)
+        data = job.path.read_bytes()
+        if hashlib.sha256(data).hexdigest()[:16] != job.sha:
+            return Reading([f"{job.said} changed since I described it, so I didn't start it. Ask me again."], ok=False)
+        path = "/api/v1/files/usb/" + urllib.parse.quote(job.path.name)
+        status = self._put(m, secret, path, data, {"Overwrite": "?1", "Print-After-Upload": "?1"})
+        if status == 401:
+            return Reading([f"{m.said} turned my password away, so nothing was sent."], ok=False)
+        if status == 409:
+            return Reading([f"{m.said} wouldn't take it: it's busy with something else."], ok=False)
+        if status not in (200, 201, 204):
+            return Reading([f"{m.said} didn't take the file: it answered {status}."], ok=False)
+        # From here the file is on the printer, to be printed: whatever the watching below meets, it never says "it
+        # didn't start" -- a status that timed out, or answered garbage, once the file was up had it said "I couldn't
+        # reach the Prusa, so it didn't start" while it heated up for the print, which stayed in the queue (the
+        # review, 2026-12-21). Every way out from here is "sent" (ok, or trouble): out of the queue (machines).
+        opener = self._opener(m, secret)
+        deadline = time.monotonic() + self.WATCH_S
+        state = ""
+        while time.monotonic() < deadline:
+            time.sleep(self.WATCH_EVERY_S)
+            try:
+                _, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
+            except Exception:  # noqa: BLE001 -- busy taking in the file and starting it: asked again
+                continue
+            printer = st.get("printer") if isinstance(st, dict) else None
+            now = st.get("job") if isinstance(st, dict) else None
+            printer, now = (printer if isinstance(printer, dict) else {}), (now if isinstance(now, dict) else {})
+            state = str(printer.get("state") or "")
+            if state in ("PRINTING", "BUSY") and now.get("id"):
+                return Reading([f"It's under way: {m.called} is heating up for {job.called}."], printing=True,
+                               busy=True)
+            if state == "ATTENTION":
+                return Reading([f"{m.said} has {job.called}, but wants you at its screen before it starts."],
+                               ok=False, trouble=f"{m.said} needs your attention.")
+            if state == "ERROR":
+                return Reading([f"{m.said} took the file, then showed an error."], ok=False,
+                               trouble=f"{m.said} has an error.")
+        said = f"hasn't started it (it says {state.lower()})" if state else "didn't tell me whether it started it"
+        return Reading([f"{m.said} has the file, but {said}: look at its screen."], ok=False,
+                       trouble=f"{m.said} has the file, but {said}.")
+
+
+# ---- Elegoo resin printer (SDCP 3) ----
+
+class _Elegoo:
+    ACTS = {"pause"}
+    _PRINT = {1: "homing", 2: "going down", 3: "exposing", 4: "lifting", 5: "pausing", 6: "paused", 7: "stopping",
+              8: "stopped", 9: "finished", 10: "checking its file"}
+    _MACHINE = {0: "is idle", 1: "is printing", 2: "is receiving a file", 3: "is running an exposure test",
+                4: "is testing itself"}
+
+    async def _ask(self, m: Machine, cmd: int, want: str) -> dict:
+        """Send one request and return the first message on `want` ("status" or "response")."""
+        import aiohttp
+        board = str(m.extra.get("mainboard", ""))
+        host, _, port = m.address.partition(":")
+        request = {"Id": str(m.extra.get("brand_id", "")),
+                   "Data": {"Cmd": cmd, "Data": {}, "RequestID": uuid.uuid4().hex, "MainboardID": board,
+                            "TimeStamp": int(time.time()), "From": 0},
+                   "Topic": f"sdcp/request/{board}"}
+        timeout = aiohttp.ClientTimeout(total=HTTP_S * 2, connect=HTTP_S)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.ws_connect(f"ws://{host}:{port or 3030}/websocket", heartbeat=None,
+                                          max_msg_size=1_000_000) as ws:
+                await ws.send_str(json.dumps(request))
+                deadline = time.monotonic() + HTTP_S
+                while time.monotonic() < deadline:
+                    msg = await ws.receive(timeout=max(0.1, deadline - time.monotonic()))
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    try:
+                        data = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict) and str(data.get("Topic", "")).startswith(f"sdcp/{want}/"):
+                        return data
+        raise TimeoutError(f"no {want} from the printer")
+
+    async def status(self, m: Machine, secret: dict) -> Reading:
+        data = await self._ask(m, 0, "status")
+        st = data.get("Status") or (data.get("Data") or {}).get("Status") or {}
+        current = st.get("CurrentStatus")
+        current = current[0] if isinstance(current, list) and current else current
+        info = st.get("PrintInfo") or {}
+        sub = info.get("Status")
+        busy = current == 1 or sub in (1, 2, 3, 4, 5, 6, 7)
+        printing = sub in (1, 2, 3, 4) or (current == 1 and sub not in (5, 6, 7, 8, 9))   # (paused isn't)
+        name = str(info.get("Filename") or "").rsplit(".", 1)[0][:60]
+        if busy:
+            first = f"{m.said} is {self._PRINT.get(sub, 'printing')}" + (f" {name}" if name else "")
+            if info.get("TotalLayer"):
+                first += f": layer {info.get('CurrentLayer', 0)} of {info['TotalLayer']}"
+            if info.get("TotalTicks") and info.get("CurrentTicks") is not None:
+                first += f", about {_left((info['TotalTicks'] - info['CurrentTicks']) / 1000)} left"
+            lines = [first + "."]
+        else:
+            lines = [f"{m.said} {self._MACHINE.get(current, 'is idle')}" +
+                     (f"; its last print, {name}, {'finished' if sub == 9 else 'was stopped' if sub == 8 else 'ended'}"
+                      if name and sub in (8, 9) else "") + "."]
+        trouble = ""
+        if info.get("ErrorNumber"):
+            trouble = f"It reports error number {info['ErrorNumber']}."
+            lines.append(trouble)
+        # (its print's own states, in the words every printer shares: alerts.py)
+        state = ("error" if trouble else "paused" if sub in (5, 6) else "stopped" if sub in (7, 8) else
+                 "finished" if sub == 9 else "printing" if printing else "busy" if busy else "idle")
+        layers, layer = info.get("TotalLayer"), info.get("CurrentLayer")
+        percent = int(100 * layer / layers) if isinstance(layers, int) and layers > 0 and isinstance(layer, int) else None
+        return Reading(lines, busy=busy, printing=printing, trouble=trouble, state=state, job=name if busy or sub in (8, 9)
+                       else "", percent=percent)
+
+    async def act(self, m: Machine, secret: dict, action: str) -> Reading:
+        reading = await self.status(m, secret)
+        if not reading.printing:
+            return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
+        data = await self._ask(m, 129, "response")
+        ack = ((data.get("Data") or {}).get("Data") or {}).get("Ack")
+        if ack == 0:
+            return Reading(["Paused. Resume it on the printer's screen."])
+        return Reading([f"{m.said} didn't pause: it answered {ack}."], ok=False)
+
+
+# ---- reShape incubator (cloud) ----
+
+class _Reshape:
+    ACTS: set[str] = set()
+    BASE = "https://api.reshapebiotech.com/v2"
+    _JOB = {"Pending": "waiting to start", "Started": "imaging", "Running": "imaging", "Finished": "finished",
+            "Stopped": "stopped", "Failed": "failed"}
+
+    def _read(self, m: Machine, secret: dict) -> Reading:
+        token = secret.get("token", "")
+        if not token:
+            return Reading([f"I don't have a key for {m.called} yet: reShape gives one through your customer "
+                            "consultant."], ok=False)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        base = str(m.extra.get("base") or self.BASE)
+        if not (base.startswith("https://") or base.startswith(("http://127.0.0.1:", "http://localhost:"))):
+            return Reading([f"I only send {m.called}'s key over an encrypted connection."], ok=False)
+        group = m.extra.get("group")
+        if not group:
+            status, groups = _get_json(f"{base}/groups", headers)
+            if status in (401, 403):
+                return Reading([f"reShape turned my key away."], ok=False)
+            if status != 200:
+                return Reading([f"reShape answered with an error ({status})."], ok=False)
+            items = groups.get("data") if isinstance(groups, dict) else groups if isinstance(groups, list) else []
+            items = items if isinstance(items, list) else []
+            group = items[0].get("id") if items and isinstance(items[0], dict) else None
+            if not group:
+                return Reading([f"reShape didn't tell me which group your plates are in."], ok=False)
+        status, jobs = _get_json(f"{base}/groups/{urllib.request.quote(str(group), safe='')}/jobs?page=1&size=3",
+                                 headers)
+        if status in (401, 403):
+            return Reading([f"reShape turned my key away."], ok=False)
+        if status != 200 or not isinstance(jobs, dict):
+            return Reading([f"reShape answered with an error ({status})."], ok=False)
+        items = jobs.get("data") if isinstance(jobs.get("data"), list) else []
+        if not items:
+            return Reading([f"{m.said} has no imaging jobs yet."])
+        job = items[0]
+        name = str(job.get("name") or "its latest job")[:60]
+        state = self._JOB.get(str(job.get("status")), str(job.get("status", "")).lower())
+        busy = state in ("imaging", "waiting to start")
+        lines = [f"{m.said}'s latest job, {name}, is {state}" +
+                 (f", {_ago(a)}" if not busy and (a := _when(job.get("ended_at") or "")) is not None else "") + "."]
+        if job.get("analysis_status") == "Finished":
+            lines.append("Its analysis is done.")
+        elif job.get("analysis_status") == "Processing":
+            lines.append("Its analysis is still running.")
+        return Reading(lines, busy=busy)
+
+    async def status(self, m: Machine, secret: dict) -> Reading:
+        return await asyncio.to_thread(self._read, m, secret)
+
+    async def act(self, m: Machine, secret: dict, action: str) -> Reading:
+        return Reading([f"I only read {m.called}."], ok=False)
+
+
+_PLAIN = opener()
+OT2 = _OT2()
+PRUSA = _Prusa()
+ELEGOO = _Elegoo()
+RESHAPE = _Reshape()
+
+
+def discover_elegoo(address: str, wait_s: float = 2.0) -> dict:
+    """What an Elegoo printer at this address says it is (SDCP discovery, "M99999" to UDP 3000): its Data, with the
+    brand Id. {} when it doesn't answer."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(0.3)
+    try:
+        s.sendto(b"M99999", (address.split(":")[0], 3000))
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end:
+            try:
+                data, _ = s.recvfrom(8192)
+            except socket.timeout:
+                continue
+            try:
+                reply = json.loads(data)
+            except ValueError:
+                continue
+            if isinstance(reply, dict) and isinstance(reply.get("Data"), dict):
+                return {**reply["Data"], "Id": reply.get("Id", "")}
+    finally:
+        s.close()
+    return {}

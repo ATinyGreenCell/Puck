@@ -1,0 +1,41 @@
+# EXPECT	MODEL	OpenSCAD arguments	(why, as a comment line above each is fine too)
+# the base builds, one solid
+ok:pieces=1	p4nano_case.scad	-D 'part="base"'
+# the lid builds, one solid
+ok:pieces=1	p4nano_case.scad	-D 'part="lid"'
+# the base as it prints, on its floor
+ok:pieces=1	p4nano_case.scad	-D 'part="print"'
+# the board and every port clear the base
+empty	p4nano_case.scad	-D 'part="chk_fit"'
+# ...and the check can see: pushed 1 mm into the front wall, it touches
+solid	p4nano_case.scad	-D 'part="chk_fit_control"'
+# a wall under two lines is refused
+fail:wall	p4nano_case.scad	-D 'part="base"' -D wall=0.6
+# a negative gap is refused
+fail:gap	p4nano_case.scad	-D 'part="base"' -D gap=-0.2
+# a standoff standing into the wall is refused
+fail:standoff_d	p4nano_case.scad	-D 'part="base"' -D standoff_d=6.5
+# a pilot that leaves no standoff wall is refused
+fail:pilot_d	p4nano_case.scad	-D 'part="base"' -D pilot_d=3.2
+# a pilot through the floor is refused
+fail:pilot_deep	p4nano_case.scad	-D 'part="base"' -D pilot_deep=9
+# a USB-A opening into the antenna keep-out is refused
+fail:antenna	p4nano_case.scad	-D 'part="base"' -D 'usba_x=[23.7,31.5]'
+# an RJ45 over the USB-A is refused
+fail:overlap	p4nano_case.scad	-D 'part="base"' -D 'rj45_x=[5.7,24.0]'
+# a split too low for the lid's lip is refused
+fail:split	p4nano_case.scad	-D 'part="base"' -D split=1.4
+# a lap that leaves either half under two lines is refused
+fail:lap	p4nano_case.scad	-D 'part="base"' -D lap_in=0.6
+# the lid as it prints: one solid, on its top
+ok:pieces=1	p4nano_case.scad	-D 'part="lid_print"'
+# the lid on the base touches it and never cuts into it...
+empty	p4nano_case.scad	-D 'part="chk_lid"'
+# ...and the check can see: 0.4 lower it cuts in
+solid	p4nano_case.scad	-D 'part="chk_lid_control"'
+# ...and 0.4 sideways, past the lap's clearance
+solid	p4nano_case.scad	-D 'part="chk_lid_side_control"'
+# the lid clears every port on the board, the USB-A by 1 mm...
+empty	p4nano_case.scad	-D 'part="chk_lid_ports"'
+# ...and the check can see: the board 1.5 higher touches it
+solid	p4nano_case.scad	-D 'part="chk_lid_ports_control"'

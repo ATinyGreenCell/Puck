@@ -46,6 +46,7 @@
   button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible, .control:focus-visible, canvas:focus-visible {
     outline: 2px solid var(--teal); outline-offset: 2px; }
   button.on { background: rgba(94, 242, 214, .2); border-color: var(--teal); box-shadow: 0 0 14px rgba(94, 242, 214, .35); }
+  button.now { border-color: var(--teal); }   /* (on Puck's dashboard: the voice Puck speaks with now) */
   button.main { background: var(--teal); color: #00231c; font-weight: 650; border-color: var(--teal); padding: 9px 22px;
                 box-shadow: 0 0 22px rgba(94, 242, 214, .35); }
   button.main:active { box-shadow: 0 0 34px rgba(94, 242, 214, .9); }
@@ -198,6 +199,7 @@
       </div>
       <textarea id="json" readonly spellcheck="false" aria-label="The voice as JSON"></textarea>
       <div class="row" style="margin-top:10px">
+        <button id="give" class="main" hidden>Give it to Puck</button>
         <button id="copy" class="main">Copy the JSON</button>
         <button id="download">Save as a file</button>
         <button id="load">Load a voice…</button>
@@ -205,7 +207,7 @@
         <button id="paste">Paste one</button>
         <span id="said" role="status" aria-live="polite"></span>
       </div>
-      <p class="hint" style="margin-top:10px">Give the JSON to the model that looks after your Puck and ask it to apply the voice. It says how inside.
+      <p class="hint" id="keep-hint" style="margin-top:10px">Give the JSON to the model that looks after your Puck and ask it to apply the voice. It says how inside.
         On a machine with Puck's repository: <code>tools/puck-voice apply voice.json</code>.</p>
     </section>
   </main>

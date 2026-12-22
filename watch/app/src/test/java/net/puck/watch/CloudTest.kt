@@ -29,6 +29,15 @@ class CloudTest {
         }
     }
 
+    @Test fun `a fix on the screen - the dots leave the middle to its words, from the phage they were`() {
+        val cloud = Cloud()
+        repeat(60) { cloud.step(1 / 30f, Scene(Shape.Phage, 0x5EF2D6, 0xFFFFFF), 0f) }
+        repeat(45) { cloud.step(1 / 30f, Looks.FIX, 0f) }   // within the second and a half the face is up
+        // (the words stand within 90 dp of the middle of a 240 dp screen: 0.75 of the way to its edge)
+        val inWords = (0 until cloud.count).count { val x = cloud.dots[it * Cloud.FLOATS]; val y = cloud.dots[it * Cloud.FLOATS + 1]; x * x + y * y < 0.8f * 0.8f }
+        assertTrue("$inWords dots among the words", inWords == 0)
+    }
+
     @Test fun `long pauses between frames don't blow it up`() {
         val cloud = Cloud()
         repeat(50) { cloud.step(5f, scenes()[it % scenes().size], 1f); cloud.kick(3f) }

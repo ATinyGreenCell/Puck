@@ -252,7 +252,9 @@ _WAKE = re.compile(
     r"|(?:hey|hay|hi|yo|eh)[\s,]+" + _WAKE_WORDY + _WAKE_END +                           # hey book / yo tuck
     r"|(?:a|oh)[\s,]+" + _WAKE_WORDY + r"(?=\s*[,.!?;:]|\s*$)"                         # "A book." / "a book,"
     r"|" + _WAKE_WORDY + r"(?=\s*[,.!?;:])"                                             # "Tuck, look up..."
-    r"|(?:hay|hey|a|uh)(?:book|buck|puck|pak|puk|park|bok)" + _WAKE_END +               # Haybook, Apuck, Apak
+    # "APUC": Cohere's "Hey Puck" (2026-12-21: answered "I'm Puck, not APUC"). Fused only: on its own, "pUC" is
+    # a plasmid ("Okay, pUC is ready" lost its first words to this: a review).
+    r"|(?:hay|hey|a|uh)(?:book|buck|puck|pak|puk|puc|park|bok)" + _WAKE_END +           # Haybook, Apuck, Apak, APUC
     r")[\s,.!?;:–—-]*", re.I)
 
 
@@ -425,13 +427,14 @@ _TRAINING = re.compile(r"^(?:(?:start|enter|begin|turn on|switch to|go (?:in)?to
                        r"(?:training mode|train(?:ing)? mode)\b|^(?:start|begin) (?:a )?training(?: session)?$")
 _ENROLL = re.compile(r"^(?:learn|train on|train|record|enroll|teach yourself|memorize) (?:my |the )?wake ?words?\b|"
                      r"^wake ?word training\b")
-# The wrist, started by name. "Wrist flick" alone only ever switched a session that was already open,
+# The wrist, started by name ("Let's calibrate the wrist snap" got "I can't calibrate hardware" from the model:
+# calibrating it is what this training is). "Wrist flick" alone only ever switched a session that was already open,
 # so said cold it went to the model and got chat back -- which is what happened when a user
-# asked for it (2026-12-19). What you want to do is a thing you can say.
+# asked for it. What you want to do is a thing you can say.
 _ENROLL_FLICK = re.compile(
     r"^(?:(?:let'?s |lets |can we |please )?(?:do|start|begin|run) (?:the |a |some )?)?"
-    r"(?:learn|train on|train|record|study|watch|judge|check) (?:my |the )?wrist(?: flicks?| snaps?)?\b"
-    r"|^(?:learn|train on|train|record|study|watch|judge|check) (?:my |the )?(?:flicks?|snaps?)\b"
+    r"(?:learn|train on|train|record|study|watch|judge|check|calibrate|recalibrate|tune) (?:my |the )?wrist(?: flicks?| snaps?)?\b"
+    r"|^(?:learn|train on|train|record|study|watch|judge|check|calibrate|recalibrate|tune) (?:my |the )?(?:flicks?|snaps?)\b"
     r"|^wrist(?: flick| snap)? training\b"
     r"|^(?:flick|wrist flick|wrist snap) training\b"
     r"|^(?:(?:let'?s |lets |can we |please )?(?:do|start|begin|run) (?:the |a |some )?)"
@@ -1020,6 +1023,16 @@ _ABOUT_PUCK = re.compile(
     r"|\b(?:update|release|build|patch|changelog|version)\b[^.?!]{0,25}?\b(?:of you|to you|your|puck'?s)\b"
     r"|\bpuck'?s?\s+(?:\w+\s+){0,2}?(?:update|release|build|patch|changelog|version)\b"
     r"|\b(?:this|the latest|the last|the newest) build\b"
+    # The updates, bare ("summarize briefly all the updates", "what are the newest updates?"): nothing after them
+    # makes them anyone else's (2026-12-20: it searched and found a web editor called Puck).
+    # (the whole sentence: "what did NCBI change in the new release?" is NCBI's, and goes to the web: a review)
+    r"|^\W*(?:(?:can you |could you |please )?(?:summari[sz]e|sum up|explain|go over|tell me about|what are|what were|"
+    r"what'?s|what is|list|read me|give me|show me)\s+)?(?:briefly\s+)?(?:all\s+(?:of\s+)?)?(?:the|your)\s+"
+    r"(?:(?:most\s+)?recent\s+|latest\s+|last\s+|newest\s+|new\s+)?(?:updates?|releases?|release notes|patch notes)"
+    r"(?:\s+(?:briefly|quickly))?\s*[?.!]*$"
+    r"|\byour (?:latest|newest|current|new) (?:software|build|release)\b"
+    # Its own voices: Kokoro's are what it speaks with (2026-12-20: the web listed voices it doesn't have).
+    r"|\bkokoro'?s?\b[^.?!]{0,20}?\bvoices?\b|\bvoices?\b[^.?!]{0,20}?\bkokoro\b|\byour (?:other )?voices\b"
     r"|\bwhat\b[^.?!]{0,25}?\b(?:version|model(?!\s+(?:organism|system|plant|species|crop))|chip|processor|firmware|"
     r"hardware|software|recognizer|brain|voice|speech engine)\b[^.?!]{0,20}?\b(?:are|do) you (?:running|run|use|using|on)\b"
     r"|\bwhat processes are you (?:currently )?running\b"
@@ -1308,6 +1321,7 @@ _ABOUT_MORE = re.compile(
     r"what(?:'s| is) your (?:hardware|chip|processor|microcontroller|cpu|board)|"
     r"who (?:made|built|created|designed|programmed) you|who are you|what are you|"
     r"(?:are you|is this) (?:chatgpt|gpt|claude|gemini|siri|alexa|qwen|an ai|a robot)")
+_ABOUT_MORE = re.compile("(?:" + _ABOUT_MORE.pattern + ")|(?:" + '(?:what|which) (?:language |large language |ai )?model powers you' + ")", _ABOUT_MORE.flags)   # learned: fix 20261221-0401-1
 # How much room is left in its memory of the conversation ("how much of your context window is
 # remaining?" went to the timers, which said "No timers running", 2026-12-13).
 _CTX = r"(?:context(?: window)?|memory|short[ -]term memory|working memory|conversation memory)"
@@ -1348,6 +1362,8 @@ _ABOUT_FIRMWARE = re.compile(
     r"(?:what|which) (?:version|build)(?: number)? (?:are you|do you)(?: currently| now)?"
     r"(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
     r"what(?:'s| is) your (?:current )?(?:firmware|software|os|build)(?: version| build)?(?: number)?|"
+    r"what(?:'s| is) your (?:current |latest )?version(?: number)?(?: now| right now)?|"
+    r"(?:what|which) version (?:of puck )?are you(?: on| running| now)?(?: now| right now)?|"
     r"what(?:'s| is) your (?:firmware |software |build |app )?version(?: number)?|"
     # the watch's app; "the app" alone may be anyone's, so it needs "you"
     r"(?:what|which) version of (?:the |your )?(?:puck|(?:(?:puck|watch) )?app) (?:are you|do you)(?: currently| now)?"
@@ -1408,8 +1424,8 @@ _VOICE_SET = [re.compile(p) for p in (
     rf"(?:be|become) (?:the )?{_VOICE_NAME} (?:voice|now)",
 )]
 _VOICE_DEFAULT = re.compile(
-    r"(?:(?:go|switch|change|get) back to|back to|use|switch to|change to|reset to) (?:your |the |my )?"
-    r"(?:normal|default|usual|old|original|regular|own|first) voice|reset (?:your |the )?voice|"
+    r"(?:(?:go|switch|change|get|return|revert) back to|back to|return to|revert to|use|switch to|change to|reset to) "
+    r"(?:your |the |my )?(?:normal|default|usual|old|original|regular|own|first) voice|reset (?:your |the )?voice|"
     r"(?:your )?(?:normal|usual|default) voice(?: again)?|"
     # "change your voice back", "...to normal", "switch your voice back to the default" (audit)
     r"(?:change|switch|set|turn|put) (?:your |the )?voice back(?: to (?:normal|(?:the |your )?(?:default|normal|usual|old|"
@@ -1420,6 +1436,15 @@ _VOICE_LIST = re.compile(
     r"(?:what|which) (?:other )?voices (?:do you have|can you (?:do|use|speak with|speak in|talk in)|are there|"
     r"are available|have you got|do you know)|(?:list|name) (?:all )?(?:your |the )?(?:other )?voices|"
     r"(?:what|which) (?:other )?voices|do you have (?:any )?other voices")
+# Every one of them by name. "List all the names of voices that you have" got three of them, and "tell me all the
+# voices Kokoro has" went to the web, which listed Japanese and Spanish voices Puck doesn't have (2026-12-20).
+_VOICES_ALL = re.compile(
+    r"(?:(?:list|name|tell me|say|read(?: me)?|give me|what are) )?(?:me )?(?:all|every one)(?: of)? (?:the |your )?"
+    r"(?:names(?: of)? (?:the |your |all )?)?(?:other )?voices(?: names)?"
+    r"(?: (?:that |which )?(?:you (?:have|know|can (?:do|use|speak (?:with|in)))|kokoro (?:has|have)|there are|you've got))?"
+    r"|(?:list|name|tell me|say) (?:the |your )?names of (?:all )?(?:the |your )?voices(?: (?:that |which )?you have)?"
+    r"|(?:what|which) voices (?:does|do) kokoro have|(?:tell me |list |name )?(?:all )?kokoro'?s voices"
+    r"|every voice (?:you have|you know|kokoro has)")
 _VOICE_ASK = re.compile(
     r"what(?:'s| is) (?:this|that|your current|your) voice(?: called)?|(?:what|which) voice is (?:this|that)|"
     r"(?:what|which) voice are you (?:using|in|speaking (?:in|with))(?: now| right now)?|who do you sound like")
@@ -1437,7 +1462,11 @@ _SPEED_TIMES = [re.compile(p) for p in (
     rf"(?P<half>half|halve) {_YOUR_SPEED}",
     r"(?:speak|talk|go) (?P<half>half) as fast|(?:speak|talk|go) (?:at )?(?P<half2>half) speed|half speed",
     r"(?:speak|talk|go) (?P<pct>\d{1,3}) ?(?:%|percent) (?P<dir>faster|slower)",
-    r"(?P<dir3>slow down|speed up)(?: by)? (?P<pct3>\d{1,3}) ?(?:%|percent)",
+    # ("the speed" and "the pace" may be a shaker's: "slow down the speed by 10 percent" isn't Puck's: a review)
+    r"(?P<dir3>slow down|speed up)(?: (?:your (?:voice|speech|talking|speaking|pace|speed)|the (?:voice|speech|talking)))?"
+    r"(?: by)? (?P<pct3>\d{1,3}) ?(?:%|percent)",
+    r"(?P<dir4>slow|speed) (?:your (?:voice|speech|talking|speaking|pace|speed)|the (?:voice|speech|talking)) "
+    r"(?P<way4>down|up)(?: by)? (?P<pct4>\d{1,3}) ?(?:%|percent)",
     r"(?:speak|talk|go) (?P<times>\d(?:\.\d+)?) times (?P<dir2>faster|slower)",
 )]
 _SPEED_TO = [re.compile(p) for p in (
@@ -1468,6 +1497,8 @@ def parse_voice(text: str) -> Command | None:
         if not name or name in ("my", "your"):
             return None
         return Command("voice_set", label=name, then=then)
+    if _VOICES_ALL.fullmatch(s):
+        return Command("voice_list", text="all")
     if _VOICE_LIST.fullmatch(s):
         return Command("voice_list")
     if _VOICE_ASK.fullmatch(s):
@@ -1488,6 +1519,8 @@ def parse_voice(text: str) -> Command | None:
             factor = 1 + int(said["pct"]) / 100 * (1 if said["dir"] == "faster" else -1)
         elif "pct3" in said:
             factor = 1 + int(said["pct3"]) / 100 * (1 if said["dir3"] == "speed up" else -1)
+        elif "pct4" in said:
+            factor = 1 + int(said["pct4"]) / 100 * (1 if said["way4"] == "up" else -1)
         else:
             t = float(said["times"])
             factor = t if said["dir2"] == "faster" else 1 / t if t else 1.0
@@ -1801,7 +1834,8 @@ def parse_sound(text: str) -> Command | None:
     if _BODIES_DIFFER.fullmatch(bare):
         return Command("abilities", text="differs")
     if _ABILITIES.fullmatch(bare):
-        return Command("abilities", text="more" if _MORE_ABILITIES.search(bare) else "")
+        return Command("abilities", text="examples" if _ABILITIES_EXAMPLES.search(bare) else
+                       "more" if _MORE_ABILITIES.search(bare) else "")
     if _WIFI_ASK.fullmatch(bare):
         return Command("wifi")
     if _HEALTH_ASK.fullmatch(bare) and not _THEIR_THINGS.search(bare):
@@ -1833,6 +1867,8 @@ def parse_sound(text: str) -> Command | None:
         return Command("about_net")
     if _ABOUT_FIRMWARE.fullmatch(bare):
         return Command("about_firmware")
+    if _WHATS_NEW_EXPLAINED.fullmatch(bare):
+        return Command("whats_new", text="explain", label=bare[:LONGEST_COMMAND])   # (label: the question, for the model)
     if _WHATS_NEW.fullmatch(bare):
         return Command("whats_new")
     return Command("forget") if _FORGET.fullmatch(s) else None
@@ -1878,6 +1914,24 @@ _ASKS_RAW = re.compile(
 # "What's new with the latest update?" -- Puck's own release notes, which are beside its code and are
 # not on the web. Asked this, it searched, found a React component editor that happens to be called
 # Puck, and said so (2026-12-18 19:24). Honest, and nothing to do with the question.
+# Its updates summed up or explained, in plain words, from its own notes (session: the model, given them). "Summarize
+# briefly all the updates", "tell me what your latest updates mean" and "what's your latest software and what are the
+# newest updates?" went to the model, which searched the web and found a web editor called Puck, or said it had no
+# update information to share (2026-12-20 and 2026-12-21). Bare, with nothing after "updates":
+# "summarize the updates on the outbreak" is about the outbreak.
+_LATEST = r"(?:(?:most\s+)?recent\s+|latest\s+|last\s+|newest\s+|new\s+)?"
+# "The updates" can only be Puck's, said bare; "the changes", "these fixes" may be a protocol's, or anything just talked
+# of ("explain the changes" and "walk me through the changes" were taken for its notes: a review): those only as its own.
+_ITS_UPDATES = (r"(?:(?:the|your|puck'?s)\s+" + _LATEST + r"(?:updates?|releases?|release notes|patch notes)"
+                r"|(?:your|puck'?s)\s+" + _LATEST + r"(?:changes|fixes|improvements))")
+_WHATS_NEW_EXPLAINED = re.compile(
+    rf"(?:can you\s+|could you\s+|please\s+)?(?:summari[sz]e|sum up|explain|go over|break down|tell me about)"
+    rf"\s+(?:briefly\s+|quickly\s+|simply\s+)?(?:for me\s+)?(?:all\s+(?:of\s+)?)?{_ITS_UPDATES}"
+    rf"(?:\s+(?:briefly|quickly|simply|for me|in plain (?:words|english)))*\s*[?.!]*"
+    rf"|(?:tell me |explain |say )?what\s+{_ITS_UPDATES}\s+(?:mean|do|are for|are about|did)(?:\s+for me)?\s*[?.!]*"
+    rf"|what\s+do(?:es)?\s+{_ITS_UPDATES}\s+mean(?:\s+for me)?\s*[?.!]*"
+    rf"|what(?:'?s| is)\s+your\s+(?:latest|newest|new|current)\s+(?:software|build|release|update)"
+    rf"(?:\s+and\s+what(?:'?s| is| are| were)\s+{_ITS_UPDATES})?\s*[?.!]*", re.I)
 _WHATS_NEW = re.compile(
     r"(?:(?:so )?what'?s|what is|what|tell me|anything)\s+(?:new|changed|different|has changed)"
     r"(?:\s+(?:with|in|about|since)\s+(?:the\s+|your\s+|this\s+)?"
@@ -1957,10 +2011,11 @@ _INSTRUMENT = re.compile(
     rf"|(?:(?:what(?:'?s|\s+is)|measure|check|read|clock|get|show me|tell me)\s+)?{_PLATE}(?:'?s)?\s+{_SPEED}"
     rf"|(?:measure|check|read|clock|get|tell me)\s+(?:the\s+)?{_SPEED}\s+of\s+{_PLATE}"
     rf"|(?:measure|clock)\s+{_PLATE}"
-    r"|(?P<light>how\s+(?:bright|light|dark)\s+is\s+(?:it|the light)(?:\s+(?:in here|over here|here|there|on (?:this|the) (?:shelf|bench)))?"
+    # ("in the room": "What's the brightness in the room right now?" went to a web search, 2026-12-21)
+    r"|(?P<light>how\s+(?:bright|light|dark)\s+is\s+(?:it|the light|the room|this room)(?:\s+(?:in here|over here|here|there|in (?:this|the|my) (?:room|lab)|on (?:this|the) (?:shelf|bench)))?"
     r"|how\s+much\s+light\s+(?:is\s+there|is\s+here|is\s+it|do\s+(?:my|the)\s+plants\s+(?:get|have))(?:\s+(?:in here|over here|here|on (?:this|the) (?:shelf|bench)))?"
     r"|how\s+many\s+lux(?:\s+(?:is\s+it|is\s+this|are\s+there))?(?:\s+(?:in here|over here|here))?"
-    r"|(?:(?:what(?:'?s|\s+is)|measure|check|read)\s+)(?:the\s+)?(?:current\s+)?(?:light(?:\s+(?:level|intensity|meter))?|lux|brightness)(?:\s+(?:in here|over here|here|on (?:this|the) (?:shelf|bench)))"
+    r"|(?:(?:what(?:'?s|\s+is)|measure|check|read)\s+)(?:the\s+)?(?:current\s+)?(?:light(?:\s+(?:level|intensity|meter))?|lux|brightness)(?:\s+(?:in here|over here|here|in (?:this|the|my) (?:room|lab)|on (?:this|the) (?:shelf|bench)))"
     r"|(?:(?:what(?:'?s|\s+is)|check|read|open|show me|tell me|give me)\s+)?(?:the\s+)?(?:current\s+)?(?:light|lux)\s+(?:levels?|intensity|meter|reading)(?:\s+(?:in here|over here|here|in (?:this|the) room|(?:on|at) (?:this|the|my) (?:shelf|bench)))?|measure\s+the\s+light))"
     + _TAIL + r"\s*[?.!]*", re.I)
 # "What sensors do you have access to currently on the watch?" "I can't access any" (the model, 2026-12-17).
@@ -1971,14 +2026,21 @@ _SENSORS_ASK = re.compile(
     + _TAIL + r"\s*[?.!]*", re.I)
 # "What can you do?": the list, generated from what Puck can really do (abilities.py).
 _ABILITIES = re.compile(
-    r"(?:what\s+(?:else\s+)?(?:can|could)\s+you\s+do"
+    # "What can you currently do?", "Tell me what you can do." (2026-12-20: both went to meant.py's second look)
+    r"(?:(?:tell\s+me\s+)?what\s+(?:else\s+)?(?:can|could)\s+you\s+(?:currently\s+|actually\s+|really\s+|now\s+)?do"
+    r"|(?:tell\s+me\s+)?what\s+(?:else\s+)?you\s+(?:can|could)\s+(?:currently\s+|actually\s+|really\s+)?do"
+    r"|what\s+(?:else\s+)?are\s+you\s+(?:able\s+to\s+do|capable\s+of)"
+    r"|(?:tell\s+me\s+|list\s+)?(?:everything|all\s+(?:the\s+)?things|all)\s+(?:that\s+)?you\s+(?:can|could)\s+do"
     r"|what\s+(?:are\s+)?(?:your|all\s+your)\s+(?:abilities|skills|features|functions|commands|"
     r"powers|tricks)"
     r"|what\s+(?:do|should)\s+I\s+(?:say|ask)(?:\s+you)?"
     r"|(?:list|tell\s+me)\s+(?:all\s+)?(?:your\s+)?(?:abilities|skills|features|functions|commands)"
     r"|help)"
+    r"(?:,?\s+(?:with\s+(?:an?\s+|some\s+)?examples?|in\s+detail|and\s+how\s+(?:do\s+i|to)\s+ask(?:\s+for\s+(?:it|them))?))?"
     + _TAIL + r"\s*[?.!]*", re.I)
 _MORE_ABILITIES = re.compile(r"\b(?:else|more|all|full|every|detail)", re.I)
+# With an example of how to ask for each.
+_ABILITIES_EXAMPLES = re.compile(r"\b(?:examples?|how (?:do i|to) ask|detail(?:s|ed)?)\b", re.I)
 # "What can you do that the puck bench can't?" (2026-12-18, on the watch): how its two bodies differ, from the
 # code (abilities.differences), not from the model, which said "not much". Only Puck's own two bodies: "what
 # can you do that the centrifuge can't" is a question for the model.
@@ -2283,11 +2345,21 @@ def parse_hearing_apply(text: str) -> Command | None:
 _GO_AHEAD = _whole(r"run it", r"start it", r"do it", r"let'?s do it", r"go ahead", r"yes", r"yeah",
                    r"yep", r"sure", r"please do", r"run that one", r"start that one", r"that one",
                    r"open it", r"load it", r"run")
+# The answer to "Is the bed clear?" before a print starts (machines._offer_print), besides a plain yes: only ever
+# asked of that offer (session.command_for), never of a protocol's or a lab note's.
+_BED_CLEAR = _whole(r"(?:(?:yes|yeah|yep),? )?(?:the )?bed(?:'s| is) clear(?:,? (?:go ahead|start it|go))?",
+                    r"(?:(?:yes|yeah|yep),? )?it(?:'s| is) clear", r"(?:yes|yeah|yep),? all clear", r"all clear",
+                    r"(?:yes|yeah|yep),? (?:start it|go ahead|print it|go)")
 
 
 def is_go_ahead(text: str) -> bool:
     """"Run it", right after Puck has described a protocol. Only the whole utterance counts."""
     return bool(_GO_AHEAD.match(_strip_lead(_clean(text))))
+
+
+def is_bed_clear(text: str) -> bool:
+    """"Yes, the bed's clear", right after Puck asked before starting a print. Only the whole utterance counts."""
+    return bool(_BED_CLEAR.match(_strip_lead(_clean(text)).strip(" .!?")))
 
 
 _YES_TO_IT = re.compile(r"^\W*(?:oh\W+|um\W+|uh\W+)?(?:yes|yeah|yep|yup|sure|okay|ok|please|absolutely|definitely|of course|right)\b"
@@ -2435,8 +2507,38 @@ def parse_forget_last(text: str) -> Command | None:
     return Command("forget_last") if _FORGET_LAST.fullmatch(t) else None
 
 
+def parse_machine(text: str) -> Command | None:
+    """Asking about, or acting on, an enrolled machine (machines/): Command("machine_status"), Command("machine_all"),
+    Command("machine_act"), Command("stand_down"), Command("stand_up")."""
+    from . import machines   # (it reads its sentences with this module's helpers)
+    return machines.parse(text)
+
+
+def parse_routine(text: str) -> Command | None:
+    """Teaching, listing or forgetting a routine (routines.py): Command("routine_teach"), Command("routine_list"),
+    Command("routine_forget")."""
+    from . import routines   # (it reads each step with parse())
+    return routines.parse(text)
+
+
+def parse_wish(text: str) -> Command | None:
+    """Making, reading or taking back a wish (wishes.py): Command("wish_add"), Command("wish_list"),
+    Command("wish_forget")."""
+    from . import wishes
+    return wishes.parse(text)
+
+
+def parse_fix(text: str) -> Command | None:
+    """What is waiting for you, a yes or no to a fix of Puck's own code or a drafted skill, or an undo (fixes/):
+    Command("fix_list"), Command("fix_undo"), Command("fix_approve"), Command("fix_decline"), Command("skill_approve"),
+    Command("skill_decline")."""
+    from . import fixes
+    return fixes.parse(text)
+
+
 def _parse_whole(text: str) -> Command | None:
-    cmd = parse_forget_last(text) or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
+    cmd = parse_forget_last(text) or parse_fix(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
+        or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
         or parse_personality(text) \
         or parse_sound(text) \
         or parse_screen(text) or parse_protocol(text) or parse_hearing(text) or _parse(_clean(text)) \

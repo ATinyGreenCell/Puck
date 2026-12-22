@@ -1,0 +1,482 @@
+"""Puck's nightly fixes, on the Tiiny box: the review's drafted test cases, each drafted into a fix by the box's own
+model and checked by the whole test suite in a copy of Puck -- then waiting for your approval on the watch.
+
+    python -m puck_server.fixes._night         what the nightly timer runs (puck-fixes.timer, 04:42)
+    python -m puck_server.fixes._night --now   without waiting for quiet or the clock (to try it)
+
+A case is a sentence Puck didn't understand and the command the review guessed it meant ("Drafted fixes" in a day's
+report, notebook/puck-review). For each one Puck still doesn't understand, and never drafted before:
+1. a copy of Puck (its src and its tests) is made, and the sentence is added to tests/test_learned.py there;
+2. the model sees the case, what Puck makes of it now, and the code that decides it, and answers with one of the
+   patterns shown and a new wording for it, a regular expression -- no code: Puck writes the one line that adds it
+   (fixes.learned_line), with the wording as a string, after checking it compiles and can't run away;
+3. in the copy, test_learned and test_commands must pass (else the model is shown why, and tries once more);
+4. and the whole suite must fail nothing that an untouched copy doesn't fail too (that one is run once a night, when
+   a fix gets this far).
+A fix that gets through is kept with its files (fixes.keep_files), waiting for you.
+
+When: after the wishes are drafted (their questions stop at 04:40), only once nobody has talked to Puck for ten
+minutes, at most MOST_A_NIGHT cases, and no question to the model after 04:58 (the memory job asks at 05:00): the box
+answers one question at a time. The suites may run on after that: they don't need the model. "Stand down" stops it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from http.client import HTTPException
+from pathlib import Path
+
+from .. import commands, privlog, talking
+from ..config import SERVER_ROOT
+from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, Fix, code_hash, combined_problem, does, folder, for_heard,
+               keep_files, new_id, note, pattern_names, save, with_case, with_learned, wording_problem)
+
+log = logging.getLogger(__name__)
+
+MOST_A_NIGHT = 2            # cases drafted in one night
+REPAIRS = 1                 # times the model is shown what went wrong and tries again
+DAYS = 3                    # the reviews read back
+STOP_ASKING_BY = (4, 58)    # no question to the model after this (the memory job asks at 05:00)
+STOP_ALL_BY = (7, 30)       # nothing more is started after this: Puck's day
+QUICK_TIMEOUT_S = 600       # test_learned and test_commands
+SUITE_TIMEOUT_S = 2 * 3600  # the whole suite
+MOST_CONTEXT_LINES = 300
+
+SYSTEM = """You are teaching Puck, a voice assistant at a lab bench, to understand a sentence it missed. When the
+sentence below is said, commands.parse() should give the command shown, and it doesn't. Puck decides that command with
+the regular expressions shown (Python re), each tried against the sentence as the function shown shapes it first.
+
+Choose ONE of those patterns, and write a new wording for it: a regular expression that matches the whole sentence
+as that function shapes it (fullmatch), and the other ways people would say the same thing -- and nothing else. Write
+it with lowercase words, spaces, apostrophes, (?:...) groups, | and ? only: no *, + or {...}, no [...] classes.
+Ordinary questions and lab talk must still go to the language model, so never write a wording that matches anything
+at all. Puck adds it to the pattern as one more alternative.
+
+Answer ONLY with these two lines, nothing else:
+
+PATTERN: <the name of one of the patterns shown, such as _ABOUT>
+ADD: <the regular expression, on one line, without quotes>"""
+
+_CASE = re.compile(r'^    \((".*")\s*,\s*"([a-z_]+)"\),\s+# (\d\d:\d\d)\s*$')
+
+
+@dataclass
+class Case:
+    heard: str
+    meant: str
+    day: str
+    at: str
+
+
+# ---- what to fix ----
+
+
+def cases(notebook: Path, today: date, days: int = DAYS) -> list[Case]:
+    """The drafted test cases of the last `days` days' reviews, newest first, each sentence once."""
+    from .. import review
+    out, seen = [], set()
+    for back in range(1, days + 1):
+        day = today - timedelta(days=back)
+        try:
+            text = (notebook / review.FOLDER / f"{day:%Y-%m-%d}.md").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        _, found, rest = text.partition("## Drafted fixes")
+        if not found:
+            continue
+        for line in rest.splitlines():
+            if line.startswith("---"):
+                break
+            if (m := _CASE.match(line)) is None:
+                continue
+            try:
+                heard = json.loads(m[1])
+            except ValueError:
+                continue
+            heard = heard.strip() if isinstance(heard, str) else ""
+            if heard and len(heard) <= LONGEST_HEARD and (heard, m[2]) not in seen:   # (shown whole on the watch)
+                seen.add((heard, m[2]))
+                out.append(Case(heard, m[2], day.isoformat(), m[3]))
+    return out
+
+
+def parsed(heard: str) -> str:
+    """What Puck makes of a sentence now, in words for the model."""
+    cmd = commands.parse(heard)
+    return "nothing: it goes to the language model" if cmd is None else f"the command {cmd.kind!r} ({cmd})"
+
+
+def still_open(case: Case) -> bool:
+    return getattr(commands.parse(case.heard), "kind", None) != case.meant
+
+
+def context(source: str, kind: str, most: int = MOST_CONTEXT_LINES) -> tuple[list[tuple[int, int]], list[str]]:
+    """(the lines of commands.py that decide `kind`, merged 1-based inclusive ranges: each `if` that returns it, the
+    patterns it reads, and the first lines of its function, where the sentence is shaped; the patterns a fix may
+    widen there). Both empty when commands.py never returns `kind` from a pattern: then the fix isn't one of these."""
+    tree = ast.parse(source)
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    compiled = pattern_names(source)
+    assigned = {t.id: node for node in tree.body if isinstance(node, ast.Assign)
+                for t in node.targets if isinstance(t, ast.Name)}
+    ranges: list[tuple[int, int]] = []
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Command"
+                and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == kind):
+            continue
+        branch = parents.get(id(node))
+        while branch is not None and not isinstance(branch, (ast.If, ast.FunctionDef)):
+            branch = parents.get(id(branch))
+        if not isinstance(branch, ast.If):
+            continue
+        ranges.append((branch.lineno, node.end_lineno or node.lineno))
+        for name in sorted({n.id for n in ast.walk(branch.test) if isinstance(n, ast.Name)}):
+            if name in compiled and name not in names:
+                names.append(name)
+                a = assigned[name]
+                ranges.append((a.lineno, a.end_lineno or a.lineno))
+        func = branch
+        while func is not None and not isinstance(func, ast.FunctionDef):
+            func = parents.get(id(func))
+        if isinstance(func, ast.FunctionDef):
+            first = next((st for st in func.body if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))),
+                         None)
+            stop = min((first.end_lineno or first.lineno) if first is not None else func.lineno, func.lineno + 8)
+            ranges.append((func.lineno, stop))
+    if not names:
+        return [], []
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(ranges):
+        if merged and a <= merged[-1][1] + 2:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    out, total = [], 0
+    for a, b in merged:
+        if total + (b - a + 1) > most:
+            break
+        out.append((a, b))
+        total += b - a + 1
+    return out, names
+
+
+def prompt(case: Case, source: str, ranges: list[tuple[int, int]], names: list[str], said_wrong: str = "") -> str:
+    lines = source.splitlines()
+    parts = [f"## The sentence\n\n{json.dumps(case.heard, ensure_ascii=False)}\n\nLowercased, with fillers taken out "
+             f"(commands._clean), before the function shapes it further: {json.dumps(commands._clean(case.heard))}",
+             f"## The command it should give\n\n{case.meant!r}: Puck uses it to {does(case.meant)}",
+             f"## What commands.parse() gives now\n\n{parsed(case.heard)}",
+             "## The test\n\n```python\nfrom puck_server import commands\n"
+             f"assert commands.parse({json.dumps(case.heard, ensure_ascii=False)}).kind == {case.meant!r}\n```",
+             "## The code that decides it: server/src/puck_server/commands.py"]
+    for a, b in ranges:
+        numbered = "\n".join(f"{n:5d}  {lines[n - 1]}" for n in range(a, b + 1))
+        parts.append(f"### lines {a}-{b}\n\n```python\n{numbered}\n```")
+    parts.append(f"## The patterns you may add a wording to\n\n{', '.join(names)}")
+    if said_wrong:
+        parts.append(f"## Your last answer didn't do\n\n{said_wrong}\n\nAnswer again, in the two lines asked for "
+                     "(your last answer was not kept).")
+    return "\n\n".join(parts)
+
+
+# ---- a copy of Puck ----
+
+
+def copy_of(root: Path, under: Path) -> Path:
+    tree = Path(tempfile.mkdtemp(prefix="copy-", dir=under))
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
+    shutil.copytree(root / "src", tree / "src", ignore=ignore)
+    shutil.copytree(root / "tests", tree / "tests", ignore=ignore)
+    return tree
+
+
+_PATTERN_LINE = re.compile(r"^\s*PATTERN:\s*(\S+)\s*$", re.M)
+_ADD_LINE = re.compile(r"^\s*ADD:[ \t]*(.+?)[ \t]*$", re.M)
+
+
+def read_answer(answer: str, names: list[str]) -> tuple[str, str, str]:
+    """(pattern, wording, '') from the model's two lines, or ("", "", what was wrong with them)."""
+    p, a = _PATTERN_LINE.findall(answer), _ADD_LINE.findall(answer)
+    if len(p) != 1 or len(a) != 1:
+        return "", "", "Answer with exactly two lines: PATTERN: <name> and ADD: <regular expression>."
+    pattern, wording = p[0].strip("`*"), a[0].strip()
+    if len(wording) >= 2 and wording[0] == wording[-1] and wording[0] in "`'\"":
+        wording = wording[1:-1]
+    elif wording[:2] in ('r"', "r'") and wording[-1:] == wording[1]:
+        wording = wording[2:-1]
+    if pattern not in names:
+        return "", "", f"{pattern!r} isn't one of the patterns shown: {', '.join(names)}."
+    return pattern, wording, ""
+
+
+def check_wording(wording: str, pattern: str = "") -> str:
+    """fixes.wording_problem, and that it compiles with the pattern as commands.py has it now."""
+    if (why := wording_problem(wording)):
+        return why
+    if pattern and (why := combined_problem(getattr(commands, pattern, None), wording)):
+        return f"{why[0].upper()}{why[1:]}."
+    return ""
+
+
+def _env(tree: Path) -> dict[str, str]:
+    data = tree / "data"
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
+            "PYTHONPATH": f"{tree / 'src'}:{tree / 'tests'}", "PUCK_DATA_DIR": str(data),
+            "PUCK_NOTEBOOK_DIR": str(tree / "notebook"), "PUCK_MACHINES": str(data / "machines.json"),
+            "PUCK_FIXES": str(data / "fixes"), "PUCK_UNIT": "puck-fixes-none", "PUCK_RICH_LOG": "off",
+            "LANG": "C.UTF-8"}
+
+
+@dataclass
+class Ran:
+    ok: bool
+    ran: int
+    failed: set[str]
+    seconds: float
+    text: str
+
+
+def run_tests(tree: Path, args: list[str], timeout: int) -> Ran:
+    started = time.monotonic()
+    try:
+        r = subprocess.run(["nice", "-n", "15", sys.executable, "-m", "unittest", *args], cwd=tree / "tests",
+                           env=_env(tree), capture_output=True, text=True, timeout=timeout)
+        text, ok = r.stdout + r.stderr, r.returncode == 0
+    except subprocess.TimeoutExpired:
+        return Ran(False, 0, {"(timed out)"}, time.monotonic() - started, "TIMED OUT")
+    ran = re.search(r"^Ran (\d+) tests?", text, re.M)
+    failed = set(re.findall(r"^(?:FAIL|ERROR): \S+ \(([\w.]+)\)", text, re.M))
+    return Ran(ok, int(ran[1]) if ran else 0, failed, time.monotonic() - started, text)
+
+
+# ---- one night ----
+
+
+def _past(when: tuple[int, int], now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    return (now.hour, now.minute) >= when and now.hour < 12
+
+
+def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True, may_ask=lambda: True,
+          baseline=None) -> Fix | None:
+    """A fix for one case, checked, kept and waiting; None when none got through (why is in the log)."""
+    tree = copy_of(root, work)   # (one copy: the files a fix replaces are these, as they were when it was made)
+    before = {p: (tree / p).read_bytes() if (tree / p).exists() else None for p in (*MAY_EDIT, LEARNED_TEST)}
+    if before[LEARNED_TEST] is None:
+        log.error("%s isn't installed beside Puck's code: no fix can be checked", LEARNED_TEST)
+        return None
+    code = code_hash(tree)
+    source = before[MAY_EDIT[0]].decode("utf-8")
+    ranges, names = context(source, case.meant)
+    if not names:
+        log.info("a case for %r: no pattern of commands.py decides it, so it isn't a fix for here", case.meant)
+        return None
+    fix_id = new_id()
+    said_wrong, answers = "", []
+    for attempt in range(1 + REPAIRS):
+        if not may_ask():
+            log.info("too close to the morning's jobs: this case waits for tomorrow night")
+            return None
+        started = time.monotonic()
+        try:
+            answer = ask(settings, [{"role": "system", "content": SYSTEM},
+                                    {"role": "user", "content": prompt(case, source, ranges, names, said_wrong)}], think)
+        except (urllib.error.URLError, HTTPException, OSError, RuntimeError, ValueError, TimeoutError) as e:
+            log.error("couldn't ask the model about a case: %s: %s", type(e).__name__, e)
+            return None
+        seconds = time.monotonic() - started
+        answers.append(answer)
+        pattern, wording, said_wrong = read_answer(answer, names)
+        said_wrong = said_wrong or check_wording(wording, pattern)
+        if said_wrong:
+            log.info("a case: the model's answer can't be used (%s)", said_wrong[:80])
+            continue
+        written = {MAY_EDIT[0]: with_learned(source, pattern, wording, fix_id).encode("utf-8"),
+                   LEARNED_TEST: with_case(before[LEARNED_TEST].decode("utf-8"), case.heard, case.meant,
+                                           fix_id).encode("utf-8")}
+        for p, data in written.items():
+            (tree / p).write_bytes(data)
+        quick = run_tests(tree, ["test_learned", "test_commands"], QUICK_TIMEOUT_S)
+        if not quick.ok:
+            said_wrong = ("With your wording, these tests failed (the sentence must give the command, and no other "
+                          "sentence may change):\n\n```\n" + quick.text[-2000:] + "\n```")
+            log.info("a case: the model's wording failed test_learned or test_commands (%s)", sorted(quick.failed)[:5])
+            continue
+        if baseline is not None:
+            base = baseline()
+            if base is None:
+                log.error("the untouched copy's suite didn't finish: no fix can be judged tonight")
+                return None
+            suite = run_tests(tree, ["discover", "-s", ".", "-p", "test_*.py"], SUITE_TIMEOUT_S)
+            new = suite.failed - base.failed
+            if new or suite.ran == 0:
+                log.info("a case: its wording broke %d other test(s): %s", len(new), sorted(new)[:5])
+                said_wrong = ("With your wording, these other tests failed:\n\n" + "\n".join(sorted(new)[:10]) +
+                              "\n\n```\n" + suite.text[-1500:] + "\n```")
+                continue
+            checks = {"failed_before": True, "learned": "pass", "suite_ran": suite.ran,
+                      "failing_anyway": sorted(base.failed)[:20], "suite_s": round(suite.seconds),
+                      "said": f"all {suite.ran:,} of my tests pass with it" if not suite.failed else
+                              f"{suite.ran:,} tests run, none failing that didn't before"}
+        else:
+            checks = {"failed_before": True, "learned": "pass", "said": "my command tests pass with it"}
+        fix = Fix(id=fix_id, made=datetime.now().isoformat(timespec="seconds"), heard=case.heard,
+                  meant=case.meant, does=does(case.meant), day=case.day, at=case.at, pattern=pattern,
+                  alternative=wording, code=code, model=str(getattr(settings, "tiiny_model", "")),
+                  seconds=round(seconds, 1), checks=checks)
+        after = {p: (tree / p).read_bytes() for p in (*MAY_EDIT, LEARNED_TEST)}
+        if after != written:
+            # The tests ran in this copy, and a test that writes into the code it runs from -- one wrote over
+            # commands.py on 2026-12-21 -- would have its leftovers read back here as the fix, and shipped on a yes as
+            # checked. What is kept is only ever what Puck wrote, and only when the tests left it as it was.
+            log.error("a case: the tests changed the files a fix writes, in the copy they ran in: no fix is kept")
+            return None
+        with privlog.Locked(folder()):   # (a deletion meanwhile sees all of it or none of it: fixes.one_at_a_time)
+            keep_files(fix, before, {p: b for p, b in after.items() if b != before.get(p)})
+            save(fix)
+            note(fix, "The model's answers:\n\n" + "\n\n----\n\n".join(answers) +
+                 ("\n\nThe whole suite:\n" + suite.text[-3000:] if baseline is not None else ""))
+        log.info("a fix drafted and checked: %s (%s)", fix.id, checks["said"])
+        return fix
+    log.info("a case: no fix got through in %d tries", 1 + REPAIRS)
+    return None
+
+
+def _work() -> Path:
+    """A folder of this run's own for its copies of Puck: a try from the command line and the night's run may overlap,
+    and each takes its folder away when it is done."""
+    folder().mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(tempfile.mkdtemp(prefix=".work-", dir=folder()))
+
+
+def _baseline(root: Path, work: Path):
+    """The whole suite on an untouched copy, run once (and only when a fix gets that far): what fails anyway."""
+    ran_once: list = []
+
+    def baseline() -> Ran | None:
+        if not ran_once:
+            log.info("running the whole suite on an untouched copy, to judge the fixes by")
+            ran = run_tests(copy_of(root, work), ["discover", "-s", ".", "-p", "test_*.py"], SUITE_TIMEOUT_S)
+            ran_once.append(ran if ran.ran else None)
+            if ran.ran:
+                log.info("the untouched copy: %d tests in %.0f s, %d failing", ran.ran, ran.seconds, len(ran.failed))
+        return ran_once[0]
+    return baseline
+
+
+def run_one(case: Case, root: Path = SERVER_ROOT, whole_suite: bool = True, settings=None, ask=None,
+            think: bool = True) -> Fix | None:
+    """One case, now (tools/puck fixes try): drafted and checked like the night's, and waiting the same way."""
+    from .. import machines
+    from ..config import Settings
+    from ..skills._draft import ask_model
+    if machines.standing_down():
+        log.info("standing down: no fix is drafted")
+        return None
+    if not (root / "tests").is_dir():
+        log.error("Puck's tests aren't installed in %s (tools/box-install puts them there)", root)
+        return None
+    work = _work()
+    try:
+        baseline = _baseline(root, work) if whole_suite else None
+        for turn in range(1 + talking.GIVE_WAY_TIMES):
+            try:
+                return draft(case, root, work, settings or Settings.load(), ask or ask_model, think=think,
+                             baseline=baseline)
+            except talking.GaveWay:
+                # (asked for by hand, it still gives the box to whoever is talking: it waits for them, a while)
+                log.info("someone is talking to Puck: waiting for them to finish")
+                if turn == talking.GIVE_WAY_TIMES or not talking.wait_until_quiet():
+                    log.info("stopped: someone is still talking to Puck. Try it again later.")
+                    return None
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | None = None, wait: bool = True,
+        think: bool = True, ask=None, settings=None, whole_suite: bool = True) -> list[Fix]:
+    from .. import machines, memory, review
+    from ..config import Settings
+    from ..skills._draft import ask_model
+    if machines.standing_down():
+        log.info("standing down: no fix is drafted")
+        return []
+    if not (root / "tests").is_dir():
+        log.error("Puck's tests aren't installed in %s (tools/box-install puts them there): no fix can be checked",
+                  root)
+        return []
+    notebook = notebook or review.notebook_dir()
+    today = today or date.today()
+    todo = [c for c in cases(notebook, today) if still_open(c) and for_heard(c.heard, c.meant) is None]
+    if not todo:
+        log.info("no case to fix")
+        return []
+    settings = settings or Settings.load()
+    ask = ask or ask_model
+    work = _work()
+    may_ask = (lambda: not _past(STOP_ASKING_BY) and not machines.standing_down()) if wait else \
+        (lambda: not machines.standing_down())
+    baseline = _baseline(root, work)
+    made: list[Fix] = []
+    try:
+        over = False   # the night's time is up, or "stand down": no more cases, and no more waiting for them
+        for case in todo[:MOST_A_NIGHT]:
+            fix = None
+            for turn in range(1 + talking.GIVE_WAY_TIMES):
+                if wait:
+                    memory._wait_for_quiet(give_up=lambda: not may_ask())
+                if (wait and _past(STOP_ALL_BY)) or machines.standing_down() or not may_ask():
+                    over = True
+                    break
+                try:
+                    fix = draft(case, root, work, settings, ask, think=think, may_ask=may_ask,
+                                baseline=baseline if whole_suite else None)
+                except talking.GaveWay:
+                    # Someone started talking to Puck: the box is theirs, and this case waits for a quiet box.
+                    log.info("a case: stopped, for someone talking to Puck")
+                    if not wait and not talking.wait_until_quiet():
+                        break
+                    continue
+                break
+            if fix is not None:
+                made.append(fix)
+            if over:
+                break
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return made
+
+
+def main(argv: list[str] | None = None) -> int:
+    from .. import notebook, privlog, review
+    p = argparse.ArgumentParser(prog="python -m puck_server.fixes._night",
+                                description="Draft fixes for what the review found Puck didn't understand.")
+    p.add_argument("--now", action="store_true", help="don't wait for the box to be quiet, nor for the clock")
+    args = p.parse_args(argv)
+    privlog.setup(logging.Formatter("%(levelname)s %(message)s"), stream="nightly")
+    notebook.NOTEBOOK_DIR = review.notebook_dir()
+    made = run(wait=not args.now)
+    log.info("%d fix%s drafted tonight", len(made), "" if len(made) == 1 else "es")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

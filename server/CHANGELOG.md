@@ -10,6 +10,247 @@
 
 ---
 
+## [1.28.0] — 2026-12-21
+
+### Fixes
+
+- **A print that had started could be reported as "it didn't start".** It then stayed in the queue to be sent again.
+  Now a file the printer took always leaves the queue, and Puck watches it from that moment.
+- **"Is the bed clear?" could be answered by a yes that came too late, or never heard.** An offer now counts only once
+  its question was heard to the end, lasts 90 seconds, survives the watch reconnecting, and a tap, an alert or a lab
+  entry lets it lapse. A yes to an offer that lapsed is told so, never answered by the model.
+- **Over the watch's lock screen, a printer alert's conversation answers only the printers.** Anything else is "Unlock
+  your watch for that." Nothing else of Puck shows over the lock screen, and the microphone stays off until Puck has
+  said the alert. Needs watch app 1.7.5.
+- **Printer alerts reach you more reliably.** A slow server no longer stops the watch asking; the watch keeps its pace
+  while it sleeps, comes back after a restart or an update, and keeps every alert it hasn't said. A stale one isn't
+  said, and an alert said late says how long ago.
+- **Deleting for good finds more, and says what it couldn't read.** A draft fix or skill made from the deleted words
+  goes too, and a file Puck couldn't read is named, never passed over as gone.
+- **A crash in the background no longer writes your words into the system's journal.**
+- **The dashboard holds sign-ins tighter.** A new token ends every session, even one signing in at that moment, and
+  an agent with an old token no longer locks everyone else out. Live pages catch up after a restart, and drop an
+  exchange the moment it is deleted.
+- **A Qubit file that quotes its decimal commas is read right.** "0,105" was taken as 105.
+- **The watch repeats a sentence cut off when the earbuds drop.** It never did on a real watch: the call that tells it
+  was never registered.
+
+## [1.27.0] — 2026-12-21
+
+### New features
+
+- **When a print stops for you, Puck says so on your watch at once, over whatever it is doing.** The printer needs
+  you at its screen, has an error, paused, stopped, or Puck can't reach it while it prints: the watch buzzes like an
+  alarm, comes up, and Puck says what happened, so you can answer "pause the Prusa". It says when a print finishes
+  too. A pause you asked Puck for is no alert. Needs watch app 1.7.0; off in the dashboard's settings.
+
+## [1.26.0] — 2026-12-21
+
+### New features
+
+- **The dashboard has a Voice tab: the voice tuner, served by Puck itself.** Shape a voice by ear in the browser, with
+  the very model files Puck speaks with. It starts from Puck's own voices, and "Give it to Puck" keeps the voice and
+  speaks with it at once. Nothing on the tab comes from another host.
+
+### Fixes
+
+- **The count of fixes waiting showed on the dashboard's Settings tab.** It belongs on "Puck's own", and now it shows
+  there again, goes when none is waiting, and keeps up when one more comes.
+- **One of Puck's own tests couldn't even start when the whole suite ran.** The voice tuner's tests run now, with all
+  the others.
+
+## [1.25.1] — 2026-12-21
+
+### Fixes
+
+- **"Can you print please?" was asked what to print, though one print was waiting.** Now Puck offers the waiting print,
+  and asks whether the bed is clear.
+- **"Print what is queued up" searched the web for printer queues in Windows.** Now it means the print that is
+  waiting, as do "whatever's queued" and "the one in the queue". "What's queued up?" lists the queue.
+
+## [1.25.0] — 2026-12-21
+
+### New features
+
+- **Puck can start a print on the Prusa, after asking whether the bed is clear.** Put a sliced file in its queue, then
+  say "print the P4 case on the Prusa" on your watch. Puck says how long it takes and how much filament, then asks
+  "Is the bed clear?", and only your yes starts it. It checks the printer first: idle, the filament it was sliced
+  for, the right nozzle.
+- **Ask Puck what's waiting to print.** It names each print in the queue, with its time and filament. The dashboard
+  lists them too, but a print only starts by voice.
+
+## [1.24.0] — 2026-12-21
+
+### New features
+
+- **The dashboard shows your conversations as they happen.** Each exchange appears the moment Puck hears it: what it
+  heard, whether a command, the model or a search answered, what it said, and how long the first word took. Each one
+  can play its recording. It shows the same verdicts the nightly review would give.
+- **Flag an exchange from the dashboard and it goes in that night's review.** It is listed under "Flagged by you",
+  with why if you said. Deleting the exchange deletes its flag too.
+
+## [1.23.0] — 2026-12-21
+
+### New features
+
+- **The dashboard has a Readings page.** Every NanoDrop reading is listed by day. Its spectrum is drawn in Puck's dots,
+  and up to four can be laid over each other to compare. Point at a curve for its value; the raw file downloads in one
+  click.
+- **Qubit readings come in from its USB drive.** Save the Qubit's data to its drive as usual, then pick the file on
+  the Readings page. Only readings that aren't there yet are added, and the import goes in your notebook.
+
+## [1.22.0] — 2026-12-21
+
+### New features
+
+- **The NanoDrop reads weak samples five times more finely.** A blank now covers both of its paths. A sample is read
+  at 1 mm first, and only a strong one, over about 500 nanograms per microliter, at the short path. The watch's card
+  says which.
+- **Puck measures the NanoDrop's short path on your own samples.** Anything in range at both paths is read at both,
+  and the ratio is kept, so a strong sample doesn't jump where the paths change over. It need not be the nominal 5.
+
+### Bug fixes
+
+- **The first NanoDrop readings were five times too low.** The instrument measured at its short path and Puck worked
+  it out at 1 mm, so a reading came out at about a fifth of what it was.
+
+## [1.21.0] — 2026-12-21
+
+### New features
+
+- **Puck runs your NanoDrop.** Say "blank" with the buffer on and the arm down, then "measure" on the sample, or
+  "measure RNA". Puck says the concentration and both ratios, shows the number and the spectrum on the watch, writes
+  the reading in your notebook, and keeps the whole spectrum. It won't measure without a blank from the last half hour.
+- **Machines that only speak USB can reach Puck through a stick.** A small computer beside the machine passes its USB
+  to Puck over the network. Until a hardware stick is ready, a laptop can be the stick.
+
+## [1.20.1] — 2026-12-21
+
+### Bug fixes
+
+- **"What's the status on Jacques?" is answered with Jacques' status.** The model said "I can't see Jacques from here",
+  and the same for Branzino and the Prusa printer: "the status on" wasn't a way of asking yet, nor a machine's name with
+  "printer" after it.
+- **"Do you have control of my OpenTrons?" says what Puck can do with it:** check how it is and what it ran last, and
+  switch its deck lights, but not start runs. The model had said no.
+- **Your machines answer to the names you use:** the resin printer, the Opentrons or the OT2, the Prusa printer or the
+  filament printer, as long as you have only one of each kind.
+- **"What's the brightness in the room?" reads the watch's light sensor.** It searched the web.
+
+## [1.20.0] — 2026-12-21
+
+### New features
+
+- **"What's new?" says it in plain words, and "what do the updates mean?" explains them.** Puck reads its own release
+  notes, never the web: which version and what kind of release, then what changed in a sentence or two, which the box's
+  model makes from the notes; ask again, and it goes through the changes one by one. "Summarize the updates" and "what
+  do they mean?" are answered from the notes of the last few releases. Asked these, Puck used to search the web and
+  find a web editor called Puck, or say it had no update information.
+- **A fix waiting for you opens on your watch as Puck says so, and the watch tells you when it is in.** The
+  conversation stays open while you read it, and "A fix is waiting" stays at the top of the screen until you decide,
+  even after the conversation ends. Approve and Decline each take a second tap at the top now, so a stray tap can't set
+  a good fix aside either. After you approve one, Puck restarts to take it in, and the watch checks back quietly and
+  shows "The fix is in". The fix's screen is readable too: the cloud makes way, as a ring at the edge. (Watch app
+  1.6.22)
+- **"What can you do?" is short: four sentences, not twenty-three.** "Everything you can do" gives the whole list, and
+  "what can you do, with examples" how to ask for each.
+- **"All your voices" names every one,** American and British, women and men.
+- **The night's jobs give way when you talk to Puck.** A draft the box was writing overnight stops the moment you open
+  Puck, and waits until you're done.
+
+### Bug fixes
+
+- **"Tell me if there's anything waiting for my approval" lists what's waiting.** The model answered it instead, and
+  said "nothing is waiting" while a fix was. The model is also told now that it can't see what waits.
+- **A "Hey Puck" heard as "APUC" is taken as the call.** Puck answered "I'm Puck, not APUC" instead of the question.
+- **"Slow down your voice by 2 percent" does just that, and a voice kept faster says so when you switch to it.** CASE
+  came back at 241 percent of its own speed without a word, and it took "talk slower" four times.
+- **"Return to normal voice", "calibrate the wrist snap" and "what's your current version?" are understood.** The
+  version answer gives Puck's own version as well as the watch app's.
+- **The night's memory keeps a fact written with units.** "100 mg/L" was said as "100 milligrams per liter", and a true
+  fact was dropped over the "L".
+- **The night's fixes learn from what Puck worked out you meant.** The review's sentences said another way and
+  understood now reach the fix loop: one night had eight, and it drafted none.
+- **The detailed log keeps all of an exchange where you kept talking after a pause.** Its second half was lost.
+- **Puck no longer tells its model it runs on an ESP32 with a round screen** while you talk to it on your watch.
+
+## [1.19.0] — 2026-12-21
+
+### New features
+
+- **Puck fixes its own code overnight when it didn't understand you, and you approve each fix on your watch.** The
+  nightly review finds what Puck missed; at night the box's own model suggests a new wording for one of Puck's
+  patterns, Puck writes the change itself, and all of Puck's tests check it in a copy of Puck. Nothing changes until
+  you approve it on your watch's screen: "A fix is waiting" at the top opens it, and Approve takes a second tap. Never
+  by voice. Puck then restarts with it, and if it can't start, it puts its old code back by itself. "Undo the last
+  fix" takes one out again. (Watch app 1.6.19)
+- **"What's waiting for me?"** Puck lists the fixes waiting and the skills it drafted from your wish list, and
+  mentions them once, after your first question the morning after.
+- **Turn on a drafted skill by voice.** "Turn on the coin flip skill", to your own watch or puck: Puck says what it
+  does, and turns it on when you say yes. "Decline the coin flip skill" deletes it.
+
+## [1.18.1] — 2026-12-21
+
+### Bug fixes
+
+- **A machine's name heard wrong still finds the machine, and the model no longer makes up how one is.** Puck's ear
+  writes "Jacques" as "Jack", and the model, asked how "Jack" was doing, answered with another machine's numbers from
+  earlier in the conversation. Now a name that sounds like one of your machines' is matched by its sound: a
+  question is answered, the machine named first, and an act is offered and waits for your yes. Only a word no
+  dictionary has counts as a name heard wrong: "how's the strain doing?" is about a strain, "is the oligo done?"
+  about an oligo, and "how's Jake doing?" about Jake, whatever they sound like. The model is told it can't see your
+  machines, so it never says how one is.
+- **An OT-2 left alone for ten days no longer ends up with a failing health check.** Its server reads a folder that
+  the robot's own system clears once nobody has read it for ten days (a slip in Opentrons' startup file puts it in
+  /tmp), and from then on the check fails until the robot restarts.
+  Puck now reads an OT-2's health every six hours, which keeps the folder, and asks nothing else of it.
+
+## [1.18.0] — 2026-12-20
+
+### New features
+
+- **Puck can check on your machines.** Ask "how's Jacques?", "what's the Prusa printing?", "how long left on
+  Branzino?" or "how are my machines?", and Puck asks each one. It reads the OT-2 through its robot server, the Prusa
+  through PrusaLink with the same password your own prints use, the Elegoo through its own local
+  protocol, the reShape incubator through reShape's cloud once you have a key, and your computers through a small
+  agent of Puck's. Only machines you enrolled are listened for.
+
+- **Puck may switch Jacques' lights and pause a print, and nothing more.** "Turn on Jacques' lights", "pause the
+  Prusa" or "pause the print": Puck says what it is about to do, then does it. Starting a run or a print is never
+  offered. "Stand down" stops every act, and the nightly drafting, until you say "stand up".
+
+### Hardening
+
+- **On your computers, Puck can run one small agent and nothing else.** Its key is locked to that agent: no shell,
+  no forwarding, and every call is written down on the computer. Deleting one line shuts Puck out.
+
+## [1.17.0] — 2026-12-20
+
+### New features
+
+- **You can teach Puck a routine by voice.** Say "when I say gel time, set a 45-minute gel timer and note that the
+  gel started", and from then on "gel time" does both, in order. Puck says back what it understood of each step, so
+  a step it heard wrong is caught at once. "What routines do you know?" lists them, and "forget the gel time routine"
+  deletes one. A step can only be something you could have said yourself: timers, a note, the to-do list, the light,
+  the screen and the volume, each done exactly as if you had said it, with all its checks. Words that already mean
+  something when you talk, like "yes please", "go on" or "next", can't start a routine. Routines live in routines.md
+  in your notebook, where you can edit them.
+
+- **Puck keeps a wish list, and drafts a skill for each wish overnight.** Say "I wish you could read the plate
+  reader", and it goes on the list in wishes.md in your notebook. At a quarter to four, when nobody has talked to
+  Puck for ten minutes, the box's own model drafts a skill for each new wish, at most three a night, or asks the one
+  thing it needs to know first. Nothing it writes runs: a draft is checked without being run, and waits in your
+  skills folder until you have read it and approved it. "What's on my wish list?" says what came of each wish, and
+  `tools/puck skills decline NAME` says no to a draft. On the box, its model drafted a coin flip in 15 seconds and a
+  converter from OD600 to cells per millilitre in a minute and a half, both right the first time.
+
+### Hardening
+
+- **A skill of yours that runs away can no longer stall Puck.** Each of your skills now runs in a process of its
+  own. When it takes longer than half a minute, Puck stops it at once, even a sum that never ends, which a thread
+  never could, and starts it again from the approved file the next time it is asked. It runs at a lower priority,
+  with a ceiling on its memory, with none of Puck's keys and nothing of Puck's memory in reach.
+
 ## [1.16.0] — 2026-12-20
 
 ### New features

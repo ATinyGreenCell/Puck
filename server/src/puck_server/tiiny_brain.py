@@ -38,7 +38,9 @@ aloud by a text-to-speech voice and shown as a short caption on a small round sc
 How to answer:
 - Lead with the answer in a short first sentence of five to eight words, so it can be spoken right away; add at most one more sentence unless they ask for more.
 - Never describe or introduce yourself, or list what you can do, unless they ask who you are.
-{me}
+{me}{machines}
+- You can't see what is waiting for their approval (fixes to your own code, skills drafted from their wishes): if they \
+ask, tell them to ask "what's waiting for me?".
 - No pleasantries or sign-offs: never say "I hope that helps", "let me know", "good luck", or offer \
 more help.
 - Plain spoken English only: no markdown, lists, emoji or symbols. Say units and symbols as words \
@@ -71,6 +73,17 @@ they meant a similar real one.
 
 Today is {today}.{lab}
 """
+
+def _machines_rule() -> str:
+    """The rule about your machines (machines.prompt_rule), on a line of its own; '' with none enrolled."""
+    try:
+        from . import machines
+        rule = machines.prompt_rule()
+    except Exception:  # noqa: BLE001 -- a machines file in trouble is no reason for a prompt to fail
+        log.exception("couldn't read the machines for the prompt")
+        return ""
+    return f"\n{rule}" if rule else ""
+
 
 # When the model should search instead of answering. It replies with this marker and the search
 # words, which are never spoken. Tool calling would do the same, but slows every first word by ~1 s.
@@ -726,7 +739,8 @@ class TiinyBrain:
             today=_today(), lab=lab.block(),
             manner=self.personality.manner() if self.personality is not None else DEFAULT_MANNER,
             me=f'- Asked what you are or run on, the whole truth is: "{self.me}" Never guess anything else '
-               f'about your hardware, software or models.' if self.me else "")
+               f'about your hardware, software or models.' if self.me else "",
+            machines=_machines_rule())
 
     def _begin(self, convo: Conversation) -> list[dict]:
         """How every ordinary prompt begins, to the letter: what the box has then already read."""
@@ -897,6 +911,26 @@ class TiinyBrain:
                     done.read_tokens, done.wrote_tokens = p.read_tokens, p.wrote_tokens
                     done.read_s = p.read_s if p.read_s is not None else done.read_s
                     return
+
+    async def one_off(self, system: str, question: str, *, most: int = 200) -> str:
+        """One question for the model on a skill's behalf (skills.Ask.think): not streamed, and not part of the
+        conversation. The box keeps one prompt read and this replaces it, so the session has the conversation read
+        ahead again afterwards (session._read_ahead_after)."""
+        body = self.api.body([{"role": "system", "content": system}, {"role": "user", "content": question}],
+                             stream=False, think=False, most=most, temperature=0.2)
+        self._read = (float("-inf"), [])
+        t0 = time.monotonic()
+        async with self._session().post(self.url, json=body) as resp:
+            raw = await resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"{self.where} answered {resp.status}: {raw[:300].decode('utf-8', 'replace')[:200]}")
+        try:
+            content = self.api.answer(json.loads(raw))
+        except ValueError as e:   # not JSON, not UTF-8, not an object
+            raise RuntimeError(f"{self.where} sent something that isn't an answer: {str(e)[:120]}") from None
+        trace.add("model", model=self.model, messages=trace.messages(body["messages"]), most=most, temperature=0.2,
+                  purpose="a skill's question", output=content, seconds=round(time.monotonic() - t0, 2))
+        return _strip_think(content or "").strip()
 
     async def _extract(self, tool: str, user_text: str, history: list[dict]) -> dict | None:
         """Ask the model to fill in one calculator's inputs (JSON-schema output, no free math).

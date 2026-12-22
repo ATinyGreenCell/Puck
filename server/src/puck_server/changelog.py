@@ -131,6 +131,35 @@ def latest(path: Path | None = None) -> Release | None:
     return next(iter(releases(path)), None)
 
 
+NOTES_RELEASES = 3        # releases the model is shown to sum them up or explain them
+NOTES_CHARS = 6000        # ...at most this much of them: about 1,500 tokens, read in two seconds
+
+
+def notes(path: Path | None = None, newest: int = NOTES_RELEASES, most: int = NOTES_CHARS) -> str:
+    """The newest releases' notes as they are written, headlines and what is under them, for the model to sum up or
+    explain (session._whats_new): plain text, without the markdown, at most `most` characters, whole lines."""
+    where = path or CHANGELOG
+    try:
+        text = where.read_text(encoding="utf-8")
+    except OSError as e:
+        log.warning("no changelog to read (%s): %s", where, e)
+        return ""
+    starts = [m.start() for m in _RELEASE.finditer(text)]
+    if not starts:
+        return ""
+    body = text[starts[0]:starts[newest] if len(starts) > newest else len(text)]
+    body = re.sub(r"[*_`]", "", body)
+    body = re.sub(r"^#+\s*", "", body, flags=re.M)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in body.splitlines()]
+    out, size = [], 0
+    for line in (line for line in lines if line):
+        if size + len(line) + 1 > most:
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)
+
+
 def spoken(release: Release | None, start: int = 0, version_said: bool = False) -> list[str]:
     """The release as Puck says it: what kind of release it was, then the headlines, a few at a time.
 

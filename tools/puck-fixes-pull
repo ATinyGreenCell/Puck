@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Puck's own shipped fixes, taken from the box into this repository, each as a commit of its own:
+
+    tools/puck-fixes-pull          take them all
+    tools/puck-fixes-pull --check  only say what there is to take
+
+A fix you approved on the watch changes Puck's code on the box. Until it is in the repository, tools/box-install
+refuses to deploy (it would undo the fix): this is how it gets there. Nothing the box sends is applied as it is: each
+fix is written again here, from what it is -- a pattern of commands.py, a wording, the sentence and its command -- by
+the same functions that wrote it there (puck_server.fixes: learned_line, case_line), into commands.py and
+tests/test_learned.py and nowhere else. An undone fix that was pulled before is taken back out by its marks, in any
+order. Refuses when those two files hold changes of yours, or when anything is staged: a fix's commit holds the fix and
+nothing else. (Where Puck runs from this checkout, tools/install, the fix is already in these files: it is committed.)
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+PUCK = REPO / "tools" / "puck"
+FILES = ("server/src/puck_server/commands.py", "server/tests/test_learned.py")
+sys.path.insert(0, str(REPO / "server" / "src"))
+from puck_server import commands, fixes  # noqa: E402  (the same functions that wrote the fix on the box)
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, check=check)
+
+
+def on_box(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(PUCK), "fixes", *args], capture_output=True, text=True)
+
+
+def checked(fix: dict) -> str:
+    """'' when what the box sent is a fix, else what isn't."""
+    if not isinstance(fix, dict) or not fixes.ID.fullmatch(str(fix.get("id", ""))):
+        return "not a fix's id"
+    if not isinstance(fix.get("undo"), bool) or not isinstance(fix.get("message"), str):
+        return "it doesn't say what it is"
+    if not fixes.PATTERN.fullmatch(str(fix.get("pattern", ""))) or not fixes.KIND.fullmatch(str(fix.get("meant", ""))):
+        return "not a pattern and a command"
+    heard, wording = fix.get("heard"), fix.get("alternative")
+    # (an undo needs neither: it is taken out by its marks. A fix undone after it was pulled, whose words were then
+    # deleted for good, keeps none -- forget._from_drafts -- and its undo would have been refused for good, and with it
+    # every deploy: tools/box-install waits for it, 2026-12-21)
+    if not fix["undo"] and (not isinstance(heard, str) or not heard or len(heard) > 400 or not isinstance(wording, str)
+                            or not wording or len(wording) > 300 or "\n" in wording):
+        return "not a sentence and a wording"
+    if not fix["undo"] and (why := fixes.wording_problem(wording) or
+                            fixes.combined_problem(getattr(commands, fix["pattern"], None), wording)):
+        return f"its wording: {why}"   # (checked again here: what isn't a wording mustn't reach this repository)
+    return ""
+
+
+def written(fix: dict, source: str, test: str) -> tuple[str, str]:
+    """commands.py and test_learned.py with the fix in (or, for an undo, out)."""
+    if fix["undo"]:
+        return fixes.without_learned(source, fix["id"]), fixes.without_case(test, fix["id"])
+    if fixes.LEARNED_MARK + fix["id"] + "\n" not in source:
+        source = fixes.with_learned(source, fix["pattern"], fix["alternative"], fix["id"])
+    if fixes.CASE_MARK + fix["id"] + "\n" not in test:
+        test = fixes.with_case(test, fix["heard"], fix["meant"], fix["id"])
+    return source, test
+
+
+def main(argv: list[str]) -> int:
+    got = on_box("export")
+    if got.returncode != 0:
+        print(f"Couldn't ask the box for its fixes:\n{got.stderr.strip()}", file=sys.stderr)
+        return 1
+    try:
+        sent = json.loads(got.stdout or "[]")
+    except ValueError:
+        print("The box's answer isn't a list of fixes.", file=sys.stderr)
+        return 1
+    if not isinstance(sent, list):
+        print("The box's answer isn't a list of fixes.", file=sys.stderr)
+        return 1
+    if not sent:
+        print("Nothing to pull: every fix on the box is in the repository.")
+        return 0
+    for fix in sent:
+        if (why := checked(fix)):
+            print(f"The box sent something that isn't a fix ({why}): nothing taken.", file=sys.stderr)
+            return 1
+        print(f"{'undo ' if fix['undo'] else ''}{fix['id']}: {fix['message'].splitlines()[0][:100]}")
+    if "--check" in argv:
+        return 0
+    if git("diff", "--cached", "--quiet", check=False).returncode != 0:
+        print("Something is staged: commit or unstage it first, so each fix is a commit of its own.", file=sys.stderr)
+        return 1
+    for fix in sent:
+        shown = [git("show", f"HEAD:{f}", check=False) for f in FILES]
+        if any(r.returncode != 0 for r in shown):
+            print(f"{' and '.join(FILES)} must be committed first. Stopped at {fix['id']}.", file=sys.stderr)
+            return 1
+        head = [r.stdout for r in shown]
+        now = [(REPO / f).read_text(encoding="utf-8") for f in FILES]
+        try:
+            want = list(written(fix, *head))
+            # (exactly the last commit, or exactly it with this fix in -- where Puck runs from this checkout and wrote
+            # it there: anything else in these files is yours, and a fix's commit must neither take it nor lose it)
+            if now != head and now != want:
+                print(f"{' or '.join(FILES)} holds changes of yours: commit them first. Stopped at {fix['id']}.",
+                      file=sys.stderr)
+                return 1
+        except ValueError as e:
+            print(f"{fix['id']} can't be written into this repository's code: {e}. Stopped there.", file=sys.stderr)
+            return 1
+        for f, text in zip(FILES, want):
+            (REPO / f).write_text(text, encoding="utf-8")
+        git("add", "--", *FILES)
+        if git("diff", "--cached", "--quiet", check=False).returncode != 0:
+            git("commit", "-q", "-m", fix["message"], "--", *FILES)
+            print(f"  committed {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
+        else:
+            print("  already in the repository")
+        marked = on_box("pulled", fix["id"], *(["--undo"] if fix["undo"] else []))
+        if marked.returncode != 0:
+            print(f"Committed {fix['id']}, but couldn't tell the box: {marked.stderr.strip()}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

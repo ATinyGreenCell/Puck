@@ -1,0 +1,195 @@
+#!/bin/bash
+# Puts Puck on the Tiiny box: everything under /data/puck, started when the box is unlocked from the Tiiny app
+# (the box keeps no key to unlock itself). Safe to run again, to ship new code or after a Tiiny update, which may
+# undo what lives outside /data: the services, and the login screen that is kept off.
+#
+#   tools/box-install                                   # tiiny@192.168.1.42, ssh port 3588
+#   BOX=tiiny@10.0.0.5 BOX_SSH_PORT=22 tools/box-install
+#   printf '%s\n' "$password" | BOX_SUDO_STDIN=1 tools/box-install   # without a terminal for sudo
+#   (or nothing at all: the password is read from ~/.config/puck/box-sudo, 0600, when that file is there)
+#
+# Needs: ssh key access to the box, its sudo password, and this machine's tiinykit (its folder in TIINYKIT, and
+# ~/.config/tiinykit/config.json), whose bridge gives Puck the brain on the box's own 127.0.0.1:11435. tiinykit and
+# Tiiny's SDK are not part of this repository and not public, nor are the NPU builds it copies from ~/.cache.
+set -euo pipefail
+BOX=${BOX:-tiiny@192.168.1.42}
+PORT=${BOX_SSH_PORT:-3588}
+TIINYKIT=${TIINYKIT:-$HOME/tiinykit}   # the tiinykit package's folder (its bridge runs on the box)
+here=$(cd "$(dirname "$0")/.." && pwd)
+SUDO_PASS=""
+SUDO_FILE=${BOX_SUDO_FILE:-$HOME/.config/puck/box-sudo}   # the box's sudo password on one line, yours alone (0600)
+if [ "${BOX_SUDO_STDIN:-}" = 1 ]; then IFS= read -r SUDO_PASS
+elif [ -e "$SUDO_FILE" ]; then
+    case $(stat -c %a "$SUDO_FILE") in 600|400) ;; *) echo "$SUDO_FILE is readable by others: chmod 600 it" >&2; exit 1;; esac
+    IFS= read -r SUDO_PASS < "$SUDO_FILE"
+else read -rsp "the box's sudo password: " SUDO_PASS; echo; fi
+ssh_box() { ssh -p "$PORT" -o BatchMode=yes "$BOX" "$@"; }
+copy() { rsync -a -e "ssh -p $PORT -o BatchMode=yes" --exclude __pycache__ "$@"; }
+# The password goes to sudo alone: read over there first, then the script. Piped straight into `sudo -S sh -s`, a sudo
+# that didn't ask for it (no password needed, or one it still remembered) left it for sh to run as a command.
+# (One sudo, the script as its argument, its input shut before anything runs: a sudo that didn't ask leaves the
+# password unread. `sudo -v` then `sudo -n` relied on a remembered login, which the box's sudo never shared
+# between the two: box-install failed with "a password is required", 2026-12-20.)
+ROOT_SH='IFS= read -r p && s=$(cat) && printf "%s\n" "$p" | sudo -S -p "" sh -c "exec </dev/null; eval \"\$1\"" sh "$s"'
+as_root() {   # a script on stdin, as root on the box (no file of the box's user that it could change meanwhile)
+    { printf '%s\n' "$SUDO_PASS"; cat; } | ssh_box "$ROOT_SH"
+}
+
+echo "== fixes Puck shipped to its own code"
+# A fix approved on the watch changed Puck's code on the box. Copying this repository's code over it would undo the
+# fix without anyone noticing: it has to be in the repository first (tools/puck-fixes-pull).
+if ssh_box 'test -d /data/puck/server/src/puck_server/fixes'; then
+    if ! left=$(ssh_box 'cd /data/puck/server && set -a && . ../puck.env && set +a &&
+                         .venv/bin/python -m puck_server.fixes unpulled' 2>&1); then
+        echo "Puck shipped fixes to its own code on the box that aren't in this repository yet:" >&2
+        echo "$left" >&2
+        echo "Take them in first: tools/puck-fixes-pull. Nothing was copied." >&2
+        exit 1
+    fi
+fi
+
+echo "== code"
+ssh_box 'mkdir -p /data/puck/bin /data/puck/server/models /data/puck/notebook /data/puck/units && chmod 700 /data/puck'
+copy --delete "$here/server/src/" "$BOX:/data/puck/server/src/"
+# (and the tests: a fix the box's model drafts at night is checked against all of them, there -- fixes/_night.py)
+copy --delete "$here/server/tests/" "$BOX:/data/puck/server/tests/"
+# The voice tuner, for the dashboard's Voice tab (dash/voice.py looks for it beside server/)
+copy --delete "$here/voice-tuner/" "$BOX:/data/puck/voice-tuner/"
+copy "$here/server/pyproject.toml" "$here/server/uv.lock" "$here/server/README.md" "$here/server/CHANGELOG.md" \
+    "$BOX:/data/puck/server/"
+# Which code this is, for the dashboard (dash/look.code): the commit, and "dirty" when the server's code had changes
+# not committed yet.
+{ git -C "$here" rev-parse --short=10 HEAD 2>/dev/null || echo unknown
+  git -C "$here" diff --quiet HEAD -- server/src 2>/dev/null || echo dirty; } | tr '\n' ' ' | ssh_box 'cat > /data/puck/server/COMMIT'
+[ -d "$TIINYKIT" ] && copy --delete "$TIINYKIT/" "$BOX:/data/puck/tiinykit/"
+
+echo "== models (only what the box uses: no Cohere, which wants a graphics card)"
+(cd "$here/server/models" && copy --relative asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8 kokoro-v1.0.int8.onnx \
+    kokoro-v1.0.onnx voices-v1.0.bin embeddinggemma-300m speaker "$BOX:/data/puck/server/models/")
+
+echo "== python"
+ssh_box 'set -e; cd /data/puck/bin
+    [ -x uv ] || curl -sSL https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-unknown-linux-gnu.tar.gz | tar xz --strip-components=1
+    cd /data/puck/server
+    UV_CACHE_DIR=/data/puck/.uv-cache UV_PYTHON_INSTALL_DIR=/data/puck/python nice /data/puck/bin/uv sync --frozen --python 3.12 -q'
+
+echo "== Cohere on the NPU (where it was built: ~/.cache/cohere-box; else Parakeet alone)"
+# Its encoder runs on the box's NPU, its decoder on the processor: 125 ms for a command, 98% of them word for word
+# what a graphics card writes (server/box/cohere, 2026-12-19). First built in /data/puck/npu/cohere.
+ssh_box '[ -d /data/puck/npu/cohere ] && [ ! -e /data/puck/cohere ] && mv /data/puck/npu/cohere /data/puck/cohere || true'
+cb=$HOME/.cache/cohere-box
+if [ -d "$cb/enc448/package" ] || ssh_box test -d /data/puck/cohere/encoder; then
+    ssh_box 'mkdir -p /data/puck/cohere/encoder /data/puck/cohere/decoder /data/puck/cohere/src'
+    if [ -d "$cb/enc448/package" ]; then
+        copy "$cb/enc448/package/" "$BOX:/data/puck/cohere/encoder/"
+        copy "$cb/onnx/fast_step_q8.onnx" "$cb/onnx/fast_cross_q8.onnx" "$cb/onnx/mel_filters.npy" "$cb/onnx/tokenizer.json" \
+            "$BOX:/data/puck/cohere/decoder/"
+    fi
+    [ -d "$HOME/.cache/tiiny-export/tiiny_export/vendor/tiiny_example" ] &&
+        copy "$HOME/.cache/tiiny-export/tiiny_export/vendor/tiiny_example" "$BOX:/data/puck/cohere/src/"
+    copy "$here/server/box/cohere/cohere_box.py" "$here/server/box/cohere/cohere_box_worker.py" "$BOX:/data/puck/cohere/"
+    # (Whether its packages import, not whether a venv is there: one cut off halfway was never repaired.)
+    cohere_new=$(ssh_box 'set -e; cd /data/puck/cohere
+        venv/bin/python -c "import torch, onnxruntime, tokenizers, numpy" 2>/dev/null && exit 0
+        [ -x venv/bin/python ] || echo new
+        export UV_CACHE_DIR=/data/puck/.uv-cache UV_PYTHON_INSTALL_DIR=/data/puck/python
+        /data/puck/bin/uv venv -q --allow-existing --python 3.12 venv
+        VIRTUAL_ENV=/data/puck/cohere/venv /data/puck/bin/uv pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+        VIRTUAL_ENV=/data/puck/cohere/venv /data/puck/bin/uv pip install -q tiiny-runtime-base==0.2.0 numpy onnxruntime==1.32.0 tokenizers==0.23.3')
+fi
+
+echo "== the voice on the NPU (where it was built: ~/.cache/kokoro-npu; else the processor speaks)"
+# Its decoder and vocoder on the NPU, its front on the processor: 0.39 s a phrase against 0.83 for int8 on the
+# processor, and ten times nearer the full model (server/box/kokoro, 2026-12-19).
+voice_new=
+if [ -d "$HOME/.cache/kokoro-npu/final/gen" ]; then
+    had_voice=$(ssh_box '[ -x /data/puck/kokoro-npu/venv/bin/python ] && echo yes || true')
+    # (it ends by loading the voice and speaking: "ready in 8.1 s: Tiiny NPU: ..." then a line a phrase)
+    if voice_out=$("$here/server/box/kokoro/setup_box.sh" 2>&1); then
+        grep -E "^ready in |samples in " <<<"$voice_out" | head -2
+        [ -n "$had_voice" ] || voice_new=new      # switched on below, only on the install that put it there
+    else
+        tail -4 <<<"$voice_out"
+        echo "the NPU voice wasn't installed or didn't load: the processor speaks"
+    fi
+fi
+
+echo "== settings (kept if already there)"
+if ! ssh_box test -f /data/puck/tiinykit.json; then   # this machine's, pointed at the box itself (it holds the box's API key)
+    python3 -c 'import json, pathlib, sys
+c = json.loads(pathlib.Path.home().joinpath(".config/tiinykit/config.json").read_text())
+c.update(host="127.0.0.1", fallback_hosts=[])
+sys.stdout.write(json.dumps(c))' | ssh_box 'umask 077; cat > /data/puck/tiinykit.json'
+fi
+ssh_box 'test -f /data/puck/puck.env || { umask 077; cat > /data/puck/puck.env; }' <<'ENV'
+# Puck's settings on the Tiiny box (read by its services; see server/README.md for every one)
+PUCK_PORT=8000
+PUCK_STT_MODEL=parakeet
+PUCK_VOICE_MODEL=kokoro-v1.0.int8.onnx
+PUCK_TIINY_URL=http://127.0.0.1:11435
+PUCK_NOTEBOOK_DIR=/data/puck/notebook
+PYTHONWARNINGS=ignore::SyntaxWarning
+ENV
+
+# Hearing with Cohere when its worker was installed just now (above): only then, so that turning it off by hand
+# (PUCK_STT_MODEL=parakeet, the worker line gone) stays off.
+[ "${cohere_new:-}" = new ] && ssh_box '! grep -q "^PUCK_COHERE_WORKER=" /data/puck/puck.env &&
+    sed -i "s/^PUCK_STT_MODEL=parakeet$/PUCK_STT_MODEL=cohere/" /data/puck/puck.env &&
+    echo "PUCK_COHERE_WORKER=\"/data/puck/cohere/venv/bin/python /data/puck/cohere/cohere_box_worker.py /data/puck/cohere\"" >> /data/puck/puck.env || true'
+
+# Where the nightly review and memory find Puck's log: the system's "puck" unit, here. These two were missing until
+# 2026-12-20, and every night read the laptop's unit instead and found nothing (review.UNIT). Added to a settings file
+# that is already there too: they say where Puck is, not how it behaves.
+ssh_box 'grep -q "^PUCK_UNIT=" /data/puck/puck.env || echo "PUCK_UNIT=puck" >> /data/puck/puck.env
+    grep -q "^PUCK_JOURNAL=" /data/puck/puck.env || echo "PUCK_JOURNAL=system" >> /data/puck/puck.env
+    grep -q "^PUCK_HOME_NET=" /data/puck/puck.env || echo "PUCK_HOME_NET=always" >> /data/puck/puck.env'
+
+# ...and the NPU voice, likewise only when it was first installed just now.
+[ "${voice_new:-}" = new ] && ssh_box 'grep -q "^PUCK_VOICE_NPU=" /data/puck/puck.env ||
+    echo "PUCK_VOICE_NPU=/data/puck/kokoro-npu" >> /data/puck/puck.env' || true
+
+echo "== services"
+fast=$(ssh_box 'top=0; for c in /sys/devices/system/cpu/cpu[0-9]*; do f=$(cat $c/cpufreq/cpuinfo_max_freq); [ "$f" -gt "$top" ] && top=$f; done
+    for c in /sys/devices/system/cpu/cpu[0-9]*; do f=$(cat $c/cpufreq/cpuinfo_max_freq); [ $((f * 10)) -ge $((top * 8)) ] && printf "%s " "${c##*cpu}"; done')
+echo "fast cores: $fast"
+units=$(mktemp -d)
+for f in "$here/server/systemd/box/"*; do sed "s/@FAST_CPUS@/$fast/" "$f" > "$units/$(basename "$f")"; done
+copy --delete "$units/" "$BOX:/data/puck/units/"
+rm -rf "$units"
+# As root: Tailscale in a folder of root's own (it runs as root, so nothing the box's user can write), the units, the
+# login screen kept off (it looped for nine days on a box with no screen and held 15 GB, 2026-12-19), and the journal
+# readable by the box's user, so Puck's log can be read without root.
+as_root <<'ROOT'
+set -e
+T=/data/puck-root/tailscale
+mkdir -p $T/state $T/logs
+chown -R root:root /data/puck-root; chmod 755 /data/puck-root $T; chmod 700 $T/state $T/logs
+cd $T
+want=$(curl -s -m 20 "https://pkgs.tailscale.com/stable/?mode=json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Tarballs"]["arm64"])' 2>/dev/null || true)
+[ -n "$want" ] || want=$(cat version 2>/dev/null || true)    # (the download site out of reach: keep what is there)
+if [ -n "$want" ] && { [ ! -x tailscaled ] || [ "$(cat version 2>/dev/null)" != "$want" ]; }; then
+    curl -sSL "https://pkgs.tailscale.com/stable/$want" | tar xz --strip-components=1 --no-same-owner && echo "$want" > version
+fi
+if [ -d /data/puck/tailscale/state ] && [ -z "$(ls -A $T/state)" ]; then   # the first install's: still signed in
+    systemctl stop puck-tailscaled.service 2>/dev/null || true
+    cp -a /data/puck/tailscale/state/. $T/state/ && chown -R root:root $T/state && rm -rf /data/puck/tailscale
+fi
+chmod 700 $T/state $T/logs    # (again: copying the state into it copies its folder's mode too)
+cp /data/puck/units/* /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable -q puck-tailscaled.service puck-bridge.service puck.service puck-review.timer puck-memory.timer puck-voice.timer puck-wishes.timer puck-fixes.timer
+systemctl start puck-review.timer puck-memory.timer puck-voice.timer puck-wishes.timer puck-fixes.timer
+systemctl mask -q gdm.service
+usermod -aG systemd-journal tiiny
+systemctl restart puck-tailscaled.service puck-bridge.service puck.service
+ROOT
+
+# The dashboard, over HTTPS for the tailnet only (Funnel can't take port 8444): its own listener, 127.0.0.1:8445.
+ssh_box '/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock serve --bg --https=8444 \
+    http://127.0.0.1:8445 >/dev/null 2>&1' || echo "the dashboard isn't on the tailnet yet: sign Tailscale in, then run this again"
+echo "== started"
+sleep 30
+ssh_box 'cd /data/puck/server && .venv/bin/python -m puck_server.privlog --since 60 2>/dev/null | grep -E "ready|ERROR|Traceback" | cut -c1-120
+    echo "puck: $(systemctl is-active puck)  bridge: $(systemctl is-active puck-bridge)  tailscale: $(systemctl is-active puck-tailscaled)  login screen: $(systemctl is-enabled gdm.service 2>&1)"
+    T="/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock"
+    $T status >/dev/null 2>&1 || echo "Tailscale is not signed in yet: on the box, sudo $T up --hostname=tiiny --operator=tiiny --accept-dns=false --netfilter-mode=off"'

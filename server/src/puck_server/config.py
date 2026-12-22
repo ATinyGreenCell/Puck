@@ -1,9 +1,14 @@
 """Runtime settings for the Puck server, from environment variables with sensible defaults."""
 
+import json
+import logging
 import os
 import re
 import secrets
 import socket
+import sys
+import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -69,6 +74,8 @@ class Settings:
     away_host: str = ""   # the name Tailscale Funnel serves (default: this machine's tailnet name)
     away_port: int = 0    # the away listener, on 127.0.0.1 only (0: none)
     model_api: str = "ollama"   # how the model server speaks: "ollama" (and the Tiiny box) or "openai" (modelapi.py)
+    dash_port: int = 0     # the dashboard's own listener, on 127.0.0.1 only, for `tailscale serve` (0: none)
+    dash_lan: bool = False   # the dashboard on the home listener too: plain HTTP, its token readable on the Wi-Fi
 
     @classmethod
     def load(cls) -> "Settings":
@@ -97,6 +104,10 @@ class Settings:
             # -> 127.0.0.1:PUCK_AWAY_PORT). Only that listener answers the puck from away.
             away_host=env("PUCK_AWAY_HOST", ""),
             away_port=int(env("PUCK_AWAY_PORT", "8443")),
+            # the dashboard (dash/): its own listener, which `tailscale serve --https=8444` puts on the tailnet over
+            # HTTPS (Funnel can't take 8444); on the home listener as well only with PUCK_DASH_LAN=on
+            dash_port=int(env("PUCK_DASH_PORT", "8445")),
+            dash_lan=env("PUCK_DASH_LAN", "off").strip().lower() in ("on", "1", "yes", "true"),
         )
 
     @property
@@ -106,7 +117,10 @@ class Settings:
         thinks = spoken_model(self.model) if self.brain == "claude" else \
             f"{spoken_model(self.tiiny_model)} {self.model_place}"
         hears = {"cohere": "Cohere Transcribe", "parakeet": "Parakeet"}.get(self.stt_model, "Whisper")
-        return (f"I'm Puck, running Puck OS on an ESP32-S3 with a round screen. "
+        # One sentence for every body, since one prompt serves them all (and stays read ahead on the box): it said "an
+        # ESP32-S3 with a round screen" to the model on the watch too, after the puck on the bench was put away
+        # (2026-12-21). What the body is, bodies.about says when it is asked.
+        return (f"I'm Puck: I live on your Tiiny box, and talk to you through your watch or the puck on your bench. "
                 f"I think with {thinks}, hear with {hears}, and speak with Kokoro.")
 
     @property
@@ -123,3 +137,197 @@ class Settings:
     @property
     def websocket_url(self) -> str:
         return f"ws://{self.public_host}:{self.port}/xiaozhi/v1/"
+
+
+# ---- what the dashboard may change, for good: data/settings.json ----
+#
+# puck.env says how Puck is set up on a machine; settings.json, beside Puck's data, is what its owner tuned from the
+# dashboard (dash/). For these keys only it wins over puck.env, in every Puck process that starts after it was
+# written: the server and the nightly jobs read it as they import this module. Never a port, an address, a model, a
+# path, a key or a token: a wrong one of those leaves Puck deaf, dumb or open, and a web page is no place for them.
+
+SETTINGS_FILE = DATA_DIR / "settings.json"
+TAKES = ("now", "restart", "night")
+_OFF = ("0", "off", "no", "false")
+
+
+@dataclass(frozen=True)
+class Tunable:
+    key: str                 # as in puck.env
+    name: str                # as the dashboard shows it
+    kind: str                # "switch" or "number"
+    default: str             # what it is when neither puck.env nor settings.json says
+    takes: str               # "now"; "restart": the next time Puck starts; "night": the nightly jobs' next run
+    about: str
+    on: str = ""             # a switch: what turning it on does
+    off: str = ""            # ...and off
+    low: float = 0
+    high: float = 0
+    unit: str = ""
+    off_words: tuple[str, ...] = _OFF   # what its reader takes for off (written as "0": every reader takes that)
+    whole: bool = False      # a number its reader takes whole (int(...)): a fraction would be shown and not used
+
+    def value(self, raw: str | None):
+        """What its reader makes of this text: True/False for a switch, a number, or the default for what it can't
+        read (a "30 days" in puck.env is read as the default by privlog.keep_days too)."""
+        raw = self.default if raw is None else raw
+        if self.kind == "switch":
+            return raw.strip().lower() not in self.off_words
+        try:
+            number = float(raw)
+        except ValueError:
+            number = float(self.default)
+        return int(number) if number.is_integer() else number
+
+    def encoded(self, value) -> str:
+        """As the environment has it. ValueError for a value it can't take."""
+        if self.kind == "switch":
+            if not isinstance(value, bool):
+                raise ValueError(f"{self.key} is on or off: true or false")
+            return "1" if value else "0"
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            raise ValueError(f"{self.key} is a number from {self.low:g} to {self.high:g}")
+        if not self.low <= value <= self.high:
+            raise ValueError(f"{self.key} is a number from {self.low:g} to {self.high:g}")
+        if self.whole and not float(value).is_integer():
+            raise ValueError(f"{self.key} is a whole number from {self.low:g} to {self.high:g}")
+        return f"{int(value)}" if float(value).is_integer() else f"{value:g}"
+
+
+TUNABLES: tuple[Tunable, ...] = (
+    Tunable("PUCK_PRINTER_ALERTS", "Printer alerts", "switch", "1", "now",
+            "When a print stops for you (the printer needs you at its screen, has an error, paused or stopped by "
+            "itself, can't be reached) or finishes, Puck says so on your watch at once, over whatever it is doing. "
+            "The watch asks every 20 s while something prints, every minute while a print waits for you (paused, or "
+            "at the printer's screen), every 5 minutes otherwise.",
+            on="Puck tells your watch at once when a printer needs you, or finishes.",
+            off="Puck says nothing unasked about the printers, and the watch stops asking."),
+    Tunable("PUCK_LOOKUPS", "Look things up online", "switch", "1", "restart",
+            "Searching the web when Puck doesn't know something (only the search words are sent), the weather, "
+            "where it is from its internet address, and finding papers.",
+            on="Puck may send search words to a search service, and look up the weather and papers.",
+            off="Nothing goes to a search service: no web lookups, no weather, no finding papers."),
+    Tunable("PUCK_RICH_LOG", "Rich log", "switch", "1", "now",
+            "Every exchange written down whole, with what the model was shown (data/rich), for debugging and "
+            "training. It stays on this box, and forgetting deletes from it.",
+            on="Each exchange is written down whole, from the next one on.",
+            off="No more exchanges go into the rich log. What is there stays until it is deleted."),
+    Tunable("PUCK_LOG_DAYS", "Days of Puck's own log", "number", "30", "now",
+            "How many days Puck keeps its own log (data/log): what was heard and said, line by line. Older days "
+            "are deleted when the next line is written.", low=1, high=365, unit="days", whole=True),
+    Tunable("PUCK_SAVE_AUDIO", "Keep recordings", "switch", "1", "restart",
+            "A recording of everything Puck hears (data/audio, up to 2 GB), for training its ear.",
+            on="What Puck hears is kept as recordings again.",
+            off="Nothing Puck hears is recorded. The recordings already there stay.", off_words=("0",)),
+    Tunable("PUCK_ANNOUNCE", "Announce on the home network", "switch", "1", "restart",
+            "Telling the home network where Puck is (mDNS), so a watch finds it without its address typed in.",
+            on="Watches on the home network can find Puck by themselves.",
+            off="Watches find Puck only at the address built into them."),
+    Tunable("PUCK_UNIFIED", "One conversation for every body", "switch", "1", "restart",
+            "The watch and the puck share one conversation: what you said to one, the other knows.",
+            on="One conversation across the watch and the puck.",
+            off="Each body keeps a conversation of its own.", off_words=("0",)),
+    Tunable("PUCK_MEMORY_RING", "Memory ring on the puck", "switch", "1", "restart",
+            "The ring around the puck's screen that fills as its memory of the conversation does.",
+            on="The puck shows the ring.", off="The puck's screen has no ring."),
+    Tunable("PUCK_DRAFT_THINK", "Think before drafting skills", "switch", "1", "night",
+            "Whether the box's model thinks first when it drafts a skill from your wish list at night: slower, "
+            "and better drafts.",
+            on="Tonight's drafts are thought through first.", off="Tonight's drafts are written straight away."),
+    Tunable("PUCK_SKILL_MEMORY_GB", "Memory for each of your skills", "number", "4", "restart",
+            "The most memory one of your skills may use, in the process of its own it runs in.",
+            low=1, high=16, unit="GB"),
+)
+_TUNABLE = {t.key: t for t in TUNABLES}
+log = logging.getLogger(__name__)
+
+
+def tunable(key: str) -> Tunable | None:
+    return _TUNABLE.get(key)
+
+
+def read_overrides(path: Path | None = None, quiet: bool = False) -> dict:
+    """settings.json as saved: {key: value}, only keys that may be tuned, with values they can take. What else is in
+    the file (a key since taken off the list, a value out of range) is left out, and said in the log when Puck starts
+    (quiet: not, for the dashboard, which reads it again and again)."""
+    path = path or SETTINGS_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as e:
+        if not quiet:
+            log.warning("%s can't be read (%s): Puck runs with puck.env alone", path.name, type(e).__name__)
+        return {}
+    out = {}
+    for key, value in (raw.items() if isinstance(raw, dict) else ()):
+        t = _TUNABLE.get(key)
+        try:
+            if t is None:
+                raise ValueError(f"{key} can't be tuned here")
+            t.encoded(value)
+        except ValueError as e:
+            if not quiet:
+                log.warning("left out of %s: %s", path.name, e)
+            continue
+        out[key] = value
+    return out
+
+
+_SAVE_LOCK = threading.Lock()
+
+
+def save_override(key: str, value, path: Path | None = None) -> dict:
+    """Keep one setting in settings.json (value None: take it out, so puck.env says again), atomically, readable by
+    Puck's user only. Returns everything now kept. ValueError for a key that can't be tuned or a value it can't take."""
+    t = _TUNABLE.get(key)
+    if t is None:
+        raise ValueError(f"{key} can't be tuned here")
+    if value is not None:
+        t.encoded(value)
+    path = path or SETTINGS_FILE
+    with _SAVE_LOCK:   # (two saves at once: the second read the file before the first wrote it, and won -- the review)
+        kept = read_overrides(path, quiet=True)
+        if value is None:
+            kept.pop(key, None)
+        else:
+            kept[key] = value
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".settings-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(kept, indent=1, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return kept
+
+
+def apply_overrides(path: Path | None = None, env=None) -> dict[str, str]:
+    """settings.json over the environment, for the keys it may hold: what was put there."""
+    env = os.environ if env is None else env
+    put = {}
+    for key, value in read_overrides(path).items():
+        env[key] = put[key] = _TUNABLE[key].encoded(value)
+    return put
+
+
+def _under_unittest() -> bool:
+    main = sys.modules.get("__main__")
+    return getattr(main, "__package__", None) == "unittest"
+
+
+# What puck.env (or the shell) said, before settings.json: the dashboard shows both.
+FROM_ENV: dict[str, str | None] = {t.key: os.environ.get(t.key) for t in TUNABLES}
+# The test suite runs with what puck.env says alone: its results never depend on what was tuned on this machine.
+if not _under_unittest():
+    apply_overrides()
+# ...and what this process runs with: a setting that takes effect at a restart is "waiting" until it matches.
+AT_START: dict[str, str | None] = {t.key: os.environ.get(t.key) for t in TUNABLES}

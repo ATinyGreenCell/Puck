@@ -218,7 +218,7 @@ linux)
             *) printf '"%s"' "$(pct "$1")";;
         esac
     }
-    unit() {   # unit NAME DESCRIPTION EXEC [oneshot]
+    unit() {   # unit NAME DESCRIPTION EXEC [oneshot] [BEFORE: run first at every start, its failure ignored]
         cat > "$units/$1.service" <<UNIT
 [Unit]
 Description=$2
@@ -228,6 +228,7 @@ StartLimitIntervalSec=0
 Type=${4:-simple}
 WorkingDirectory=$(pct "$server")
 EnvironmentFile=$(pct "$CONF/puck.env")
+$( [ -n "${5:-}" ] && printf 'ExecStartPre=-%s\n' "$5" )
 ExecStart=$3
 $( [ -z "${4:-}" ] && printf 'Restart=always\nRestartSec=3\nLimitNOFILE=65536\n' )
 NoNewPrivileges=yes
@@ -239,8 +240,11 @@ MemorySwapMax=0
 WantedBy=default.target
 UNIT
     }
-    unit puck-server "Puck voice server" "$(cmd "$server/.venv/bin/puck-server")"
-    for job in review:review:03:30 voice:voiceprint:04:15 memory:memory:05:00; do
+    # (before every start: a fix to Puck's own code that it can't start with is put back as it was -- fixes/guard.py)
+    unit puck-server "Puck voice server" "$(cmd "$server/.venv/bin/puck-server")" "" \
+        "$(cmd "$server/.venv/bin/python") -I $(cmd "$server/src/puck_server/fixes/guard.py")"
+    for job in review:review:03:30 wishes:skills._draft:03:45 voice:voiceprint:04:15 fixes:fixes._night:04:42 \
+               memory:memory:05:00; do
         IFS=: read -r name module hour minute <<<"$job"
         at=$hour:$minute
         unit "puck-$name" "Puck's nightly $name" "$(cmd "$server/.venv/bin/python") -m puck_server.$module" oneshot
@@ -258,10 +262,11 @@ WantedBy=timers.target
 TIMER
     done
     systemctl --user daemon-reload
-    systemctl --user enable puck-server.service puck-review.timer puck-voice.timer puck-memory.timer
+    systemctl --user enable puck-server.service puck-review.timer puck-voice.timer puck-memory.timer puck-wishes.timer \
+        puck-fixes.timer
     # (started again when it is already running: a run of this after an update is what puts the update to work)
     systemctl --user restart puck-server.service
-    systemctl --user start puck-review.timer puck-voice.timer puck-memory.timer
+    systemctl --user start puck-review.timer puck-voice.timer puck-memory.timer puck-wishes.timer puck-fixes.timer
     echo "  running: systemctl --user status puck-server; its log: tools/puck-log (or data/log/<day>.jsonl)"
     loginctl show-user "${USER:-$(id -un)}" -p Linger 2>/dev/null | grep -q yes ||
         echo "  to keep it running when you are logged out: loginctl enable-linger ${USER:-$(id -un)}"

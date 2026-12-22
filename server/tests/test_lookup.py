@@ -309,16 +309,16 @@ class Dates(unittest.TestCase):
 
 
 class PageNumbers(unittest.TestCase):
-    PAGE = """Hygromycin is used at 50-200 mg/L.
-| Species | Cell Type | Hygromycin B (μg/ml) |
+    PAGE = """Spectinomycin is used at 50-200 mg/L.
+| Species | Cell Type | Spectinomycin (μg/ml) |
 | Tobacco | – | 20 – 100 |
 After the table, 77 is nothing. Use 0.5 to 1 µg of DNA in 1,000 mL, and 25
 mg/mL of the other one."""
 
-    TABLE = """Hygromycin B is used as follows.
+    TABLE = """Spectinomycin is used as follows.
 | Antibiotic | Stock (mg/mL) | Working (ug/mL) |
 | --- | --- | --- |
-| Hygromycin B | 50 | 25 |
+| Spectinomycin | 50 | 25 |
 | Kanamycin | 100 | 50 |"""
 
     def test_a_column_licenses_its_own_unit_only(self):
@@ -333,7 +333,7 @@ mg/mL of the other one."""
                 self.assertEqual(any(same_quantity(said, q) for q in on_page), there)
 
     def test_a_number_before_and_or_is_not_a_range(self):
-        for text, said, there in (("Hygromycin at 50-200 mg/L", (50, "mg/L"), True),
+        for text, said, there in (("Spectinomycin at 50-200 mg/L", (50, "mg/L"), True),
                                   ("Incubate at 4 and 50 ug/mL", (4, "ug/mL"), False),
                                   ("Since 2019 and 100 mg/L", (2019, "mg/L"), False)):
             with self.subTest(text):
@@ -790,10 +790,10 @@ class Lookups(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_turn_after_a_lookup_is_still_checked(self):
         """The pages are still in front of the model, so a number it invents then is not free."""
-        pages = [Page("plant.org", "Hygromycin", "Tobacco is selected at 25 ug/mL of hygromycin.")]
+        pages = [Page("plant.org", "Spectinomycin", "Tobacco is selected at 25 ug/mL of spectinomycin.")]
         await self.start(["It's 25 micrograms per milliliter, says plant.org. "],
                          ["The stock is 500 milligrams per milliliter in water. "], pages=pages)
-        await self.look_up("Look up the hygromycin concentration", "hygromycin concentration tobacco")
+        await self.look_up("Look up the spectinomycin concentration", "spectinomycin concentration tobacco")
         with self.assertLogs("puck_server.tiiny_brain", "WARNING"):
             said = await self.ask("And what about the stock?")
         self.assertNotIn("500", " ".join(said))
@@ -990,7 +990,7 @@ class Asking(unittest.TestCase):
             "Search for phage therapy trials.": "phage therapy trials",
             "Search the web for new CRISPR papers": "new CRISPR papers",
             "Google the population of Iceland.": "the population of Iceland",
-            "Do a quick web search for duckweed transformation.": "duckweed transformation",
+            "Do a quick web search for yeast transformation.": "yeast transformation",
             "Check online to see if Addgene is open on Friday": "if Addgene is open on Friday",
             "Search PubMed for T4 lysis inhibition": "T4 lysis inhibition",
             "When's the next solar eclipse? Look it up.": "When's the next solar eclipse",

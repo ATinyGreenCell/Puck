@@ -103,7 +103,7 @@ class WhatMaySaid(WithAWeb):
         for claim in ("Setting a timer for ten minutes.", "Saved.", "It's in your notebook.", "I'll remember that.", "I've turned the volume up.",
                       "I put it on your list.", "Timer is running.", "I've made a note of that."):
             self.assertIsNotNone(_claim_fix(claim), claim)
-        for fine in ("I remember that you use hygromycin.", "The gel is running too hot.", "Timers count in minutes.", "It's on the gel."):
+        for fine in ("I remember that you use kanamycin.", "The gel is running too hot.", "Timers count in minutes.", "It's on the gel."):
             self.assertIsNone(_claim_fix(fine), fine)
 
 

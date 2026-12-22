@@ -9,7 +9,11 @@ from datetime import date, datetime, time as dtime
 from pathlib import Path
 from unittest import mock
 
-from puck_server import notebook, review, session
+from puck_server import notebook, review, session, skills
+
+# Puck's own skills only: the review reads yours from the data folder, and a test must never run a file of yours
+# (the second review found this one running an approved skill from a stand-in data folder).
+review._skills = skills.Registry()
 from puck_server.own import Own
 
 DAY = date(2026, 12, 13)
@@ -528,6 +532,17 @@ class ToldNo(unittest.TestCase):
         self.assertIsNone(review.commands.parse(turn.heard), "the parser takes the call off itself now: use another sentence")
         review.mark_now([turn])
         self.assertEqual(turn.now, "mic_calibrate")
+
+    def test_what_a_skill_answers_now_counts_as_fixed_since(self):
+        """A question the model got, that one of Puck's skills (skills/) answers today."""
+        records = [rec("09:00:00", f"puck {PUCK} connected (protocol v1)", logger="puck"),
+                   rec("09:00:05", "heard 2.1s of speech at -36 dBFS: 'Hey Puck, which machine are you on?'"),
+                   brain("09:00:06"), rec("09:00:07", "say: I run on a small computer."), turn_line("09:00:08", 1.4),
+                   rec("09:01:00", f"puck {PUCK} disconnected", logger="puck")]
+        (turn,) = the_day(records).turns
+        self.assertIsNone(review.commands.parse(turn.heard))
+        review.mark_now([turn])
+        self.assertEqual(turn.now, "the whereabouts skill")
 
 
 class WhoseVoice(unittest.TestCase):

@@ -16,6 +16,17 @@
 (function () {
   "use strict";
   const T = window.VoiceTuner, dsp = T.dsp, W = T.widgets;
+  // A host that holds Puck's own files (Puck's dashboard, voice-tuner/README.md "On Puck's dashboard"): the models
+  // it has, and nothing fetched from anywhere else.
+  const HOST = T.host && Array.isArray(T.host.has) ? T.host : null;
+  if (HOST) for (const e of T.engines) {
+    const here = e.models.filter((m) => (m.hosted || []).some((name) => HOST.has.includes(name)));
+    if (here.length) e.models = here;
+    // The one the Puck it is on speaks like, first (and so the one used, unless another was chosen here before)
+    const i = e.models.findIndex((m) => (m.hosted || []).includes(HOST.prefer));
+    if (i >= 0) e.models = [{ ...e.models[i], note: "What this Puck sounds like. " + (e.models[i].note || "") },
+                            ...e.models.filter((_, j) => j !== i)];
+  }
   const $ = (id) => document.getElementById(id);
   const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -89,8 +100,14 @@
 
   class Blocked extends Error {}       // the file can't be had from here: the person hands it over instead
 
+  const sameHost = (url) => new URL(url, location.href).origin === location.origin;
   const io = {
     paths: T.paths,
+    /* The first of these files the host the page is on holds, {name, url}, or null (not on a host). */
+    hosted: HOST ? (names) => {
+      const name = names.find((n) => HOST.has.includes(n));
+      return name ? { name, url: HOST.files + encodeURIComponent(name) } : null;
+    } : null,
     script(url) {
       return new Promise((ok, no) => {
         const s = document.createElement("script");
@@ -116,7 +133,8 @@
       const kept = await store.get(spec.url);
       if (kept && (!spec.bytes || kept.size === spec.bytes)) return kept.arrayBuffer();
       let response;
-      try { response = await fetch(spec.url, { credentials: "omit" }); } catch (e) { throw new Blocked(spec.label + " couldn't be downloaded"); }
+      // (another host is sent nothing of ours; this page's own host is sent what signs the page in)
+      try { response = await fetch(spec.url, { credentials: sameHost(spec.url) ? "same-origin" : "omit" }); } catch (e) { throw new Blocked(spec.label + " couldn't be downloaded"); }
       if (!response.ok) throw new Blocked(spec.label + " couldn't be downloaded (the host said " + response.status + ")");
       const of = spec.bytes || Number(response.headers.get("content-length")) || 0, chunks = [];
       let done = 0;
@@ -350,8 +368,8 @@
     const presets = $("presets");
     presets.innerHTML = "";
     for (const p of engine.presets || []) {
-      const b = el("button", "", p.name === "default" ? "Puck's default" : p.name.toUpperCase());
-      b.title = p.about;
+      const b = el("button", p.now ? "now" : "", p.name === "default" ? "Puck's default" : p.name.toUpperCase());
+      b.title = p.about + (p.now ? " (Puck speaks with it now)" : "");
       b.onclick = () => { adopt(Object.assign({ engine: engine.id }, p.recipe)); cloud.kick(); };
       presets.append(b);
     }
@@ -437,7 +455,9 @@
   function nameTrouble(name) {
     if (!name) return "";
     if (!NAME.test(name)) return "A name is 1 to 24 letters, digits, spaces or dashes, starting with a letter.";
-    const taken = new Set(["default", "normal", "usual", "regular", "original", "old", "own", ...(engine.presets || []).map((p) => p.name),
+    // (a voice of yours, listed by the Puck this page is on, may be given back under its own name: it is replaced)
+    const taken = new Set(["default", "normal", "usual", "regular", "original", "old", "own",
+                           ...(engine.presets || []).filter((p) => p.builtin !== false).map((p) => p.name),
                            ...engine.voices.flatMap((v) => [v.id, v.name.toLowerCase()])]);
     return taken.has(name) ? "\"" + name + "\" is the name of a built-in voice: pick another." : "";
   }
@@ -653,9 +673,67 @@
     } catch (e) { /* not allowed here: one thread */ }
   }
 
+  /* On a host that holds Puck's own files, the footer says where they come from, and what leaves the page: it said
+     Hugging Face and jsDelivr, and that nothing is sent anywhere, beside a button that gives the voice to Puck. Its
+     links open a page of their own: in the dashboard's frame they took the tab to a page that can't be shown there
+     (the audit, 2026-12-21). */
+  function hostedFooter() {
+    const foot = document.querySelector("footer");
+    if (!HOST || !foot) return;
+    const link = (words) => {
+      const found = [...foot.querySelectorAll("a")].find((a) => a.textContent === words);
+      const a = el("a", "", words);
+      if (found) a.href = found.href;
+      a.target = "_blank"; a.rel = "noopener noreferrer";
+      return a;
+    };
+    const parts = ["Everything runs in this browser, from this Puck's own files: the model is ", link("Kokoro v1.0"),
+      " (Apache 2.0), the very file Puck speaks with, kept by the browser after the first time; it runs on ",
+      link("ONNX Runtime Web"), " (MIT), and text becomes phonemes with ", link("phonemizer.js"),
+      " (espeak-ng, GPL 3.0), copies Puck keeps by their checksums. Nothing leaves this page but a voice you give to Puck."];
+    foot.textContent = "";
+    for (const part of parts) foot.append(part);
+  }
+
+  /* On a Puck's own dashboard (HOST.puck): its voices to start from, yours among them, and the voice given to it. */
+  async function fromPuck() {
+    if (!HOST || !HOST.puck) return;
+    $("give").hidden = false;
+    $("keep-hint").textContent = "Give it to Puck keeps it among this Puck's voices, under its name, and Puck speaks with it from then on.";
+    try {
+      const r = await fetch(HOST.puck, { credentials: "same-origin" });
+      if (!r.ok) return;
+      const book = await r.json(), theirs = T.engines.find((e) => e.id === HOST.engine);
+      if (!theirs || !Array.isArray(book.voices)) return;
+      theirs.presets = book.voices.filter((v) => v && v.mix).map((v) => ({
+        name: v.name, about: v.about || "", builtin: v.builtin !== false, now: v.name === book.current,
+        recipe: { mix: v.mix, speed: v.speed, pitch: v.pitch, inflection: v.inflection, formant: v.formant, highpass: v.highpass, eq: v.eq } }));
+      if (theirs === engine) buildVoices();
+    } catch (e) { /* the voices are a start: without them, the engine's own */ }
+  }
+
+  async function give() {
+    const v = exported();
+    if (!v.name) { say("Give it a name first: Puck keeps it by its name.", true); $("name").focus(); return; }
+    const trouble = nameTrouble(v.name);
+    if (trouble) { say(trouble, true); $("name").focus(); return; }
+    $("give").disabled = true;
+    try {
+      const r = await fetch(HOST.puck, { method: "POST", credentials: "same-origin",
+                                         headers: { "Content-Type": "application/json", "X-Puck": "1" }, body: JSON.stringify(v) });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) { say(out.error || "Puck didn't take it (" + r.status + ").", true); return; }
+      say((out.replaced ? "Replaced your " : "Kept ") + out.kept.name + (out.current === out.kept.name ? ": Puck speaks with it now." : "."));
+      fromPuck();
+    } catch (e) { say("Puck couldn't be reached.", true); }
+    finally { $("give").disabled = false; }
+  }
+
   async function start() {
     restore();
     buildEngine(); buildTone(); wire(); showJson(); showBand();
+    hostedFooter();
+    if (HOST && HOST.puck) { $("give").onclick = give; fromPuck(); }
     requestAnimationFrame(frame);
     await isolate();
     // Is the model here already (kept from last time, or handed over)? Then get ready quietly. If not, say what

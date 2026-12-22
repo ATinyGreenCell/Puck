@@ -51,6 +51,7 @@ log = logging.getLogger(__name__)
 
 FOLDER = "puck-review"              # in the notebook
 AUDIO_DIR = DATA_DIR / "audio"      # audio_archive's, read only
+FLAGS_DIR = DATA_DIR / "review-flags"   # exchanges flagged on the dashboard (dash/conversations.py): a file a day
 # Whose journal Puck's log is in. On a laptop it is the user's own service, puck-server (the default); on the Tiiny
 # box it is the system's "puck" (box-install sets PUCK_UNIT=puck and PUCK_JOURNAL=system). With the old defaults on
 # the box, every night read a unit that isn't there and found nothing: no record and no report of anything said
@@ -504,6 +505,41 @@ def assemble(lines: Iterable[Line], day: date) -> Day:
     return d
 
 
+def flags(day: date) -> dict[str, dict]:
+    """The exchanges flagged on the dashboard that day: {turn: {"note", "at"}} (the last word on each: a flag taken
+    off again is gone)."""
+    out: dict[str, dict] = {}
+    try:
+        lines = (FLAGS_DIR / f"{day:%Y-%m-%d}.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or not isinstance(e.get("turn"), str):
+            continue
+        if e.get("off"):
+            out.pop(e["turn"], None)
+        else:
+            out[e["turn"]] = {"note": str(e.get("note") or "")[:300], "at": str(e.get("at") or "")}
+    return out
+
+
+def set_flag(day: date, turn: str, note: str | None) -> None:
+    """Flag an exchange for the night's review (note: why, may be empty), or take the flag off (None)."""
+    FLAGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    entry = {"turn": turn, "at": datetime.now().isoformat(timespec="seconds")}
+    entry.update({"off": True} if note is None else {"note": note[:300]})
+    # (the folder's lock, which forget._from_flags holds while it writes a day again: appended meanwhile, to the file
+    # being replaced, a flag was lost -- 2026-12-21)
+    with privlog.Locked(FLAGS_DIR):
+        fd = os.open(FLAGS_DIR / f"{day:%Y-%m-%d}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def attach_audio(d: Day, index: Path) -> None:
     """Name each turn's recording, from the audio archive's index (saved the moment it was heard)."""
     try:
@@ -686,6 +722,25 @@ def mark_now(turns: list[Turn]) -> None:
             continue
         if cmd is not None and cmd.kind not in ("lookup", "lookup_own", "think"):
             t.now = cmd.kind
+        elif cmd is None and (skill := _skill_for(t)) is not None:
+            t.now = f"the {skill} skill"   # (a skill answers it now: skills/)
+
+
+_skills = None
+
+
+def _skill_for(t: Turn) -> str | None:
+    """The skill that would answer this now, if any (Puck's own and the approved ones of the user's)."""
+    global _skills
+    try:
+        from . import skills
+        if _skills is None:   # (yours too: the review reads what the server would answer with today)
+            _skills = skills.Registry(yours=skills.yours_dir(), approved=skills.approved_file())
+        found = _skills.match(_bare(after_greeting(t.heard, t.greeting)))
+    except Exception:  # noqa: BLE001 -- the review must not die of a skill: it says nothing of them then
+        log.exception("couldn't look through the skills")
+        return None
+    return found.name if found is not None else None
 
 
 def classify(t: Turn) -> tuple[str, str]:
@@ -962,12 +1017,28 @@ def render(d: Day) -> str:
               for t, _ in found[key] if not t.now and not t.objected and not _OBJECTS.match(_bare(t.heard))
               and family(t.heard)]
     drafts = [(t, kind) for t, kind in drafts if kind]
+    # And what was said another way and understood -- answered and not put right, or offered and taken up -- so that its
+    # words are taught too (fixes/_night.py drafts from this section): the review of 2026-12-20 listed eight such
+    # sentences under "Worked out what you meant", and the night drafted none of them, for being in another section. An
+    # offer nobody said yes to is no evidence of what was meant: "slow down your voice by 2%" was offered as "talk
+    # slower", which isn't it.
+    drafts += [(t, t.guess.kind) for t in guessed
+               if t.guess and t.guess.why == "meaning" and t.guess.kind and not t.now and not t.objected
+               and not _guessed_wrong(t, guessed) and (t.command != "meant_offer" or t.guess.said_yes)
+               and all(t is not d for d, _ in drafts)]
     if drafts:
         out += ["", "## Drafted fixes", "",
                 "Test cases for what's still open, each with a guess at the command it should be. Check the "
                 "guess, add them to tests/test_commands.py, then teach commands.py the words:", ""]
         out += [f'    ({json.dumps(_bare(t.heard), ensure_ascii=False)}, "{kind}"),   # {t.at:%H:%M}'
                 for t, kind in drafts[:SHOW * 2]]
+    marked = flags(d.day)
+    by_turn = {t.turn: t for t in turns if t.turn}
+    flagged = [(by_turn[tid], f["note"]) for tid, f in marked.items() if tid in by_turn]   # (deleted since: not here)
+    if flagged:
+        out += ["", "## Flagged by you", "", "Marked on the dashboard as worth a look, with why when you said:", ""]
+        for t, note in flagged:
+            out += _entry(t, note)
     out += ["", "---", f"Written {datetime.now():%Y-%m-%d %H:%M} by puck_server.review from the server's log. "
             "Claude can work through it: ask it to fix what's open in this file.", ""]
     return _join(out)

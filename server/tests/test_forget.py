@@ -13,7 +13,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -73,6 +73,10 @@ class World(unittest.TestCase):
             mock.patch.object(app_mod, "CONVERSATIONS_FILE", self.data / "conversations.json"),
             mock.patch.object(review, "_read_system_journal", return_value=[]),
             mock.patch.object(forget, "_journal_entries", return_value=None),
+            # (what Puck drafted from what was said: the fixes waiting, and your skills folder)
+            mock.patch.dict(os.environ, {"PUCK_FIXES": str(self.data / "fixes"),
+                                         "PUCK_SKILLS_DIR": str(self.data / "skills"),
+                                         "PUCK_SKILLS_APPROVED": str(self.data / "skills-approved.json")}),
         ]
         for p in patches:
             p.start()
@@ -345,6 +349,19 @@ class TheCheckFindsCopies(World):
             json.dumps({"at": "2026-12-01T10:00:00", "heard": A_HEARD, "said": A_SAID}) + "\n")   # (a record's, dated before)
         self.assertEqual([(f["where"], f["kept"]) for f in self.found()],
                          [("data/archive/bench-2026-12-01.jsonl", "")])
+
+    def test_in_a_store_a_skill_kept_in_its_own_folder(self):
+        # A skill's process runs in your skills folder: what it writes down lands there. Its store of what it was asked
+        # is no skill you approved, so it is left behind -- while a skill file itself, quoting the words, is yours.
+        skills = self.data / "skills"
+        skills.mkdir()
+        (skills / "store.json").write_text(json.dumps({"asked": A_SAID[0]}))
+        (skills / "gel_helper.py").write_text(f"# {A_SAID[0]}\n")
+        with mock.patch.dict(os.environ, {"PUCK_SKILLS_DIR": str(skills)}):
+            self.assertEqual([f["where"] for f in self.found()], ["data/skills/store.json"])
+            kept = forget.verify(self.receipt)["kept_elsewhere"]
+        self.assertEqual([(f["where"], f["kept"]) for f in kept],
+                         [("data/skills/gel_helper.py", "in your skills, which you keep")])
 
     def test_nothing_from_what_was_kept(self):
         self.assertEqual(self.found(), [])
@@ -682,6 +699,69 @@ class Learned(World):
         self.assertEqual((v["left_behind"], [k["kept"] for k in v["kept_elsewhere"]]),
                          ([], ["written by you in memory.md"]))
 
+    def test_its_flag_goes_and_another_flags_note_quoting_it_loses_the_words(self):
+        flags = self.data / "review-flags"
+        with mock.patch.object(review, "FLAGS_DIR", flags):
+            review.set_flag(DAY, self.a_id, "it misheard the isolate")
+            review.set_flag(DAY, self.b_id, f"same as when I asked {A_HEARD.lower()}")
+            r = forget.forget([self.a()])
+            self.assertEqual(r["verdict"], "gone", r["left_behind"])
+            self.assertEqual(list(review.flags(DAY)), [self.b_id], "its own flag goes, the other's stays")
+            self.assertNotIn("rivera isolate", review.flags(DAY)[self.b_id]["note"])
+
+    def test_the_dashboards_conversations_let_go_of_it_in_memory(self):
+        # The day worked out for the dashboard held the deleted words in the server's memory until it was read again
+        from puck_server.dash import exchanges
+        with mock.patch.dict(exchanges._cache, {DAY: ((None,), [{"heard": A_HEARD, "said": A_SAID}])}, clear=True):
+            forget.forget([self.a()])
+            self.assertEqual(exchanges._cache, {})
+
+    def test_a_flag_set_while_its_day_is_written_again_stays(self):
+        # The dashboard flags an exchange while a deletion writes the day's flags again: appended to the file being
+        # replaced, the new flag was lost. The two take the same lock now.
+        import threading
+        flags = self.data / "review-flags"
+        real = forget._json_line
+        late: list[threading.Thread] = []
+
+        def reading(line):   # (the deletion is going through the day's lines: the dashboard flags one now)
+            if not late:
+                late.append(threading.Thread(target=review.set_flag, args=(DAY, self.b_id, "the autoclave one")))
+                late[0].start()
+                late[0].join(0.3)
+            return real(line)
+        grams, other = forget.Plain([self.a()]).grams(), "20261220-090000-cccccc"
+        with mock.patch.object(review, "FLAGS_DIR", flags):
+            review.set_flag(DAY, self.a_id, "it misheard the isolate")
+            review.set_flag(DAY, other, "slow to answer")
+            with mock.patch.object(forget, "_json_line", reading):
+                self.assertEqual(forget._from_flags({self.a_id}, grams), 1)
+            late[0].join(10)
+            self.assertEqual({t: f["note"] for t, f in review.flags(DAY).items()},
+                             {other: "slow to answer", self.b_id: "the autoclave one"})
+
+    def test_a_night_that_read_it_before_it_went_never_writes_it_down(self):
+        # The nightly memory reads a day's record, then waits minutes for the box's model: deleted for good meanwhile
+        # (from the dashboard, from a computer), a fact learned from it was written after the deletion all the same
+        rows = [{"at": self.a_at.isoformat(), "turn": self.a_id, "heard": A_HEARD, "said": A_SAID, "did": "model"},
+                {"at": self.b_at.isoformat(), "turn": self.b_id, "heard": B_HEARD, "said": B_SAID, "did": "model"}]
+        record.path(DAY).write_text("".join(json.dumps(r) + "\n" for r in rows))
+        a, asked = self.a(), []
+        facts = {A_HEARD: "Runs the Rivera isolate on the gel tonight",
+                 B_HEARD: "The autoclave cycle starts on Thursday afternoons"}
+
+        def the_box(settings, part, known):   # (deleted while the model reads the part it is in, the first time)
+            if not asked:
+                forget.forget([a])
+            asked.append([e["heard"] for e in part])
+            return [{"fact": facts[e["heard"]], "lines": [i]} for i, e in enumerate(part, 1)]
+        with mock.patch.object(memory, "_ask_the_box", the_box):
+            memory.learn(DAY, settings=None)
+        self.assertNotIn("Rivera", (self.notes / "memory.md").read_text())
+        self.assertNotIn("Rivera", (self.data / "memory" / "links.json").read_text())
+        self.assertEqual(asked[1:], [[B_HEARD]], "asked again without it")
+        self.assertIn("autoclave", (self.notes / "memory.md").read_text(), "what else it learned is kept")
+
     def test_the_meaning_index_loses_it_in_every_form_it_was_kept(self):
         heard = "Hey Puck, what's the pKa of Tris buffer at room temperature"
         at, turn = datetime(2026, 12, 20, 4, 0, 0), "20261220-040000-iiiiii"
@@ -699,6 +779,153 @@ class Learned(World):
         left = {k for (k,) in sqlite3.connect(self.data / "memory" / "meaning.db").execute("SELECT text FROM meaning")}
         self.assertFalse({meaning._key(t) for t in forms} & left)
         self.assertTrue({meaning._key(t) for t in forms} <= meaning._forbidden, "never worked out again by this process")
+
+
+class DraftedFromIt(World):
+    """What Puck drafted from the words being deleted: a fix waiting for the watch, a skill waiting in your folder --
+    declined, and their copies of the words gone. A fix you approved is Puck's own code: it stays, and is named."""
+
+    def a_fix(self, state="drafted", fix_id="20261221-0450-1", **more):
+        from puck_server import fixes
+        fix = fixes.Fix(id=fix_id, made="2026-12-21T04:50:00", heard=A_HEARD, meant="about", does="say so",
+                        day="2026-12-20", at="02:27", pattern="_ABOUT", state=state,
+                        alternative="tell me how to run the rivera isolate on the gel tonight", **more)
+        fixes.keep_files(fix, {"src/puck_server/commands.py": b"X = 1\n", "tests/test_learned.py": b"CASES = [\n]\n"},
+                         {"src/puck_server/commands.py": b"X = 2\n",
+                          "tests/test_learned.py": ("CASES = [\n" + fixes.case_line(A_HEARD, "about", fix.id) + "]\n").encode()})
+        fixes.save(fix)
+        fixes.note(fix, f"PATTERN: _ABOUT\nADD: {fix.alternative}")
+        return fix
+
+    def test_a_fix_waiting_for_the_watch_is_declined_and_its_copies_of_the_words_go(self):
+        from puck_server import fixes
+        fix = self.a_fix()
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        after = fixes.get(fix.id)
+        self.assertEqual((after.state, after.why, after.heard), ("declined", forget.DRAFTED_FROM_DELETED, "[deleted]"))
+        self.assertEqual([p.name for p in (fixes.folder() / fix.id).iterdir()], ["fix.json"])
+        self.assertEqual(fixes.waiting(), [])
+
+    def test_a_fix_you_approved_stays_and_the_receipt_names_it(self):
+        from puck_server import fixes
+        fix = self.a_fix(state="shipped")
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        self.assertEqual((fixes.get(fix.id).state, fixes.get(fix.id).heard), ("shipped", A_HEARD))
+        self.assertTrue(any(fix.id in x and "approved" in x for x in r["limits"]), r["limits"])
+        self.assertTrue(r["kept_elsewhere"] and all(fix.id in k["kept"] for k in r["kept_elsewhere"]))
+        self.assertNotIn("Rivera", json.dumps(r))
+
+    def test_a_yes_on_the_watch_meanwhile_never_writes_the_words_back(self):
+        """A yes on the watch read a fix just before a deletion declined it, and wrote it back after: going in, the
+        words and all, and its copies for undoing it gone (the second review, 2026-12-21). One change to a fix at a
+        time: the deletion waits, and finds it going in."""
+        import threading
+        from puck_server import fixes, machines
+        root = Path(self._tmp.name) / "server"
+        (root / "src" / "puck_server").mkdir(parents=True)
+        (root / "tests").mkdir()
+        (root / "src" / "puck_server" / "commands.py").write_bytes(b"X = 1\n")
+        (root / "tests" / "test_learned.py").write_bytes(b"CASES = [\n]\n")
+        fix = self.a_fix(code=fixes.code_hash(root))
+        got, real_now = {}, fixes._now
+        deletion = threading.Thread(target=lambda: got.update(receipt=forget.forget([self.a()])))
+
+        def now():   # (the yes has read the fix, and is about to write it down as going in: the deletion comes now)
+            if deletion.ident is None:
+                deletion.start()
+                deletion.join(0.5)
+            return real_now()
+        with mock.patch.object(fixes, "_now", now), mock.patch.object(machines, "standing_down", return_value=False):
+            self.assertEqual(fixes.ship(fix.id, root), "")
+        deletion.join(10)
+        self.assertEqual((fixes.get(fix.id).state, fixes.get(fix.id).heard), ("shipping", A_HEARD))
+        self.assertTrue([x for x in got["receipt"]["limits"] if fix.id in x and "in its own code" in x],
+                        "the deletion found it going in")
+        self.assertTrue((fixes.folder() / fix.id / "before").is_dir(), "its copies, for undoing it, kept")
+
+    def test_a_fix_that_failed_or_was_undone_is_in_pucks_code_no_more(self):
+        """Approved, then put back (failed) or taken out again (undone): its copies of the words were kept as "in its
+        own code", which they no longer were (2026-12-21). They go as a declined fix's do; it keeps its state and why,
+        and the receipt says a pulled one's words are still in the repository's history."""
+        from puck_server import fixes
+        failed = self.a_fix(state="failed", why="Puck didn't start with it, so its old files were put back")
+        undone = self.a_fix(state="undone", fix_id="20261221-0451-2", pulled=True, undo_pulled=True)
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        for fix, state in ((failed, "failed"), (undone, "undone")):
+            after = fixes.get(fix.id)
+            self.assertEqual((after.state, after.heard, after.alternative), (state, "[deleted]", ""))
+            self.assertIn(forget.DRAFTED_FROM_DELETED, after.why)
+            self.assertEqual([p.name for p in (fixes.folder() / fix.id).iterdir()], ["fix.json"])
+        self.assertTrue(fixes.get(failed.id).why.startswith("Puck didn't start with it"), "why it failed stays")
+        self.assertEqual(r["removed"]["fixes that failed or were undone (their copies)"], 2)
+        self.assertFalse([x for x in r["limits"] if "in its own code" in x], r["limits"])
+        self.assertEqual(len([x for x in r["limits"] if undone.id in x and "repository's history" in x]), 1)
+        self.assertNotIn("Rivera", json.dumps(r))
+
+    def test_another_fix_waiting_keeps_its_copy_of_pucks_code_and_isnt_declined(self):
+        # An earlier fix you approved taught Puck the sentence: every later fix's copies of Puck's code hold it, as the
+        # code does. That fix wasn't drafted from it, and stays waiting.
+        from puck_server import fixes
+        self.a_fix(state="shipped")
+        taught = "CASES = [\n" + fixes.case_line(A_HEARD, "about", "20261221-0450-1") + "]\n"
+        other = fixes.Fix(id="20261221-0451-1", made="2026-12-21T04:51:00", heard="What sensors can you reach here",
+                          meant="sensors", does="say so", day="2026-12-20", at="09:00", pattern="_SENSORS",
+                          alternative="what sensors can you reach here")
+        fixes.keep_files(other, {"tests/test_learned.py": taught.encode()},
+                         {"tests/test_learned.py": taught.replace("]\n", fixes.case_line(other.heard, "sensors",
+                                                                                         other.id) + "]\n").encode()})
+        fixes.save(other)
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        self.assertEqual(fixes.get(other.id).state, "drafted")
+        self.assertIn(f"a copy of Puck's own code, kept with fix {other.id}", {k["kept"] for k in r["kept_elsewhere"]})
+
+    def test_a_skill_drafted_from_it_and_waiting_is_declined(self):
+        from puck_server import wishes
+        from puck_server.skills import _draft
+        skills = self.data / "skills"
+        skills.mkdir()
+        wishes.add("run the Rivera isolate on the gel")
+        wishes.note(wishes.read()[0].key, "Drafted", "the skill rivera_gel, waiting for you")
+        (skills / "rivera_gel.py").write_text(_draft.heading("rivera_gel", DAY) + f"# {A_HEARD}\n")
+        (skills / "coin_flip.py").write_text(_draft.heading("coin_flip", DAY) + "# heads or tails\n")
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        self.assertEqual([p.name for p in skills.iterdir()], ["coin_flip.py"])
+        self.assertIn(forget.DRAFTED_FROM_DELETED, wishes.path().read_text())
+
+    def test_what_came_from_the_same_words_said_another_time_stays(self):
+        """A misheard sentence is misheard again: a fix waiting from the first time, and a draft written two nights
+        before, held the same words as the exchange deleted -- and were declined with it, the draft's wish said
+        "Declined" in your list (the second review, 2026-12-21). They came from that other time, whose words stay."""
+        from puck_server import fixes, wishes
+        from puck_server.skills import _draft
+        fix = fixes.Fix(id="20261220-0345-1", made="2026-12-20T03:45:00", heard=A_HEARD, meant="about",
+                        does="say so", day="2026-12-19", at="10:00", pattern="_ABOUT",
+                        alternative="tell me how to run the rivera isolate on the gel tonight")
+        fixes.keep_files(fix, {"tests/test_learned.py": b"CASES = [\n]\n"},
+                         {"tests/test_learned.py": ("CASES = [\n" + fixes.case_line(A_HEARD, "about", fix.id) +
+                                                    "]\n").encode()})
+        fixes.save(fix)
+        skills = self.data / "skills"
+        skills.mkdir()
+        wishes.add("tell you how to run an isolate on a gel")
+        wishes.note(wishes.read()[0].key, "Drafted", "the skill gel_runs, waiting for you")
+        draft = skills / "gel_runs.py"
+        draft.write_text(_draft.heading("gel_runs", DAY) + "# how to run the rivera isolate on the gel\n")
+        before = (self.a_at - timedelta(days=2)).timestamp()
+        os.utime(draft, (before, before))
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        self.assertEqual((fixes.get(fix.id).state, fixes.get(fix.id).heard), ("drafted", A_HEARD))
+        self.assertTrue(draft.exists())
+        self.assertNotIn(forget.DRAFTED_FROM_DELETED, wishes.path().read_text())
+        kept = {k["where"]: k["kept"] for k in r["kept_elsewhere"]}
+        self.assertEqual(kept[f"data/fixes/{fix.id}/fix.json"],
+                         f"kept with fix {fix.id}, drafted from the same words said at 2026-12-19 10:00")
 
 
 # ── one exchange however it was written down ──
@@ -808,6 +1035,84 @@ class Hardening(World):
         r = forget.forget([self.a()])
         self.assertEqual(r["verdict"], "gone", r["left_behind"])
         self.assertNotIn(self.a_id, log.read_text())
+
+    def test_a_link_that_leads_back_to_itself_stops_nothing(self):
+        # (Python 3.12 raises RuntimeError resolving it: the check ended there, after the deleting, with no receipt)
+        os.symlink("loop", self.data / "loop")
+        r = forget.forget([self.a()])
+        self.assertEqual(r["verdict"], "gone", r["left_behind"])
+        self.assertEqual(forget.verify(Path(r["file"]))["verdict"], "still gone")
+
+    def test_numbers_worked_out_as_it_is_deleted_are_never_kept_after(self):
+        # The meaning index's own thread works an exchange out right after it is said -- when "forget what I just said"
+        # comes. Its numbers were checked against what was deleted before it took the lock, and written after: here
+        # the deleting runs in that gap, as it could on another thread.
+        key = meaning._key(memory.as_searched({"heard": A_HEARD, "said": A_SAID}))
+        real, a = meaning._lock, self.a()
+
+        class TheGap:
+            ran = False
+
+            def __enter__(gap):
+                if not gap.ran:
+                    gap.ran = True
+                    with mock.patch.object(meaning, "_lock", real):
+                        forget.forget([a])
+                return real.__enter__()
+
+            def __exit__(gap, *exc):
+                return real.__exit__(*exc)
+        gap = TheGap()
+        with mock.patch.object(meaning, "_lock", gap):
+            meaning._keep({key: np.ones(8, np.float32)})
+        self.assertTrue(gap.ran, "the deleting ran in the gap")
+        db = sqlite3.connect(self.data / "memory" / "meaning.db")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM meaning WHERE text = ?", (key,)).fetchone()[0], 0)
+        self.assertNotIn(key, meaning._load())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_file_or_a_folder_that_cant_be_read_is_said_never_passed_over(self):
+        # Copies in a file Puck can't read, and in a folder it can't list: the check had passed over both in silence,
+        # and said "I checked every file I keep: nothing of it is left"
+        (self.data / "stray.txt").write_text("x " + A_SAID[0] + " y")
+        (self.data / "locked").mkdir()
+        (self.data / "locked" / "copy.txt").write_text(A_SAID[0])
+        os.chmod(self.data / "stray.txt", 0)
+        os.chmod(self.data / "locked", 0)
+        try:
+            r = forget.forget([self.a()])
+            self.assertNotEqual((r["verdict"], forget.spoken(r)[:40]), ("gone", "Deleted from 8 places, and I checked eve"))
+            self.assertEqual(r["verdict"], forget.UNREAD)
+            self.assertEqual(sorted(r["checked"]["unreadable"]), ["data/locked", "data/stray.txt"])
+            self.assertIn("2 of my files couldn't be read", forget.spoken(r))
+            self.assertEqual(forget.verify(Path(r["file"]))["verdict"], f"still {forget.UNREAD}")
+        finally:
+            os.chmod(self.data / "stray.txt", 0o600)
+            os.chmod(self.data / "locked", 0o700)
+        self.assertEqual(forget.verify(Path(r["file"]))["verdict"], "found again: see 'left_behind'")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_file_that_cant_be_read_is_never_gone_from_pucks_files(self):
+        # Left in the journal alone, with a file that couldn't be read: the verdict was still "gone from Puck's files",
+        # said as "Deleted from every file I keep"; and the command line said success with files unread (2026-12-21)
+        (self.data / "stray.txt").write_text("x " + A_SAID[0] + " y")
+        os.chmod(self.data / "stray.txt", 0)
+        try:
+            with mock.patch.object(forget, "_journal_entries",
+                                   return_value=[(self.a_at, f"02:27:10 INFO heard: {A_HEARD!r}")]):
+                r = forget.forget([self.a()])
+            self.assertEqual(r["verdict"], f"{forget.UNREAD}; {forget.JOURNAL_LEFT}")
+            self.assertNotIn("every file I keep", forget.spoken(r))
+            self.assertIn("one of my files couldn't be read", forget.spoken(r))
+            self.assertIn("the system's own log still has it", forget.spoken(r))
+            out = io.StringIO()   # (the command line: never the running server's, nor any journal)
+            with mock.patch.object(forget, "_server_running", return_value=False), redirect_stdout(out):
+                said = forget.main(["--words", B_HEARD, "--yes", "--no-journal"])
+            self.assertEqual(json.loads(out.getvalue()[out.getvalue().index("{"):])["verdict"], forget.UNREAD)
+            self.assertEqual(said, 1, "some of Puck's files unread is no success")
+        finally:
+            os.chmod(self.data / "stray.txt", 0o600)
 
     def test_a_bad_day_is_refused_with_a_word_not_a_traceback(self):
         for bad in ("../x", "2026-13-45"):

@@ -82,6 +82,19 @@ def open_items() -> list[str]:
         return [text for _, text in _open_items(_lines())]
 
 
+def items() -> list[dict]:
+    """Every item, open and done, in file order: {text, done, dates} (dates as the file says them: "added 2026-12-09,
+    done 2026-12-10"). For the dashboard, which shows the done ones too."""
+    out = []
+    with _lock:
+        for line in _lines():
+            if m := _ITEM.match(line):
+                meta = _META.search(m["text"])
+                out.append({"text": _META.sub("", m["text"]).strip(), "done": m["done"] != " ",
+                            "dates": meta.group(0).strip()[1:-1] if meta else ""})
+    return out
+
+
 def add(text: str, when: datetime | None = None) -> int:
     """Add an item; returns how many open items there are now."""
     item = clean(text)

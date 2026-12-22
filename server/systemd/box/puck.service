@@ -1,0 +1,34 @@
+# Puck's server on the Tiiny box: everything under /data/puck (tools/box-install), settings in /data/puck/puck.env.
+# Starts when the data volume is unlocked (from the Tiiny app: the box keeps no key to open it by itself), and
+# runs on the fast cores (@FAST_CPUS@, found by the installer), leaving the slow ones to Tiiny's own services.
+[Unit]
+Description=Puck voice server (on the Tiiny box)
+Wants=puck-bridge.service
+After=puck-bridge.service data-unlocked.target
+RequiresMountsFor=/data/puck
+# Only once the box is unlocked: docker pulls data-unlocked.target in at every boot, and without this the unit
+# started on a locked box and restarted every few seconds until the unlock (an audit, 2026-12-19).
+ConditionPathIsMountPoint=/data
+StartLimitIntervalSec=0
+
+[Service]
+User=tiiny
+WorkingDirectory=/data/puck/server
+EnvironmentFile=/data/puck/puck.env
+# Before every start: a fix to Puck's own code that it can't start with is put back as it was (fixes/guard.py, which
+# never fails a start: "-").
+ExecStartPre=-/data/puck/server/.venv/bin/python -I /data/puck/server/src/puck_server/fixes/guard.py
+ExecStart=/data/puck/server/.venv/bin/puck-server
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=65536
+NoNewPrivileges=yes
+UMask=0077
+# Nothing Puck hears or says goes to swap: swap may not be encrypted (the box's isn't), and a deleted word
+# could outlive its deletion there. (Measured on the box, 2026-12-20: 571 MB of Puck's memory was in swap.)
+MemorySwapMax=0
+CPUAffinity=@FAST_CPUS@
+
+[Install]
+WantedBy=data-unlocked.target

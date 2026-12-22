@@ -303,7 +303,9 @@ def about(body: Body, settings) -> str:
     brain = settings.about.split(". ", 1)[1] if ". " in settings.about else ""
     if body.kind == "watch":
         return f"I'm Puck. Right now I'm on your wrist, in your {body.model or 'watch'}. {brain}".strip()
-    return settings.about
+    if body.kind == "phone":
+        return f"I'm Puck, answering a Shortcut on your phone. {brain}".strip()
+    return f"I'm Puck, in the puck on your bench: Puck OS on an ESP32-S3 with a round screen. {brain}".strip()
 
 
 def say_sensors(body: Body) -> str:

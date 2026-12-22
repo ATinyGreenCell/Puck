@@ -32,14 +32,19 @@
       note: "8-bit weights: a quarter of the download and the quickest in a browser. A Puck set up by tools/install speaks with this model on its processor, and it sits about half a semitone under the full one.",
       names: ["model_quantized.onnx", "kokoro-v1.0.int8.onnx"],
       url: ONNX_COMMUNITY + "onnx/model_quantized.onnx",
-      sha256: "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478" },
+      sha256: "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+      // From a host that holds Puck's own files (io.hosted: Puck's dashboard): kokoro-onnx's int8 build, which the
+      // pitch patch is tested on too (server/tests/test_voice_tuner.py).
+      hosted: { "kokoro-v1.0.int8.onnx": { sha256: "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb", bytes: 92361271 } } },
     { id: "full", label: "Full", bytes: 325532387,
       note: "The full model, byte for byte the file Puck's server holds. A Puck that speaks through a graphics card, or on a Tiiny box, takes its melody from this one: choose it to hear the pitch that Puck will have. About twice as slow here.",
       names: ["kokoro-v1.0.onnx", "model.onnx"],
       url: FASTRTC + "kokoro-v1.0.onnx",
-      sha256: "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5" },
+      sha256: "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5",
+      hosted: { "kokoro-v1.0.onnx": { sha256: "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5", bytes: 325532387 } } },
   ];
   const VOICES_FILE = "voices-v1.0.bin";    // every voice in one file, as Puck's server holds them
+  const VOICES_HOSTED = { sha256: "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d", bytes: 28214398 };
 
   // The 28 English voices, with the middle pitch each speaks at (measured on one sentence, from the model's curve).
   const VOICES = [
@@ -219,7 +224,7 @@
   // ---- the engine -----------------------------------------------------------------------------------------------
 
   const voiceData = {};          // id -> Float32Array(510 * 256)
-  let session = null, ort = null, espeak = null, tokensName = "tokens", io = null, loaded = null;
+  let session = null, ort = null, espeak = null, tokensName = "tokens", io = null, loaded = null, hostVoices = null;
 
   /* Get ready to speak. io: what the page gives an engine (README.md): io.file() for bytes, io.script() and
      io.module() for code, io.paths for where the libraries are. model: an id from `models`. */
@@ -244,8 +249,12 @@
       };
     }
     if (loaded !== choice.id) {
-      const bytes = await io.file({ label: "Kokoro v1.0, " + choice.label.toLowerCase(), names: choice.names, url: choice.url,
-                                    bytes: choice.bytes, sha256: choice.sha256 }, report);
+      // From the host the page is on, when it holds one of this model's files (checked against this file's hash);
+      // otherwise from Hugging Face.
+      const here = io.hosted ? io.hosted(Object.keys(choice.hosted || {})) : null;
+      const from = here ? { url: here.url, bytes: choice.hosted[here.name].bytes, sha256: choice.hosted[here.name].sha256 }
+                        : { url: choice.url, bytes: choice.bytes, sha256: choice.sha256 };
+      const bytes = await io.file({ label: "Kokoro v1.0, " + choice.label.toLowerCase(), names: choice.names, ...from }, report);
       report("the model");
       const patched = root.VoiceTuner.onnxPatch.pitchInputs(new Uint8Array(bytes), F0, VOICED_HZ);
       const next = await ort.InferenceSession.create(patched, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
@@ -262,6 +271,12 @@
     if (!VOICES.some((v) => v.id === id)) throw new Error(id + " isn't one of Kokoro's English voices");
     const all = await io.given(VOICES_FILE);          // Puck's own file, if the person handed it over
     if (all) Object.assign(voiceData, npz(all));
+    const here = !voiceData[id] && io.hosted ? io.hosted([VOICES_FILE]) : null;
+    if (here) {     // ...or the host the page is on holds it: every voice at once, fetched once for a blend of four
+      hostVoices = hostVoices || io.file({ label: "Puck's voices", names: [VOICES_FILE], url: here.url, ...VOICES_HOSTED })
+        .then((bytes) => { Object.assign(voiceData, npz(bytes)); });
+      try { await hostVoices; } catch (e) { hostVoices = null; throw e; }
+    }
     if (!voiceData[id]) {
       const bytes = await io.file({ label: "the voice " + id, names: [id + ".bin"], url: ONNX_COMMUNITY + "voices/" + id + ".bin",
                                     bytes: ROWS * STYLE * 4 });
@@ -298,7 +313,7 @@
     level: -21.3,     // the speech level of Puck's default voice, which it brings every voice to
     voices: VOICES,
     presets: PRESETS,
-    models: MODELS.map(({ id, label, note, bytes }) => ({ id, label, note, bytes })),
+    models: MODELS.map(({ id, label, note, bytes, hosted }) => ({ id, label, note, bytes, hosted: Object.keys(hosted || {}) })),
     files: [...MODELS.flatMap((m) => m.names), VOICES_FILE],   // what may be handed over instead of downloaded
     where: "They are in server/models of a Puck install, and at github.com/thewh1teagle/kokoro-onnx/releases (model-files-v1.0).",
     native: { blend: 4, speed: [0.5, 2.0], pitch: true, inflection: true },

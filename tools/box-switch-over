@@ -1,0 +1,73 @@
+#!/bin/bash
+# Moves Puck from the machine it runs on now (FROM, a host ssh reaches) to the Tiiny box: its data and the notebook,
+# the away-from-home address (Funnel), and the old machine's Puck switched off. It keeps its copy on disk untouched, as
+# the way back (--back).
+#
+#   FROM=laptop tools/box-switch-over        # laptop -> tiiny@192.168.1.42 (tools/box-install first)
+#   FROM=laptop tools/box-switch-over --back # undo: the box's Puck off, the old machine's on again (data stays where it is)
+#   printf '%s\n' "$password" | BOX_SUDO_STDIN=1 tools/box-switch-over
+#   (or nothing at all: the password is read from ~/.config/puck/box-sudo, 0600, when that file is there)
+#
+# The watch knows its server by the addresses it was built with: build it pointed at the box afterwards
+# (watch/gradle.properties: puckServer=192.168.1.42:8000, puckAway=https://<box's tailnet name>; and the same LAN
+# address in network_security_config.xml), then tools/watch-build and tools/watch-install.
+set -euo pipefail
+FROM=${FROM:?set FROM to the machine Puck runs on now, as ssh reaches it}
+BOX=${BOX:-tiiny@192.168.1.42}
+PORT=${BOX_SSH_PORT:-3588}
+SUDO_PASS=""
+SUDO_FILE=${BOX_SUDO_FILE:-$HOME/.config/puck/box-sudo}   # the box's sudo password on one line, yours alone (0600)
+if [ "${BOX_SUDO_STDIN:-}" = 1 ]; then IFS= read -r SUDO_PASS
+elif [ -e "$SUDO_FILE" ]; then
+    case $(stat -c %a "$SUDO_FILE") in 600|400) ;; *) echo "$SUDO_FILE is readable by others: chmod 600 it" >&2; exit 1;; esac
+    IFS= read -r SUDO_PASS < "$SUDO_FILE"
+else read -rsp "the box's sudo password: " SUDO_PASS; echo; fi
+ssh_box() { ssh -p "$PORT" -o BatchMode=yes "$BOX" "$@"; }
+ssh_from() { ssh -o BatchMode=yes "$FROM" "$@"; }
+# The password goes to sudo alone: read over there first, then the script. Piped straight into `sudo -S sh -s`, a sudo
+# that didn't ask for it (no password needed, or one it still remembered) left it for sh to run as a command.
+# (One sudo, the script as its argument, its input shut before anything runs: a sudo that didn't ask leaves the
+# password unread. `sudo -v` then `sudo -n` relied on a remembered login, which the box's sudo never shared
+# between the two: box-install failed with "a password is required", 2026-12-20.)
+ROOT_SH='IFS= read -r p && s=$(cat) && printf "%s\n" "$p" | sudo -S -p "" sh -c "exec </dev/null; eval \"\$1\"" sh "$s"'
+box_root() { printf '%s\n%s\n' "$SUDO_PASS" "$1" | ssh_box "$ROOT_SH"; }   # (the command, as the script)
+TS="/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock"
+
+if [ "${1:-}" = --back ]; then
+    # The box's Puck off for good (left enabled, it came back at the next unlock, and its nightly jobs ran on beside
+    # the old machine's), and what it learned since the move copied back first, so it goes on from today, not from then.
+    ssh_box "$TS funnel --https=443 off" || true
+    box_root 'systemctl disable --now puck.service puck-bridge.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl disable --now puck-wishes.timer 2>/dev/null || true'
+    ssh_box 'tar -C /data/puck/server/data --exclude=./asr --exclude=./release -cf - .' | ssh_from 'umask 077; tar -C ~/puck/server/data -xf -'
+    ssh_box 'tar -C /data/puck/notebook -cf - .' | ssh_from 'tar -C ~/puck/notebook -xf -'
+    ssh_from 'systemctl --user enable --now puck-server.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl --user enable --now puck-wishes.timer 2>/dev/null || true'
+    ssh_from 'tailscale funnel --bg 8443' || echo "Funnel on $FROM needs root there: sudo tailscale funnel --bg 8443"
+    echo "back on $FROM: build the watch with its addresses (watch/gradle.properties) and install it"
+    exit 0
+fi
+
+# Once only: run again, it would copy the old machine's copy, frozen at the switch, over everything the box learned since.
+if ssh_box 'grep -q "^PUCK_AWAY_HOST=" /data/puck/puck.env' && [ "${1:-}" != --force ]; then
+    echo "already switched over (the box has PUCK_AWAY_HOST): this would overwrite its newer data with $FROM's; --force if that is meant"
+    exit 1
+fi
+
+name=$(ssh_box "$TS status --json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+[ -n "$name" ] || { echo "the box isn't signed in to Tailscale"; exit 1; }
+echo "== stopping Puck on $FROM (nothing writes its data while it is copied)"
+ssh_from 'systemctl --user disable --now puck-server.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl --user disable --now puck-wishes.timer 2>/dev/null || true'
+box_root 'systemctl stop puck.service'
+
+echo "== copying its data and the notebook ($FROM -> the box)"
+# Everything but what the box makes for itself (the speech recognizer's word list) and the bench puck's firmware.
+ssh_from 'tar -C ~/puck/server/data --exclude=./asr --exclude=./release -cf - .' | ssh_box 'umask 077; tar -C /data/puck/server/data -xf -'
+ssh_from 'tar -C ~/puck/notebook -cf - .' | ssh_box 'tar -C /data/puck/notebook -xf -'
+ssh_box "grep -q '^PUCK_AWAY_HOST=' /data/puck/puck.env || echo 'PUCK_AWAY_HOST=$name' >> /data/puck/puck.env"
+
+echo "== away from home: $name"
+ssh_from 'tailscale funnel --https=443 off' || echo "Funnel on $FROM needs root there: sudo tailscale funnel --https=443 off"
+ssh_box "$TS funnel --bg 8443"
+box_root 'systemctl start puck.service'
+sleep 30
+ssh_box 'cd /data/puck/server && .venv/bin/python -m puck_server.privlog --since 60 2>/dev/null | grep -E "ready|away|ERROR|Traceback" | cut -c1-120; echo "puck: $(systemctl is-active puck)"'
+echo "now build the watch pointed at 192.168.1.42:8000 and https://$name (see the top of this file)"

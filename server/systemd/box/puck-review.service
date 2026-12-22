@@ -1,0 +1,20 @@
+# Puck's nightly review job on the Tiiny box (installed by tools/box-install). Skipped while the box is locked.
+[Unit]
+Description=Puck's nightly review (on the Tiiny box)
+ConditionPathExists=/data/puck/server/.venv/bin/python
+
+[Service]
+Type=oneshot
+User=tiiny
+WorkingDirectory=/data/puck/server
+EnvironmentFile=/data/puck/puck.env
+ExecStart=/data/puck/server/.venv/bin/python -m puck_server.review
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+UMask=0077
+# Nothing Puck hears or says goes to swap: swap may not be encrypted (the box's isn't), and a deleted word
+# could outlive its deletion there. (Measured on the box, 2026-12-20: 571 MB of Puck's memory was in swap.)
+MemorySwapMax=0
+CPUAffinity=@FAST_CPUS@
+TimeoutStartSec=10min

@@ -93,8 +93,6 @@ _TAG = re.compile(r"</?(?:i|b|em|strong|sub|sup|sc|scp|u|span|p|title|mml:\w+)\b
 # plant altogether; the scientific name alongside it finds the right ones. Only names worth the
 # risk of widening a search: a lab bench's everyday vocabulary.
 ALSO_CALLED = {
-    "duckweed": "Lemna",
-    "duckweeds": "Lemna",
     "thale cress": "Arabidopsis thaliana",
     "baker's yeast": "Saccharomyces cerevisiae",
     "fruit fly": "Drosophila",

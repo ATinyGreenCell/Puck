@@ -66,8 +66,33 @@ def setup(console: logging.Formatter, stream: str = "server", level: int = loggi
     mine = PrivateLog(stream=stream)
     mine.setFormatter(_Whole("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"))
     logging.basicConfig(level=level, handlers=[to_console, mine], force=True)
+    uncaught_through_here()
     if stream == "nightly":
         nightly_running()
+
+
+def uncaught_through_here() -> None:
+    """An exception nothing caught, in a thread, in the main thread, or one Python couldn't raise (in a __del__):
+    into this log like any other line -- whole in Puck's own, words-free in the journal. Python's own hooks print the
+    traceback to stderr, which is the system journal, and its last line is the exception's message, which can quote
+    anything said: a plain thread's ValueError put "...the Rivera isolate on the gel tonight" there (2026-12-21).
+    (asyncio's own were already logged: "Task exception was never retrieved" comes through WordsFree.)"""
+    import sys
+    log = logging.getLogger("puck_server.uncaught")
+
+    def in_a_thread(args) -> None:
+        if args.exc_type is SystemExit:
+            return
+        log.error("an exception nothing caught, in the thread %s", getattr(args.thread, "name", "?"),
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    def in_the_main_thread(kind, value, tb) -> None:
+        log.critical("an exception nothing caught", exc_info=(kind, value, tb))
+
+    def unraisable(u) -> None:
+        log.error("%s %r", u.err_msg or "an exception that couldn't be raised", u.object,
+                  exc_info=(u.exc_type, u.exc_value, u.exc_traceback) if u.exc_type is not None else None)
+    threading.excepthook, sys.excepthook, sys.unraisablehook = in_a_thread, in_the_main_thread, unraisable
 
 
 _nightly: int | None = None

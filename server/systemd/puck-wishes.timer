@@ -1,0 +1,11 @@
+[Unit]
+Description=Puck's skills drafted from your wishes, at a quarter to four
+Documentation=file://%h/puck/server/README.md
+
+[Timer]
+OnCalendar=*-*-* 03:45:00
+Persistent=true
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

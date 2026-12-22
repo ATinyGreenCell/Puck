@@ -58,6 +58,15 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   hours the first flick only says where you are. Steps turned out of reach are told at the next
   conversation, and count unless the protocol was moved by voice since. While a timer rings, a flick stops it.
   The limits of a flick are at the top of Motion.kt; `adb logcat -s PuckWrist` shows each movement judged.
+- **A machine's reading** (Readings.kt, 1.6.23): the server's `self.screen.reading` puts a measurement up, the
+  NanoDrop's DNA concentration first: `{"title", "value", "unit", "lines": [up to 3], "note", "curve": {"x0", "dx",
+  "y": [up to 1000 numbers, null for a missing one], "marks": [up to 6]}, "seconds"}` (default 300, kept within
+  5-1800; 0 takes it down). Answers `{"shown": true}`, or false with a reason (nothing to show, seconds not a number).
+  The cloud's dots become the curve (Shape.Curve), whiter the higher, with faint dotted marks and their labels under
+  it; the number above, the lines and an amber note below. A newer reading takes its place; a tap scatters the dots and
+  puts it away (and, while Puck is still saying it, stops Puck, as a tap then always does); so do its time running out,
+  three taps, and a new question. Dimmed, the curve holds still in grey. Without a curve the number has the middle and
+  the dots make way at the edge, as for a fix. An older app answers "Unknown tool: self.screen.reading".
 - **Instruments** (Gauges.kt, Motion.kt): "how fast is the shaker" (strapped to the platform: accelerometer, with the
   width of the circle, to compare with the shaker's plate), "how fast is the stir plate" (a hand's width away: the
   compass feels the bar's magnet; 1,400 rpm at most, above 1,500 it would read too low), "how bright is it

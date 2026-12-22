@@ -312,7 +312,7 @@ class AwayListener(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("puck_net", reply)  # no Wi-Fi passwords for it
         self.assertEqual(reply["firmware"]["url"], "")
         self.assertNotIn(watch, self.ctx.devices)
-        self.assertEqual(self.ctx.describe_firmware(watch), "I'm running version 1.4.0 of the watch app.")
+        self.assertRegex(self.ctx.describe_firmware(watch), r"^I'm Puck [\d.]+, and your watch app is version 1\.4\.0\.$")
         body["application"]["version"] = "1.5 and <all> that"   # said aloud: only a version
         await self.client.post("/xiaozhi/ota/", json=body, headers=headers)
         self.assertIn("version 1.4.0", self.ctx.describe_firmware(watch))
@@ -359,6 +359,30 @@ class AwayListener(unittest.IsolatedAsyncioTestCase):
             await ws.close()
         resp = await self.client.get("/xiaozhi/v1/", headers=headers)
         self.assertEqual(resp.status, 401)  # and the old token is dead
+
+    async def test_unpairing_or_pairing_again_drops_a_print_offer_it_heard(self):
+        """The decision, 2026-12-21: a print offer the watch heard was kept by device (session._PRINT_OFFERS) through
+        unpairing it, and pairing it again: its first conversation under the new key had it to say yes to."""
+        from puck_server import commands
+        from puck_server import session as session_mod
+        h = {"X-Puck-Debug": "1"}
+
+        def heard():
+            session_mod._PRINT_OFFERS[PUCK] = (commands.Command("machine_print_go", label="prusa",
+                                                                text="lid@0123456789abcdef"), time.monotonic(), "start it")
+        with mock.patch.dict(session_mod._PRINT_OFFERS, clear=True):
+            self.pair()
+            heard()
+            resp = await self.lan.post("/puck/debug/net/unpair", json={"device": PUCK}, headers=h)
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn(PUCK, session_mod._PRINT_OFFERS, "unpaired")
+            heard()
+            await self.check_in()   # (asking to pair again)
+            resp = await self.lan.post("/puck/debug/net/pair", json={"code": self.away.code_for(PUCK, KEY)}, headers=h)
+            self.assertEqual((await resp.json())["paired"], PUCK)
+            self.assertNotIn(PUCK, session_mod._PRINT_OFFERS, "paired again")
+            from test_session import FakeCtx, FakeWS
+            self.assertIsNone(session_mod.Session(FakeWS(), FakeCtx(), PUCK, own_key=True)._meant, "its next one")
 
     async def test_managing_the_list_and_pairing_is_local_only(self):
         h = {"X-Puck-Debug": "1"}

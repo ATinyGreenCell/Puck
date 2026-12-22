@@ -1,0 +1,10 @@
+[Unit]
+Description=Puck's fixes to its own code, drafted at 04:42 (on the Tiiny box)
+
+[Timer]
+OnCalendar=*-*-* 04:42:00
+Persistent=true
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target

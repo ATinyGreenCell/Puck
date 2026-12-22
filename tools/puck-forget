@@ -36,11 +36,15 @@ if [ -z "${BOX:-}" ]; then   # here
         echo "Stopping Puck and its nightly jobs for the reset..."
         # shellcheck disable=SC2086
         systemctl --user stop $units puck-review.service puck-memory.service puck-voice.service
+        # (the wishes' job on its own: a machine installed before it has no such unit, and one unknown unit stops
+        # systemctl from starting any of the others)
+        systemctl --user stop puck-wishes.timer puck-wishes.service 2>/dev/null || true
         status=0
         .venv/bin/python -m puck_server.forget "$@" || status=$?
         echo "Starting Puck again..."
         # shellcheck disable=SC2086
         systemctl --user start $units
+        systemctl --user start puck-wishes.timer 2>/dev/null || true
         exit $status
     fi
     exec .venv/bin/python -m puck_server.forget "$@"   # (a reset with Puck running elsewhere: it says to stop it first)
@@ -75,11 +79,13 @@ fi
 echo "Stopping Puck and its nightly jobs on $BOX for the reset..."
 as_root <<'ROOT'
 systemctl stop puck.service puck-review.timer puck-memory.timer puck-voice.timer puck-review.service puck-memory.service puck-voice.service
+systemctl stop puck-wishes.timer puck-wishes.service 2>/dev/null || true
 ROOT
 status=0
 ssh -p "$PORT" -o BatchMode=yes -t "$BOX" "$run" || status=$?
 echo "Starting Puck again..."
 as_root <<'ROOT'
+systemctl start puck-wishes.timer 2>/dev/null || true
 systemctl start puck-review.timer puck-memory.timer puck-voice.timer puck.service && systemctl is-active puck.service
 ROOT
 exit $status

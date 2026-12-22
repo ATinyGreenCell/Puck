@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -19,7 +20,9 @@ from pathlib import Path
 import numpy as np
 
 from puck_server import config, pitchgraph, speech, voices
-from tests.test_pitchgraph import toy
+
+sys.path.insert(0, str(Path(__file__).parent))   # (the suite runs from tests/: "tests." isn't a package there)
+from test_pitchgraph import toy  # noqa: E402
 
 TUNER = Path(__file__).resolve().parents[2] / "voice-tuner"
 NODE = shutil.which("node")

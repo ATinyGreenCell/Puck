@@ -56,7 +56,7 @@ class TheFile(Scratch, unittest.TestCase):
         self.assertIn("\n- Prefers microliters\n", memory.file().read_text(), "no date was put on their own line")
 
     def test_forgetting_one(self):
-        for f in ("Grows lettuce in tray four.", "Prefers Phusion polymerase over Taq.", "Plasmid pCAMBIA1301 carries hygromycin resistance."):
+        for f in ("Grows lettuce in tray four.", "Prefers Phusion polymerase over Taq.", "Plasmid pCAMBIA1301 carries kanamycin resistance."):
             memory.add(f, DAY)
         self.assertIsNone(memory.forget("the weather in Boston"))
         self.assertEqual(memory.forget("Phusion polymerase").text, "Prefers Phusion polymerase over Taq.")
@@ -217,6 +217,37 @@ class ByMeaning(Scratch, unittest.TestCase):
                      "Runs gels at 120 volts in TAE, never in TBE."):
             memory.add(fact, DAY)
 
+    def test_the_worker_behind_the_scenes_goes_on_after_a_failure(self):
+        # A text it can't take in (a damaged row: numpy's ValueError; a full disk: OSError) ended its thread, and
+        # nothing was taken in again until Puck restarted. It goes on, after a wait, and says so without the words.
+        import queue
+        import threading
+        took, failures = [], []
+
+        def learn(texts, wait_s=None):
+            if not failures:
+                failures.append(texts)
+                raise ValueError("buffer size must be a multiple of element size")
+            took.extend(texts)
+        for name, value in (("_later", queue.SimpleQueue()), ("_worker", None), ("_closing", threading.Event()),
+                            ("available", lambda: True), ("learn", learn), ("RETRY_S", (0.01,))):
+            p = mock.patch.object(meaning, name, value, create=name == "RETRY_S")
+            p.start()
+            self.addCleanup(p.stop)
+        with self.assertLogs("puck_server.meaning", "ERROR"):
+            meaning.later(["the first text", "the second text"])
+            for _ in range(200):
+                if took:
+                    break
+                threading.Event().wait(0.01)
+        self.assertEqual(took, ["the second text"])
+        meaning._later.put(None)   # (and the thread ends)
+        meaning._worker.join(5)
+        self.assertFalse(meaning._worker.is_alive())
+        with mock.patch.object(threading.Thread, "start") as started:   # (one that ended anyway: the next text starts one)
+            meaning.later(["a third"])
+        started.assert_called_once()
+
     @unittest.skipUnless(meaning.available(), "the embedding model isn't downloaded here")
     def test_other_words_for_the_same_thing(self):
         self.assertIn("TDZ", memory.relevant("Which hormones was I comparing?")[0].text)
@@ -357,7 +388,7 @@ class PuttingPuckRight(unittest.TestCase):
 
     def test_a_correction_is_recognised(self):
         for said in ("No, I said tomato, not garlic.",
-                     "That's wrong, hygromycin is 25 milligrams per litre.",
+                     "That's wrong, kanamycin is 25 milligrams per litre.",
                      "Actually it is 0.818 grams per millilitre.",
                      "You got that wrong.",
                      "I meant the second one.",

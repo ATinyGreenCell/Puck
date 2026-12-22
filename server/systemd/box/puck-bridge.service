@@ -1,0 +1,26 @@
+# The brain's Ollama endpoint on the Tiiny box itself (tiinykit bridge, 127.0.0.1:11435), for Puck beside it.
+# Installed by tools/box-install. Starts when the box's data volume is unlocked (from the Tiiny app).
+[Unit]
+Description=tiinykit bridge for Puck: the brain on 127.0.0.1:11435
+After=data-unlocked.target docker.service
+RequiresMountsFor=/data/puck
+# Only once the box is unlocked: docker pulls data-unlocked.target in at every boot, and without this the unit
+# started on a locked box and restarted every few seconds until the unlock (an audit, 2026-12-19).
+ConditionPathIsMountPoint=/data
+StartLimitIntervalSec=0
+
+[Service]
+User=tiiny
+WorkingDirectory=/data/puck
+Environment=PYTHONPATH=/data/puck TIINYKIT_CONFIG=/data/puck/tiinykit.json TIINYKIT_ROUTE_FILE=/data/puck/tk-route.json TIINYKIT_OUTPUT_DIR=/data/puck/tk-out
+ExecStart=/data/puck/server/.venv/bin/python -m tiinykit bridge --port 11435
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+UMask=0077
+# Nothing Puck hears or says goes to swap: swap may not be encrypted (the box's isn't), and a deleted word
+# could outlive its deletion there. (Measured on the box, 2026-12-20: 571 MB of Puck's memory was in swap.)
+MemorySwapMax=0
+
+[Install]
+WantedBy=data-unlocked.target

@@ -120,6 +120,29 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         return [e.partition("\n")[2].strip() for e in self.written().split("\n## ")[1:]]
 
 
+class AnAlertInTheMiddle(Entry):
+    async def test_its_own_words_are_not_the_entry_s_and_the_entry_goes_on(self):
+        """The decision, 2026-12-21: a printer alert said over a lab entry (machines/alerts.py, Session.alert) -- what
+        the microphone hears of it is Puck's voice, not the entry's, and the entry goes on after it."""
+        self.s._dictation = dictation.Dictation(self.s._transcribe)
+        await self.say("first part")
+        said = self.ctx.synthesize
+
+        async def longer(text):   # (a second and a half of the alert's voice)
+            return np.zeros(int(24000 * 1.5), np.int16)
+        self.ctx.synthesize = longer
+        await self.s.alert(["The Prusa needs you."])
+        await asyncio.sleep(0.3)
+        self.words.append("the prusa needs you")   # (its own voice, in the microphone)
+        await self.sound(0.6, self.words.index("the prusa needs you"))
+        await self.sound(0.12)
+        await self.settle()
+        self.ctx.synthesize = said
+        await self.say("second part")
+        self.assertIn("The Prusa needs you.", self.spoken())
+        self.assertEqual(self.s._dictation.text.lower().replace(".", "").split(), ["first", "part", "second", "part"])
+
+
 class NothingIsLost(Entry):
     async def test_talking_on_for_minutes(self):
         """A minute in one go used to lose what was said while it was being transcribed."""

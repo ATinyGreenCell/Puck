@@ -276,7 +276,7 @@ search. `data/memory/log.jsonl` has every fact added, replaced or forgotten, and
 
 ### Finding it when the words differ
 
-"Which antibiotics was I comparing?" shares no word with "Compares kanamycin and hygromycin...". A small model on this
+"Which antibiotics was I comparing?" shares no word with "Compares kanamycin and spectinomycin...". A small model on this
 machine (EmbeddingGemma 300M, `models/embeddinggemma-300m`, ~15 ms a question) turns each fact and each
 recorded exchange into numbers that are near when the meaning is (`meaning.py`), and both the long-term
 facts and past conversations are searched that way as well as by words. On 30 such questions the right
@@ -431,18 +431,27 @@ running server's memory too), the meaning index (under every form its words were
 without the "Hey Puck" -- with the database's freed pages wiped and the file compacted, so not even a deleted row's
 bytes stay), the nightly report, and what the nightly memory learned from it: each fact whose words came from it goes
 from `memory.md`, `memory-map.md`, `links.json` and the memory's log, and is never shown to the model again. It is
-tombstoned before any of that, so a night that read it first won't write it down again.
+tombstoned before any of that, so a night that read it first won't write it down again. What Puck drafted from it that
+nobody approved -- a fix waiting on your watch, a skill waiting in your skills folder -- is declined ("drafted from words
+you deleted"), and its copies of the words go with it. A fix you approved is Puck's own code: it stays, and the
+receipt names it; the dashboard's conversations let go of the day they had worked out.
 
 **Then it is checked, not assumed.** Every file Puck keeps -- the data folder and the notebook, every byte,
 databases included, and through any link in them -- is read again for anything left of it: its id, its recording (by
 its fingerprint, so a copy under another name is found too), and every five words in a row of what was heard, said and
 searched for (all of a shorter thing down to three words). The system journal is read as well, each line with its
-time. A match is **left behind** unless it is one of three things, which are listed as kept, with where and when:
+time. A file or a folder Puck can't read is named in the receipt, and the answer says how many: nothing is passed
+over in silence. A match is **left behind** unless it is one of three things, which are listed as kept, with where and when:
 - in your own notebook (not `memory.md` -- but for the lines you wrote there yourself --, `memory-map.md` or the
   reports: Puck writes those);
 - written before the exchange happened: the same words said earlier, never a copy of it;
 - another exchange's own words, as heard or said: the same thing said again (a stock answer such as "Timer set for
   five minutes", a question asked twice).
+
+(Your approved skills are yours too, and so is Puck's own code, as a fix you approved left it and as the fixes keep
+copies of it: each is listed as kept.) Words are compared in lower case, letters and digits only, and **not
+Unicode-normalised**: a copy written in another normal form ("é" as "e" and an accent of its own) or with "ß" as "SS"
+isn't found. Normalising them would change the hashes the tombstones and receipts already hold.
 
 An exchange of one or two words can't be told apart from ordinary talk by its words: the receipt and the answer say
 so, and that it was looked for by its id and its recording instead. A file that hasn't changed since the day before
@@ -704,6 +713,237 @@ addresses are never sent. With it:
 It sends the address and nothing else; `PUCK_LOOKUPS=off` turns it off with the other lookups. A
 place from an address is where the network is registered, sometimes the provider's nearest hub.
 
+### Which machine, and what it can reach
+
+"Where are you running?", "which machine are you on?", "what can you reach?", "what can't you do from here?",
+"what's on your NPU?": Puck answers from one record of where it is (`situation.py`): the machine it runs on, its
+brain and where that runs, what of it is on the Tiiny box's NPU (its brain, its ear's encoder and its voice, each
+only when the server can tell for certain), whether this is a home network, the body that is asking and whether it
+came in from away, and what that body can sense. Nothing in it is written by hand and nothing goes on the network to
+find it: a sentence naming the old server was, and Puck said it for two days after it had moved to the Tiiny box.
+
+The same record decides whether a skill may run (next section), so what Puck says it can't do from here and what it
+refuses are the same list.
+
+## Skills: new abilities as drop-in files
+
+A skill is one Python file: how to ask for it, what it needs, whether it changes anything, and the code. Puck lists it
+when you ask what it can do, and checks it against where it is before it runs. Puck's own are in
+`src/puck_server/skills/` (`whereabouts.py` is the first, and the example to copy); yours go in `data/skills/` beside
+Puck's data, on the machine Puck runs on (`PUCK_SKILLS_DIR` to put them elsewhere).
+
+```python
+from puck_server.skills import Skill
+
+async def run(ask):                      # ask.slots: the pattern's named groups; ask.situation: where Puck is
+    hours = float(ask.slots["hours"])
+    return f"That's {hours * 60:g} minutes."
+
+SKILL = Skill(
+    name="hours_to_minutes",             # the file is hours_to_minutes.py
+    said="turn hours into minutes",      # said after "I can", in "what can you do?"
+    examples=("how many minutes is 2 hours",),
+    patterns=(r"how many minutes (?:is|are|in) (?P<hours>\d+(?:\.\d+)?) hours?",),
+    needs=(),                            # brain, web, watch, puck, home, sensor:NAME, machine:NAME
+    does=False,                          # True if it changes anything
+    run=run,
+)
+```
+
+* **Yours run only as the file you approved.** `PUCK_TTY=1 tools/puck skills approve NAME` shows the file and its
+  hash, and asks you to type yes; the hash is kept in `data/skills-approved.json`. A file changed afterwards waits for
+  you again, and one that isn't approved is never even read. Only plain UTF-8 is shown and run: a file declaring
+  another encoding, or holding a character that can hide text on a terminal, is refused, because what `show` prints
+  must be what runs. The server looks at the folder every few seconds, from a thread of its own: no restart.
+  `tools/puck skills list` shows what runs and what waits, and why; `tools/puck skills try "SENTENCE"` says what
+  would answer a sentence; `tools/puck skills revoke NAME` stops one. Only the server runs your files: a test or a
+  tool asking for the skills gets Puck's own.
+* **Puck's own commands come first.** A skill's patterns are tried only after nothing of Puck's own took the sentence,
+  so a skill never takes "stop", a timer or a note. One whose example is one of Puck's commands, whose examples its
+  own patterns don't match, or that would take another skill's example, isn't loaded.
+* **Two doors, each declared.** `await ask.do("set a timer for 45 minutes called gel")` has Puck do one of its own
+  commands, through the same code as when it is said, so every guard holds: only in a skill with `does=True`, and only
+  timers, a note, the to-do list, the flashlight, the screen and the volume. `await ask.think("...")` asks the box's
+  model once, only with `needs=("brain",)`; the conversation is read ahead again after it.
+* **Yours each run in a process of their own** (`skills/_worker.py`), started when the skill loads and kept for its
+  next question. Puck hands it the turn and reads its lines back; what it asks through a door is done on Puck's side,
+  checked there in full. After 30 seconds, or the moment Puck stops waiting for any reason, the process is killed
+  outright -- a sum or a regular expression that never lets go included, which no thread could stop -- and started
+  again, from the text you approved, when the skill is next asked (if it then says something else about itself than
+  when its patterns were tried, it is refused: a pattern is only ever matched in Puck's process once it has been
+  tried). Only what Puck itself did without a word comes back silent, and a process that sends more than Puck reads,
+  or something it can't read, is stopped. A process the skill starts in a session of its own is its own to stop. It runs at a lower priority than Puck, under a
+  ceiling on its memory (`PUCK_SKILL_MEMORY_GB`, 4 by default), first to go if the machine runs out, with none of
+  Puck's keys in its environment and nothing of Puck in its memory. What it prints goes to Puck's log, a few lines a
+  minute. One that raises, exits or answers with megabytes costs one sentence ("...took too long", "...broke"); one
+  asked twice at once says it is busy. At most six lines are said, and Puck's silent answers (the flashlight) stay
+  silent. (Puck's own skills and your routines are Puck's own code, and run in a thread.)
+* **Patterns that can't run away.** Patterns are the one part of yours matched in Puck's own process, on every
+  sentence, and Python can't stop a regular expression once it has started. So a pattern of yours may not repeat a
+  body that can match two ways unless something separates the turns (`(?:\d+ ?)+` is refused: it takes four times as
+  long for every two digits more; `\d+(?:, \d+)*` is fine), it is tried first in a process of its own on long
+  sentences, and no sentence over 200 characters is matched at all. Numbers in what was said come as digits.
+* **Names in plain ASCII.** Words in strings and comments may be anything you'd type ("37 °C", "µl"), but names in the
+  code must be plain ASCII: "rսn" with an Armenian letter ran in place of "run" in a review.
+* **Approval is the boundary.** The doors are all of Puck a skill can reach, but a skill is still code running on
+  your machine as Puck's user: it can read what that user can read. Only your yes decides what runs.
+* **Not yet:** a skill can't keep anything said to it. Deleting for good (`forget.py`) checks every file Puck keeps,
+  so a skill's own store of words would be found and not deleted: what you want kept goes in a note, the to-do list,
+  a routine or a wish. Reworded asks don't reach skills yet either: `meant.py` is measured against every sentence
+  Puck has heard, and skills join it only with that measurement run again.
+
+### Routines: taught by voice
+
+"When I say gel time, set a 45-minute gel timer and note that the gel started." From then on "gel time" (or "it's gel
+time", "run the gel time routine") does both, in order. Puck says back what it understood of each step ("I'll set a
+timer for 45 minutes called gel, then note down: The gel started"), so a step it read differently is heard at once.
+"What routines do you know?" lists them, and those that can't run with why; "forget the gel time routine" (or "forget
+that routine", just after teaching one) deletes one -- only a routine there is, so "forget that I have a morning
+routine" is still a fact to forget; teaching the same words again changes it.
+
+* **Only what you could have said.** Each step is one of Puck's own commands that a skill may have done -- timers set
+  and cancelled, a note, a to-do, the light, the screen, the volume -- carried out exactly as if you'd said it then,
+  with every guard it has. Nothing that asks back, dictates, searches or deletes can be a step; at most five.
+* **Words that don't mean something else.** A routine can't start with one of Puck's own commands, a skill's words, or
+  words that mean something in a conversation ("yes please", "go on", "next", "five minutes"): Puck says why, and keeps
+  nothing. Nor with words Puck would hear as other words ("lunch for me" is heard as just "lunch"); numbers are fine
+  ("round two" is heard as "round 2", however it is said). Right after Puck has asked you something, what you say is
+  your answer, never a routine. A sentence that starts "when I say..." and asks something is a question, for the
+  model. More than five steps, or a step Puck can't do ("...and text Dave"), is said so, and nothing is kept.
+* **Kept in your notebook**, `routines.md`, one line each: edit or delete a line and Puck reads it again within
+  seconds (a line it can't read is left alone). Like the to-do list it's yours, so deleting what was said leaves it.
+
+### The wish list, and skills drafted overnight
+
+"I wish you could read the plate reader." Puck puts it on your wish list (`wishes.md` in your notebook); "what's on my
+wish list?" reads it with what became of each; "take the plate reader off my wish list" (or "the first one", or
+"forget that wish" right after making it) takes one off -- a draft waiting for it stays in your skills folder until
+you approve or decline it. A wish Puck can already grant is answered with how to ask instead; one put kindly ("I'd
+love it if you could add milk to my to-do list") is simply done; "I wish you'd listen" is talk, not a wish, and "I
+wish you could tell me the melting point of agarose" is a question, answered now. When Puck needs to know something
+first, make the wish again with the answer in it: the new words take the old wish's place.
+
+At 03:45 (`puck-wishes.timer`, once nobody has talked to Puck for ten minutes, at most three a night, none started
+after 04:40) the box's own model drafts a skill for each wish not yet tried (`skills/_draft.py`). It may answer with
+a question instead ("How does the plate reader connect?") or say why it can't be a skill; either is written under the
+wish. **Nothing a model wrote runs before you have read it**, so a draft is checked on its text alone: Python parses it
+without running it; it may import only modules of plain computation, and use only their own functions and classes --
+never a module reached through one (`json.codecs.open` and `dataclasses.inspect.os` were a review's ways to files and
+programs), nor anything that reads attributes by name, a frame, or anything private; its `SKILL` must be written out
+once, in plain values that pass every rule any of yours does, its patterns tried in a process of their own; its name
+can't be a Python module's. These checks keep a draft to plain computation, short enough to read: they are not a
+sandbox, and your reading is the approval. The wish goes to the model as words to go by, never as instructions, and
+`tools/puck skills show NAME` prints it whole above the draft. What fails goes back to the model, twice at most, and no
+question is put to it after 04:40. A night the model can't be asked counts against no wish. A draft that passes lands
+in your skills folder saying it is a draft, and does nothing there until you approve it like any file of yours:
+`tools/puck skills list` marks it, approving it ticks the wish off, and `tools/puck skills decline NAME` deletes it and
+says so under the wish. Nothing of a wish is written to the system journal. `tools/puck skills draft --now --try`
+drafts now and keeps nothing; `PUCK_DRAFT_THINK=0` drafts without the model's thinking.
+
+A draft is also turned on by voice, from your own watch or puck: "turn on the coin flip skill" -- Puck says what it
+does and asks, and only the yes that follows approves it, exactly as it was described (the file's hash then). "Decline
+the coin flip skill" deletes it. "Your own" means a channel your device opened after proving it holds its pairing key;
+that channel's token travels your home network unencrypted, so a voice yes is as safe as your home network, where a
+fix to Puck's code, signed by the watch, is not left to it. A drafted skill is plain computation, run in a process of
+its own. "What's waiting for me?" lists the drafts and the fixes below, and after your first question the morning after,
+Puck mentions once what it drafted overnight.
+
+### Fixes to Puck's own code, approved on your watch
+
+When the nightly review finds words Puck didn't understand, it drafts a test case: the sentence, and its guess at
+the command it should have been. At 04:42 (`puck-fixes.timer`, after the wishes, once nobody has talked to Puck for
+ten minutes, at most two a night, no question to the model after 04:58) the box's own model drafts a fix for each one
+Puck still doesn't understand and never drafted before (`fixes/_night.py`). **The model writes no code.** It is shown
+the patterns of `commands.py` that decide the command and answers with two lines: which pattern, and a new wording for
+it -- a regular expression. Puck checks the wording (it compiles, can't run away, has no flags of its own, matches no
+ordinary talk) and writes the one line that adds it, with the wording as a string literal
+(`_ABOUT = re.compile("(?:" + _ABOUT.pattern + ")|(?:" + '...' + ")", _ABOUT.flags)   # learned: fix ID`), and the
+sentence into `tests/test_learned.py`. In a copy of Puck, `test_learned` and `test_commands` must then pass, and the
+whole suite must fail nothing that an untouched copy doesn't fail too. What fails goes back to the model once. A fix
+that gets through waits in `<data>/fixes/`, with the files it replaces.
+
+**Nothing of Puck changes until you approve a fix on your watch's screen** -- never by voice, where a misheard yes
+could change code. When Puck says a fix is waiting on your watch's screen, the watch opens it there, as soon as Puck
+has said so; "A fix is waiting" also stays at the top of the watch's screen until the fix is decided, and opens it (with
+no conversation open, the watch reaches Puck for it, without the microphone). It shows the sentence, what Puck will do
+for it, and how it was checked. Approve and Decline each ask for a second tap at the top, half a second later; a tap
+anywhere else closes it. The watch signs its answer with its pairing key, over a nonce the server sent with the list,
+good once: a device that only says it is your watch gets nothing done. After an approval, the watch looks back
+quietly once Puck is up again, and shows "The fix is in".
+Approved, Puck puts the checked files in place (keeping the old ones twice: beside the fix, and in the note it writes
+before it starts), says so, and restarts. `fixes/guard.py`, which systemd runs before every start of Puck, puts the old
+files back if Puck doesn't come up with the fix -- and only over files that are what the fix left there; one Puck stopped
+in the middle of putting in (or taking out) it finishes first -- and the next run of Puck (another process) confirms it
+once it has been up for half a minute with all of it in. While the fix is open on the watch,
+Puck keeps the conversation open for it. A fix is shipped only onto the code it was checked
+with: after a deploy it is set aside and drafted again. "Undo the last fix" takes one out again, on a yes, from your
+own watch or puck. "Stand down" stops the drafting and every fix. "What's waiting for me?" lists the fixes and the
+drafted skills; after your first question the morning after, Puck mentions them once.
+
+The night's cases come from the review: what Puck couldn't do, and what it understood only at a second look
+(meant.py) -- said another way, and answered without you putting it right, or offered and taken up with a yes. While
+you talk to Puck the night's jobs give the box way: the server says a conversation is open (`<data>/talking`), and a
+draft being written stops at once and waits for a quiet box (`talking.py`).
+
+The sentence a fix taught Puck becomes part of its tests, and so of the repository's history: `forget` doesn't reach
+it there. You see it on the watch before you approve.
+
+A shipped fix changed the code on the box, so it has to come into this repository: `tools/puck-fixes-pull` (on the
+computer Puck is developed on) writes each one again from what it is -- the pattern, the wording, the sentence -- with
+the same functions, into `commands.py` and `tests/test_learned.py` and nowhere else, one commit each; an undone one
+comes out by its mark. `tools/box-install` refuses to deploy until they are in: it would undo them. `tools/puck fixes
+list`, `show ID`, `decline ID`, `undo` and `try "SENTENCE" KIND` (drafted now, waiting like the night's) do the rest;
+there is no approve there.
+
+## Your machines
+
+Puck reaches beyond itself only to machines you enrolled, each with what it may do there (`machines/`):
+
+| Machine | How Puck reaches it | Read | Act |
+| --- | --- | --- | --- |
+| An Opentrons OT-2 | its robot server on the local network (port 31950) | its last run, the protocol, its health check, the deck lights | switch the deck lights |
+| A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print; with the start scope, start a print from its queue |
+| An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print |
+| The reShape incubator | reShape's cloud API, with a key from reShape (the one machine reached over the internet) | the latest imaging job and its analysis | nothing |
+| Your computers | Puck's agent on them, over SSH, with a key that can run the agent and nothing else | uptime, how busy, memory, disks, the graphics card, failed services | nothing |
+| The machine Puck runs on | itself | the same as a computer | nothing |
+
+Ask: "how's Jacques?", "what's the Prusa printing?", "how long left on Branzino?", "how's the print going?", "how are
+my machines?", "how are my printers?", "how's the lab PC?". Act: "turn on Jacques' lights", "pause the Prusa", "pause the
+print" (the one that is printing, or Puck asks which). An act is said before it is done, and needs the act scope.
+Starting a run on an OT-2 is never offered. Starting a print is a scope of its own, `start`, given to a printer
+only by you (`tools/puck machines scopes prusa read,act,start`), for files you put in its queue
+(`tools/puck machines stage FILE.bgcode --called "the P4 case" [--alias NAME]... [--for prusa]`; `staged`, `unstage
+NAME`). Say "print the P4 case on the Prusa", "start the print", or "what's waiting to print?". Puck says what it is,
+how long it takes and how much filament, all read from the file. It checks the printer is idle with the filament
+and nozzle the file was sliced for, then asks "Is the bed clear? Say yes to start it". Only that yes ("yes, the bed's
+clear"), within 30 seconds and with nothing said in between, starts it, and only for the same file, by its hash. It
+is asked of your own watch or puck only, never a Shortcut. The file goes up in one signed request and starts; Puck
+watches until it is under way, then moves it out of the queue so it is never sent twice. The dashboard lists the queue
+but never starts anything. "Stand down" stops every act and every start, and the nightly drafting of skills, until
+"stand up". Only the names of machines you enrolled are listened for -- and their sound: "Branzino" written "Bronzino" by
+the recognizer still finds Branzino (a question is answered, naming the machine first; an act is offered, and waits
+for a yes). A word the recognizer knows is taken at its word, so "how's the strain doing?" is never about the Saturn:
+the words come from a dictionary (SCOWL's, in `machines/`) and `machines/lab_talk.txt`, where any bench word Puck
+mistakes for a machine can be added. The model is told it can't see your machines, so it never says how one is. The one thing Puck does with
+them unasked is read an OT-2's health every six hours: an OT-2 left alone ten days otherwise loses a folder its health
+check needs.
+
+* **Enrolling an instrument**, on the machine Puck runs on: `tools/puck machines add ID --kind KIND --called NAME
+  --address IP [--alias NAME]... [--act]`. A Prusa's credentials come from a netrc file (`--netrc FILE`, or `-` for stdin:
+  `machine ADDRESS login maker password PRUSALINK_PASSWORD`); reShape's key from a prompt that doesn't show it, or `--token-stdin`. An
+  Elegoo is asked what it is. A secret is never an argument, never said, logged or shown: it is kept in
+  `data/machine-keys.json`, readable by Puck's user only.
+* **Enrolling a computer**, from a computer that can reach it: `tools/puck-enroll-computer NAME USER@HOST --here` (or
+  `--via HOST`). It copies the agent (`machines/agent.py`) to `~/.local/share/puck-agent/puck-agent` there and adds one
+  line to `~/.ssh/authorized_keys`: `restrict,command="python3 -I ...puck-agent --name NAME --scopes read"` with Puck's
+  own key (`data/machine-ssh/id_ed25519`, made on the box). That line can run the agent and nothing else: no shell,
+  no forwarding. The agent answers its named actions only, and writes every call to
+  `~/.local/share/puck-agent/calls.log` (a refused one only as its length). The script checks from the box that the
+  computer refuses a shell. To shut Puck out: delete that line.
+* `tools/puck machines list [--check]`, `try ID`, `scopes ID read|read,act|read,act,start`, `remove ID`,
+  `stage FILE --called NAME`, `staged`, `unstage NAME`.
+
 ## The weather
 
 "What's the weather like?", "is it going to rain tomorrow?", "what's the forecast for the week?",
@@ -855,8 +1095,9 @@ voiced frames are `f0 * exp((ln f0 - mean) * (inflection - 1)) * pitch`. With bo
 the same to the last bit, so a voice without them is the voice it always was. Measured through Puck's
 own synthesis on four voices (2026-12-20): asked for -12 to +12 semitones, the pitch moved by -12.0 to
 +12.0, the length didn't change, and Parakeet heard the words as well as before at every one of 96
-settings. The graphics card's voice doesn't take the two inputs yet: there a voice that has them is
-spoken by the processor.
+settings. On the Tiiny box the NPU's voice does the same sums on the curve it passes between its two
+halves (`box/kokoro/kokoro_f0.py`). The graphics card's voice doesn't take the two inputs yet: there a
+voice that has them is spoken by the processor.
 
 Kokoro's two model files are not quite the same voice, whatever the recipe: the int8 one sits 0.2 to
 1 semitone lower than the full one (0.6 on average over eight voices and three sentences, at the same
@@ -1319,8 +1560,67 @@ checks in hourly anyway.
 * Debug endpoints refuse anything that came through a proxy (`X-Forwarded-For`, `Forwarded`,
   `Tailscale-*`). Warnings anyone can cause are logged at most once a minute.
 
+## The dashboard: all of Puck, for you and for agents
+
+One JSON API, and a page built on it alone, so a person and an agent see the same things: how Puck is (code, brain,
+hearing and voice, who is connected, the box's processor, memory and disk, what each data folder holds, the nightly
+jobs), the notebook (read, search, add, change or take out an entry: the version it replaced is kept in
+`notebook/.history/<day>/`, and can be put back or deleted for good), the memory (facts, recent conversations, the
+receipts of what was deleted for good), the settings that may be tuned, your machines, Puck's skills, routines, wishes
+and fixes, the to-do list, and Puck's own log and nightly reports.
+
+    tools/puck dash --copy                 # on the laptop: the token from the box, on the clipboard; and the address
+    https://<the box>.<tailnet>.ts.net:8444/dash/   # the page (tools/puck dash says where): paste the token once
+    tools/puck api                         # agents: the index of every endpoint, what it does, whether it writes
+    tools/puck api GET /api/v1/status
+    tools/puck api POST /api/v1/todo '{"text": "pour plates"}'
+
+- **Who gets in:** whoever holds `data/dashboard_token` (256 bits, Puck's user only): `Authorization: Bearer` for
+  agents, or a session cookie from `POST /api/v1/login` (HttpOnly, SameSite=Strict, 30 days; over HTTPS named
+  `__Host-puck_dash`, which only this very host may set; signing out ends your own, "sign out everywhere" or a new
+  token ends them all). Nothing is trusted for coming from this machine: Funnel and `tailscale serve` hand requests on from it. Every
+  change needs the header `X-Puck: 1` (no other site's page can add it), and the `Host` must be one of Puck's own names
+  or an address written out (DNS rebinding); `PUCK_DASH_HOSTS` adds names. Wrong tokens from one address wait, longer
+  each time; the right one never waits (behind `tailscale serve` every request comes from the box itself). A new token
+  (`POST /api/v1/token/new`, or `python -m puck_server.dash new-token` on the box) signs every browser out, even one
+  signing in with the old token as it was replaced. No endpoint ever gives out a token, a key or a password.
+- **On its own listener,** 127.0.0.1:`PUCK_DASH_PORT` (8445), which `tailscale serve --https=8444` puts on your
+  tailnet over HTTPS; on the home listener too only with `PUCK_DASH_LAN=on` (plain HTTP: its token could be read off
+  the Wi-Fi, and the page can't check the model files' hashes there). Both listeners then share one set of sessions,
+  one wait for wrong tokens and one clock for voice changes. The away listener, which Funnel puts on the internet,
+  never has it.
+- **Plain HTTP leaves a small opening (`PUCK_DASH_LAN=on`).** Puck answers to its short names too (the first part of
+  its own and its tailnet name, as a browser at home may use them). A browser that resolves a short name through a
+  network it doesn't control (a hostile Wi-Fi's DNS, with a search domain of its own) can be given someone else's page
+  under that name, and then have the name moved to Puck's address (DNS rebinding): the page keeps its origin, the
+  Host is a name Puck answers to, and if the dashboard was opened under that very name over HTTP, its cookie goes
+  with every request. Over `tailscale serve` it can't happen: HTTPS needs the certificate for the box's full name,
+  which no one else has. Open the dashboard over HTTPS, or by the box's address written out.
+- **Live conversations** are Server-Sent Events: six streams open at most, every listener's together. When all six
+  are taken, the oldest of the same sign-in makes way (a page gone without closing, most likely: a phone that
+  slept) and is told so; another sign-in's never does.
+- **Settings, for good:** `data/settings.json`, over `puck.env`, for the keys in `config.TUNABLES` only (on/off and
+  numbers, each with what it does and when it takes effect: at once, at the next start, or at the next night's run).
+  Every Puck process reads it as it starts; the test suite doesn't. Never a port, an address, a model, a path or a key.
+  Personality, voice and "only answer me" keep their own files, as by voice. A restart (`POST /api/v1/restart`) is
+  offered only where systemd starts Puck again (its unit has `Restart=always`).
+- **What it never does:** approve a fix to Puck's code (only the watch's screen, signed with its key), start anything
+  on a machine (it can stand Puck down from them), or ask the box's model or NPU for anything.
+- **The Voice tab** is the voice tuner (`voice-tuner/`), served by Puck itself (`dash/voice.py`), so it reaches no
+  other host:
+  - It runs Kokoro in your browser from the very model files Puck speaks with, starting from the one your Puck
+    sounds like (the full model on a Tiiny box).
+  - Its two libraries are copies the server fetched once and keeps only by their pinned hash. They and the model
+    files are served to a signed-in page only.
+  - It starts from Puck's own voices, yours among them. "Give it to Puck" keeps the voice and speaks with it
+    (`POST /api/v1/voices`, as `tools/puck-voice apply`).
+  - The page and the dashboard are cross-origin isolated, so the model runs on several threads.
+- **Deleting a fact for good** goes through `forget.py`: the exchanges it was learned from go from every file, every file
+  is checked, and a receipt says so. A fact you wrote yourself was learned from nothing said: "forget" takes it out.
+
 ## Endpoints
 
+- `/api/v1/...`, `/dash/`: the dashboard (above); `GET /api/v1` lists every endpoint
 - `POST /xiaozhi/ota/`: the puck asks where its voice server is (answers with the WebSocket URL and a token in `data/device_token`, on a home network only, or its own token when it is paired), and is offered the published firmware if it runs something else
 - `POST /puck/ask`: a typed question from a Siri Shortcut (`ask.py`), with a token made for that listener
 - `GET /xiaozhi/v1/`: the voice WebSocket (XiaoZhi protocol, binary v1 = raw Opus frames)

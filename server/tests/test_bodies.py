@@ -6,6 +6,7 @@ import json
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +80,9 @@ class WhatPuckIsTold(unittest.TestCase):
         self.assertIn("on your wrist", on_wrist)
         self.assertNotIn("ESP32", on_wrist)
         self.assertIn("I think with Qwen", on_wrist)
-        self.assertEqual(bodies.about(bodies.Body(), settings), settings.about)
+        on_the_bench = bodies.about(bodies.Body(), settings)
+        self.assertIn("ESP32-S3", on_the_bench)   # (said by the body, not by the prompt every body shares: 2026-12-21)
+        self.assertIn("I think with Qwen", on_the_bench)
 
 
 class TheLog(unittest.TestCase):
@@ -171,7 +174,9 @@ class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
             if hello is WATCH_HELLO:
                 self.assertIn("your home network", s._about_net())
                 s.links = object()
-                self.assertIn("on your wrist, and I reach the server over the internet", s._about_net())
+                # (the machine Puck really runs on: it named the wrong machine for two days after moving to a Tiiny box)
+                with mock.patch("puck_server.homenet.on_the_box", return_value=True):
+                    self.assertIn("on your wrist, and I reach your Tiiny box over the internet", s._about_net())
                 s.links = None
             await s.close()
 

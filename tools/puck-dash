@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Puck's dashboard, from this machine (tools/puck dash, tools/puck api).
+
+  tools/puck dash               fetch the dashboard's token from the box into ~/.config/puck/dashboard-token (0600),
+                                and say where to open the page
+  tools/puck dash --copy        ...and put the token on the clipboard, to paste into the page once
+  tools/puck dash --show        ...and print it
+  tools/puck api                the API's index: every endpoint, what it does, whether it changes anything
+  tools/puck api GET /api/v1/status
+  tools/puck api POST /api/v1/todo '{"text": "pour plates"}'
+
+The dashboard is at https://<the box's tailnet name>:8444 (`tailscale serve` on the box, for your tailnet only; this
+machine must be on it too): tools/puck dash asks the box for that name. PUCK_DASH_URL overrides the whole address
+(http://192.0.2.5:8000 reaches the box's home listener, when PUCK_DASH_LAN=on there). The token travels over ssh only;
+tools/puck api sends it to that address in a header, over HTTPS, and never prints it."""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CONF = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck")
+TOKEN = CONF / "dashboard-token"
+URL_FILE = CONF / "dashboard-url"
+HTTPS_PORT = 8444   # tailscale serve --https=8444 on the box (Funnel can't take this port: never public)
+TS = "/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock"
+
+
+def box() -> dict:
+    found = {k: v for k, v in os.environ.items() if k in ("BOX", "BOX_SSH_PORT", "BOX_DIR")}
+    try:
+        for line in (CONF / "box").read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() in ("BOX", "BOX_SSH_PORT", "BOX_DIR") and k.strip() not in found:
+                found[k.strip()] = shlex.split(v)[0] if v.strip() else ""
+    except OSError:
+        pass
+    return found
+
+
+def base_url() -> str:
+    if os.environ.get("PUCK_DASH_URL"):
+        return os.environ["PUCK_DASH_URL"].rstrip("/")
+    try:
+        return URL_FILE.read_text().strip().rstrip("/")
+    except OSError:
+        pass
+    return tailnet_url()
+
+
+def tailnet_url() -> str:
+    """https://<the box's name on the tailnet>:8444, as the box's own Tailscale gives it."""
+    b = box()
+    if not b.get("BOX"):
+        sys.exit("tools/puck dash: no BOX in ~/.config/puck/box, and no PUCK_DASH_URL: where is Puck?")
+    done = subprocess.run(["ssh", "-p", b.get("BOX_SSH_PORT") or "22", "-o", "BatchMode=yes", b["BOX"],
+                           f"{TS} status --json"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        name = str(json.loads(done.stdout)["Self"]["DNSName"]).rstrip(".")
+    except (ValueError, KeyError, TypeError):
+        name = ""
+    if not name:
+        sys.exit("tools/puck dash: the box's Tailscale didn't say its name (is it signed in?)")
+    return f"https://{name}:{HTTPS_PORT}"
+
+
+def keep(path: Path, text: str) -> None:
+    CONF.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
+    os.replace(tmp, path)
+
+
+def fetch_token() -> str:
+    b = box()
+    if not b.get("BOX"):   # Puck on this machine itself
+        here = Path(__file__).resolve().parent.parent / "server"
+        done = subprocess.run([str(here / ".venv" / "bin" / "python"), "-m", "puck_server.dash", "token"], cwd=here,
+                              capture_output=True, text=True, timeout=60)
+    else:
+        where = shlex.quote(b.get("BOX_DIR") or "/data/puck")
+        remote = (f"cd {where}/server && set -a && . ../puck.env && set +a && "
+                  f"exec .venv/bin/python -m puck_server.dash token")
+        done = subprocess.run(["ssh", "-p", b.get("BOX_SSH_PORT") or "22", "-o", "BatchMode=yes", b["BOX"], remote],
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    token = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
+    if done.returncode != 0 or len(token) < 32:
+        sys.exit(f"tools/puck dash: couldn't fetch the token: {done.stderr.strip()[-300:] or 'no answer'}")
+    return token
+
+
+def dash(args: list[str]) -> int:
+    token = fetch_token()
+    keep(TOKEN, token)
+    url = os.environ.get("PUCK_DASH_URL", "").rstrip("/") or tailnet_url()
+    keep(URL_FILE, url)
+    print(f"the dashboard:  {url}/dash/")
+    print(f"its token:      {TOKEN} (paste it into the page once; agents: tools/puck api)")
+    if "--copy" in args:
+        for tool in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["pbcopy"]):
+            if shutil.which(tool[0]):
+                # (its own output away: wl-copy stays behind to serve the clipboard, and held a caller's pipe open)
+                subprocess.run(tool, input=token, text=True, timeout=10, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+                print("on the clipboard now")
+                break
+        else:
+            print("no clipboard tool here (wl-copy, xclip, xsel): use --show")
+    if "--show" in args:
+        print(token)
+    return 0
+
+
+def api(args: list[str]) -> int:
+    method, path = (args[0].upper(), args[1]) if len(args) >= 2 else ("GET", "/api/v1")
+    if not path.startswith("/"):
+        path = "/" + path
+    body = None
+    if len(args) >= 3:
+        try:
+            body = json.dumps(json.loads(args[2])).encode()
+        except ValueError:
+            sys.exit("tools/puck api: the body must be JSON")
+    try:
+        token = TOKEN.read_text().strip()
+    except OSError:
+        token = fetch_token()
+        keep(TOKEN, token)
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if method != "GET":
+        headers |= {"X-Puck": "1", "Content-Type": "application/json"}
+        body = body or b"{}"
+    req = urllib.request.Request(base_url() + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            out, status = r.read(), r.status
+    except urllib.error.HTTPError as e:
+        out, status = e.read(), e.code
+    except OSError as e:
+        sys.exit(f"tools/puck api: Puck isn't answering at {base_url()}: {e}")
+    try:
+        print(json.dumps(json.loads(out), indent=1, ensure_ascii=False))
+    except ValueError:
+        print(out.decode(errors="replace"))
+    return 0 if 200 <= status < 300 else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in ("dash", "api"):
+        sys.exit(__doc__)
+    sys.exit(dash(sys.argv[2:]) if sys.argv[1] == "dash" else api(sys.argv[2:]))

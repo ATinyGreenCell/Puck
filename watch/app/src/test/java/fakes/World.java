@@ -5,7 +5,7 @@ public class World {
     public static final List<String> log = Collections.synchronizedList(new ArrayList<>());
     public static volatile long t0 = System.nanoTime();
     public static void say(String s) { String l = String.format("%6d ms  %s", (System.nanoTime() - t0) / 1_000_000, s); log.add(l); System.out.println(l); }
-    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); contexts = 0; android.net.nsd.NsdManager.reset(); }
+    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); contexts = 0; online = true; notifyRefused = false; pending.clear(); shown.clear(); denied.clear(); started.clear(); wakeLocks.set(0); android.net.nsd.NsdManager.reset(); }
     // alarms: id -> when
     public static final Map<String, Long> alarms = new ConcurrentHashMap<>();
     public static final Set<Integer> notes = ConcurrentHashMap.newKeySet();
@@ -22,4 +22,12 @@ public class World {
     /** Names the stand-in Wi-Fi resolves, to addresses ("127.0.0.2"): never a real lookup for these. */
     public static final Map<String, List<String>> names = new ConcurrentHashMap<>();
     public static volatile int contexts;   // made with createConfigurationContext
+    public static final java.util.concurrent.atomic.AtomicInteger wakeLocks = new java.util.concurrent.atomic.AtomicInteger();   // held now
+    public static final List<String> started = new CopyOnWriteArrayList<>();   // foreground services started (by class), not stopped since
+    public static final Set<String> denied = ConcurrentHashMap.newKeySet();   // permissions not allowed (checkSelfPermission)
+    public static volatile boolean notifyRefused;   // the system refuses to post a notification (a revoked permission)
+    public static final Map<Integer, android.app.Notification> shown = new ConcurrentHashMap<>();   // notifications up, by id
+    public static final Map<String, Object> pending = new ConcurrentHashMap<>();   // PendingIntents made, the newest of each key
+    public static volatile boolean online = true;   // a network up by itself (ConnectivityManager.getActiveNetwork)
+    public static final List<Object> audioCallbacks = new CopyOnWriteArrayList<>();   // watching which speaker is there (kept by reset(): a client registers as it is made)
 }

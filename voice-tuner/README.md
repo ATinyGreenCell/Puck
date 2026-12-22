@@ -152,6 +152,28 @@ A host whose pages may not reach other hosts (a sandboxed frame, an offline mach
   They are in `server/models` of a Puck install and at github.com/thewh1teagle/kokoro-onnx/releases
   (`model-files-v1.0`). Choose them or drop them on the page; they stay in that browser.
 
+### On Puck's dashboard
+
+The dashboard's Voice tab (`server/src/puck_server/dash/voice.py`) is this page, served by Puck itself, and it
+reaches no other host:
+
+- It sends the page with the headers that isolate it (so no service worker), and a policy that runs WebAssembly
+  and nothing from anywhere else.
+- In place of the inline block it sends `config.js`, which points `VoiceTuner.paths` at copies of the two libraries
+  and gives `VoiceTuner.host`. The server fetches those copies once, from the versions above, and keeps them only
+  when their sha256 is the one it pins.
+- `VoiceTuner.host` is `{files, has, puck, engine, prefer}`:
+  - `files` and `has`: where Puck's own model files are, and which it has.
+  - `puck`: Puck's voices API, `/api/v1/voices`.
+  - `engine`: the engine Puck speaks with.
+  - `prefer`: the model file whose melody Puck's voice follows. That is the full one when a Tiiny box's NPU or a
+    graphics card speaks, which is why that model is listed first there.
+
+With a host, the page offers only the models the host has, fetches them from it with the page's own sign-in, and
+lists Puck's own voices to start from, yours among them, with the one it speaks with marked. "Give it to Puck"
+keeps the voice and switches Puck to it, as `tools/puck-voice apply` does. Without a host, which is the public page,
+none of that is there.
+
 ## Adding a model
 
 Voice models change quickly, so the page knows nothing about Kokoro. Everything about one model lives in one file
@@ -170,7 +192,9 @@ An engine is an object pushed onto `VoiceTuner.engines`:
 
   voices: [{ id: "voice_a", name: "Voice A", group: "English · female", hz: 190 }],   // hz: optional
   presets: [{ name: "plain", about: "as it comes", recipe: { mix: { voice_a: 1 }, speed: 1 } }],   // the first: where the page starts
-  models: [{ id: "small", label: "Small", bytes: 60e6, note: "..." }],          // the first: the default
+  models: [{ id: "small", label: "Small", bytes: 60e6, note: "...",
+              hosted: ["my-model.onnx"] }],   // the first: the default. hosted: the names a host may serve it under
+                                              // (the engine checks what comes against its own hash for each)
   files: ["my-model.onnx"],      // names it takes when a person hands the files over instead
   where: "Where a person can get those files.",
 
@@ -196,6 +220,7 @@ What the page gives it (`io`):
 | `io.given(name)`, `io.has(name)` | a file a person handed over under that name, or whether there is one |
 | `io.script(url)`, `io.module(url)` | load a classic script, or import a module |
 | `io.paths` | where the shared libraries are (`VoiceTuner.paths`) |
+| `io.hosted(names)` | on a host that holds the model's files (Puck's dashboard): the first of `names` it has, `{name, url}`, or null; `io.hosted` itself is null on the public page |
 
 What the page does for every engine, so an engine never has to: the formant shift, the tone, the loudness, the
 measurements, the melody, saving and loading. An engine with a pitch curve gets exact pitch readings; without one

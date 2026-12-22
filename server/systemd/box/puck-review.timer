@@ -1,0 +1,10 @@
+[Unit]
+Description=Puck's nightly review, at 03:30 (on the Tiiny box)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

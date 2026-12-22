@@ -1,0 +1,57 @@
+#!/bin/bash
+# Puts Puck's agent on one of your computers, lets Puck in to run that and nothing else, and enrols it on the box.
+#   tools/puck-enroll-computer NAME USER@HOST --here    [--called SPOKEN] [--alias OTHER]...   this computer
+#   tools/puck-enroll-computer NAME USER@HOST --via SSH [--called SPOKEN] [--alias OTHER]...   another one
+# USER@HOST is how the box reaches it (you@laptop); --via is how this computer does (laptop, from ~/.ssh/config).
+#
+# It asks the box for Puck's own key (tools/puck machines pubkey), copies the agent (server/src/puck_server/machines/
+# agent.py) to ~/.local/share/puck-agent/puck-agent there, and adds ONE line to its ~/.ssh/authorized_keys --
+#     restrict,command="python3 -I ~/.local/share/puck-agent/puck-agent --name NAME --scopes read" ssh-ed25519 ...
+# -- in place of an earlier line of Puck's for the same NAME, leaving every other line as it was. Then it enrols the
+# computer on the box, and checks from the box that it answers "status" and refuses a shell.
+# To undo: delete that line (grep puck-agent ~/.ssh/authorized_keys there) and tools/puck machines remove NAME.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+[ $# -ge 3 ] || { sed -n '2,4p' "$0" | cut -c3-; exit 2; }
+name=$1 reach=$2; shift 2
+via="" local=""
+called=$name aliases=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --here) local=1; shift;;
+        --via) via=$2; shift 2;;
+        --called) called=$2; shift 2;;
+        --alias) aliases+=(--alias "$2"); shift 2;;
+        *) echo "unknown option $1" >&2; exit 2;;
+    esac
+done
+[[ $name =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || { echo "NAME: lower-case letters, digits, - and _" >&2; exit 2; }
+[[ $reach =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$ ]] || { echo "USER@HOST, as the box reaches it" >&2; exit 2; }
+[ -n "$local$via" ] || { echo "--here, or --via how this computer reaches it" >&2; exit 2; }
+
+pub=$("$here/tools/puck" machines pubkey)
+[[ $pub =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+\ [A-Za-z0-9._-]+$ ]] || { echo "the box gave no key I can use" >&2; exit 1; }
+agent=$(base64 -w0 "$here/server/src/puck_server/machines/agent.py")
+script=$(cat <<SCRIPT
+set -euo pipefail
+d=\$HOME/.local/share/puck-agent
+mkdir -p "\$d" ~/.ssh && chmod 700 "\$d" ~/.ssh
+printf '%s' '$agent' | base64 -d > "\$d/puck-agent.new" && chmod 500 "\$d/puck-agent.new"
+mv -f "\$d/puck-agent.new" "\$d/puck-agent"
+py=\$(command -v python3)
+for p in "\$HOME" "\$HOME/.local" "\$HOME/.local/share"; do   # (anyone else able to write here could swap the agent)
+    [ -z "\$(find "\$p" -maxdepth 0 -perm /022 2>/dev/null)" ] || { echo "\$p can be written by others: fix that first" >&2; exit 1; }
+done
+touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+ak=\$(readlink -f ~/.ssh/authorized_keys)   # (written where it really is: a link to it stays a link)
+{ grep -v -F -- "puck-agent --name $name --" "\$ak" || true
+  printf '%s\n' "restrict,command=\"\$py -I \$d/puck-agent --name $name --scopes read\" $pub"; } > "\$ak.puck"
+chmod 600 "\$ak.puck" && mv -f "\$ak.puck" "\$ak"
+echo "the agent and Puck's line are in place on \$(hostname)"
+SCRIPT
+)
+if [ -n "$local" ]; then printf '%s\n' "$script" | bash -s
+else printf '%s\n' "$script" | ssh -o BatchMode=yes "$via" bash -s; fi
+
+"$here/tools/puck" machines add "$name" --kind computer --called "$called" --address "$reach" "${aliases[@]}"
+"$here/tools/puck" machines refuses-shell "$name"
