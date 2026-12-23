@@ -897,7 +897,9 @@ class Computers(Folder, unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(computers.COMPUTER, "ssh_args", ssh_args):
             reading = await computers.COMPUTER.status(m, {})
             self.assertTrue(reading.lines[0].startswith("Labpc has been up"), reading.lines)
-            self.assertTrue(reading.lines[-1] == "Nothing has failed." or "failed" in reading.lines[-1])
+            # (or it couldn't be asked, as in a container without systemd: GitHub's runner, 2026-12-23)
+            self.assertTrue(reading.lines[-1] in ("Nothing has failed.", "I can't tell whether a service has failed there.")
+                            or "failed" in reading.lines[-1], reading.lines)
             log = Path(self.tmp.name, ".local/share/puck-agent/calls.log")
             log.unlink()
             log.mkdir()   # (a call it can't write down: refused, and said as that -- not "it may be off")

@@ -275,6 +275,7 @@ class AYesWithMore(OnAWatch):
     def setUp(self):
         super().setUp()
         for patch in (mock.patch.object(notebook, "NOTEBOOK_DIR", Path(self.tmp.name) / "notebook"),
+                      mock.patch.object(memory, "STATE_DIR", Path(self.tmp.name) / "memory"),   # (else the real one is written)
                       mock.patch.dict(ask._ASKED, clear=True)):
             patch.start()
             self.addCleanup(patch.stop)

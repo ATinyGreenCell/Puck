@@ -84,7 +84,10 @@ class TalkedTo(Pages):
         return turn
 
     def record(self, at: datetime, heard: str, seconds: float = 2.1) -> Path:
-        return audio_archive.save(np.zeros(int(seconds * audio_archive.RATE), np.float32) + 0.1, heard, self.data / "audio", at)
+        # Asked for, because test_session turns recordings off for the whole process the moment it is imported, and in
+        # one run of every module (as GitHub runs them) that leaves these tests nothing to play (2026-12-23).
+        with mock.patch.object(audio_archive, "ENABLED", True):
+            return audio_archive.save(np.zeros(int(seconds * audio_archive.RATE), np.float32) + 0.1, heard, self.data / "audio", at)
 
 
 class WithVoices(Pages):

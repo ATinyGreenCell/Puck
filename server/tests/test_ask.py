@@ -436,7 +436,8 @@ class WhatPuckAskedThem(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        for p in (mock.patch.object(notebook, "NOTEBOOK_DIR", Path(tmp.name)), mock.patch.dict(ask._ASKED, clear=True)):
+        for p in (mock.patch.object(notebook, "NOTEBOOK_DIR", Path(tmp.name)), mock.patch.dict(ask._ASKED, clear=True),
+                  mock.patch.object(memory, "STATE_DIR", Path(tmp.name) / "memory")):   # (else the real one is written)
             p.start()
             self.addCleanup(p.stop)
         memory.add("My tomatoes are Moneymaker")
