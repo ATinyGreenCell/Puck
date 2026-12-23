@@ -557,7 +557,8 @@ class TwoRecordingsOfOneName(Reported):
         with open(rich, "a") as f:
             line |= {"id": "", "events": [e for e in line["events"] if e["kind"] == "audio"]}
             f.write(json.dumps(line) + "\n")
-        self.assertEqual(self.found_again(receipt), [(forget._shown(p), "id") for p in (next_day, rich)])
+        # (in whatever order the files are walked: the two came back the other way round on GitHub, 2026-12-23)
+        self.assertEqual(sorted(self.found_again(receipt)), sorted((forget._shown(p), "id") for p in (next_day, rich)))
 
 
 class WhileSomethingElseIsAnswered(Heard):
