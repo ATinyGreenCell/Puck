@@ -28,9 +28,10 @@ from . import talking
 from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, skills
 from .machines import sticks as stick_hub
+from .machines import stickware
 from .away import Away, Links
 from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
-from .config import DATA_DIR, Settings
+from .config import DATA_DIR, Settings, own_token
 from .lookup import Web
 from .session import ENTRY_REMEMBERED, GREETINGS, Session  # noqa: F401 (GREETINGS: the ones tests check are cached)
 from .session import drop_print_offer, keep_note, write_unsaved
@@ -1477,6 +1478,14 @@ def _require_local_debug(request: web.Request) -> None:
             text="local debug only: POST to http://127.0.0.1:<port>/... with the header X-Puck-Debug: 1\n")
 
 
+def _require_own_user(request: web.Request) -> None:
+    """The same, and Puck's own user: only it can read data/own_token (config.own_token)."""
+    _require_local_debug(request)
+    mine = own_token()
+    if not mine or not away_mod.same(request.headers.get("Authorization", ""), f"Bearer {mine}"):
+        raise web.HTTPForbidden(text="Puck's own user only: the Authorization header carries data/own_token\n")
+
+
 _ASKS: dict[str, list[float]] = {}
 
 
@@ -1517,11 +1526,9 @@ async def ask_by_text(request: web.Request) -> web.Response:
 async def forget_local(request: web.Request) -> web.Response:
     """POST /puck/local/forget {"turns": [{"day": "2026-12-20", "at": "...", "heard": "...", "turn": "..."}],
     "journal": true}: delete these exchanges for good (forget.py) here, where Puck's memory of the conversation is,
-    check every file, and answer with the receipt. This machine, and Puck's own user (the device token, which only it
-    can read), only. All of them, however many: one that isn't found is counted in the receipt ("not_found")."""
-    _require_local_debug(request)
-    if not away_mod.same(request.headers.get("Authorization", ""), f"Bearer {request.app['ctx'].settings.token}"):
-        raise web.HTTPForbidden(text="Puck's own user only: the Authorization header carries data/device_token\n")
+    check every file, and answer with the receipt. This machine, and Puck's own user (data/own_token, which only it can
+    read), only. All of them, however many: one that isn't found is counted in the receipt ("not_found")."""
+    _require_own_user(request)
     body = await _body(request)
     wanted = body.get("turns") if isinstance(body.get("turns"), list) else []
     ctx: Context = request.app["ctx"]
@@ -1547,6 +1554,58 @@ async def forget_local(request: web.Request) -> web.Response:
     stripped = forget_mod.strip_conversations(gone, ctx)   # here, on the server's own thread
     receipt = await asyncio.to_thread(forget_mod.forget, gone, body.get("journal") is not False, stripped, len(wanted))
     return web.json_response(receipt)
+
+
+async def sticks_local(request: web.Request) -> web.Response:
+    """POST /puck/local/sticks: the Puck sticks connected now, and what each runs. This machine only."""
+    _require_local_debug(request)
+    return web.json_response({"sticks": stick_hub.status()})
+
+
+async def stick_program(request: web.Request) -> web.StreamResponse:
+    """POST /puck/local/sticks/program?stick=NAME, the program as the body: the stick runs it from now on, if it works
+    there (machines/stickware.py)."""
+    _require_own_user(request)
+    data = bytearray()
+    async for some in request.content.iter_any():
+        data += some
+        if len(data) > stickware.MAX_IMAGE:
+            raise web.HTTPRequestEntityTooLarge(stickware.MAX_IMAGE, len(data))
+    return await _stick_job(request, stickware.update_with(bytes(data)))
+
+
+async def stick_back(request: web.Request) -> web.StreamResponse:
+    """POST /puck/local/sticks/back?stick=NAME: the stick runs the program it had before this one."""
+    _require_own_user(request)
+    return await _stick_job(request, stickware.back)
+
+
+async def stick_allow(request: web.Request) -> web.StreamResponse:
+    """POST /puck/local/sticks/allow?stick=NAME&devices=2457:1002,...: the USB devices the stick serves from now on."""
+    _require_own_user(request)
+    return await _stick_job(request, stickware.allow_with(request.query.get("devices", "").split(",")))
+
+
+async def _stick_job(request: web.Request, job) -> web.StreamResponse:
+    """Done in a task of its own, which goes on when whoever asked is cut off. The answer is a line of JSON for each
+    step, as it happens: {"say": "..."}, and "ok" in the last."""
+    lines: asyncio.Queue[dict] = asyncio.Queue()
+    task = asyncio.create_task(stickware.run(request.query.get("stick", ""), job, lines.put_nowait))
+    _STICK_JOBS.add(task)
+    task.add_done_callback(_STICK_JOBS.discard)
+    resp = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+    await resp.prepare(request)
+    while True:
+        line = await lines.get()
+        try:
+            await resp.write(json.dumps(line).encode() + b"\n")
+        except ConnectionError:       # (whoever asked is gone)
+            return resp
+        if "ok" in line:
+            return resp
+
+
+_STICK_JOBS: set[asyncio.Task] = set()
 
 
 async def mark_flashed(request: web.Request) -> web.Response:
@@ -2231,6 +2290,10 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/debug/update", request_update)
     app.router.add_post("/puck/debug/flashed", mark_flashed)
     app.router.add_post("/puck/local/forget", forget_local)
+    app.router.add_post("/puck/local/sticks", sticks_local)
+    app.router.add_post("/puck/local/sticks/program", stick_program)
+    app.router.add_post("/puck/local/sticks/back", stick_back)
+    app.router.add_post("/puck/local/sticks/allow", stick_allow)
     app.router.add_post("/puck/ask", ask_by_text)
     app.router.add_post("/puck/debug/reset-offer", reset_offer)
     app.router.add_post("/puck/debug/snapshot", request_snapshot)
@@ -2508,6 +2571,7 @@ def main() -> None:
     # line in, one line out); if it ever fails outright the synthesizer raises, and that is logged.
     logging.getLogger("phonemizer").setLevel(logging.ERROR)
     settings = Settings.load()
+    own_token(make=True)
     ctx = Context(settings)  # loads the speech models; a failure leaves updates and config working
     if not ctx.voice_ready:
         log.error("voice is unavailable (%s): serving config checks and updates only, retrying the "

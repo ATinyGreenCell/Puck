@@ -1,0 +1,131 @@
+# The Puck stick
+
+A small computer beside a machine that only speaks USB. It joins the home Wi-Fi, connects to Puck, and does the USB
+transfers Puck asks for on whatever is plugged into it. The first is the NanoDrop ND-1000: "Hey Puck, blank", with no
+laptop on the bench.
+
+What the machine's bytes mean, Puck knows (`server/src/puck_server/machines/nanodrop.py`): a new machine is a new driver
+there, not new firmware here. The stick reads along on a NanoDrop's traffic for two reasons: to say in its log what is
+going on, and to know when the lamp is lit. `MACHINES.md` is about putting the next machine on its own board.
+
+## The board
+
+Waveshare ESP32-P4-NANO. Its USB-A socket is the machine's; its USB-C is power, and the cable to this computer for
+setting it up. The Wi-Fi is the ESP32-C6 beside the P4: 2.4 GHz only.
+
+This computer has to be let at the USB-C port once (Linux; then unplug the board and plug it in again):
+
+    echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"' | sudo tee /etc/udev/rules.d/70-puck-stick.rules && sudo udevadm control --reload
+
+## Setting one up
+
+Once, with its USB-C cable in this computer:
+
+    tools/puck-stick flash              # builds for the chip that is there (ESP-IDF 6.1, tools/idf-env.sh), and flashes it
+    tools/puck-stick setup bench        # its name, its key, the Wi-Fi (the password is asked for)
+    tools/puck-stick log                # what it says
+    tools/puck-stick sticks             # what Puck says
+
+From then on any USB-C charger will do, and the rest goes over the Wi-Fi.
+
+Then tell Puck which machine is on it, once (a record that is there already is replaced; keep its other names):
+
+    tools/puck machines add nanodrop --kind nanodrop --called "the NanoDrop" --address stick:bench --act
+
+On the network it is `puck-stick-bench.local`. It answers to that name (mDNS, UDP 5353) and to a ping, and nothing else
+can be asked of it from there: it makes one connection, to Puck, and does what comes through that.
+
+## As many as there are machines
+
+Each has a name and a key of its own, and `setup` asks before a name that is in use goes to another board. They run the
+same program: which machine is on which is a setting.
+
+    tools/puck-stick sticks                     # each one, what it runs, and what is plugged into it
+    tools/puck-stick update --all               # the program as it is in this folder, for every one that is connected
+    tools/puck-stick update bench shelf         # or for these
+    tools/puck-stick update shelf --image FILE  # or a program of its own for one
+    tools/puck-stick back shelf                 # the program it had before this one
+    tools/puck-stick allow shelf 067b:2303      # the USB devices it serves, when it moves to another machine
+
+They are updated one after another, and no further when one doesn't take it. It is two minutes or less for each. The
+machine on it can be used the while: the stick waits for it to be free, and then is gone for some ten seconds.
+
+A new program is on trial. It stays once it has connected to Puck by itself, held that for over a minute, and sees what
+was plugged into the stick before. One that crashes, hangs, or hasn't done that in five minutes makes way for the one
+before it, and so does one whose power goes in the middle of its trial. The chip's own watchdog stands behind that, for
+a program that hangs altogether. `update` says which of them it was.
+
+A program can still turn out bad later: kept with nothing plugged in, say, and then it can't cope with the machine. One
+that crashes or hangs three times in a row, each time within ten minutes of its start, makes way in the same way.
+Trouble with the Wi-Fi chip or the network doesn't count, nor does a power cut. There is one program to go back to, and
+none from the moment the next one begins to come.
+
+A stick that restarted by itself says why when it is back, and Puck's log has it (`tools/puck-log | grep stick`).
+
+When Puck is stopped in the middle of an update, the stick finishes by itself: the trial goes on with the Puck that comes
+back, or it returns to the program before.
+
+What still needs the cable: the network's name and password, where Puck is (`setup`), the boot loader, and how the flash
+is divided (`flash`). The Wi-Fi chip's own firmware is as it came with the board; nothing here changes it.
+
+## What it promises
+
+- Puck and the stick each prove they hold the stick's key before anything is asked or done, and every message after that
+  is signed and numbered. The protocol is written down in `server/src/puck_server/machines/sticks.py`.
+- It serves the USB devices it was told to and no others (`--allow`, the NanoDrop's by default). It tells Puck when it is
+  something else that is plugged in.
+- It takes a new program from Puck and nobody else, and starts it only if it is whole, a stick's, and for its chip. Puck
+  sends one only for its own user on its own machine (`tools/puck-stick`, over ssh), whatever else runs there.
+- If the connection ends in the middle of something, it does to the machine what Puck asked for when it opened it
+  ("lost", in sticks.py): a NanoDrop's lamp off and its arm's magnet released.
+- **A NanoDrop's lamp is the stick's own care, whatever Puck asks.** It is next to impossible to replace, and it wears
+  out by being lit, so:
+  - it is lit only inside a `run` -- steps timed beside the instrument -- that puts it out again within half a second,
+    or not at all. A plain write that would light it is refused;
+  - nothing is read from the instrument while it is lit. That is what takes it off the USB: four times in four with a
+    scan being read during a flash, against not once in nine bursts with nothing read (2026-12-23);
+  - right after every "off" the instrument is asked whether its lamp is out, and the run fails if it isn't. It is asked
+    again as it is plugged in, after anything goes wrong, every ten seconds while nobody is using it, and before Puck is
+    allowed near it at all;
+  - one that is lit and shouldn't be is told off, and reset if that is what it takes (three times, then it is reported
+    as stuck and Puck says so out loud). One that left lit and hasn't come back within five seconds is reported too;
+  - it is lit for at most a minute in any hour, whatever Puck asks for;
+  - the stick keeps count of how long it has been lit and how many times, and of how many of those it was found lit with
+    nobody having asked. Puck adds that up across restarts into `instruments/<id>/lamp.json` and will say it.
+  - the arm's magnet is not held down for more than a minute.
+- If its radio or its USB port stops answering, it restarts: it is back within a minute.
+- It comes back by itself: the Wi-Fi, the connection, the machine unplugged and plugged in, a reset.
+- A machine that is slow to start is asked again who it is, until it says. (A NanoDrop takes two seconds, and Espressif's
+  USB library asks once.)
+- A NanoDrop is sent only the commands it is known to be safe with, and only on 0x02. Its kind has others that write to
+  the memory its calibration lives in, and nobody could give that back. The list is in `main/nanodrop.c`.
+
+The key and the Wi-Fi password are in its flash as they are: whoever has the stick in hand can read them.
+`tools/puck machines stick-remove bench` makes the key worthless.
+
+## Changing it
+
+    main/main.c      starts the rest
+    main/config.c    what tools/puck-stick setup told it (NVS)
+    main/wifi.c      the network, joined again for as long as it runs
+    main/link.c      the connection to Puck, and doing what it asks
+    main/usb_dev.c   the machine on the USB-A port
+    main/nanodrop.c  reading a NanoDrop's traffic
+    main/update.c    a new program for the stick, and its trial
+    main/restart.c   starting again, whatever state the rest is in
+
+What `update` sends is what is in this folder; the version it goes by is in `CMakeLists.txt`.
+
+Tests, on this computer, with no stick: the NanoDrop reading against Puck's own on the same bytes; the link (this same
+`link.c`) against Puck's real hub, as far as a blank and a sample through the real driver; the USB port (this same
+`usb_dev.c`) with a machine that is slow, silent, stuck, or unplugged in the middle of it; and updates (this same
+`update.c`) with programs that crash, hang, or never reach Puck, and with the power going at any moment. In the place of
+Espressif's USB library is `test/host/main/host_usb.c`, and in that of its boot loader and flash `host_ota.c`: a new
+version of ESP-IDF or the library has to be held against those.
+
+    tools/puck-stick build                          # (once: it fetches the USB library, whose headers are needed)
+    . tools/idf-env.sh && cd stick/test/host        # builds the stick's code for Linux; needs libbsd-dev
+    idf.py --preview -B ~/.cache/puck-stick/host/build -DSDKCONFIG=$HOME/.cache/puck-stick/host/sdkconfig build
+    cd ../../../server && .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+
+`wifi.c` and `restart.c` need the board.

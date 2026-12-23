@@ -3155,10 +3155,10 @@ def _ask_server(body: dict) -> dict | None:
     it writes meanwhile is lost (privlog.Locked)."""
     import urllib.request
     port = int(os.environ.get("PUCK_PORT") or 8000)
-    from .config import _device_token
+    from .config import own_token
     req = urllib.request.Request(f"http://127.0.0.1:{port}/puck/local/forget", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "X-Puck-Debug": "1",
-                                          "Authorization": f"Bearer {_device_token()}"})
+                                          "Authorization": f"Bearer {own_token()}"})
     try:
         with urllib.request.urlopen(req, timeout=900) as resp:
             return json.loads(resp.read())

@@ -30,18 +30,38 @@ def _lan_ip() -> str:
         s.close()
 
 
-def _device_token() -> str:
-    """Shared secret the OTA endpoint hands to the puck; every WebSocket must present it."""
+def _kept_token(name: str) -> str:
+    """The token in data/<name>, made the first time: its own user's to read, from the start."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    path = DATA_DIR / "device_token"
+    path = DATA_DIR / name
     if path.exists() and (token := path.read_text(errors="replace").strip()):
         return token
     token = secrets.token_hex(16)   # (an empty file, from a full disk, kept everybody out)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(token + "\n")
-    tmp.chmod(0o600)
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(token + "\n")
     os.replace(tmp, path)
     return token
+
+
+def _device_token() -> str:
+    """Shared secret the OTA endpoint hands to the puck; every WebSocket must present it."""
+    return _kept_token("device_token")
+
+
+def own_token(make: bool = False) -> str:
+    """What a command on this machine shows the server, to be Puck's own user (app._require_own_user): data/own_token,
+    which only that user can read, and which nobody is ever told. (The device token was taken for that until 2026-12-23,
+    and any body that asks the server for its settings is told that one, from this machine as well: any program here
+    could have had exchanges deleted, or the program of a stick replaced.) The server makes it, as it starts; "" when
+    there is none."""
+    if make:
+        return _kept_token("own_token")
+    try:
+        return (DATA_DIR / "own_token").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
 
 
 def spoken_model(name: str) -> str:

@@ -10,6 +10,61 @@
 
 ---
 
+## [1.30.0] — 2026-12-23
+
+The NanoDrop ND-1000 works without a laptop beside it, on a small board of its own, and its lamp — which is next to
+impossible to replace — is lit for about a fiftieth of the time it used to be.
+
+### The NanoDrop
+
+- **It no longer needs a laptop beside it.** A small board (Waveshare's ESP32-P4-NANO, about 20 dollars) takes the
+  laptop's place: the NanoDrop plugs into it, and it reaches Puck over your Wi-Fi. "Blank" and "measure" work as
+  before. Making one is two commands and no soldering: `stick/README.md`.
+- **Its lamp is lit for a fiftieth of the time it used to be.** It is a xenon flash lamp, and it wears out by being
+  lit. Puck now lights it only for the instant of each scan — two flashes, about 24 thousandths of a second — instead
+  of leaving it burning through a measurement, and takes a dark scan beside every lit one. A whole blank at both paths
+  and a sample costs about four tenths of a second of lamp, where the instrument's own software flashes for seconds.
+- **Puck can tell you whether the lamp is out, and keeps count of its life.** Ask how the NanoDrop is and it says
+  whether the lamp is lit, how long it has been lit in all and about how many flashes that is. If it is ever lit and
+  won't go out, Puck says so out loud and on your watch, and tells you to unplug its power.
+- **A measurement no longer knocks the NanoDrop off its USB.** Reading a spectrum while the lamp flashes is what did
+  it — four times out of four — and it left the lamp burning until somebody pulled the cable. Nothing is read from it
+  now while its lamp may be lit, and the board holds it to that whatever Puck asks.
+- **"Is it clean?"** reads the blanking liquid again and says how much of the last sample is still on the pedestal, to
+  Thermo's own limit of 0.050 absorbance. It tells you what the trace looks like — nucleic acid, protein, or salt —
+  measures its own noise so it won't call a clean pedestal dirty, and knows the difference between something on the
+  glass and the lamp having drifted since you blanked.
+- **A reading is taken at the path that doesn't have to be assumed.** The 1 mm path is the one the maker calibrates;
+  the short one is only as good as the ratio between them, which differs from the nominal figure by about a tenth on
+  the instrument this was built against. Until that ratio has been measured here, readings are taken at 1 mm wherever
+  they can be, every sample read at both paths now contributes its ratio, and a reading that has to rest on the
+  nominal one says so.
+- **A cloudy sample is read twice over.** Scattering is not the same at every wavelength, so taking a flat line off a
+  lysate or a phage prep leaves it reading high — a sample that is really 100 nanograms per microlitre reads 140.
+  Puck now also fits a scattering curve, says both numbers, and says how cloudy the sample is. The strategy is Isaac
+  Yonemoto's, from his Elixir driver for this instrument: `THIRD-PARTY.md`.
+- **The NanoDrop is sent only the commands it is known to be safe with.** Its kind has others that write to the memory
+  its calibration lives in, and nobody could give that back. The board refuses the rest, whatever Puck asks.
+
+### Boards
+
+- **One board for each machine, as many as you like, all updated over Wi-Fi.** A board needs a cable once, to be set
+  up. After that, `tools/puck-stick update --all` sends a new version to every board, one after another. A version
+  that crashes, hangs or can't reach Puck makes way for the one before it, by itself, and so does one that worked at
+  first and then keeps crashing. A board that restarted by itself tells Puck why.
+- **A board can be moved to another machine without a cable.** `tools/puck-stick sticks` shows what is plugged into
+  each board, and `tools/puck-stick allow` tells a board to work with it.
+- **A board no longer drops its connection every forty seconds.** One that had something to say every few seconds was
+  never quiet enough for Puck to send it a heartbeat, and gave up waiting for one. It asks for itself now.
+
+### Safety and privacy fixes
+
+- **Another program or login on Puck's own machine could have had your exchanges deleted.** Puck took a token as proof
+  that a command came from its own user, and gave that same token to any device that asked for its settings. The proof
+  is a secret of its own now, which nobody is given. From another machine it couldn't be done.
+
+---
+
 ## [1.29.0] — 2026-12-23
 
 A full review of all of Puck, by reviewers who knew nothing of the reviews before it: about 400 faults, each

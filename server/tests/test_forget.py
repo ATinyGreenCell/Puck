@@ -1141,8 +1141,11 @@ class Hardening(World):
         req = make_mocked_request("POST", "/puck/local/forget", headers={
             "Host": "127.0.0.1:8000", "X-Puck-Debug": "1", "Authorization": "Bearer tok"}, transport=transport,
             app={"ctx": ctx})
-        with mock.patch.object(app_mod, "_body", mock.AsyncMock(return_value=body)):
+        with mock.patch.object(app_mod, "_body", mock.AsyncMock(return_value=body)), \
+                mock.patch.object(app_mod, "own_token", return_value="tok"):
             r = json.loads(asyncio.run(app_mod.forget_local(req)).body)
+        with self.assertRaises(app_mod.web.HTTPForbidden):          # (the token every body is told isn't that)
+            asyncio.run(app_mod.forget_local(req))
         self.assertEqual((r["deleted"]["count"], r.get("not_found")), (520, None))
         self.assertNotIn("sample number", privlog.path(DAY).read_text())
 

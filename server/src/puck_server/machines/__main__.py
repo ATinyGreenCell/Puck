@@ -17,8 +17,15 @@
     tools/puck machines try ID                    how it is now, as Puck would say it
     tools/puck machines remove ID                 forget it, and its secrets
     tools/puck machines pubkey                    Puck's own SSH key for your computers (made the first time)
-    tools/puck machines stick-key NAME            a Puck stick's key, from stdin (softstick.py add does this)
-    tools/puck machines sticks                    the sticks Puck knows (by name; never their keys)
+    tools/puck machines stick-key NAME [--replace]
+                                                  a Puck stick's key, from stdin (softstick.py add does this).
+                                                  --replace: though there is a stick by that name with another
+    tools/puck machines sticks [--json]           the sticks Puck knows, and what each runs and has plugged into it
+    tools/puck machines stick-update NAME         a stick's own program, over Wi-Fi: the new one from stdin
+                                                  (tools/puck-stick update builds it and sends it here)
+    tools/puck machines stick-back NAME           the stick runs the program it had before this one
+    tools/puck machines stick-allow NAME VID:PID [VID:PID ...]
+                                                  the USB devices the stick serves from now on, for another machine
     tools/puck machines stick-remove NAME         forget a stick's key: it can't connect any more
 
 A secret -- a password, a token -- is never an argument (it would be in your shell's history and the process list):
@@ -29,12 +36,20 @@ readable by Puck's user only.
 import argparse
 import asyncio
 import getpass
+import json
+import os
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from . import (ID, KINDS, Machine, Unreadable, keys_file, machines_file, read, remove, save, set_secret, ssh_dir,
                status, to_change)
+
+NOT_BEGUN, NO = 2, 3     # how a stick's command ends, besides 0: nothing was asked of the stick, or Puck's own answer is no
 
 
 def _netrc(text: str) -> dict:
@@ -125,9 +140,9 @@ def _sticks(args) -> int:
     from .sticks import set_stick_key, stick_keys
     to_change(sticks.keys_file())
     if args.what == "sticks":
-        names = sorted(stick_keys())
-        print("\n".join(f"  {n}" for n in names) if names else "No stick is known yet: softstick.py add NAME")
-        return 0
+        return _list_sticks(args.json)
+    if args.what in ("stick-update", "stick-back", "stick-allow"):
+        return _stick_job(args)
     try:
         if args.what == "stick-remove":
             if args.name not in stick_keys():
@@ -137,12 +152,88 @@ def _sticks(args) -> int:
             print(f"Forgot the stick {args.name}: it can't connect any more.")
             return 0
         key = sys.stdin.readline().strip().lower()
+        if not args.replace and stick_keys().get(args.name, key) != key:
+            print(f"There is a stick {args.name} already, with another key. With a new one here it can't connect any more, "
+                  "until it is set up again by its cable (--replace, if so).", file=sys.stderr)
+            return NO
         set_stick_key(args.name, key)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
     print(f"Stick {args.name}: key kept (Puck's user only).")
     return 0
+
+
+def _ask_server(path: str, data: bytes = b"", token: str = ""):
+    """The answer of the Puck running on this machine: only it has the sticks' connections."""
+    return urllib.request.urlopen(urllib.request.Request(
+        f"http://127.0.0.1:{int(os.environ.get('PUCK_PORT') or 8000)}{path}", data=data,
+        headers={"X-Puck-Debug": "1", "Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"}),
+        timeout=900)
+
+
+def _list_sticks(as_json: bool) -> int:
+    from .sticks import stick_keys
+    names = sorted(stick_keys())
+    try:
+        with _ask_server("/puck/local/sticks") as resp:
+            now = {s["stick"]: s for s in json.loads(resp.read())["sticks"]}
+    except (OSError, ValueError, KeyError):   # (not running, or one from before it could say)
+        now = None
+    if as_json:
+        print(json.dumps({"running": now is not None, "sticks": {n: (now or {}).get(n) for n in names}}))
+        return 0
+    if not names:
+        print("No stick is known yet: tools/puck-stick setup NAME, or softstick.py add NAME")
+    for n in names:
+        s = (now or {}).get(n)
+        print(f"  {n:12} " + (_stick_said(s) if s else "not connected" if now is not None else ""))
+    if names and now is None:
+        print("Puck isn't running here, so nobody knows which are connected.")
+    return 0
+
+
+def _stick_said(s: dict) -> str:
+    from .stickware import rev
+    a, minutes = s.get("about"), int(time.time() - s["since"]) // 60
+    what = f"{a['fw']} ({a['build']}) on an {a['chip']} {rev(a['rev'])}" + (", on trial" if a["trial"] else "") \
+        + (f" (it went back to this from {a['not_kept']})" if a["not_kept"] else "") if a else s["fw"] or "?"
+    there = ", ".join([f"{d['dev']} {d['product']}".strip() for d in s["devices"]]
+                      + [f"{d['dev']} {d['product']}".strip() + ", which it doesn't serve (tools/puck-stick allow "
+                         f"{s['stick']} {d['dev']})" for d in s.get("others") or []]) or "nothing plugged in"
+    since = f"{minutes} min" if minutes < 120 else f"{minutes // 60} h" if minutes < 2880 else f"{minutes // 1440} days"
+    return f"{what}, connected for {since}: {there}"
+
+
+def _stick_job(args) -> int:
+    from ..config import own_token
+    from .stickware import MAX_IMAGE, read_image
+    data, path, more = b"", args.what.removeprefix("stick-"), {"stick": args.name}
+    if args.what == "stick-allow":
+        more["devices"] = ",".join(args.devices)
+    if args.what == "stick-update":
+        data, path = sys.stdin.buffer.read(MAX_IMAGE + 1), "program"
+        try:
+            read_image(data)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return NOT_BEGUN
+    begun = False
+    try:
+        with _ask_server(f"/puck/local/sticks/{path}?{urllib.parse.urlencode(more)}", data, own_token()) as resp:
+            begun = True
+            for line in resp:
+                got = json.loads(line)
+                print(f"{args.name}: {got['say']}", flush=True)
+                if "ok" in got:
+                    return 0 if got["ok"] else NO
+    except (OSError, ValueError) as e:
+        why = e.read(300).decode("utf-8", "replace").strip() if isinstance(e, urllib.error.HTTPError) else e
+        if not begun:
+            print(f"Puck, on its own machine, didn't do it: {why}", file=sys.stderr)
+            return NOT_BEGUN
+    print("Puck stopped in the middle of it. tools/puck machines sticks says how the stick is.", file=sys.stderr)
+    return 1
 
 
 def _pubkey() -> int:
@@ -240,9 +331,16 @@ def main(argv: list[str] | None = None) -> int:
     for verb in ("try", "remove", "refuses-shell"):
         sub.add_parser(verb).add_argument("id")
     sub.add_parser("pubkey")
-    sub.add_parser("stick-key").add_argument("name")
+    k = sub.add_parser("stick-key")
+    k.add_argument("name")
+    k.add_argument("--replace", action="store_true")
     sub.add_parser("stick-remove").add_argument("name")
-    sub.add_parser("sticks")
+    sub.add_parser("sticks").add_argument("--json", action="store_true")
+    sub.add_parser("stick-update").add_argument("name")
+    sub.add_parser("stick-back").add_argument("name")
+    other = sub.add_parser("stick-allow")
+    other.add_argument("name")
+    other.add_argument("devices", nargs="+")
     try:
         return _run(p.parse_args(argv))
     except Unreadable as e:
@@ -251,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args) -> int:
-    if args.what in ("stick-key", "stick-remove", "sticks"):
+    if args.what.startswith("stick"):
         return _sticks(args)
     to_change(machines_file())   # (one that can't be read is said as that, not as "no machine")
     if args.what == "list":

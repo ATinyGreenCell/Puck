@@ -1,12 +1,13 @@
 name: server
 
-# Puck's server tests, on every change to the server, the voice tuner (the dashboard's Voice tab serves it) or the tools.
+# Puck's server tests, on every change to the server, the voice tuner (the dashboard's Voice tab serves it), the tools or
+# the stick.
 # Without the speech models (not in this repository) the tests that need them skip, and say so.
 on:
   push:
-    paths: ['server/**', 'voice-tuner/**', 'tools/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
   pull_request:
-    paths: ['server/**', 'voice-tuner/**', 'tools/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
   workflow_dispatch:
 
 permissions:
@@ -37,3 +38,6 @@ jobs:
           PYTHONPATH: src:tests
           PUCK_ANNOUNCE: 'off'
         run: .venv/bin/python -m unittest discover -s tests -t tests
+      # (its link to Puck needs ESP-IDF to build, and is skipped here: stick/README.md)
+      - name: The stick's reading of a NanoDrop
+        run: .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test

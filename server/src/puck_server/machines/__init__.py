@@ -403,7 +403,9 @@ def _act_forms(name: str, kind: str) -> list[tuple[str, str]]:
                  rf"{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
                 (rf"measure (?:the |my |this )?rna {on}|{n} measure rna", "measure_rna"),
                 (rf"measure (?:the |my |this )?(?:ss ?dna|single[- ]stranded dna) {on}|"
-                 rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna")]
+                 rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"),
+                (rf"(?:is|are) {n} clean|(?:check|see|test) (?:if |whether )?{n} is clean|{n} clean check|"
+                 rf"clean check {on}|(?:check|test) (?:the )?pedestals? {on}", "clean")]
     return []
 
 
@@ -420,7 +422,9 @@ _BARE_ACTS = {"nanodrop": [(r"blank|blank it|take a blank|blank (?:the )?nano ?d
                            (r"measure|measure (?:it|this|that|the sample|my sample|dna|ds ?dna|double[- ]stranded dna)|"
                             r"measure (?:the |my )?(?:dna|ds ?dna) (?:sample|concentration)", "measure"),
                            (r"measure (?:the |my )?rna(?: sample| concentration)?|measure it as rna", "measure_rna"),
-                           (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna")]}
+                           (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna"),
+                           (r"clean check|check (?:if |whether )?(?:it'?s? |the pedestals? (?:is |are )?)?clean|"
+                            r"is (?:it|the pedestal) clean|did i get it clean|check the pedestals?", "clean")]}
 
 
 # Each machine's names stand in patterns of their own, and seven machines come to about 550 of them: more than Python keeps
@@ -1174,7 +1178,8 @@ def _announcing(act: Act, doing):
 
 _SAID_BEFORE = {"lights_on": "Turning on {}'s lights.", "lights_off": "Turning off {}'s lights.",
                 "pause": "Pausing the print on {}.", "blank": "Blanking {}.", "measure": "Measuring DNA on {}.",
-                "measure_rna": "Measuring RNA on {}.", "measure_ssdna": "Measuring single-stranded DNA on {}."}
+                "measure_rna": "Measuring RNA on {}.", "measure_ssdna": "Measuring single-stranded DNA on {}.",
+                "clean": "Checking whether {} is clean."}
 
 
 def _which(ask_which, cmd: commands.Command, names: dict[str, str]) -> None:

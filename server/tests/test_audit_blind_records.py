@@ -415,8 +415,8 @@ class OnlyTheRecordingIsLeft(Kept):
         body = {"turns": [{"day": "2026-12-20", "at": e.at.isoformat(), "heard": e.heard, "turn": e.turn}
                           for e in found], "journal": False}
         request = mock.Mock(app={"ctx": mock.Mock(_conversations={}, settings=mock.Mock(token="tok"))},
-                            headers={"Authorization": "Bearer tok"})
-        with mock.patch.object(app, "_require_local_debug"), \
+                            headers={"Authorization": "Bearer its own"})
+        with mock.patch.object(app, "_require_local_debug"), mock.patch.object(app, "own_token", lambda: "its own"), \
                 mock.patch.object(app, "_body", mock.AsyncMock(return_value=body)):
             r = json.loads(asyncio.run(app.forget_local(request)).body)
         self.assertEqual((r["verdict"], r["deleted"]["count"], r.get("not_found")), ("gone", 1, None))

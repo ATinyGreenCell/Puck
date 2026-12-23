@@ -1,8 +1,9 @@
 """A software Puck stick: serves USB devices plugged into this computer to Puck, the way a hardware stick will.
 
-    python -m puck_server.machines.softstick add NAME
+    python -m puck_server.machines.softstick add NAME [--replace]
         a new stick called NAME: its key here (~/.config/puck/sticks/NAME.key, yours only) and on the box (through
-        tools/puck, over ssh, on stdin: never on a command line)
+        tools/puck, over ssh, on stdin: never on a command line). One that has a key here keeps it, and the box is given
+        that. --replace: though the box has a stick by that name with another key, which can't connect from then on
     python -m puck_server.machines.softstick run NAME --allow 2457:1002 [--allow ...] [--box ws://HOST:8000/puck/stick/v1]
         serve those devices, and only those, until stopped; it reconnects by itself
 
@@ -27,13 +28,43 @@ import sys
 from pathlib import Path
 
 from .sticks import HEX64, MAX_MSG, STICK_ID, Broken, mac, seal, session_key, unseal
-from .usb import Gone, LocalUsb, Timeout, UsbError, device_id, plugged_in
+from .usb import Gone, LocalUsb, Ran, Timeout, UsbError, device_id, plugged_in
 
 log = logging.getLogger("puck-stick")
 
-FW = "softstick 1"
+FW = "softstick 2"
+RUN_MAX, RUN_MAX_S = 16, 60.0      # steps in one run, and how long it may take (as on a hardware stick: link.c)
+READ_MAX = 16_384
 LOOK_S = 5.0          # how often what is plugged in is looked at again
 KEYS = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck") / "sticks"
+
+
+def _us(ran: Ran) -> list[int]:
+    return [round(at * 1e6) for at in ran.at]
+
+
+def _steps(asked) -> list[tuple]:
+    """A run's steps, as sticks.py writes them. Anything else: a ValueError, or one of its kind."""
+    if not isinstance(asked, list) or not 1 <= len(asked) <= RUN_MAX:
+        raise ValueError("steps")
+    out, most_s, reads = [], 0.0, 0
+    for what, *args in asked:
+        if what == "wait":
+            out.append(("wait", int(args[0]) / 1e6))
+            most_s += out[-1][1]
+        elif what == "write":
+            out.append(("write", int(args[0]), base64.b64decode(args[1], validate=True)))
+        elif what == "read":
+            out.append(("read", int(args[0]), int(args[1]), int(args[2])))
+            most_s += out[-1][3] / 1000
+            reads += out[-1][2]
+        else:
+            raise ValueError(what)
+        if any(n < 0 for n in out[-1][1:] if not isinstance(n, bytes)):
+            raise ValueError("less than nothing")
+    if most_s > RUN_MAX_S or reads > READ_MAX:
+        raise ValueError("too much")
+    return out
 
 
 class Served:
@@ -78,6 +109,10 @@ class Served:
             if op == "read":
                 size = min(max(int(req.get("size") or 64), 1), 65_536)
                 return {"ok": True, "data": base64.b64encode(d.read(int(req["ep"]), size, timeout)).decode()}
+            if op == "run":
+                ran = d.run(_steps(req.get("steps")))
+                return {"ok": True, "data": base64.b64encode(b"".join(ran.reads)).decode(),
+                        "got": [len(r) for r in ran.reads], "at": _us(ran)}
             if op == "clear_halt":
                 d.clear_halt(int(req["ep"]))
                 return {"ok": True}
@@ -88,13 +123,11 @@ class Served:
                     self._drop(key)   # (after a reset the handle is stale: the next op opens it again)
                 return {"ok": True}
             return {"ok": False, "error": "refused", "why": f"no such op: {str(op)[:20]}"}
-        except Timeout as e:
-            return {"ok": False, "error": "timeout", "why": str(e)}
-        except Gone as e:
-            self._drop(key)
-            return {"ok": False, "error": "gone", "why": str(e)}
         except UsbError as e:
-            return {"ok": False, "error": "usb", "why": str(e)}
+            error = "timeout" if isinstance(e, Timeout) else "gone" if isinstance(e, Gone) else "usb"
+            if error == "gone":
+                self._drop(key)
+            return {"ok": False, "error": error, "why": str(e), **({"at": _us(e.ran)} if e.ran else {})}
         except (KeyError, ValueError, TypeError):
             return {"ok": False, "error": "refused", "why": "a request it couldn't read"}
 
@@ -204,16 +237,17 @@ def _key(name: str) -> bytes:
     return bytes.fromhex(text)
 
 
-def add(name: str) -> int:
+def add(name: str, replace: bool = False) -> int:
+    """0: the key is here and on the box. Otherwise nothing changed; 3: the box has a stick by that name already."""
     path = KEYS / f"{name}.key"
-    if path.exists():
-        print(f"there is already a key for {name} ({path}): remove it first to make a new one", file=sys.stderr)
-        return 2
-    key = secrets.token_hex(32)
+    had = path.exists()
+    key = _key(name).hex() if had else secrets.token_hex(32)
     tool = Path(__file__).resolve().parents[4] / "tools" / "puck"
-    done = subprocess.run([str(tool), "machines", "stick-key", name], input=key + "\n", text=True)
-    if done.returncode:
-        print("the box didn't take the key: nothing was kept here", file=sys.stderr)
+    done = subprocess.run([str(tool), "machines", "stick-key", name, *(["--replace"] if replace else [])],
+                          input=key + "\n", text=True)
+    if done.returncode or had:
+        print(f"the box didn't take the key: nothing {'changed' if had else 'was kept'} here" if done.returncode else
+              f"stick {name}: its key here ({path}) is on the box", file=sys.stderr if done.returncode else sys.stdout)
         return done.returncode
     KEYS.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -228,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="what", required=True)
     a = sub.add_parser("add")
     a.add_argument("name")
+    a.add_argument("--replace", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("name")
     r.add_argument("--allow", action="append", required=True, help="VID:PID of a device to serve (repeatable)")
@@ -237,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.name!r} isn't a stick name: lower-case letters, digits, - and _", file=sys.stderr)
         return 2
     if args.what == "add":
-        return add(args.name)
+        return add(args.name, args.replace)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s puck-stick %(levelname)s: %(message)s",
                         datefmt="%H:%M:%S")
     try:

@@ -1,0 +1,10 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/test/host/build/
+/test/host/managed_components/
+/test/host/dependencies.lock
+/test/host/sdkconfig
+/test/host/sdkconfig.old
+__pycache__/

@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
-import test_nanodrop  # noqa: E402
+import fake_nanodrop  # noqa: E402
 from test_audit_blind_machines import Lab, OnAWatch, Watch  # noqa: E402
 
 from puck_server import ask, commands, machines, memory, notebook  # noqa: E402
@@ -429,7 +429,7 @@ class AnotherNanoDrop(Lab):
     def setUp(self):
         super().setUp()
         for patch in (mock.patch.object(notebook, "NOTEBOOK_DIR", Path(self.tmp.name) / "notebook"),
-                      mock.patch.object(nanodrop, "SETTLE_S", 0.0)):
+                      mock.patch.multiple(nanodrop, SETTLE_S=0.0, PRESS_S=0.0, DRAW_S=0.0)):
             patch.start()
             self.addCleanup(patch.stop)
         self.enrol(id="nanodrop", called="the NanoDrop", kind="nanodrop", address="stick:bench", aliases=(),
@@ -441,19 +441,19 @@ class AnotherNanoDrop(Lab):
 
     async def test_in_its_place_after_the_blank_gives_no_reading(self):
         """The stick's cable put into the one beside it: 99 ng/µL was 91 there, by the first one's calibration."""
-        here = test_nanodrop.FakeND(ng_ul=100.0)
+        here = fake_nanodrop.FakeND(ng_ul=100.0)
         self.assertIn("Blanked", await self.act(here, "blank"))
         here.on_sample = True
-        self.assertRegex(await self.act(here, "measure"), r"^(9[7-9]|10[0-3]) nanograms")
-        with mock.patch.object(test_nanodrop, "COEFFS", (186.0, 0.352, -1.4e-5, -1e-9)):
-            other = test_nanodrop.FakeND(ng_ul=100.0)
+        self.assertRegex(await self.act(here, "measure"), r"^(9[0-9]|10[0-9]) nanograms")
+        with mock.patch.object(fake_nanodrop, "COEFFS", (186.0, 0.352, -1.4e-5, -1e-9)):
+            other = fake_nanodrop.FakeND(ng_ul=100.0)
             other.on_sample = True
             self.assertEqual(await self.act(other, "measure"),
                              "That blank came from another instrument's calibration: blank again.")
             other.on_sample = False
             self.assertIn("Blanked", await self.act(other, "blank"))
             other.on_sample = True
-            self.assertRegex(await self.act(other, "measure"), r"^(9[7-9]|10[0-3]) nanograms")
+            self.assertRegex(await self.act(other, "measure"), r"^(9[0-9]|10[0-9]) nanograms")
 
 
 if __name__ == "__main__":

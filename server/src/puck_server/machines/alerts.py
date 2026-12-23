@@ -462,6 +462,8 @@ async def look_once(ctx=None) -> list[Alert]:
     printers = [m for m in read() if m.kind in PRINTERS]
     if not printers:
         WATCHER.look({})   # (none enrolled: none watched, nothing printing)
+        if ctx is not None:   # (an alert of another kind -- a NanoDrop's lamp -- is still to be said)
+            await tell_open(ctx)
         await keep()
         return []
     asked = time.monotonic()

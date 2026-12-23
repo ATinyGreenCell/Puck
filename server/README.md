@@ -1096,6 +1096,7 @@ Puck reaches beyond itself only to machines you enrolled, each with what it may 
 | An Opentrons OT-2 | its robot server on the local network (port 31950) | its last run, the protocol, its health check, the deck lights | switch the deck lights |
 | A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print; with the start scope, start a print from its queue |
 | An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print |
+| A NanoDrop ND-1000 | its own USB protocol, through a Puck stick (below), or plugged into the machine Puck runs on | whether it is plugged in, when it was blanked, and how long its lamp has been lit in all | blank it; measure DNA, RNA or single-stranded DNA |
 | The reShape incubator | reShape's cloud API, with a key from reShape (the one machine reached over the internet) | the latest imaging job and its analysis | nothing |
 | Your computers | Puck's agent on them, over SSH, with a key that can run the agent and nothing else | uptime, how busy, memory, disks, the graphics card, failed services | nothing |
 | The machine Puck runs on | itself | the same as a computer | nothing |
@@ -1107,6 +1108,15 @@ just now, and "the Prusa" is an answer to that). Asked for anything else there (
 can't, and what it can do on that machine. An act is said before it is done, and needs the act scope. A
 tap in the second and a half between the two stops it. Whatever else cuts Puck short there (another printer's alert,
 the watch out of range) doesn't: what was said is done, and if a printer didn't do as asked, you are told.
+
+**The NanoDrop's lamp.** It is a xenon flash lamp, next to impossible to replace, and it wears out by being lit, so Puck
+lights it as little as there is any use in: for one burst of two flashes per scan, about 24 milliseconds, with the dark
+scan taken beside it and nothing read while it is lit. A whole blank at both paths and a sample costs about 420
+milliseconds of lamp, where the instrument's own software flashes for seconds. A Puck stick holds the instrument to
+that whatever Puck asks of it, counts every flash, and says so; Puck adds that up in
+`data/instruments/<id>/lamp.json`, tells you when you ask how the NanoDrop is, and says out loud -- and on your watch --
+if the lamp is ever lit and won't go out. A cloudy sample is read twice over: once as the instrument's own software
+would, and once with a fitted scattering curve taken off instead of a flat line, and you are told both.
 Starting a run on an OT-2 is never offered. Starting a print is a scope of its own, `start`, given to a printer
 only by you (`tools/puck machines scopes prusa read,act,start`), for files you put in its queue
 (`tools/puck machines stage FILE.bgcode --called "the P4 case" [--alias NAME]... [--for prusa]`; `staged`, `unstage
@@ -1158,6 +1168,10 @@ watch learns of that when it next asks, within half an hour or so.
   Elegoo is asked what it is. A secret is never an argument, never said, logged or shown: it is kept in
   `data/machine-keys.json`, readable by Puck's user only. If you edit `data/machines.json` by hand and slip, these
   commands say in which line, and write nothing over it.
+* **An instrument with only a USB plug** goes into a Puck stick (`stick/README.md`): a small board that joins the Wi-Fi,
+  connects to Puck, and does the USB transfers Puck asks for. Its machine's address is `stick:NAME`. A laptop can stand
+  in for one (`python -m puck_server.machines.softstick`). There can be any number of them, and their program is updated
+  over the Wi-Fi: `tools/puck-stick sticks`, `update`, `back` and `allow`.
 * **Enrolling a computer**, from a computer that can reach it: `tools/puck-enroll-computer NAME USER@HOST --here` (or
   `--via HOST`). It copies the agent (`machines/agent.py`) to `~/.local/share/puck-agent/puck-agent` there and adds one
   line to `~/.ssh/authorized_keys`: `restrict,command="python3 -I ...puck-agent --name NAME --scopes read"` with Puck's
@@ -1984,3 +1998,7 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
     (`tools/puck-net` calls these over ssh, passwords on stdin)
 
   Example: `curl -X POST -H "X-Puck-Debug: 1" "http://127.0.0.1:8000/puck/debug/snapshot?count=1"`
+- Local, and Puck's own user only: the same, with `Authorization: Bearer` and what is in `data/own_token`, which only that
+  user can read and nobody is told (the server makes it as it starts). Its commands use them: `/puck/local/forget`
+  (`forget.py`), and `/puck/local/sticks/program`, `/back` and `/allow` (`tools/puck machines stick-...`; the list of
+  the sticks, `/puck/local/sticks`, does without the token)

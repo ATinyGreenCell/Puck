@@ -1,0 +1,9 @@
+dependencies:
+  idf: ">=6.1"
+  # The ESP32-C6 beside the P4 does the Wi-Fi, over SDIO. A 3.x host works with the co-processor firmware the board
+  # ships with (0.0.6 and later).
+  espressif/esp_hosted: "3.1.0"
+  # Pinned: usb_dev.c leans on how this one cancels a transfer and keeps the data toggle.
+  espressif/usb: "1.6.1"
+  espressif/cjson: "^1.7.19"
+  espressif/mdns: "^1.15"

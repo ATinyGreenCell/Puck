@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from dataclasses import dataclass, field
 from typing import Protocol
 
 log = logging.getLogger(__name__)
@@ -20,7 +22,8 @@ DEVICE = re.compile(r"([0-9a-f]{4}):([0-9a-f]{4})")
 
 
 class UsbError(Exception):
-    """A transfer that didn't happen: say what, never raise past the driver."""
+    """A transfer that didn't happen: say what, never raise past the driver. ran: of a run, what went well before it."""
+    ran: "Ran | None" = None
 
 
 class Timeout(UsbError):
@@ -39,12 +42,47 @@ def device_id(text: str) -> tuple[int, int]:
     return int(m[1], 16), int(m[2], 16)
 
 
+RUN_WRITE_MS = 200     # each write in a run has this long (on a stick too: link.c)
+
+
+@dataclass
+class Ran:
+    """A run: what each of its reads got, and when each step was over, in seconds from the start of the first."""
+    reads: list[bytes] = field(default_factory=list)
+    at: list[float] = field(default_factory=list)
+
+
 class Transport(Protocol):
+    def open(self) -> None: ...   # again, one that left and came back by itself: Gone until it is there
     def write(self, ep: int, data: bytes, timeout_ms: int = 1000) -> int: ...
     def read(self, ep: int, size: int, timeout_ms: int = 1000) -> bytes: ...
+    def run(self, steps: list[tuple]) -> Ran: ...   # what has to be timed, done beside the device: ("write", ep, data),
+    #                                                 ("wait", seconds) and ("read", ep, size, timeout_ms), one after another
+    guards_lamp: bool    # True where something between here and the instrument sees to a NanoDrop's lamp by itself
+    #                      (a stick does; a device on this computer's own USB has only the driver: nanodrop.py)
     def clear_halt(self, ep: int) -> None: ...
     def reset(self) -> None: ...
     def close(self) -> None: ...
+
+
+def run_steps(link: Transport, steps: list[tuple], clock=time.perf_counter, sleep=time.sleep) -> Ran:
+    """A run, on a link in this process. The first step that fails ends it."""
+    ran, start = Ran(), clock()
+    try:
+        for what, *args in steps:
+            if what == "write":
+                link.write(*args, RUN_WRITE_MS)
+            elif what == "read":
+                ran.reads.append(link.read(*args))
+            else:
+                until = clock() + args[0]
+                while (left := until - clock()) > 1e-6:
+                    sleep(left - 0.002 if left > 0.003 else left if left < 0.0002 else 0.0002)   # (one ends late)
+            ran.at.append(clock() - start)
+    except UsbError as e:
+        e.ran = ran
+        raise
+    return ran
 
 
 def _usb():
@@ -87,17 +125,25 @@ def _string(d, name: str) -> str:
 
 
 class LocalUsb:
+    guards_lamp = False
+
     """One device on this machine's USB, by vendor:product (the first one, or the one with this serial)."""
 
     def __init__(self, vid: int, pid: int, serial: str = "") -> None:
-        usb = _usb()
-        self._usb = usb
-        self.vid, self.pid = vid, pid
-        devices = _find(usb, vid, pid)
-        if serial:
-            devices = [d for d in devices if _string(d, "serial_number") == serial]
+        self._usb = _usb()
+        self.vid, self.pid, self.serial = vid, pid, serial
+        self.dev = None
+        self.open()
+
+    def open(self) -> None:
+        usb = self._usb
+        if self.dev is not None:
+            self.close()
+        devices = _find(usb, self.vid, self.pid)
+        if self.serial:
+            devices = [d for d in devices if _string(d, "serial_number") == self.serial]
         if not devices:
-            raise Gone(f"no {vid:04x}:{pid:04x} plugged in")
+            raise Gone(f"no {self.vid:04x}:{self.pid:04x} plugged in")
         self.dev = devices[0]
         try:
             try:
@@ -137,6 +183,9 @@ class LocalUsb:
 
     def read(self, ep: int, size: int, timeout_ms: int = 1000) -> bytes:
         return bytes(self._do(self.dev.read, ep, size, timeout_ms))
+
+    def run(self, steps: list[tuple]) -> Ran:
+        return run_steps(self, steps)
 
     def clear_halt(self, ep: int) -> None:
         self._do(self.dev.clear_halt, ep)

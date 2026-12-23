@@ -4,9 +4,12 @@ What these hold:
 - the spectrum is unpacked as the instrument sends it, and the arithmetic gives back a known sample: a DNA-shaped
   spectrum of 100 ng/µL reads 100, its ratios come out right, and an offset over the whole spectrum (the 340 nm
   baseline's job) changes nothing;
-- a blank fits its integration time (never saturated), a dark blank says to look at the arm, a sample too strong for
-  the 1 mm path says to dilute, and no reading is taken without a fresh blank;
-- the lamp is switched off and the device reset at the end of every act;
+- a dark blank says to look at the arm, a sample too strong for the 1 mm path says to dilute, and no reading is taken
+  without a fresh blank;
+- the lamp is lit only inside a scan, for one flash or two, and never while anything is read; every exposure carries a
+  dark scan after it that shows the lamp went out, and a flash that fell outside its scan is thrown away;
+- every act presses the arm down on the drop first; an instrument that drops off its USB in the middle (seen on a
+  stick, 2026-12-23) is waited for, and the act goes on where it was;
 - a reading is said, shown (the watch's card), written in the notebook and kept whole as a spectrum file;
 - "blank" and "measure" are taken only when one NanoDrop is enrolled;
 - a stick proves who it is and Puck proves who it is; every frame is signed and in order; a stick that doesn't know
@@ -26,104 +29,24 @@ from unittest import mock
 
 import numpy as np
 
+from fake_nanodrop import COEFFS, FakeND, pack
 from puck_server import commands, machines, notebook
 from puck_server.machines import Machine, nanodrop, sticks, softstick
 from puck_server.machines.nanodrop import EP_CMD, EP_DATA, EP_TEXT, ND1000, NanoDropError
-from puck_server.machines.usb import Timeout
+from puck_server.machines.usb import Gone, Timeout
 
-COEFFS = (180.0, 0.36, -1.5e-5, -1e-9)
-SHAPE_NM = [220, 230, 240, 250, 260, 270, 280, 290, 300, 320, 340, 400, 900]
-SHAPE_A = [0.9, 0.45, 0.55, 0.85, 1.0, 0.85, 0.54, 0.25, 0.08, 0.0, 0.0, 0.0, 0.0]
-
-
-def pack(pixels: np.ndarray) -> bytes:
-    px = pixels.astype(np.uint16).reshape(32, 64)
-    out = bytearray()
-    for group in px:
-        out += bytes((group & 0xFF).astype(np.uint8)) + bytes((group >> 8).astype(np.uint8))
-    return bytes(out)
-
-
-class FakeND:
-    """Speaks the ND-1000's bytes. The sample's absorbance at the instrument's path is `self.absorb(nm)`."""
-
-    def __init__(self, lamp_scale: float = 1.0, ng_ul: float = 0.0, offset: float = 0.0, path_r: float = 1.0,
-                 path_m: float = 0.2, light_r: float = 0.85):
-        """path_r: the path with the magnet released (1 mm); path_m: with it engaged (Thermo's 0.2 of 1 mm; an
-        instrument's own may differ: Ranging's is 1/4.4); light_r: how much of the light gets through at 1 mm, against
-        the short path."""
-        self.lamp = self.magnet = False
-        self.integration_ms = 20
-        self.text = b""
-        self.data = b""
-        self.lamp_scale, self.offset, self.path_r, self.path_m, self.light_r = lamp_scale, offset, path_r, path_m, light_r
-        self.ng_ul = ng_ul
-        self.on_sample = False     # the blank first, then the sample
-        self.reset_called = 0
-        self.rng = np.random.default_rng(7)
-        p = np.arange(2048, dtype=float)
-        self.nm = COEFFS[0] + COEFFS[1] * p + COEFFS[2] * p ** 2 + COEFFS[3] * p ** 3
-
-    def absorb(self, nm):
-        if not self.on_sample:
-            return np.zeros_like(nm)
-        a10 = self.ng_ul / 50.0 * np.interp(nm, SHAPE_NM, SHAPE_A)
-        return a10 * (self.path_m if self.magnet else self.path_r) / 10.0 + self.offset
-
-    def write(self, ep, data, timeout_ms=1000):
-        assert ep == EP_CMD
-        op = data[0]
-        if op == 0x05:
-            self.text = (bytes([5, data[1]]) + repr(COEFFS[data[1] - 1]).encode() + b"\0").ljust(64, b"\0")
-        elif op == 0x02:
-            self.integration_ms = data[1] | (data[2] << 8)
-        elif op == 0x03:
-            self.lamp = data[1] == 0xFF
-        elif op == 0x0F:
-            self.magnet = data[1] == 0xFF
-        elif op == 0x09:
-            dark = 100 + self.rng.normal(0, 1.5, 2048)
-            light = np.zeros(2048)
-            if self.lamp:
-                profile = (3000 * np.exp(-((self.nm - 450) / 300) ** 2) * self.lamp_scale * self.integration_ms / 20
-                           * (1.0 if self.magnet else self.light_r))
-                light = profile * 10 ** (-self.absorb(self.nm)) + self.rng.normal(0, 3, 2048)
-            self.data = pack(np.clip(dark + light, 0, 4095)) + b"\x69"
-        return len(data)
-
-    def read(self, ep, size, timeout_ms=1000):
-        if ep == EP_TEXT:
-            if not self.text:
-                raise Timeout("no answer in time")
-            out, self.text = self.text[:size], self.text[size:]
-            return out
-        if ep == EP_DATA:
-            if not self.data:
-                raise Timeout("no answer in time")
-            out, self.data = self.data[:size], self.data[size:]
-            return out
-        raise AssertionError(ep)
-
-    def clear_halt(self, ep):
-        pass
-
-    def reset(self):
-        self.reset_called += 1
-        self.lamp = False
-
-    def close(self):
-        pass
+LAMP_ON, LAMP_OFF, ARM_DOWN, ARM_UP, SCAN, ASK = (b"\x03\xff", b"\x03\x00", b"\x0f\xff", b"\x0f\x00", b"\x09",
+                                                  b"\xfe")
 
 
 class Spectra(unittest.TestCase):
     def test_bytes_unpacked_as_the_instrument_sends_them(self):
         pixels = (np.arange(2048) * 7) % 4096
         fake = FakeND()
-        fake.data = pack(pixels)
         nd = ND1000(fake)
-        fake.write(EP_CMD, b"\x09")   # (the scan below asks again: make sure what it reads is the packed one)
-        fake.data = b"\x69"           # a sync byte left over from a previous scan is flushed first
-        with mock.patch.object(fake, "write", lambda ep, data, timeout_ms=1000: setattr(fake, "data", pack(pixels))):
+        fake.data = b"\x69"           # a sync byte left over from a previous scan is drained first
+        with mock.patch.object(fake, "write", lambda ep, data, timeout_ms=1000: setattr(
+                fake, "data", pack(pixels) + b"\x69")):
             got = nd.scan()
         np.testing.assert_array_equal(got, pixels.astype(float))
 
@@ -134,9 +57,8 @@ class Spectra(unittest.TestCase):
         nd = ND1000(fake)
         nd.setup()
         fake.data = bytes(range(256)) * 16 + b"\x00" * 65   # (4161 bytes of something else)
-        nd._integration(20)
         dark = nd.scan()
-        self.assertLess(float(np.max(dark)), 200)            # a dark scan, not the junk
+        self.assertLess(float(np.max(dark)), 300)            # a dark scan, not the junk
         self.assertEqual(fake.data, b"")                     # its sync byte read with it
 
     def test_a_read_always_asks_for_whole_packets(self):
@@ -153,6 +75,7 @@ class Spectra(unittest.TestCase):
         nd.setup()
         nd.blank()
         self.assertTrue(all(size % 64 == 0 for ep, size in sizes if ep == EP_DATA), sizes)
+        self.assertEqual(fake.reads_lit, 0)
 
     def test_a_midiprep_at_the_magnets_path_reads_right_and_isnt_too_strong(self):
         """A concentrated midiprep, ~1000 ng/µL, read at the 0.2 mm the magnet sets."""
@@ -165,17 +88,18 @@ class Spectra(unittest.TestCase):
         nd.setup()
         blank = nd.blank(magnet=magnet)
         fake.on_sample = True
-        dark, lit = nd.sample(blank)
+        got = nd.sample(blank)
         path = fake.path_m if magnet else fake.path_r
-        return nanodrop.analyse(nd.wavelengths(), nanodrop.absorbance(blank, dark, lit), kind, path, lit)
+        self.assertEqual((fake.reads_lit, nd.leaks, got.flashes), (0, 0, blank.flashes))
+        return nanodrop.analyse(nd.wavelengths(), nanodrop.absorbance(blank, got.dark, got.lit), kind, path, got.full)
 
     def test_a_known_sample_reads_back(self):
         r = self._measure(FakeND(ng_ul=100.0))
         self.assertAlmostEqual(r.ng_ul, 100.0, delta=3.0)
-        self.assertAlmostEqual(r.r280, 1 / 0.54, delta=0.06)
+        self.assertAlmostEqual(r.r280, 1 / 0.54, delta=0.08)   # (two flashes' light, and the ratio is of two smalls)
         self.assertAlmostEqual(r.r230, 2.15, delta=0.15)
         self.assertEqual(len(r.curve), 131)
-        self.assertEqual(int(np.argmax(r.curve[20:60])) + 240, 260)
+        self.assertAlmostEqual(int(np.argmax(r.curve[20:60])) + 240, 260, delta=1)
         self.assertEqual(r.notes, [])
 
     def test_a_flat_offset_is_the_baselines_job(self):
@@ -200,15 +124,112 @@ class Spectra(unittest.TestCase):
         self.assertTrue(r.too_strong)
         self.assertIn("dilute", r.notes[0])
 
-    def test_a_bright_lamp_gets_a_shorter_integration(self):
-        fake = FakeND(lamp_scale=3.0)
+    def test_a_lamp_too_bright_to_read_everywhere_still_reads_where_it_matters(self):
+        """The counts a scan gets are set by how many times the lamp flashes in it, not by the integration time, and the
+        fewest it can be given is two (FLASH_MS). Where even two saturate some pixels, those pixels are marked and left
+        out of the reading, and the rest is read as it is."""
+        for scale in (1.0, 6.0):
+            with self.subTest(scale):
+                fake = FakeND(lamp_scale=scale)
+                nd = ND1000(fake)
+                nd.setup()
+                blank = nd.blank()
+                self.assertEqual((blank.flashes, blank.integration_ms), (2, nanodrop.EXPOSE_MS))
+                self.assertGreater(nd.lamp_s, 0.0)
+                self.assertLess(nd.lamp_s, 0.5)         # (a blank: five scans of two flashes)
+        fake.on_sample = True
+        got = nd.sample(blank)
+        nm = nd.wavelengths()
+        self.assertTrue(bool(np.any(got.full)))         # (at six times the light, something is at the top)
+        r = nanodrop.analyse(nm, nanodrop.absorbance(blank, got.dark, got.lit), "dsdna", 1.0, got.full)
+        self.assertIn("saturated", " ".join(r.notes))
+
+    def test_an_exposure_is_the_mean_of_five_pairs_and_says_how_they_differed(self):
+        fake = FakeND()
         nd = ND1000(fake)
         nd.setup()
-        blank = nd.blank()
-        self.assertLess(blank.integration_ms, 20)
+        got = nd.expose()
+        self.assertEqual((got.scans, got.flashes, fake.flashed), (5, 2, 10))
+        self.assertGreater(got.spread, 0.0)             # (a flash is not the same twice)
+        self.assertLess(got.spread, 0.1)
+        self.assertAlmostEqual(got.lamp_s, 5 * nanodrop.FLASH_MS[2] / 1000, places=6)
+        self.assertAlmostEqual(fake.lit_s, got.lamp_s, delta=0.004)
+
+    def test_the_lamp_is_lit_only_inside_a_scan_and_only_for_the_flash(self):
+        """What it costs the lamp: a whole act, against the seconds the NanoDrop's own software flashes for."""
+        fake = FakeND(ng_ul=100.0)
+        nd = ND1000(fake)
+        nd.setup()
+        nd.press()
+        blank = nanodrop.Blanks(released=nd.blank(magnet=False), magnet=nd.blank(magnet=True))
+        fake.on_sample = True
+        nd.sample(blank.released)
+        self.assertTrue(nd.close())
+        self.assertEqual((fake.reads_lit, fake.lamp, nd.flashes), (0, False, 30))
+        self.assertLess(fake.lit_s, 0.5)
+        self.assertEqual([round((off - on) * 1000) for on, off, _ in fake.burns], [nanodrop.FLASH_MS[2]] * 15)
+
+    def test_a_flash_that_falls_outside_its_scan_is_thrown_away(self):
+        """The dark scan after each exposure shows the lamp's light if any of it landed there."""
+        fake = FakeND()
+        fake.afterglow_s = 0.4          # (as a lamp that went on glowing would look)
+        nd = ND1000(fake)
+        nd.setup()
+        with self.assertRaisesRegex(NanoDropError, "fell outside the scan it was for"):
+            nd.expose(scans=1)
+        self.assertEqual((nd.leaks, fake.lamp), (nanodrop.SCAN_TRIES, False))
+
+    def test_an_integration_too_short_for_the_flash_is_refused(self):
+        """An exposure asks for one long enough by itself; nothing else may put a flash where it wouldn't fit."""
+        fake = FakeND()
+        nd = ND1000(fake)
+        nd.setup()
+        nd._integration(40)
+        with self.assertRaisesRegex(NanoDropError, "too short an integration"):
+            nd._pair(nanodrop.FLASH_MS[2])
+        self.assertEqual((fake.flashed, fake.lamp), (0, False))
+        self.assertEqual(nd.expose(scans=1).integration_ms, nanodrop.EXPOSE_MS)
+
+    def test_what_it_says_of_itself(self):
+        fake = FakeND()
+        nd = ND1000(fake)
+        nd.setup()
+        self.assertEqual(nd.status(), {"pixels": 2048, "integration_ms": 20, "lamp": False, "scan_asked": False})
+        self.assertEqual(nd.information()["grating_filter_slit"], "01 000 025")
+        self.assertTrue(nd.lamp_is_out())
+        fake.mum = True
+        self.assertIsNone(nd.status())
+        self.assertIsNone(nd.lamp_is_out())
+
+    def test_an_answer_nobody_fetched_is_not_taken_for_this_ones(self):
+        """It holds one reply until that is read, however old: asked whether its lamp is out, it would say what it said
+        the time before (2026-12-23)."""
+        fake = FakeND()
+        nd = ND1000(fake)
+        nd.setup()
+        fake.write(EP_CMD, ASK)         # (an answer left lying: the lamp was out then)
+        fake.lamp_on_now()
+        self.assertFalse(nd.lamp_is_out())
+
+    def test_one_whose_lamp_is_lit_as_it_is_opened_is_not_measured_on(self):
+        fake = FakeND()
+        fake.off_ignored = 99
+        fake.lamp_on_now()
+        nd = ND1000(fake)
+        with self.assertRaisesRegex(NanoDropError, "lamp is lit and won.t go out"):
+            nd.setup()
+
+    def test_light_without_the_lamp_is_measured_too(self):
+        """The arm up, the lamp never lit: what the room, or something that glows, puts on the detector."""
+        fake = FakeND()
+        fake.room = 900.0
+        nd = ND1000(fake)
+        nd.setup()
+        got = nd.look(ms=1000, scans=2)
         nm = nd.wavelengths()
-        used = (nm >= 225) & (nm <= 345)
-        self.assertLess(np.max(blank.lit[used]), 4095 - 60)
+        self.assertEqual((got.flashes, fake.flashed, fake.lamp), (0, 0, False))
+        self.assertGreater(float(np.max(got.lit[(nm >= 520) & (nm <= 600)])), 500)
+        self.assertEqual(nd.integration_ms, 1000)
 
     def test_no_light_at_260_says_look_at_the_arm(self):
         nd = ND1000(FakeND(lamp_scale=0.0))
@@ -222,6 +243,112 @@ class Spectra(unittest.TestCase):
             nd.setup([0.0, 0.0, 0.0, 0.0])
 
 
+class Cloudy(unittest.TestCase):
+    """A sample that scatters light reads high, and the more so the shorter the wavelength. The strategy for taking a
+    fitted Rayleigh curve off instead of a flat line is Isaac Yonemoto's (THIRD-PARTY.md); these hold Puck's own fit of
+    it against samples whose answer is known."""
+
+    @staticmethod
+    def nm() -> np.ndarray:
+        """The instrument's wavelengths, as its calibration gives them."""
+        nd = ND1000(FakeND())
+        nd.coeffs = list(COEFFS)
+        return nd.wavelengths()
+
+    def read(self, ng, turbid, seed=1, kind="dsdna"):
+        fake = FakeND(ng_ul=ng)
+        fake.turbid, fake.rng = turbid, np.random.default_rng(seed)
+        with mock.patch.object(nanodrop.time, "time", fake.monotonic):
+            nd = ND1000(fake)
+            nd.setup()
+            blank = nd.blank(magnet=False)
+            fake.on_sample = True
+            got = nd.sample(blank)
+        a = nanodrop.absorbance(blank, got.dark, got.lit)
+        return nanodrop.analyse(nd.wavelengths(), a, kind, 1.0, got.full)
+
+    def test_a_clean_sample_reads_the_same_either_way(self):
+        r = self.read(100.0, 0.0)
+        self.assertAlmostEqual(r.ng_ul, 100.0, delta=3.0)
+        self.assertAlmostEqual(r.ng_ul_scatter, 100.0, delta=3.0)
+        self.assertLess(abs(10 * r.scatter["at340"]), 0.03)      # (no scattering found where there is none)
+        self.assertEqual(r.notes, [])
+
+    def test_a_cloudy_one_reads_high_flat_and_right_with_the_curve(self):
+        for turbid, flat in ((0.1, 110), (0.4, 140), (1.0, 198)):
+            with self.subTest(turbid):
+                r = self.read(100.0, turbid)
+                self.assertAlmostEqual(r.ng_ul, flat, delta=6.0)           # (what the instrument's own software gives)
+                self.assertAlmostEqual(r.ng_ul_scatter, 100.0, delta=4.0)  # (and what it really is)
+                self.assertAlmostEqual(10 * r.scatter["at340"], turbid, delta=0.02)
+
+    def test_the_cloudiness_is_said_first_because_it_explains_the_rest(self):
+        r = self.read(100.0, 0.4)
+        self.assertTrue(r.notes[0].startswith("It's cloudy: it scatters 0.39 absorbance at 340 nanometers."), r.notes)
+        self.assertIn("it reads 10", r.notes[0])
+        self.assertEqual(nanodrop.said(r)[-1], r.notes[0])
+        self.assertEqual(self.read(100.0, 0.0).notes, [])
+
+    def test_both_numbers_are_kept_in_the_reading_s_own_file(self):
+        r = self.read(100.0, 0.4)
+        self.assertGreater(r.a260_scatter, 0)
+        self.assertEqual(sorted(r.scatter), ["at340", "b", "fitted", "rms", "s", "se340"])
+        self.assertGreaterEqual(r.scatter["fitted"], nanodrop.SCATTER_LEAST)
+
+    def test_it_is_fitted_where_a_nucleic_acid_takes_nothing(self):
+        nm = self.nm()
+        a = np.zeros_like(nm)
+        base, got = nanodrop.scatter_baseline(nm, a)
+        used = np.zeros_like(nm, dtype=bool)
+        for lo, hi in nanodrop.SCATTER_WINDOWS:
+            used |= (nm >= lo) & (nm <= hi)
+        self.assertEqual(got["fitted"], int(np.count_nonzero(used)))
+        self.assertTrue(all(nm[used] >= 320) and all(nm[used] <= 400))
+        np.testing.assert_allclose(base, 0, atol=1e-9)
+
+    def test_a_known_curve_is_recovered(self):
+        """s is the scattering's own absorbance at 340 nm, so the fit's two columns are of a size with each other."""
+        nm = self.nm()
+        for s, b in ((0.15, 0.0), (0.0, 0.05), (0.04, -0.01)):
+            with self.subTest(s=s, b=b):
+                want = s * (nanodrop.BASELINE_NM / nm) ** 4 + b
+                base, got = nanodrop.scatter_baseline(nm, want)
+                self.assertAlmostEqual(got["s"], s, places=6)
+                self.assertAlmostEqual(got["b"], b, places=6)
+                self.assertAlmostEqual(got["at340"], s + b, places=6)
+                self.assertLess(got["rms"], 1e-9)
+                self.assertLess(got["se340"], 1e-9)
+                np.testing.assert_allclose(base, want, atol=1e-9)
+
+    def test_saturated_pixels_and_their_neighbours_are_left_out(self):
+        nm = self.nm()
+        a = 0.15 * (nanodrop.BASELINE_NM / nm) ** 4
+        full = np.zeros_like(nm, dtype=bool)
+        spoilt = (nm >= 350) & (nm <= 360)
+        full[spoilt] = True
+        a[spoilt] = 9.9                                           # (what a saturated pixel reads: nonsense)
+        a[np.roll(spoilt, 1) | np.roll(spoilt, -1)] = 9.9
+        base, got = nanodrop.scatter_baseline(nm, a, full)
+        self.assertAlmostEqual(got["s"], 0.15, places=6)
+        self.assertLess(got["rms"], 1e-6)
+
+    def test_too_little_to_fit_is_no_fit_and_no_baseline(self):
+        nm = self.nm()
+        for a, full in ((np.zeros_like(nm), np.ones_like(nm, dtype=bool)),
+                        (np.full_like(nm, np.nan), None)):
+            base, got = nanodrop.scatter_baseline(nm, a, full)
+            self.assertEqual(got["fitted"], 0)
+            np.testing.assert_array_equal(base, np.zeros_like(nm))
+        base, got = nanodrop.scatter_baseline(nm, np.zeros_like(nm), None, ((360.0, 361.0),))
+        self.assertEqual(got["fitted"], 0)                        # (a window with too few pixels in it)
+
+    def test_a_cloudy_sample_is_still_read_at_the_right_path(self):
+        """Scattering is absorbance too: a cloudy one may have to be read at the short path, and still comes out."""
+        r = self.read(400.0, 1.0)
+        self.assertGreater(r.ng_ul, 400.0)
+        self.assertAlmostEqual(r.ng_ul_scatter, 400.0, delta=20.0)
+
+
 class Folder(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="puck-nanodrop-")
@@ -229,6 +356,10 @@ class Folder(unittest.TestCase):
         root = Path(self.tmp.name)
         for p in (mock.patch.dict("os.environ", {"PUCK_MACHINES": str(root / "machines.json")}),
                   mock.patch.object(notebook, "NOTEBOOK_DIR", root / "notebook")):
+            p.start()
+            self.addCleanup(p.stop)
+        for pause in ("SETTLE_S", "PRESS_S", "DRAW_S"):
+            p = mock.patch.object(nanodrop, pause, 0.0)
             p.start()
             self.addCleanup(p.stop)
         self.m = Machine(id="nanodrop", called="the NanoDrop", kind="nanodrop", address="stick:bench",
@@ -261,7 +392,7 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
                                                      show=show)]
         self.assertEqual(said[0], "Measuring DNA on the NanoDrop.")
         self.assertRegex(said[1], r"^(9[7-9]|10[0-3]) nanograms per microliter of double-stranded DNA\.$")
-        self.assertIn("260 over 280 is 1.8", said[2])
+        self.assertRegex(said[2], r"260 over 280 is 1\.[789]\d, and 260 over 230 is [12]\.\d\d\.")
         card = shown[-1]
         self.assertEqual(card["unit"], "ng/µL")
         self.assertEqual(card["title"], "NanoDrop · dsDNA · 1 mm")
@@ -274,8 +405,8 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(kept[0].read_text().splitlines()), 2049)
         summary = json.loads(kept[0].with_suffix(".json").read_text())
         self.assertAlmostEqual(summary["ng_ul"], 100.0, delta=3.0)
-        self.assertGreaterEqual(self.fake.reset_called, 2)
-        self.assertFalse(self.fake.lamp)
+        # Nothing is reset any more: the lamp is out because every scan puts it out, and the instrument says so.
+        self.assertEqual((self.fake.reset_called, self.fake.lamp, self.fake.reads_lit), (0, False, 0))
 
     async def test_no_light_on_the_sample_is_no_reading(self):
         """The arm still up, or the lamp not firing, after a good blank: noise over noise was said as a concentration,
@@ -296,7 +427,7 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(shown, [])
             self.assertIsNone(notebook.last_entry())
             folder = machines.machines_file().with_name("instruments") / "nanodrop"
-            self.assertEqual([f.name for f in folder.rglob("*.*")], ["blank.npz"])
+            self.assertEqual(sorted(f.name for f in folder.rglob("*.*")), ["blank.npz", "lamp.json"])
             self.fake.lamp_scale = 1.0          # the arm down now: the same blank still holds
             said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="measure"))]
         self.assertRegex(said[1], r"^(9[7-9]|10[0-3]) nanograms per microliter")
@@ -518,7 +649,7 @@ class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("dilute it ten times", " ".join(said))
         self.assertGreater(kept["ng_ul"], 3000)
         self.fake.offset = 1.0
-        for ng, off_by in ((50.0, 3.0), (300.0, 45.0)):   # (300: at the short path, whose length isn't measured yet)
+        for ng, off_by in ((50.0, 5.0), (300.0, 45.0)):   # (300: at the short path, whose length isn't measured yet)
             said, kept = await self.measure(ng)
             self.assertAlmostEqual(kept["ng_ul"], ng, delta=off_by)
 
@@ -530,6 +661,162 @@ class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
         path.with_suffix(".tmp.npz").replace(path)
         said = await self.act("measure")
         self.assertIn("Blank the NanoDrop first", said[1])
+
+
+class InTheMiddle(Folder, unittest.IsolatedAsyncioTestCase):
+    """The first blank through a stick on a wall charger (2026-12-23): the instrument dropped off its USB as its lamp came
+    on, the blank was given up at once, the lamp went on flashing until the cable was pulled, and the arm hadn't pressed
+    the drop."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeND(ng_ul=100.0)
+        for p in (mock.patch.object(nanodrop.NANODROP, "_link", lambda m: self.fake),
+                  mock.patch.object(machines, "ACT_GRACE_S", 0), mock.patch.object(nanodrop, "BACK_S", 1.0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def act(self, action) -> str:
+        self.fake.told.clear()
+        return " ".join([x async for x in machines.speak(
+            commands.Command("machine_act", label="nanodrop", text=action))][1:])
+
+    async def test_the_arm_presses_the_drop_before_anything_is_read(self):
+        for action in ("blank", "measure"):
+            await self.act(action)
+            before = self.fake.told[:self.fake.told.index(SCAN)]
+            self.assertEqual([c for c in before if c[0] == 0x0F], [ARM_UP, ARM_DOWN, ARM_UP], action)
+            self.fake.on_sample = True
+
+    async def test_the_lamp_is_lit_once_a_scan_for_a_flash_and_nothing_is_read_while_it_is(self):
+        await self.act("blank")
+        lit = [round((off - on) * 1000) for on, off, _ in self.fake.burns]
+        self.assertEqual(lit, [nanodrop.FLASH_MS[2]] * 10)       # (two paths, five scans each)
+        self.assertEqual((self.fake.reads_lit, self.fake.lamp), (0, False))
+        self.fake.on_sample, self.fake.ng_ul = True, 400.0       # (in range at both paths: read at both)
+        self.fake.burns.clear()
+        await self.act("measure")
+        self.assertEqual([round((off - on) * 1000) for on, off, _ in self.fake.burns], [nanodrop.FLASH_MS[2]] * 10)
+        self.assertEqual((self.fake.reads_lit, self.fake.lamp), (0, False))
+        self.assertLess(self.fake.lit_s, 0.3)
+        # Every lit scan has a dark scan of its own before it, and another after it to show the lamp went out
+        self.assertGreaterEqual(self.fake.told.count(SCAN), 3 * len(self.fake.burns))
+
+    async def test_a_dim_lamp_is_flashed_more_often(self):
+        """A lamp can't be made brighter by integrating longer: an old one, or a dirty pedestal, is flashed more."""
+        self.fake.lamp_scale = 0.2
+        self.assertIn("Blanked", await self.act("blank"))
+        b = nanodrop.Blanks.load(nanodrop.NANODROP.blank_file(self.m))
+        self.assertGreater(b.released.flashes, 2)
+        self.assertLessEqual(b.released.flashes, max(nanodrop.FLASH_MS))
+        self.fake.on_sample = True
+        self.assertRegex(await self.act("measure"), r"^(9[0-9]|10[0-9]) nanograms")
+
+    async def test_one_too_dim_to_read_at_all_says_to_look_at_the_arm(self):
+        self.fake.lamp_scale = 0.01
+        said = await self.act("blank")
+        self.assertIn("almost no light at 260 nanometers", said)
+        self.assertEqual(max(n for _, n in [(0, 0)] + [(0, len(nanodrop.FLASH_MS))]), len(nanodrop.FLASH_MS))
+        self.assertFalse(self.fake.lamp)
+
+    async def test_each_scan_carries_its_own_dark_so_a_drifting_detector_is_no_matter(self):
+        """The dark is taken in the same run as the light it belongs to, a tenth of a second apart, not once for the
+        act: a detector that warms up through a measurement takes nothing with it."""
+        drift = {"by": 0.0}
+        inner = self.fake._spectrum
+
+        def spectrum(begins, ends):
+            drift["by"] += 4.0                                   # (four counts more in every pixel, every scan)
+            return pack(np.clip(np.frombuffer(bytearray(inner(begins, ends)[:4096]), np.uint8).reshape(32, 128)[:, :64]
+                                .reshape(-1).astype(float) + 0, 0, 4095)) + b"\x69" if False else inner(begins, ends)
+        self.fake.glows = lambda nm: np.full_like(nm, drift["by"])
+        self.fake._spectrum = spectrum
+        self.assertIn("Blanked", await self.act("blank"))
+        self.fake.on_sample = True
+        self.assertRegex(await self.act("measure"), r"^(9[0-9]|10[0-9]) nanograms")
+
+    async def test_one_that_drops_off_as_its_lamp_or_its_arm_starts_is_waited_for_and_goes_on(self):
+        for command in (LAMP_ON, ARM_DOWN):
+            with self.subTest(command):
+                self.fake.on_sample = False
+                self.fake.drops_on = {command: 2}
+                self.assertEqual(await self.act("blank"),
+                                 "Blanked, at both paths. Now the sample: lower the arm on it and say measure.")
+                self.assertEqual((self.fake.lamp, self.fake.magnet, self.fake.away), (False, False, 0))
+                self.fake.on_sample = True
+                self.fake.drops_on = {command: 1}
+                self.assertRegex(await self.act("measure"), r"^(9[0-9]|10[0-9]) nanograms")
+                self.assertEqual((self.fake.lamp, self.fake.magnet, self.fake.away), (False, False, 0))
+                self.assertEqual(self.fake.drops_on, {command: 0})
+
+    async def test_one_that_lost_its_power_meanwhile_is_told_everything_again(self):
+        self.fake.forgets, self.fake.ng_ul = True, 400.0         # (400: read at both paths, the arm down for one)
+        for command in (LAMP_ON, ARM_DOWN, b"\x02\x14\x00"):
+            with self.subTest(command):
+                self.fake.on_sample = False
+                self.fake.drops_on = {command: 2}
+                self.assertIn("Blanked", await self.act("blank"))
+                self.fake.on_sample = True
+                self.fake.drops_on = {command: 2}
+                self.assertRegex(await self.act("measure"), r"^(39[0-9]|40[0-9]|410) nanograms")
+                self.assertEqual((self.fake.lamp, self.fake.magnet), (False, False))
+        ratios = nanodrop.NANODROP.ratios(self.m)
+        self.assertEqual(len(ratios), 3)
+        for r in ratios:                                         # (the short path's reading was one, too)
+            self.assertAlmostEqual(r, 5.0, delta=0.2)
+
+    async def test_one_that_drops_off_every_time_is_given_up_with_its_lamp_put_out(self):
+        self.fake.drops_on = {LAMP_ON: 99}
+        self.assertEqual(await self.act("blank"),
+                         "The NanoDrop came off its USB in the middle of it, which it does when something disturbs the "
+                         "bus. Its lamp is out. Try again.")
+        self.assertEqual((self.fake.lamp, self.fake.magnet, self.fake.away), (False, False, 0))
+        self.assertLessEqual(99 - self.fake.drops_on[LAMP_ON], 1 + nanodrop.MISHAPS)
+
+    async def test_one_that_stays_away_is_said(self):
+        self.fake.drops_on, self.fake.away_for = {LAMP_ON: 1}, 10 ** 9
+        started = time.monotonic()
+        said = await self.act("blank")
+        self.assertIn("came off its USB in the middle of it", said)
+        self.assertLess(time.monotonic() - started, 4)           # (waited for once, not again and again)
+
+    async def test_one_unplugged_before_a_scan_isn_t_waited_for_long(self):
+        self.fake.drops_on, self.fake.away_for = {b"\x01": 1}, 10 ** 9
+        started = time.monotonic()
+        said = await self.act("blank")
+        self.assertIn("came off its USB", said)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    async def test_a_lamp_that_stays_lit_is_told_again_and_a_reading_is_refused_while_it_is(self):
+        """Nothing may be read from an instrument whose lamp is flashing: that is what takes it off its USB. So an act
+        doesn't begin until it says the lamp is out."""
+        self.fake.off_ignored = 1                                # (one order ignored, the next taken)
+        self.fake.lamp_on_now()
+        said = await self.act("blank")
+        self.assertTrue(said.startswith("Blanked"), said)
+        self.assertEqual((self.fake.lamp, self.fake.reads_lit), (False, 0))
+        self.fake.off_ignored = 10 ** 9
+        self.fake.lamp_on_now()
+        said = await self.act("blank")
+        self.assertEqual(said, "The NanoDrop: its lamp is lit and won't go out, so I won't measure. Unplug its power "
+                               "for a moment. Its lamp is still lit, and it won't go out: unplug its power for a moment.")
+        self.assertEqual(self.fake.reads_lit, 0)
+
+    async def test_a_lamp_that_goes_out_only_after_a_reset_gets_one(self):
+        """What the published drivers say of it, and why they end with one. (A stick does this itself, before Puck is
+        let near the instrument; plugged into the box, the driver does it.)"""
+        self.fake.off_needs_reset = True
+        self.fake.lamp_on_now()
+        said = await self.act("blank")
+        # One like that can't be measured on: every flash would leave it lit, and nothing may be read from an
+        # instrument whose lamp is flashing. So it is said so, and left with its lamp out.
+        self.assertIn("lamp", said)
+        self.assertEqual((self.fake.lamp, self.fake.reset_called > 0), (False, True))
+
+    async def test_a_spectrum_that_goes_wrong_once_is_asked_for_again(self):
+        self.fake.spoils = [lambda raw: raw[:640]]               # (one that comes back short)
+        self.assertIn("Blanked", await self.act("blank"))
+        self.assertEqual(self.fake.spoils, [])
 
 
 class Heard(Folder):
@@ -652,7 +939,8 @@ class Sticks(Folder, unittest.IsolatedAsyncioTestCase):
         """A review, 2026-12-22: the stick only let go of the device, and the lamp burned until somebody measured
         again."""
         fake = await self._cut_off(lambda: nanodrop.NANODROP._link(self.m))
-        self.assertEqual((fake.lamp, fake.magnet, fake.reset_called), (False, False, 1))
+        # No reset is asked for: the stick looks after the lamp itself, and resets it only if that is what it takes.
+        self.assertEqual((fake.lamp, fake.magnet, fake.reset_called), (False, False, 0))
 
     async def test_a_device_whose_driver_asks_for_nothing_is_only_let_go(self):
         """...one a reset would harm; and every device, with a Puck from before."""

@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""A Puck stick: the ESP32-P4 beside a machine that only speaks USB (stick/README.md).
+
+Over Wi-Fi, through Puck, wherever the sticks are:
+
+  puck-stick sticks       the sticks Puck knows, what each runs, and what is plugged into it
+  puck-stick update NAME... | --all [--image FILE]
+                          a new program for these: built here for each one's chip (or this one), and sent. One stick
+                          after another, and no further when one doesn't take it. A new program is on trial: one that
+                          crashes, hangs, or doesn't get back to Puck makes way for the one before it, by itself
+  puck-stick back NAME    the program it had before this one
+  puck-stick allow NAME VID:PID ...
+                          the USB devices it serves, for another machine ("sticks" shows what is plugged in)
+
+With its USB-C cable in this computer, the first time, and when nothing else will do:
+
+  puck-stick setup NAME [--wifi-here | --ssid SSID] [--box HOST[:PORT]] [--allow VID:PID ...]
+                          make it the stick NAME: its key (made now, here and on the box, if it has none), where Puck
+                          is, the USB devices it may serve (the NanoDrop's unless told), and the Wi-Fi. The password
+                          is asked for, never echoed; --wifi-here takes the network this computer is on, with the
+                          password saved here
+  puck-stick flash        build the firmware for the chip that is plugged in, and put it on (its settings stay)
+  puck-stick build [--rev1]
+                          only build it (--rev1: for a P4 older than v3.0)
+  puck-stick log [SECONDS] [--reset]
+                          what it is saying (until Ctrl-C)
+
+setup and flash ask first when it is a board they haven't seen before, and setup when Puck has another stick by that
+name (--yes: don't).
+
+The Wi-Fi password goes from here to the stick's own flash over the cable, and nowhere else: never on a command line,
+in a file only in memory (/run/user) and gone afterwards. Anyone with the stick in hand can read it out of the flash,
+as from any small device on the network."""
+
+import argparse
+import contextlib
+import csv
+import getpass
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STICK = ROOT / "stick"
+CONFIG = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "puck-stick"
+NVS_AT, NVS_SIZE = 0x9000, 0x6000          # (stick/partitions.csv)
+NAME = re.compile(r"[a-z][a-z0-9_-]{0,30}")
+DEVICE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{4}")
+NOT_BEGUN, NO = 2, 3      # Puck's exit codes (server: machines/__main__.py). Any other: it wasn't Puck that ended it
+TAKEN = NO
+
+
+class Trouble(Exception):
+    pass
+
+
+def port() -> str:
+    """The stick's own port: the Waveshare board's USB-serial chip (a CH343, 1a86:55d3)."""
+    if os.environ.get("STICK_PORT"):
+        return os.environ["STICK_PORT"]
+    found = [p for p in sorted(glob.glob("/dev/ttyACM*")) if _usb_id(p) == "1a86:55d3"]
+    if not found:
+        raise Trouble("no stick on this computer's USB: is its USB-C cable in? (or name its port in STICK_PORT)")
+    if len(found) > 1:
+        raise Trouble(f"more than one it could be ({', '.join(found)}): name it in STICK_PORT")
+    if not os.access(found[0], os.R_OK | os.W_OK):
+        raise Trouble(f"{found[0]} isn't open to you: stick/README.md has the one line that opens it")
+    return found[0]
+
+
+def _usb_id(dev: str) -> str:
+    at = Path("/sys/class/tty") / Path(dev).name / "device"
+    with contextlib.suppress(OSError):
+        usb = at.resolve().parent
+        return f"{(usb / 'idVendor').read_text().strip()}:{(usb / 'idProduct').read_text().strip()}"
+    return ""
+
+
+def idf(command: str, *args: str, **kw) -> subprocess.CompletedProcess:
+    """A shell command with ESP-IDF's tools on its path; args are its $1, $2..."""
+    env = ROOT / "tools" / "idf-env.sh"
+    return subprocess.run(["bash", "-c", f'. "$0" >/dev/null 2>&1 || exit 97; {command}', str(env), *args], **kw)
+
+
+# ---- building and flashing ----
+
+def build(rev1: bool, quietly: bool = False) -> Path:
+    where = CACHE / ("rev1" if rev1 else "rev3")
+    where.mkdir(parents=True, exist_ok=True)
+    defaults = ["sdkconfig.defaults", *(["sdkconfig.rev1"] if rev1 else [])]
+    config = where / "sdkconfig"
+    if config.exists() and any((STICK / d).stat().st_mtime > config.stat().st_mtime for d in defaults):
+        config.unlink()                 # (ESP-IDF makes it from the defaults once, and never looks at them again)
+    lid = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={os.environ.get('LID', '4G')}",
+           "-p", "MemorySwapMax=0", "--"] if shutil.which("systemd-run") else []
+    log = open(where / "build.log", "w+", encoding="utf-8", errors="replace") if quietly else None
+    with log or contextlib.nullcontext():
+        done = idf('cd "$1" && shift && exec "$@"', str(STICK), *lid, "idf.py", "-B", str(where / "build"),
+                   f"-DSDKCONFIG={config}", f"-DSDKCONFIG_DEFAULTS={';'.join(defaults)}", "build",
+                   **(dict(stdout=log, stderr=subprocess.STDOUT) if log else {}))
+        if done.returncode == 97:
+            raise Trouble("ESP-IDF isn't set up here (tools/idf-env.sh)")
+        if done.returncode:
+            if log:
+                log.seek(0)
+                print(log.read()[-3000:], file=sys.stderr)
+            raise Trouble("it didn't build")
+    return where / "build"
+
+
+def chip(dev: str) -> tuple[int, str]:
+    """The one on this port: its revision (302: v3.2), and the address it was made with."""
+    done = idf('exec esptool --chip esp32p4 -p "$1" chip-id', dev, capture_output=True, text=True)
+    m = re.search(r"ESP32-P4.*?revision v(\d+)\.(\d+)", done.stdout)
+    mac = re.search(r"(?m)^\s*MAC:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5})", done.stdout)
+    if done.returncode or not m or not mac:
+        raise Trouble(f"the chip doesn't answer on {dev}:\n{(done.stdout + done.stderr).strip()[-600:]}")
+    return int(m[1]) * 100 + int(m[2]), mac[1]
+
+
+# Which board is which: {its address: the stick's name, "" for none yet}. Any other ESP32-P4 looks the same on the cable.
+
+def boards() -> dict[str, str]:
+    with contextlib.suppress(OSError, ValueError):
+        known = json.loads((CONFIG / "sticks" / "boards.json").read_text(encoding="utf-8"))
+        return known if isinstance(known, dict) else {}
+    return {}
+
+
+def remember(mac: str, name: str) -> None:
+    path = CONFIG / "sticks" / "boards.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    known = {m: n for m, n in boards().items() if not name or n != name}
+    path.write_text(json.dumps({**known, mac: name}, indent=1) + "\n", encoding="utf-8")
+
+
+def sure(question: str, yes: bool) -> None:
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        raise Trouble(f"{question} (--yes, if so)")
+    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
+        raise Trouble("left as it was")
+
+
+def same(dev: str, mac: str) -> None:
+    """Just before it is written to: another board may be on the cable by now."""
+    if (now := chip(dev)[1]) != mac:
+        raise Trouble(f"that is another board now ({now}, not {mac}): nothing was written to it")
+
+
+def flash(yes: bool) -> None:
+    dev = port()
+    revision, mac = chip(dev)
+    known = boards()
+    print(f"an ESP32-P4 v{revision // 100}.{revision % 100} on {dev}, {mac}: "
+          + (f"the {known[mac]} stick" if known.get(mac) else "no stick yet"))
+    if mac not in known:
+        sure("This computer hasn't flashed that board before. Whatever is on it goes: go on?", yes)
+    print("building it...", flush=True)
+    made = build(rev1=revision < 300, quietly=True)
+    same(dev, mac)
+    done = idf('cd "$1" && exec esptool --chip esp32p4 -p "$2" -b 921600 --before default-reset --after hard-reset '
+               'write-flash @flash_args', str(made), dev)
+    if done.returncode:
+        raise Trouble("it wasn't flashed")
+    remember(mac, known.get(mac, ""))
+
+
+# ---- setting up ----
+
+def box() -> str:
+    with contextlib.suppress(OSError):
+        m = re.search(r"(?m)^\s*BOX=[\"']?(?:[^@\s\"']+@)?([^\s\"':]+)", (CONFIG / "box").read_text(encoding="utf-8"))
+        if m:
+            return m[1]
+    raise Trouble("where is Puck? Give --box HOST (there is no BOX= in ~/.config/puck/box)")
+
+
+def give_key(name: str, yes: bool) -> None:
+    """The stick has a key here, and Puck has the same: made now, if there is none here."""
+    def add(*more: str) -> int:
+        return subprocess.run([str(ROOT / "server" / ".venv" / "bin" / "python"), "-m",
+                               "puck_server.machines.softstick", "add", name, *more],
+                              env={**os.environ, "PYTHONPATH": str(ROOT / "server" / "src")}).returncode
+    had, done = bool(key(name)), add()
+    if done == TAKEN:
+        sure(f"Puck knows a {name} stick already, by a key that isn't the one here. If that is another stick, or one set up "
+             f"on another computer, it can't connect from now on: is this one to be {name}?", yes)
+        done = add("--replace")
+    if done and not had:
+        raise Trouble("Puck wasn't given its key, and it can't connect without")
+    if done:
+        print("Puck wasn't reached, to see that it has this stick's key: if it doesn't connect, do this again",
+              file=sys.stderr)
+
+
+def key(name: str) -> str:
+    """The stick's, or "" for one that has none here yet."""
+    path = CONFIG / "sticks" / f"{name}.key"
+    if not path.exists():
+        return ""
+    if path.stat().st_mode & 0o077:
+        raise Trouble(f"{path} can be read by others: chmod 600 it")
+    text = path.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise Trouble(f"{path} isn't a stick key")
+    return text
+
+
+def nm(*args: str) -> str:
+    done = subprocess.run(["nmcli", "-e", "no", *args], capture_output=True, text=True)
+    if done.returncode:
+        raise Trouble(f"this computer's Wi-Fi can't be read: {done.stderr.strip()}")
+    return done.stdout
+
+
+def wifi_here() -> tuple[str, str]:
+    for line in nm("-t", "-f", "UUID,TYPE", "connection", "show", "--active").splitlines():
+        uuid, _, kind = line.partition(":")
+        if kind != "802-11-wireless":
+            continue
+        ssid = nm("-g", "802-11-wireless.ssid", "connection", "show", uuid).rstrip("\n")
+        psk = nm("-s", "-g", "802-11-wireless-security.psk", "connection", "show", uuid).rstrip("\n")
+        if not psk:
+            raise Trouble(f"there is no password saved here for {ssid}: use --ssid")
+        return ssid, psk
+    raise Trouble("this computer isn't on a Wi-Fi network: use --ssid")
+
+
+def wifi_asked(ssid: str | None) -> tuple[str, str]:
+    if not sys.stdin.isatty():
+        raise Trouble("the Wi-Fi password is asked for in a terminal: run this in one (or use --wifi-here)")
+    ssid = ssid or input("Wi-Fi network (2.4 GHz): ").strip()
+    return ssid, getpass.getpass(f"Password for {ssid} (empty: an open network): ")
+
+
+def settings_image(rows: list[tuple[str, str, str]], where: Path) -> Path:
+    """rows: (name, NVS encoding, value), as the partition's image."""
+    table, image = where / "nvs.csv", where / "nvs.bin"
+    with open(table, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["key", "type", "encoding", "value"])
+        w.writerow(["stick", "namespace", "", ""])
+        w.writerows([name, "data", encoding, value] for name, encoding, value in rows)
+    done = idf('exec python -m esp_idf_nvs_partition_gen generate "$1" "$2" "$3"', str(table), str(image),
+               hex(NVS_SIZE), capture_output=True, text=True)
+    if done.returncode or not image.exists():
+        raise Trouble("its settings couldn't be put together")       # (not what it said: that could hold them)
+    return image
+
+
+def setup(args) -> None:
+    if not NAME.fullmatch(args.name):
+        raise Trouble(f"{args.name!r} isn't a stick name: lower-case letters, digits, - and _")
+    allow = [d.lower() for d in args.allow or ["2457:1002"]]
+    if len(allow) > 8 or not all(DEVICE.fullmatch(d) for d in allow):
+        raise Trouble("--allow takes a device as VID:PID, like 2457:1002 (eight at most)")
+    host, _, at = (args.box or box()).partition(":")
+    if not 0 < len(host) < 64 or not (at or "8000").isdigit() or not 0 < int(at or 8000) < 65536:
+        raise Trouble("--box takes HOST or HOST:PORT")
+    memory = os.environ.get("XDG_RUNTIME_DIR")
+    if not memory or not Path(memory).is_dir():
+        raise Trouble("no folder in memory to put its settings together in (XDG_RUNTIME_DIR)")
+    key(args.name)
+    dev = port()
+    ssid, psk = wifi_here() if args.wifi_here else wifi_asked(args.ssid)
+    if not 0 < len(ssid.encode()) <= 32:
+        raise Trouble("a Wi-Fi network's name has 1 to 32 characters")
+    if psk and not 8 <= len(psk.encode()) <= 64:
+        raise Trouble("a Wi-Fi password has 8 to 64 characters")
+    (_, mac), known = chip(dev), boards()
+    if mac not in known:
+        sure(f"This computer hasn't set up or flashed that board before ({mac}). Its settings would be written over: "
+             "go on?", args.yes)
+    elif known[mac] not in ("", args.name):
+        sure(f"That board is the {known[mac]} stick: make it {args.name} instead?", args.yes)
+    if others := [m for m, n in known.items() if n == args.name and m != mac]:
+        sure(f"There is a {args.name} stick already, another board ({', '.join(others)}), and two by one name put each "
+             f"other out: is this one to be {args.name} from now on?", args.yes)
+    give_key(args.name, args.yes)
+    secret = key(args.name)
+    with tempfile.TemporaryDirectory(prefix="puck-stick-", dir=memory) as folder:      # (0700)
+        rows = [("name", "string", args.name), ("key", "hex2bin", secret), ("host", "string", host),
+                ("port", "u16", at or "8000"), ("ssid", "string", ssid), ("allow", "string", ",".join(allow))]
+        image = settings_image(rows + ([("psk", "string", psk)] if psk else []), Path(folder))
+        same(dev, mac)
+        done = idf('exec esptool --chip esp32p4 -p "$1" -b 460800 --before default-reset --after hard-reset '
+                   'write-flash "$2" "$3"', dev, hex(NVS_AT), str(image), capture_output=True, text=True)
+        if done.returncode:
+            raise Trouble(f"the stick didn't take its settings:\n{(done.stdout + done.stderr).strip()[-600:]}")
+    remember(mac, args.name)
+    print(f"it is the {args.name} stick now: on {ssid}, Puck at {host}:{at or '8000'}, serving {', '.join(allow)}")
+
+
+# ---- over Wi-Fi ----
+
+def machines(*args: str, **kw) -> subprocess.CompletedProcess:
+    """On the machine Puck runs on: only its server has the sticks' connections."""
+    return subprocess.run([str(ROOT / "tools" / "puck"), "machines", *args], **kw)
+
+
+def sticks() -> dict[str, dict | None]:
+    """The sticks Puck knows, each with what it says of itself, or None for one that isn't connected."""
+    done = machines("sticks", "--json", capture_output=True, text=True)
+    try:
+        said = json.loads(done.stdout)
+        there, running = dict(said["sticks"]), said["running"]
+    except (ValueError, KeyError, TypeError):
+        raise Trouble(f"Puck doesn't say which sticks it has:\n{(done.stdout + done.stderr).strip()[-600:]}") from None
+    if not running:
+        raise Trouble("Puck isn't running, and the sticks are reached through it")
+    return there
+
+
+def update(names: list[str], everyone: bool, image: str | None) -> int:
+    if everyone == bool(names):
+        raise Trouble("which sticks? Their names, or --all")
+    there = sticks()
+    if everyone:
+        names = [n for n, s in there.items() if s and s.get("about")]
+        for n in there.keys() - set(names):
+            print(f"{n}: {'not one that is updated over Wi-Fi' if there[n] else 'not connected'}, so left as it is")
+        if not names:
+            raise Trouble("no stick that can be updated is connected")
+    for n in names:
+        if n not in there:
+            raise Trouble(f"Puck knows no stick called {n}: puck-stick sticks")
+        if not there[n]:
+            raise Trouble(f"the {n} stick isn't connected to Puck")
+        if not there[n].get("about"):
+            raise Trouble(f"the {n} stick can't be updated over Wi-Fi yet: it needs the cable once (puck-stick flash)")
+    if image and not Path(image).is_file():
+        raise Trouble(f"there is no {image}")
+    # (each kind built before anything is sent: one that doesn't build leaves them all as they were)
+    old = {n: there[n]["about"]["rev"] < 300 for n in names}
+    made = {}
+    for rev1 in sorted(set(old.values())) if not image else ():
+        print(f"building it for chips {'before' if rev1 else 'from'} v3.0...", flush=True)
+        made[rev1] = build(rev1, quietly=True) / "puck_stick.bin"
+    for i, n in enumerate(names):
+        with open(image or made[old[n]], "rb") as program:
+            done = machines("stick-update", n, stdin=program)
+        if done.returncode:
+            left = names[i + 1:]
+            raise Trouble({NOT_BEGUN: f"{n} wasn't sent it", NO: f"{n} doesn't run it"}.get(
+                done.returncode, f"I lost sight of {n} in the middle of it, and Puck goes on with it (puck-stick sticks says "
+                                 "what it runs now)") + (f", so it wasn't sent to {', '.join(left)}" if left else ""))
+    return 0
+
+
+def allow(name: str, devices: list[str]) -> int:
+    if len(devices) > 8 or not all(DEVICE.fullmatch(d.lower()) for d in devices):
+        raise Trouble("a device is VID:PID, like 2457:1002 (eight at most)")
+    return machines("stick-allow", name, *devices).returncode
+
+
+# ---- listening ----
+
+def log(seconds: float | None, reset: bool) -> None:
+    if importlib.util.find_spec("serial") is None:
+        # pyserial is in ESP-IDF's Python, not the system's: this same file, run by that one
+        args = ["log", *([str(seconds)] if seconds else []), *(["--reset"] if reset else [])]
+        if os.environ.get("STICK_IN_IDF"):
+            raise Trouble("no pyserial, here or in ESP-IDF's Python")
+        sys.exit(idf('exec python "$@"', str(Path(__file__).resolve()), *args,
+                     env={**os.environ, "STICK_IN_IDF": "1"}).returncode)
+    import serial
+    # (both lines down, as pyserial opens a port: neither a reset nor the boot loader)
+    with serial.Serial(port(), 115200, timeout=0.2, exclusive=True) as s:
+        if reset:
+            s.dtr = False
+            s.rts = True
+            time.sleep(0.1)
+            s.rts = False
+        end = time.monotonic() + seconds if seconds else None
+        with contextlib.suppress(KeyboardInterrupt):
+            while end is None or time.monotonic() < end:
+                text = re.sub(r"\x1b\[[0-9;]*m", "", s.read(4096).decode("utf-8", "replace"))
+                sys.stdout.write(re.sub(r"[^\n\t\x20-\x7e\xa0-\U0010ffff]", "", text))   # (nothing a terminal would obey)
+                sys.stdout.flush()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="puck-stick", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="what", required=True)
+    s = sub.add_parser("setup")
+    s.add_argument("name")
+    how = s.add_mutually_exclusive_group()
+    how.add_argument("--wifi-here", action="store_true")
+    how.add_argument("--ssid")
+    s.add_argument("--box")
+    s.add_argument("--allow", action="append")
+    s.add_argument("--yes", action="store_true")
+    sub.add_parser("flash").add_argument("--yes", action="store_true")
+    b = sub.add_parser("build")
+    b.add_argument("--rev1", action="store_true")
+    w = sub.add_parser("log")
+    w.add_argument("seconds", nargs="?", type=float)
+    w.add_argument("--reset", action="store_true")
+    sub.add_parser("sticks")
+    u = sub.add_parser("update")
+    u.add_argument("names", nargs="*", metavar="NAME")
+    u.add_argument("--all", action="store_true")
+    u.add_argument("--image", metavar="FILE")
+    sub.add_parser("back").add_argument("name")
+    a = sub.add_parser("allow")
+    a.add_argument("name")
+    a.add_argument("devices", nargs="+", metavar="VID:PID")
+    args = p.parse_args()
+    for sig in (signal.SIGHUP, signal.SIGTERM):       # (a terminal closed: what setup has in memory goes all the same)
+        signal.signal(sig, lambda *_: sys.exit(1))
+    try:
+        if args.what == "setup":
+            setup(args)
+        elif args.what == "flash":
+            flash(args.yes)
+        elif args.what == "build":
+            print(build(args.rev1))
+        elif args.what == "log":
+            log(args.seconds, args.reset)
+        elif args.what == "update":
+            return update(args.names, args.all, args.image)
+        elif args.what == "allow":
+            return allow(args.name, args.devices)
+        else:
+            return machines(*(["stick-back", args.name] if args.what == "back" else ["sticks"])).returncode
+    except Trouble as e:
+        print(f"puck-stick: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
