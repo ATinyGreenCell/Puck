@@ -106,7 +106,12 @@ def dilution(stock: float, stock_unit: str, final: float, final_unit: str,
     s_fam, s_scale = _family(su)
     f_fam, f_scale = _family(fu)
     if s_fam != f_fam:
-        raise CalcError(f"I can't turn {_word(su)} into {_word(fu)} without a molecular weight.")
+        need = "a molecular weight"
+        if "fold" in (s_fam, f_fam):
+            need = "knowing what 1 X is"
+        elif {s_fam, f_fam} == {"percent", "mass"}:
+            need = "knowing whether that's percent by weight"
+        raise CalcError(f"I can't turn {_word(su)} into {_word(fu)} without {need}.")
     if vu not in _VOLUME:
         raise CalcError("I didn't catch the volume units. Could you say them again?")
     if stock <= 0 or final <= 0 or volume <= 0:
@@ -188,17 +193,25 @@ def mass_for_solution(molecular_weight: float, concentration: float, concentrati
     return {"grams": grams, "amount": amount, "unit": unit, "say": say}
 
 
-def molarity(mass: float, mass_unit: str, volume: float, volume_unit: str, molecular_weight: float,
+def molarity(mass: float, mass_unit: str, volume: float, volume_unit: str, molecular_weight: float | None = None,
              reagent: str = "") -> dict:
-    """Molar concentration of `mass` of a solid (molecular weight in g/mol) in `volume`."""
+    """Molar concentration of `mass` of a solid (molecular weight in g/mol) in `volume`; without a molecular weight,
+    its weight per volume."""
     mu = {"µg": "ug", "μg": "ug"}.get(mass_unit.strip(), mass_unit.strip())
     vu = _unit(volume_unit)
     if mu not in _MASS:
         raise CalcError("I didn't catch the mass units. Could you say them again?")
     if vu not in _VOLUME:
         raise CalcError("I didn't catch the volume units. Could you say them again?")
-    if mass <= 0 or volume <= 0 or molecular_weight <= 0:
+    if mass <= 0 or volume <= 0 or molecular_weight is not None and molecular_weight <= 0:
         raise CalcError("The mass, the volume and the molecular weight need to be more than zero.")
+    if molecular_weight is None:
+        per_liter = mass * _MASS[mu] / (volume * _VOLUME[vu])   # g/L, the same number as mg/mL
+        unit = "ng/uL" if vu == "uL" and mu in ("ug", "ng") else \
+            "mg/mL" if per_liter >= 0.1 else "ug/mL" if per_liter >= 1e-4 else "ng/mL"
+        value = per_liter / _MASS_PER_VOLUME[unit]
+        words = UNIT_WORDS[unit].replace("s ", " ", 1) if fmt(value) == "1" else UNIT_WORDS[unit]
+        return {"value": value, "unit": unit, "say": f"that's {fmt(value)} {words}"}
     molar = mass * _MASS[mu] / molecular_weight / (volume * _VOLUME[vu])
     shown = float(f"{molar:.3g}")  # round first: 0.99966 M is "1 molar", not "1,000 millimolar"
     for unit, scale in (("M", 1.0), ("mM", 1e-3), ("uM", 1e-6), ("nM", 1e-9), ("pM", 1e-12)):
@@ -349,6 +362,21 @@ def sentence(tool: str, result: dict) -> str:
         return result["error"]
     say = result["say"]
     return say[0].upper() + say[1:] + "."
+
+
+def said_for(args: dict, answer: str) -> str:
+    """The answer, beginning with what it is for: they said more than went into it ("both 500 mL bottles", "24 reactions
+    of 25 µL", a Tm "with 3 mM magnesium"), or asked for another stock."""
+    if args["say_for"] == "stock":
+        return f"From {fmt(args['stock'])} {_word(_unit(args['stock_unit']))}: {answer[0].lower()}{answer[1:]}"
+    if "sequence" in args:
+        what = "50 millimolar salt, 1.5 millimolar magnesium and nothing else"
+    else:
+        what = _volume_phrase(args["volume"], _unit(args["volume_unit"])) if "volume" in args else \
+            f"{fmt(args['vector_ng'])} nanograms of vector"
+        if (key := next((k for k in ("final", "concentration") if k in args), None)) and args["say_for"] == "others":
+            what = f"{fmt(args[key])} {_word(_unit(args[f'{key}_unit']))} in {what}"     # ("...and 150 mM NaCl")
+    return f"For {what}: {answer[0].lower()}{answer[1:]}"
 
 
 def run_tool(name: str, arguments: dict) -> dict:

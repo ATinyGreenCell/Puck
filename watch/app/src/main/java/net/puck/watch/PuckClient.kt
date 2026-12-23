@@ -131,6 +131,19 @@ class PuckClient(private val context: Context, private val home: String = BuildC
      *  A lab entry open in it counts too: one picked up with "Go on" is only told by `note: open`. */
     val capturing: Boolean get() = socket.let { it != null && (it === capturingOn || _note.value == Note.Open) }
     @Volatile private var capturingOn: WebSocket? = null
+    /** That goes on with Puck off the screen; but not through a phone call. Android doesn't say that they left when a call's
+     *  screen covers Puck (its own example of when it doesn't), so a call was taken for the watch face, and what was said into
+     *  the phone went on into the lab entry (2026-12-22). */
+    val outlivesScreen: Boolean get() = capturing && !called()
+    /** A call rings or is on, by Android's audio mode, that wasn't when they last tapped: in one of before, it is Puck they
+     *  meant to talk to. */
+    private fun called(): Boolean {
+        val on = onACall()
+        if (!on) callBefore = false
+        return on && !callBefore
+    }
+    private fun onACall() = context.getSystemService(android.media.AudioManager::class.java)?.mode in CALLS
+    @Volatile private var callBefore = false
     /** Watching the wrist for the server, which keeps every movement it judges -- the ones the detector
      *  calls a flick and the ones it doesn't (gestures.py). Only while a session asks for it, and never past
      *  the end of that session ([wristFor]): the server says "stop" only when the training ends as it should. */
@@ -154,6 +167,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private var repeated = 0                 // the answer already said again: once is enough
     private var behind: ArrayDeque<ShortArray>? = null   // while one is said again, what arrives meanwhile, in order
     @Volatile private var cut = 0            // changed by whatever stops the voice: a repeat being written lets go
+    @Volatile private var answered = false   // Puck has said all of this answer, and asks nothing back: nothing is lost with the link
 
     // The watch's own device id: MAC-shaped (the server keys conversations by it), made up once.
     private val deviceId: String = prefs.getString("device_id", null) ?: run {
@@ -184,6 +198,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             get() = prefs.getBoolean("paired", false)
             set(value) {
                 prefs.edit().putBoolean("paired", value).apply()
+                if (value) PrinterAlert.forgetHad(context)
                 Log.i(TAG, if (value) "paired with the server" else "not paired with the server")
             }
         private val prefs get() = this@PuckClient.prefs
@@ -221,15 +236,13 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             // "That was all." The screen says so at once: it went on saying "Listening" while the server had
             // stopped, when nothing had been said yet, and whatever was said next went nowhere.
             Phase.Listening -> if (_phase.compareAndSet(now, Phase.Thinking)) {
-                val last = mic
+                val last = mic; val to = socket
                 last?.done = true   // what is in the microphone still goes along
                 val which = answer.get()
                 scope.launch {
-                    withTimeoutOrNull(400) { last?.job?.join() }
-                    synchronized(turn) { if (mic === last) stopMic() }
-                    sendJson(JSONObject().put("type", "listen").put("state", "stop"))
+                    thatWasAll(last, to)
                     delay(3000)   // nothing to answer: the server says nothing
-                    if (answer.get() == which) _phase.compareAndSet(Phase.Thinking, Phase.Idle)
+                    synchronized(turn) { if (answer.get() == which && _phase.compareAndSet(Phase.Thinking, Phase.Idle)) stopMic() }
                 }
             }
             Phase.Speaking, Phase.Thinking -> {
@@ -239,11 +252,21 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 // went to the server, after a tap that only meant "enough" (the decision, 2026-12-21: tap = quiet). (Its
                 // turn stays: with nothing said after all, the screen still goes back to idle: awaitAlert.)
                 alertNext = false; alertSaying = 0
+                saidAlerts(tapped = true)
                 sendJson(JSONObject().put("type", "abort").put("reason", "user"))
                 stopPlayback()
             }
             Phase.Connecting -> hush("a tap")   // it takes long, or wasn't meant
         }
+    }
+
+    /** They have said all of it, with a tap or by leaving: the last of it ([last], done) goes along and then "listen stop", over
+     *  the connection that heard the rest ([to]). By then that needn't be the open one: a tap and the crown right behind it,
+     *  and neither arrived. */
+    private suspend fun thatWasAll(last: Mic?, to: WebSocket?) {
+        withTimeoutOrNull(400) { last?.job?.join() }
+        synchronized(turn) { if (mic === last) stopMic(keep = to != null && socket === to) }
+        to?.send(JSONObject().put("type", "listen").put("state", "stop").toString())
     }
 
     /** Printer alerts the background check found (PrinterAlert): in a conversation opened for them, where Puck says them
@@ -282,11 +305,17 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     @Volatile var lockedNow: () -> Boolean = { false }
     @Volatile private var alertTalk = false   // this conversation was opened for a printer alert (and its turns handed back)
 
-    private fun sendAlert(ids: List<Int>): Boolean =
-        (socket?.send(JSONObject().put("type", "alert").put("ids", org.json.JSONArray(ids)).toString()) == true).also { if (it) sent(ids) }
+    /** Into the conversation that is open: what is being said there gives way to them, alerts too (server: session.alert). So
+     *  the ones not said to the end yet go again, with them: of two at once, the first was never said. */
+    private fun sendAlert(ids: List<Int>): Boolean {
+        val all = synchronized(alertsSent) { (alertsSent + alertsBegun + ids).toList() }
+        return (socket?.send(JSONObject().put("type", "alert").put("ids", org.json.JSONArray(all)).toString()) == true).also { if (it) sent(all) }
+    }
 
-    /** Printer alerts on their way to being said: once Puck begins to say them ("tts start", within ALERT_SAID_MS), their
-     *  notification goes (PrinterAlert.said). Not before: one the server didn't say kept nothing on the watch at all.
+    /** Printer alerts on their way to being said: once Puck has said them to the end (the next answer, begun within
+     *  ALERT_SAID_MS), or they tapped it quiet, their notification goes (PrinterAlert.said). Not before: one the server
+     *  didn't say kept nothing on the watch at all; and one that broke off, with the link gone or the watch put away, left a
+     *  buzz and nothing that said which printer (2026-12-22).
      *
      *  One set for the conversation, until it ends or another begins (unsaid): a second alert sent before the first was
      *  said took the first one's place, which then waited on though said; and one kept past the end of its conversation
@@ -297,42 +326,67 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     }
     private val alertsSent = LinkedHashSet<Int>()
     private var alertsSentAt = 0L   // (under alertsSent)
+    private val alertsBegun = LinkedHashSet<Int>()   // ...of those, the ones the answer that has begun is to say (under alertsSent)
 
-    /** Puck begins to say something ("tts start"): the alerts sent just before are what it says. Taken, all of them. */
-    private fun saying(): List<Int> = synchronized(alertsSent) {
-        val ids = if (android.os.SystemClock.elapsedRealtime() - alertsSentAt < ALERT_SAID_MS) alertsSent.toList() else emptyList()
-        alertsSent.clear()
-        ids
+    /** Puck begins an answer ("tts start"): the alerts sent just before are what it is to say. All of them; also those of an
+     *  answer that never came to a word (theirs was being answered as the alert came: the server dropped that). */
+    private fun saying() = synchronized(alertsSent) {
+        val ids = alertsSent + alertsBegun
+        alertsSent.clear(); alertsBegun.clear()
+        if (android.os.SystemClock.elapsedRealtime() - alertsSentAt < ALERT_SAID_MS) alertsBegun += ids
     }
 
-    /** The conversation is over, or another begins: the alerts sent into it that Puck hadn't begun to say won't be said
+    /** ...and that answer has come to its end; or was [tapped] quiet. (With another alert just sent, that end is only the first
+     *  one's giving way to it: sendAlert. So it is when another answer begins at once: an alert that the server tells by itself
+     *  takes its place too, as with two printers out of reach one look apart. The server doesn't say which end it was.) A tap in
+     *  its first second was on its way already, for what Puck was saying as the alert cut in (the server takes it so too:
+     *  session.ALERT_BEGUN_S): they hadn't heard it, and its notification stays. */
+    private fun saidAlerts(tapped: Boolean = false) {
+        val heard = _said.value.isNotEmpty() && (!tapped || android.os.SystemClock.elapsedRealtime() - saidSince >= ALERT_HEARD_MS)
+        val ids = synchronized(alertsSent) {
+            if (!tapped && (!heard || alertsSent.isNotEmpty())) return
+            alertsBegun.toList().also { alertsBegun.clear() }
+        }
+        if (!heard || ids.isEmpty()) taken(ids, false, stillMs = ALERT_TWICE_MS)
+        else if (tapped) PrinterAlert.said(context, ids)
+        else { val which = answer.get(); scope.launch {
+            try { delay(ALERT_CUT_MS) } finally {   // (or Puck is closed meanwhile)
+                if (answer.get() == which) PrinterAlert.said(context, ids) else taken(ids, false, stillMs = ALERT_TWICE_MS - ALERT_CUT_MS)
+            }
+        } }
+    }
+    @Volatile private var saidSince = 0L   // when the first words of this answer came
+
+    /** The conversation is over, or another begins: the alerts sent into it that Puck hadn't said to the end won't be said
      *  there. [lost] (the link went, or the server ended it): brought again, they are tried again at once, not only once
      *  the 30 s in which each is taken once are up (the decision, 2026-12-21). Not when it was stopped (a tap, a quiet):
-     *  the same alert's second delivery doesn't undo that. */
+     *  the same alert's second delivery doesn't undo that. That one comes within a moment, though (ALERT_TWICE_MS), and the
+     *  notification is still there: tapped after that, it is said. */
     private fun unsaid(lost: Boolean) {
-        val ids = synchronized(alertsSent) { alertsSent.toList().also { alertsSent.clear() } }
-        if (lost && ids.isNotEmpty()) taken(ids, false)
+        val ids = synchronized(alertsSent) { (alertsSent + alertsBegun).toList().also { alertsSent.clear(); alertsBegun.clear() } }
+        if (ids.isNotEmpty()) taken(ids, false, stillMs = if (lost) 0 else ALERT_TWICE_MS)
     }
 
     /** Which of [ids] weren't taken in the last ALERT_ONCE_MS, now [taking] them; or, not [taking], let go of (they
-     *  went nowhere after all). */
-    private fun taken(ids: List<Int>, taking: Boolean): List<Int> = synchronized(alertsTaken) {
+     *  went nowhere after all), [stillMs] from now. */
+    private fun taken(ids: List<Int>, taking: Boolean, stillMs: Long = 0): List<Int> = synchronized(alertsTaken) {
         val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (!taking) { ids.forEach(alertsTaken::remove); return emptyList() }
+        if (!taking) { ids.forEach { alertsTaken[it] = nowMs - ALERT_ONCE_MS + stillMs }; return emptyList() }
         alertsTaken.values.removeAll { nowMs - it >= ALERT_ONCE_MS }
         ids.distinct().filter { it !in alertsTaken }.onEach { alertsTaken[it] = nowMs }
     }
     private val alertsTaken = HashMap<Int, Long>()
 
-    /** For the service, in the background (PuckService): what Puck has to say unasked, and when to ask again (seconds;
+    /** For the service, in the background (PuckService): what new Puck has to say unasked, and when to ask again (seconds;
      *  0: alerts are off; -1: it couldn't be asked). Over whatever network is up already -- no Wi-Fi is woken for it --
      *  the way from away, which works from home too. Paired watches only: an unpaired one has no way from away. */
     suspend fun alerts(): Pair<List<ServerCheck.Note>, Int> {
         if (!prefs.getBoolean("paired", false) || setAway().isEmpty()) return emptyList<ServerCheck.Note>() to 0
         val net = context.getSystemService(ConnectivityManager::class.java).activeNetwork
             ?: return emptyList<ServerCheck.Note>() to -1
-        val voice = server.away(clientOn(net), alerts = true)
-        return voice.alerts to voice.alertsEvery
+        val had = PrinterAlert.had(context)
+        val voice = server.away(clientOn(net), alerts = true, had = had)
+        return PrinterAlert.given(context, had, voice.alerts, voice.alertsStill) to voice.alertsEvery
     }
 
     /** The button, after a lab entry was cut off: they are dictating again at once, and nobody asks or says anything. */
@@ -347,6 +401,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private fun begin(from: Phase, goOn: Boolean = false, again: Boolean = false): Boolean = synchronized(turn) {
         // Taken here, not in the coroutine: a double tap opened two connections.
         if (closed || !_phase.compareAndSet(from, Phase.Connecting)) return false
+        if (!again) callBefore = onACall()
         val before = talking   // one that was hushed cleans up after itself first
         // A connection made quietly (a fix's face, the look back after one went in) is given up, not waited for: the
         // microphone starts with the talk, and the talk makes its own connection (a review, 2026-12-21: the first words
@@ -367,7 +422,8 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private fun note(to: Note) {
         val was = _note.value
         _note.value = to
-        if (was == Note.Open && to != Note.Open && mic == null) PuckService.microphone(context, false)   // (see stopMic)
+        // (See stopMic. In the middle of an answer, its "tts stop" decides.)
+        if (was == Note.Open && to != Note.Open && mic == null && _phase.value != Phase.Thinking && _phase.value != Phase.Speaking) declare(false)
         if (to == Note.Left && was != Note.Left) scope.launch { delay(NOTE_KEPT_MS); _note.compareAndSet(Note.Left, Note.None) }
     }
 
@@ -375,10 +431,16 @@ class PuckClient(private val context: Context, private val home: String = BuildC
      *  the server too. Nothing starts again until the next tap. (Timers still go off when they are due.)
      *
      *  [finish]: they only looked away (the crown right after "set a timer for ten minutes"). It is as quiet,
-     *  but if Puck was still thinking, a timer it was about to set is set: there was none, and nothing said so. */
-    fun hush(why: String, finish: Boolean = false) {
+     *  but if Puck was still thinking, a timer it was about to set is set: there was none, and nothing said so.
+     *
+     *  [byHand]: and they did it themselves (the crown), while it was listening: what they had said by then was meant, as
+     *  with a tap, and is said to the end. For the half second in which the server waits out their pause it wasn't
+     *  "thinking" yet, and the timer was gone all the same (2026-12-22). Not when something covers Puck by itself: in the
+     *  middle of a sentence, half of it isn't what they asked for. */
+    fun hush(why: String, finish: Boolean = false, byHand: Boolean = false) {
         val doing = _phase.value
         synchronized(turn) {
+            val last = mic?.takeIf { byHand && doing == Phase.Listening && !capturing }
             if (_note.value == Note.Open) {   // the server keeps what there is of it. (Thinking: they had said it was all.)
                 note(if (doing == Phase.Thinking) Note.None else Note.Left)
                 unseen = _note.value == Note.Left && finish
@@ -394,13 +456,16 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             fixes.lost()   // (a fix is decided only while Puck is connected)
             if (!finish) leaving?.let(::endLeft)
             if (open != null) {
-                if (finish && (doing == Phase.Thinking || doing == Phase.Speaking && _said.value.isEmpty())) {
+                if (finish && (last != null || doing == Phase.Thinking || doing == Phase.Speaking && _said.value.isEmpty())) {
+                    val before = leaving
                     leaving = open
+                    before?.let { end(it, "left") }   // (one left a moment ago: its time is up now)
+                    if (last != null) { last.done = true; scope.launch { thatWasAll(last, open) } }
                     scope.launch { delay(LEFT_MS); endLeft(open) }
                 } else end(open, why)
                 over()
             }
-            stopMic()
+            if (!finish || mic?.done != true) stopMic()   // (what was said to the end still goes along: thatWasAll)
         }
         capturingOn = null   // whatever was being recorded, this ended it
         stopWatchingWrist()
@@ -486,7 +551,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         _heard.value = ""
         stopPlayback()   // the tail of the last answer would go straight into the microphone
         muted = false
-        val connected = CompletableDeferred<Unit>()
+        val connected = CompletableDeferred<WebSocket?>()
         val alert = forAlert.also { forAlert = null }   // (said first, by the server, in this conversation)
         forgetAlertTurn()
         if (!again) {   // (a turn handed back is the same conversation: what was sent in it stays, and what it is)
@@ -505,7 +570,10 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             // alert (review, 2026-12-21). Nor does it need the microphone allowed to be said.
             synchronized(turn) {   // hushed until here: no microphone. From here: hush() turns it off.
                 if (closed || !job.isActive) throw CancellationException("not any more")
-                if (alert == null) startMic(connected) else _said.value = ALERT_COMING
+                if (alert == null) startMic(connected) else {
+                    _said.value = ALERT_COMING
+                    if (mayListen()) declare(true)   // (not on yet: only so that it may come on, with the wrist lowered by then)
+                }
             }
             val listen = JSONObject().put("type", "listen").put("state", "start").put("mode", "auto").put("locked", locked)
                 .apply { if (goOn) put("note", "go on"); if (alert != null) put("alert", org.json.JSONArray(alert)) }.toString()
@@ -525,7 +593,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             synchronized(turn) {
                 if (closed || !job.isActive) throw CancellationException("not any more")
                 if (_phase.value == Phase.Error) throw CancellationException("no microphone")   // the screen says why
-                connected.complete(Unit)
+                connected.complete(socket)
                 listeningSince = android.os.SystemClock.elapsedRealtime()
                 if (alert == null) _phase.compareAndSet(Phase.Connecting, Phase.Listening)
                 else if (_phase.compareAndSet(Phase.Connecting, Phase.Thinking)) awaitAlert()
@@ -559,7 +627,9 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             delay(ALERT_SAID_MS)
             // (Its own turn, not alertNext: a tap that cut it off clears that, and nothing said after all must still
             // bring the screen back to idle.)
-            if (answer.get() == which && alertTurn == mine) { forgetAlertTurn(); _phase.compareAndSet(Phase.Thinking, Phase.Idle) }
+            synchronized(turn) {
+                if (answer.get() == which && alertTurn == mine) { forgetAlertTurn(); if (_phase.compareAndSet(Phase.Thinking, Phase.Idle)) stopMic() }
+            }
         }
     }
     @Volatile private var alertNext = false   // what Puck says next is a printer alert this conversation was opened for
@@ -887,11 +957,13 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             // The server ends a conversation with a close frame: answer it and go idle now. Not
             // answering it left the socket half-open, the next tap was sent into it and failed,
             // and the microphone came back on with nowhere to send to (seen 2026-12-14).
+            // 1000: the conversation is over. Anything else ends it in the middle, as a lost link does: 1001 when the server
+            // restarts. A question it was thinking about went back to "Tap to talk", without a word (2026-12-22).
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                ended(webSocket)
+                ended(webSocket, lost = code != 1000)
             }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket)
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket, lost = code != 1000)
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.w(TAG, "socket: $t")
                 opened.complete(false)
@@ -931,7 +1003,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         // (while connecting, the microphone is the next question's, which gets a connection of its own)
         synchronized(turn) { if (_phase.value != Phase.Connecting) stopMic() }
         val was = _phase.value
-        val midway = was in setOf(Phase.Listening, Phase.Thinking, Phase.Speaking)
+        val midway = was == Phase.Listening || was == Phase.Thinking || was == Phase.Speaking && !answered
         // The server hung up on a silence just as they tapped for more: that question went nowhere.
         val crossed = was == Phase.Listening && android.os.SystemClock.elapsedRealtime() - listeningSince < 2000
         scope.launch {
@@ -1044,15 +1116,23 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     /** The protocol's next step, or the one before, shown at once. Never a word out loud. */
     fun turn(by: Int): Protocol.Moved = protocol.move(by).also { tellProtocol() }
 
-    /** The timer this step asks for, started here as the server would (same name, so it can be asked about). */
+    /** The timer this step asks for, started here as the server would (same name, so it can be asked about). Again, once it
+     *  is over: a second rack of tubes, or one begun too early and stopped. The step's mark ([Protocol.Open.timerAt]) stayed
+     *  for good, and with it there was no button and a start did nothing (2026-12-22). */
     fun startStepTimer() {
         val o = protocol.open.value ?: return
-        if (o.now.seconds <= 0 || o.timerAt == o.step) return
-        timers.call("self.timer.set", JSONObject().put("seconds", o.now.seconds).put("label", stepLabel(o.title, o.step)))
+        if (o.now.seconds <= 0 || stepTimerRuns(o)) return
+        val label = stepLabel(o.title, o.step)
+        // (One gone off but not stopped yet is over too: it would go off again, three minutes on, in the middle of this one.)
+        timers.all().filter { it.ringing && it.label == label }.forEach { timers.dismiss(it.id) }
+        timers.call("self.timer.set", JSONObject().put("seconds", o.now.seconds).put("label", label))
         protocol.timed()
         tellProtocol()
         _topic.value = Topic(Shape.Hourglass, 1f)
     }
+
+    /** Whether the timer of [o]'s step is running: the timers themselves say, whoever started it (here, or by voice). */
+    fun stepTimerRuns(o: Protocol.Open): Boolean = stepLabel(o.title, o.step).let { name -> timers.all().any { !it.ringing && it.label == name } }
 
     private fun tellProtocol() { protocol.news()?.let(::sendJson) }
 
@@ -1101,8 +1181,9 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                     val which = answer.incrementAndGet()
                     arrivingNow(which)
                     if (alertNext) { alertNext = false; alertSaying = which }
-                    saying().takeIf { it.isNotEmpty() }?.let { PrinterAlert.said(context, it) }
+                    saying()
                     muted = false
+                    answered = false
                     _phase.value = Phase.Speaking
                     // The microphone stays on until the first word: Puck is only thinking now, and
                     // someone who paused for breath may carry on. (It went off here until 1.6.1, so
@@ -1110,13 +1191,15 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                     _said.value = ""
                 }
                 "sentence_start" -> {
-                    stopMic()   // a watch speaker straight into its own mic
+                    stopMic(keep = true)   // a watch speaker straight into its own mic
                     val t = msg.optString("text")
                     if (_phase.value == Phase.Thinking || _phase.value == Phase.Listening) _phase.value = Phase.Speaking
+                    if (_said.value.isEmpty()) saidSince = android.os.SystemClock.elapsedRealtime()
                     _said.value = if (_said.value.isEmpty()) t else _said.value + " " + t
                 }
                 "stop" -> {
                     arrivingNow(0)   // all of it has come: nothing of it is said again after this
+                    saidAlerts()
                     capturingOn = if (msg.optBoolean("capturing")) from else null
                     // Theirs: they carried on talking (the server dropped its answer and hears the rest), or they are
                     // dictating a lab entry, or were asked whether to go on with one. "Go ahead, I'm writing", it
@@ -1125,16 +1208,19 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                     val afterAlert = alertSaying != 0 && alertSaying == answer.get()
                     alertSaying = 0
                     val theirs = msg.optBoolean("listening") || afterAlert && mayListen()
+                    answered = !theirs
                     val on = mic
                     if (theirs && on?.done == true) return   // "that was all", they have just tapped: the microphone is on its way off
                     if (theirs && on?.job?.isActive == true) _phase.value = Phase.Listening
-                    else { val which = answer.get(); scope.launch {
+                    else { val which = answer.get(); val uncut = cut; scope.launch {
                         if (theirs) playedOut() else delay(250)   // let the last frame play
                         if (answer.get() != which) return@launch   // the next answer has begun
                         val now = _phase.value
                         if (socket == null || now != Phase.Speaking && now != Phase.Thinking) return@launch
-                        stopMic()   // still on if there was nothing to say
-                        if (theirs && begin(now, again = true)) return@launch
+                        // (An alert tapped away while the last of it played: quiet, as in the middle of it. See tap().)
+                        val go = theirs && !(afterAlert && cut != uncut)
+                        stopMic(keep = go)   // still on if there was nothing to say
+                        if (go && begin(now, again = true)) return@launch
                         // Otherwise a watch is tapped to talk: after an answer the mic stays off (listening on
                         // for a follow-up answered a video playing nearby). The connection stays until
                         // the server closes it, so a follow-up tap starts at once.
@@ -1240,13 +1326,13 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     // queue. The first version did both in one loop at the encoder's top complexity: on the watch
     // that was ~170 ms of work per 60 ms of sound, so two thirds of every sentence was dropped.
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    private fun startMic(connected: Deferred<Unit>) {
-        stopMic()
+    private fun startMic(connected: Deferred<WebSocket?>) {
+        stopMic(keep = true)
         val frames = Channel<ShortArray>(capacity = 100)     // 6 s
         val packets = Channel<ByteString>(capacity = 1500)   // 30 s (20 ms each): longer than any connection is waited for
         val mine = Mic()
         mic = mine
-        PuckService.microphone(context, true)
+        declare(true)
         mine.job = scope.launch {
             val frame = IN_RATE * FRAME_MS / 1000   // 960 samples
             val min = AudioRecord.getMinBufferSize(IN_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -1259,9 +1345,9 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 return@launch
             }
             launch {
-                connected.await()
-                for (packet in packets) if (socket?.send(packet) != true) {
-                    Log.w(TAG, "a mic packet couldn't be sent (socket ${if (socket == null) "gone" else "refused it"})")
+                val to = connected.await()   // (kept: left with the crown, the last of it still goes there)
+                for (packet in packets) if (to?.send(packet) != true) {
+                    Log.w(TAG, "a mic packet couldn't be sent (socket ${if (to == null) "gone" else "refused it"})")
                 }
             }
             launch(Dispatchers.Default) {   // ends with this job, or when frames is closed and empty
@@ -1294,6 +1380,11 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 while (isActive && !mine.done) {
                     if (connected.isCompleted && socket == null) {
                         Log.i(TAG, "the connection is gone: mic off")
+                        break
+                    }
+                    // (Before the first frame and about once a second: a call may also come with Puck off the screen already.)
+                    if (read % (1000 / FRAME_MS) == 0 && capturing && called()) {
+                        hush("a call", finish = true)
                         break
                     }
                     val pcm = ShortArray(frame)
@@ -1333,15 +1424,25 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         }
     }
 
-    private fun stopMic() {
-        val on = mic ?: return
+    /** The microphone off. [keep]: only for now, the turn may be theirs again in a moment ("How many minutes?", "Measuring the
+     *  room"), and until Puck's "tts stop" has said whose it is the service keeps it, as while Puck says "go ahead" in a lab
+     *  entry: with the wrist lowered meanwhile, Android would not give it again, and the entry would be silence. The minute
+     *  of the room was (2026-12-22). */
+    private fun stopMic(keep: Boolean = false) {
+        val on = mic
         mic = null
-        if (on.job?.isActive == true) Log.i(TAG, "mic stopping")
-        on.job?.cancel()
-        // While Puck says "go ahead" in a lab entry the service keeps it: with the wrist lowered meanwhile, Android
-        // would not give it again, and the entry would be silence.
-        if (_note.value != Note.Open) PuckService.microphone(context, false)
+        if (on?.job?.isActive == true) Log.i(TAG, "mic stopping")
+        on?.job?.cancel()
+        if (!keep && _note.value != Note.Open) declare(false)
     }
+
+    /** The service says that it uses the microphone (PuckService.microphone), or not any more. Said once each: said again with
+     *  the wrist lowered, Android may take back what it had given. */
+    private fun declare(on: Boolean) = synchronized(declaring) {
+        if (declared != on) { declared = on; PuckService.microphone(context, on) }
+    }
+    private val declaring = Any()
+    private var declared = false   // (under declaring)
 
     /** One question's microphone. [done]: they have said all of it; what was recorded is still sent. */
     private class Mic { @Volatile var job: Job? = null; @Volatile var done = false }
@@ -1535,6 +1636,8 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             android.media.AudioDeviceInfo.TYPE_USB_HEADSET)
+        private val CALLS = setOf(android.media.AudioManager.MODE_RINGTONE, android.media.AudioManager.MODE_IN_CALL,
+            android.media.AudioManager.MODE_IN_COMMUNICATION)   // (the last: a call of an app's own)
         private const val NOTE_KEPT_MS = 3 * 3_600_000L   // an entry cut off longer ago isn't offered (server: dictation.py)
         const val SAVED = "Saved to your notebook."
         /** Said instead of "Something went wrong." on a watch with no Opus encoder: nothing Puck can mend, or the watch's
@@ -1557,6 +1660,12 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         const val CONNECTING_FOR_FIX = "Reaching Puck: tap again in a moment."
         /** A printer alert taken once is not taken again for this long: the same one brought twice comes within a second. */
         const val ALERT_ONCE_MS = 30_000L
+        /** ...and one that was quieted, or left, before it was said to the end, for this long. */
+        private const val ALERT_TWICE_MS = 3_000L
+        /** A tap this long after an alert's first words is for the alert (saidAlerts). */
+        private const val ALERT_HEARD_MS = 1_000L
+        /** An answer that begins sooner than this after an alert's end cut it off (saidAlerts). */
+        private const val ALERT_CUT_MS = 1_000L
         /** How long a conversation on its way is waited for, for a printer alert that came meanwhile (findServer's ways, and
          *  the voice channel's hello: some 30 s at worst). */
         private const val CONNECTING_MS = 40_000L

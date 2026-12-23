@@ -25,6 +25,9 @@ log = logging.getLogger(__name__)
 
 SERVICE = "_puck._tcp.local."
 EVERY_S = 60.0   # how often the network is looked at again
+SOON_S = 5.0     # ...and while it can't be told which it is (just joined, just started, its router restarting): for as
+                 # long as that lasts, since whoever is at home is refused until the look after it
+NAMES = 5        # tried at most each time: any device there can say of every name that it is taken
 
 
 def enabled() -> bool:
@@ -35,12 +38,12 @@ def server_id(token: str) -> str:
     return hashlib.sha256(("puck-announce:" + token).encode()).hexdigest()[:12]
 
 
-def info(ip: str, port: int, token: str, version: str = "1"):
-    """What is announced, as zeroconf has it."""
+def info(ip: str, port: int, token: str, version: str = "1", nth: int = 1):
+    """What is announced, as zeroconf has it (under its nth name, where others are taken)."""
     from zeroconf.asyncio import AsyncServiceInfo
     sid = server_id(token)
     return AsyncServiceInfo(
-        SERVICE, f"Puck {sid[:4]}.{SERVICE}",
+        SERVICE, f"Puck {sid[:4]}{f'-{nth}' if nth > 1 else ''}.{SERVICE}",
         addresses=[ipaddress.ip_address(ip).packed], port=port,
         properties={"v": version, "id": sid, "path": "/xiaozhi/ota/"},
         server=f"puck-{sid[:8]}.local.")
@@ -71,8 +74,7 @@ class Announcer:
             from zeroconf import IPVersion
             from zeroconf.asyncio import AsyncZeroconf
             self._zc = AsyncZeroconf(interfaces=[ip], ip_version=IPVersion.V4Only)
-            self._info = info(ip, port, token)
-            await self._zc.async_register_service(self._info, allow_name_change=True)
+            await self._register(ip, port, token)
         except Exception as e:  # noqa: BLE001 -- another responder holding the port, no network: say so, go on
             if not self.quiet:
                 log.warning("couldn't announce Puck on the network (%s: %s): watches need its address typed in",
@@ -81,6 +83,18 @@ class Announcer:
             return False
         log.info("announced on the home network as %s at %s:%d (watches find it there)", self._info.name, ip, port)
         return True
+
+    async def _register(self, ip: str, port: int, token: str) -> None:
+        """Under the first name that nobody there has. (zeroconf's own way of finding one never gives up.)"""
+        from zeroconf import NonUniqueNameException
+        for nth in range(1, NAMES + 1):
+            self._info = info(ip, port, token, nth=nth)
+            try:
+                await self._zc.async_register_service(self._info)
+                return
+            except NonUniqueNameException:
+                pass
+        raise RuntimeError(f"a device there says that each of {NAMES} names is taken")
 
     async def stop(self) -> None:
         if self._zc is not None:
@@ -106,33 +120,59 @@ class Keeper:
         self.said: tuple[bool, str] | None = None   # (announced, at which address) as things stand
         self._failed_at: str | None = None           # the address an announcement last failed at
         self.at_home: bool | None = None
+        self.told = False            # which network it is could be told, at the last look
+        self._router = ""            # the last one that could be told
+        ctx.strange = None           # (homenet.Strange: at home, but on another network too)
         self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
-        self._task = asyncio.create_task(self._every_minute())   # (first: a first look that fails is tried again)
-        await self.check()
+        """Whether this is home has to be known before anyone is answered. Saying so on the network is for afterwards:
+        a device there that said every name was taken kept Puck from opening any of its listeners (2026-12-22)."""
+        try:
+            await self.look()
+        finally:
+            self._task = asyncio.create_task(self._every_minute())   # (a first look that fails is tried again)
 
     async def _every_minute(self) -> None:
         while True:
-            await asyncio.sleep(EVERY_S)
             try:
                 await self.check()
             except Exception:  # noqa: BLE001 -- the next minute tries again
                 log.exception("couldn't look at the network")
+            await asyncio.sleep(EVERY_S if self.told else SOON_S)
 
-    async def check(self) -> None:
+    async def look(self) -> homenet.Network:
+        """Which network this is now, and whether it is home."""
         net = await asyncio.to_thread(homenet.current)
         home = self.home.at_home(net)
+        self.told = bool(net.mac) or homenet.always()
         if home != self.at_home:
             if home:
                 log.info("on a home network%s: announcing Puck, and any device here may ask it for a token",
                          f" (router {net.mac})" if net.mac else "")
             else:
                 log.warning("not on a home network (router %s): not announcing Puck, and only paired devices get a "
-                            "token here (tools/puck homenet --here makes this network home)", net.mac)
+                            "token here (tools/puck homenet --here makes this network home)", net.mac or "not known")
         self.at_home = self.ctx.at_home = home
+        if net.asked:   # (or it is as it was)
+            strange = self.home.strange(net) if home and net.others else None
+            if strange is not None and strange != self.ctx.strange:
+                log.warning("on a network that isn't home as well (%s): only paired devices get a token there "
+                            "(tools/puck homenet says how to make it home)",
+                            ", ".join(f"{n.interface or '?'}, router {n.mac or 'not known'}" for n in strange.nets))
+            self.ctx.strange = strange
+        if net.mac and net.mac != self._router:
+            self._router = net.mac
+            if (locator := getattr(self.ctx, "locator", None)) is not None:
+                locator.moved()
+        if (looked_at := getattr(self.ctx, "network_looked_at", None)) is not None:
+            looked_at()
+        return net
+
+    async def check(self) -> None:
+        net = await self.look()
         address = self.fixed or net.address or homenet.lan_ip()
-        want = (home and enabled(), address)
+        want = (self.at_home and enabled(), address)
         if want == self.said:
             return
         await self.announcer.stop()

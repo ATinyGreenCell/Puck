@@ -183,9 +183,21 @@ def prompt_line(body: Body) -> str:
         return (f"Right now you are speaking through their {body.model or 'watch'}, on their wrist: a small "
                 "round screen, a small speaker and vibration. Keep answers especially short. The microphone is "
                 "off once you have answered, and others may be listening: don't end with a question unless "
-                "you can't help without the answer.")
+                "you can't help without the answer." + _reads(body))
     return ("Right now you are speaking through the puck on their lab bench: a 1.75-inch round "
             "screen with a speaker.")
+
+
+def _reads(body: Body) -> str:
+    """What this watch measures, for the model: it said "I don't have a barometric sensor" to someone wearing one
+    (2026-12-21), having never been told. Only what this watch said it has."""
+    named = [name for sensor, name in (("heart_rate", "heart rate"), ("steps", "steps"), ("pressure", "air pressure"),
+                                       ("skin_temperature", "skin temperature"), ("light", "light"),
+                                       ("cadence", "steps a minute"), ("heading", "compass heading")) if body.can(sensor)]
+    if not named:
+        return ""
+    return (f" The watch measures {', '.join(named)}. A value you aren't given here is read when they ask for it by "
+            "name: never say you have no such sensor, tell them to ask for it, like \"what's my heart rate?\".")
 
 
 def describe_state(readings: dict) -> str:

@@ -42,6 +42,16 @@ fi
 [ -n "$check" ] && exit 0
 exec "$@"
 """
+SYSTEMCTL = r"""#!/bin/sh
+# systemctl, standing in: $UNITS is what is installed ("name state" a line). A unit it doesn't have fails the call.
+echo "ran systemctl $*" >> "$CALLS"   # (its own line: the sudo above writes the whole script it is given)
+case "$*" in
+    *list-unit-files*enabled*) awk '$1 ~ /timer$/ && $2 == "enabled"' "$UNITS";;
+    *list-unit-files*) awk '$1 ~ /timer$/' "$UNITS";;
+    *is-active*) echo active;;
+    *) for u in "$@"; do case $u in *.timer|*.service) grep -q "^$u " "$UNITS" || { echo "no $u" >&2; exit 5; };; esac; done;;
+esac
+"""
 PYTHON = r"""#!/bin/sh
 # the box's python, standing in: says what it was asked
 for a in "$@"; do printf '[%s]\n' "$a"; done
@@ -124,6 +134,185 @@ class Tools(unittest.TestCase):
                                      env=self.env(SUDO_MODE=mode, SUDO_WANT=password))
                 self.assertFalse(self.marker.exists(), f"{tool} ({mode}): the password ran as a command")
                 self.assertIn("as root", self.calls.read_text(), f"{tool} ({mode}): {ran.stderr}")
+
+    def units(self, server: str) -> dict:
+        """A machine with every job Puck ships for the box installed, one of them turned off by hand."""
+        (self.shims / "systemctl").write_text(SYSTEMCTL)
+        (self.shims / "systemctl").chmod(0o755)
+        self.jobs = sorted(p.stem for p in (SERVER / "systemd" / "box").glob("puck-*.timer"))
+        self.assertIn("puck-fixes", self.jobs)
+        lines = [f"{server} enabled", *(f"{j}.service static" for j in self.jobs),
+                 *(f"{j}.timer {'disabled' if j == 'puck-voice' else 'enabled'}" for j in self.jobs)]
+        (self.tmp / "units").write_text("\n".join(lines) + "\n")
+        return {"UNITS": str(self.tmp / "units")}
+
+    def stopped_then_started(self, server: str):
+        """Everything that writes stopped before the reset, and what was on started again after it."""
+        calls = [c for c in self.calls.read_text().splitlines() if c.startswith("ran systemctl")]
+        stop = next(c for c in calls if " stop " in c).split()
+        start = next(c for c in calls if " start " in c).split()
+        for job in self.jobs:
+            self.assertIn(f"{job}.timer", stop)
+            self.assertIn(f"{job}.service", stop)
+            (self.assertNotIn if job == "puck-voice" else self.assertIn)(f"{job}.timer", start)
+        self.assertIn(server, stop)
+        self.assertIn(server, start)
+
+    def test_a_reset_stops_every_nightly_job_there_is(self):
+        self.sudo_file("pw")
+        got = self.run_tool("puck-forget", "--reset", "brain", "--yes", SUDO_MODE="pass", SUDO_WANT="pw",
+                            **self.units("puck.service"))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("[brain]", got.stdout)
+        self.stopped_then_started("puck.service")
+
+    def test_and_so_it_does_here(self):
+        here = self.tmp / "puck"   # (a copy of the tool, beside a python that only says what it was asked: no real reset)
+        shutil.copytree(self.box / "server", here / "server")
+        (here / "tools").mkdir()
+        shutil.copy(TOOLS / "puck-forget", here / "tools" / "puck-forget")
+        got = subprocess.run([str(here / "tools" / "puck-forget"), "--reset", "brain", "--yes"], capture_output=True,
+                             text=True, timeout=60, stdin=subprocess.DEVNULL,
+                             env=self.env(BOX="", BOX_DIR="", **self.units("puck-server.service")))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("[brain]", got.stdout)
+        self.stopped_then_started("puck-server.service")
+
+    def test_the_way_back_from_the_box_turns_every_job_off_there(self):
+        if not (TOOLS / "box-switch-over").exists():
+            self.skipTest("the box's own installers aren't in every copy of Puck")
+        text = (TOOLS / "box-switch-over").read_text()
+        self.assertNotRegex(text, r"puck-\w+\.timer")   # (asked of systemd, not listed by hand)
+        listed = re.search(r"^timers\(\) .*$", text, re.M)[0]
+        env = self.env(**self.units("puck.service"))
+        got = subprocess.run(["bash", "-c", f'{listed}\n{SHELL} -c "echo $(timers) + $(timers --user)"'],
+                             capture_output=True, text=True, timeout=60, env=env)
+        there, here = got.stdout.split("+")
+        self.assertEqual(sorted(there.split()), [f"{j}.timer" for j in self.jobs], got.stderr)
+        self.assertEqual(sorted(here.split()), [f"{j}.timer" for j in self.jobs], got.stderr)
+
+    def test_a_download_cut_off_half_way_replaces_nothing(self):
+        """Tailscale's was unpacked as it came, as root, over the copy that runs, and uv's half was then taken for one."""
+        if not (TOOLS / "box-install").exists():
+            self.skipTest("the box's own installers aren't in every copy of Puck")
+        text = (TOOLS / "box-install").read_text()
+        self.assertNotRegex(text, r"curl [^\n]*\| *tar")
+        steps = {"tailscale": text[text.index('if [ -n "$want" ] && {'):text.index("if [ -d /data/puck/tailscale/state ]")],
+                 "uv": text[text.index("    if ! ./uv --version"):text.index("    cd /data/puck/server\n    UV_CACHE_DIR")]}
+        whole = self.tmp / "whole"
+        (whole / "pkg").mkdir(parents=True)
+        for name in ("tailscale", "tailscaled", "uv", "uvx"):
+            (whole / "pkg" / name).write_text(f"#!/bin/sh\necho new {name}\n")
+            (whole / "pkg" / name).chmod(0o755)
+        subprocess.run(["tar", "czf", str(self.tmp / "good.tgz"), "-C", str(whole), "pkg"], check=True)
+        good = (self.tmp / "good.tgz").read_bytes()
+        (self.tmp / "half.tgz").write_bytes(good[:len(good) // 2])
+        (self.shims / "curl").write_text(r"""#!/bin/sh
+for a in "$@"; do last=$a; done
+case $last in *.sha256) sha256sum "$GOOD";; *) while [ "$1" != -o ]; do shift; done; cp "$SERVED" "$2";; esac
+""")
+        (self.shims / "curl").chmod(0o755)
+        for step, script in steps.items():
+            for served, had, now in (("half.tgz", True, "old"), ("half.tgz", False, ""), ("good.tgz", True, "new"), ("good.tgz", False, "new")):
+                with self.subTest(step=step, served=served, had=had):
+                    here = Path(tempfile.mkdtemp(dir=self.tmp))
+                    main = "tailscaled" if step == "tailscale" else "uv"
+                    if had:   # (uv's own is fetched only when what is there doesn't run)
+                        (here / main).write_text("#!/bin/sh\necho old\n" if step == "tailscale" else "half a program")
+                        (here / main).chmod(0o755)
+                    subprocess.run([SHELL, "-c", f'set -e; cd "{here}"; T=.; want=tailscale_2_arm64.tgz\n{script}'],
+                                   capture_output=True, timeout=60,
+                                   env=self.env(GOOD=str(self.tmp / "good.tgz"), SERVED=str(self.tmp / served)))
+                    ran = subprocess.run([str(here / main)], capture_output=True, text=True).stdout if (here / main).exists() \
+                        and (here / main).read_text().startswith("#!") else ""
+                    self.assertEqual(ran.split()[:1], [now] if now and not (step == "uv" and now == "old") else [])
+                    if step == "tailscale":
+                        self.assertEqual((here / "version").exists(), now == "new")
+                        self.assertEqual([p.name for p in here.glob(".new*")], [])
+
+    def test_the_box_gets_a_pdf_reader(self):
+        """Its system has none: since the move there no paper Puck fetched could be read (2026-12-22)."""
+        if not (TOOLS / "box-install").exists():
+            self.skipTest("the box's own installers aren't in every copy of Puck")
+        text = (TOOLS / "box-install").read_text()
+        step = text[text.index('echo "== the PDF reader"'):text.index('echo "== services"')]
+        self.assertLess(text.index('echo "== settings'), text.index(step))   # (it adds a line to them)
+        (self.shims / "apt-get").write_text("""#!/bin/sh
+echo "apt-get $*" >> "$CALLS"
+case "$*" in *Dir::State=/*Dir::Cache=/*) ;; *) echo "that needs root" >&2; exit 100;; esac
+[ -z "$DOWN" ] || exit 100
+case "$*" in *download*) echo a package > poppler-utils_1_arm64.deb;; esac
+""")
+        (self.shims / "dpkg-deb").write_text("""#!/bin/sh
+mkdir -p "$3/usr/bin"; printf '#!/bin/sh\\n%s\\n' "$PROGRAM" > "$3/usr/bin/pdftotext"; chmod +x "$3/usr/bin/pdftotext"
+""")
+        for shim in ("apt-get", "dpkg-deb"):
+            (self.shims / shim).chmod(0o755)
+        root = Path(tempfile.mkdtemp(prefix="puck-box-"))   # (/data/puck there: no space in it)
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "bin").mkdir()
+        env, line = root / "puck.env", f"PUCK_PDFTOTEXT={root}/bin/pdftotext\n"
+        env.write_text("PUCK_BRAIN=tiiny\n")
+
+        def install(down="", program="echo pdftotext 1 >&2"):
+            self.calls.write_text("")
+            script = 'set -euo pipefail\nssh_box() { bash -c "$*"; }\n' + step.replace("/data/puck", str(root)) + "echo went on\n"
+            got = subprocess.run([shutil.which("bash") or SHELL, "-c", script], capture_output=True, text=True, timeout=60,
+                                 env=self.env(DOWN=down, PROGRAM=program))
+            self.assertIn("went on", got.stdout, got.stderr)
+            self.assertEqual([p.name for p in (root / "bin").glob(".*")], [])
+            return got.stdout + got.stderr
+        for bad in ({"down": "1"}, {"program": "exit 127"}):   # (no network; a program that doesn't run there)
+            with self.subTest(bad):
+                said = install(**bad)
+                self.assertIn("couldn't be put there", said)
+                self.assertNotIn("No such file", said)
+                self.assertEqual(sorted(p.name for p in (root / "bin").iterdir()), [])
+                self.assertNotIn("PDFTOTEXT", env.read_text())
+        self.assertNotIn("couldn't", install())
+        self.assertEqual(subprocess.run([str(root / "bin" / "pdftotext"), "-v"]).returncode, 0)
+        self.assertEqual(env.read_text(), "PUCK_BRAIN=tiiny\n" + line)
+        install()   # (there already: nothing is fetched, and the setting stands there once)
+        self.assertEqual(self.calls.read_text(), "")
+        self.assertEqual(env.read_text().count(line), 1)
+
+    def test_the_pairing_tool_asks_the_machine_puck_is_on(self):
+        """It went on asking the machine Puck had moved away from: a lost watch couldn't be unpaired (2026-12-22)."""
+        (self.shims / "curl").write_text("""#!/bin/sh
+echo "curl $*" >> "$CALLS"
+printf '{"paired": {}, "pending": {}, "wifi": []}\n200'
+""")
+        (self.shims / "curl").chmod(0o755)
+        (self.conf / "box").write_text("# where Puck is\nBOX='nobody@box.invalid'\nBOX_SSH_PORT=3588\n")
+        got = self.run_tool("puck-net", BOX="", PUCK_SERVER="")
+        calls = self.calls.read_text()
+        self.assertIn("-p 3588 nobody@box.invalid", calls, got.stderr)
+        self.assertIn("http://127.0.0.1:8000/puck/debug/net", calls)
+        self.calls.write_text("")
+        self.run_tool("puck-net", BOX="", PUCK_SERVER="elsewhere.invalid")
+        self.assertIn(" elsewhere.invalid ", self.calls.read_text())
+        self.calls.write_text("")
+        (self.conf / "box").unlink()   # (none named: this machine, whose port here nobody answers)
+        got = self.run_tool("puck-net", BOX="", PUCK_SERVER="", PUCK_PORT="9")
+        self.assertEqual(self.calls.read_text(), "")
+        self.assertIn("isn't answering on port 9", got.stderr)
+
+    def test_the_live_view_reads_pucks_own_log(self):
+        """It read the system's journal, which hasn't had the words since 1.13, on the machine Puck had moved away from:
+        it showed nothing at all (2026-12-22)."""
+        log = "\n".join(("09:15:14 INFO    puck: puck watch:x connected (protocol 3)",
+                         "09:15:15 INFO    puck_server.session: heard 1.7s of speech at -36 dBFS: 'What time is it?'",
+                         "09:15:15 INFO    puck_server.session: command: Command(kind='time', seconds=0)",
+                         "09:15:16 INFO    puck_server.session: say: It's quarter past nine.",
+                         "09:15:16 INFO    puck_server.session: turn (watch): stt 0.1s, first audio 0.9s"))
+        (self.shims / "ssh").write_text(f"#!/bin/sh\necho \"ssh $*\" >> \"$CALLS\"\ncat <<'END'\n{log}\nEND\n")
+        (self.conf / "box").write_text("# where Puck is\nBOX=nobody@box.invalid\nBOX_SSH_PORT=3588\n")
+        got = self.run_tool("puck-watch.py", "--since", "9:00", BOX="")
+        self.assertIn('"What time is it?" (-36 dB) -> time: "It\'s quarter past nine." | 0.9 s', got.stdout, got.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("-p 3588", calls)
+        self.assertIn("puck_server.privlog", calls)
+        self.assertNotIn("journalctl", calls)
 
     def test_puck_runs_a_command_with_the_installed_settings(self):
         data = self.tmp / "data"

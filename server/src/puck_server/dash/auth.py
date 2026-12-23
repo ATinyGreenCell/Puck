@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import socket
@@ -21,6 +22,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 TOKEN_NAME = "dashboard_token"
 SESSIONS_NAME = "dashboard_sessions.json"
@@ -151,6 +154,16 @@ class Keys:
         self._sessions_key = self._file_key()
         self._written = time.time()
 
+    def _keep(self) -> None:
+        """_save, where it isn't what was asked for. On a full disk every page and every sign-in was a 500, and this is
+        where one looks for what is wrong (2026-12-22): the sessions then hold until Puck restarts, and are written
+        with whatever is written next. Ending one is what was asked for, and says when it couldn't be (_save)."""
+        self._written = time.time()   # (tried again in SEEN_EVERY_S, not at every request)
+        try:
+            self._save()
+        except OSError as e:
+            log.warning("dashboard: couldn't write down who is signed in (%s): it holds until a restart", e)
+
     def new_session(self, agent: str = "", now: float | None = None, made_with: str | None = None) -> str:
         """A session for a browser that signed in with the token made_with (the token now if not said)."""
         now = time.time() if now is None else now
@@ -163,7 +176,7 @@ class Keys:
                 del sessions[min(sessions, key=lambda k: sessions[k].get("made", 0))]
             sessions[_hash(cookie)] = {"made": now, "until": now + SESSION_S, "seen": now, "agent": agent[:80],
                                        "of": _made_with(self._token_now() if made_with is None else made_with)}
-            self._save()
+            self._keep()
         return cookie
 
     def _open(self, s: dict, now: float) -> bool:
@@ -182,7 +195,7 @@ class Keys:
                 return None
             found["seen"] = now
             if now - self._written > SEEN_EVERY_S:
-                self._save()
+                self._keep()
             return {"id": _hash(cookie)[:12], **{k: v for k, v in found.items() if k != "of"}}
 
     def end(self, cookie: str) -> bool:

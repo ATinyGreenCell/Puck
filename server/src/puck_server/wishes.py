@@ -126,7 +126,7 @@ def _locked():
 
 def _lines() -> list[str]:
     try:
-        return path().read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        return path().read_text(encoding="utf-8-sig", errors=notebook.AS_SAVED).splitlines()
     except OSError:
         return []
 
@@ -236,14 +236,15 @@ def remove(which: str, exact: bool = False) -> Wish | None:
     return wish
 
 
-def note(wish_key: str, what: str, rest: str, today: date | None = None) -> bool:
+def note(wish_key: str, what: str, rest: str, today: date | None = None, draft: str = "") -> bool:
     """Write what came of a wish under it ("Drafted", "Asked", "Cannot", "Tried", "Declined", "Granted"): False if the
     wish has gone from the list meanwhile (then nothing is written). Granted ticks it off; Declined -- a draft said no
-    to, granted before or not -- takes the tick back."""
+    to, granted before or not -- takes the tick back. `draft`: the skill this is about. The same wish can be on the list
+    twice, one granted long ago: then it is the one that skill was drafted from."""
     rest = " ".join("".join(ch if ch.isprintable() else " " for ch in str(rest)).split())[:400]
     with _locked():
         lines = _lines()
-        for first, end, wish in _parsed(lines):
+        for first, end, wish in sorted(_parsed(lines), key=lambda x: not draft or x[2].draft != draft):
             if wish.key == wish_key and (not wish.done or what == "Declined"):
                 line = f"    - {what} {today or date.today():%Y-%m-%d}: {rest}"
                 if what == "Granted":
@@ -343,7 +344,7 @@ def parse(text: str) -> commands.Command | None:
             return None   # (a question for now -- unless it is something to do by itself, again and again)
         token = routines._INSIDE.set(True)   # (what is wished is read as a command, never as another wish)
         try:
-            cmd = commands.parse(what)
+            cmd = commands.parse_one(what)
         finally:
             routines._INSIDE.reset(token)
         if cmd is not None and cmd.kind in FALL_THROUGH and not _BY_ITSELF.search(what):
@@ -376,7 +377,7 @@ def already(what: str, registry=None) -> str:
     from . import skills
     if _BY_ITSELF.search(what):
         return ""
-    cmd = commands.parse(what)
+    cmd = commands.parse_one(what)
     if cmd is not None and cmd.kind in _HOW:
         # (what keeps words or asks back: how to ask, by kind -- never the words said back, which would have kept "my
         # samples by their barcode" as a fact, or answered "set two timers at once" with "For how long?")

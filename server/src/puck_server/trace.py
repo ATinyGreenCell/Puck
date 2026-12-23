@@ -23,6 +23,7 @@ import secrets
 import sys
 import threading
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 
@@ -36,6 +37,7 @@ MAX_TEXT = 40_000            # one field at most
 # A turn's own words and what it did (Trace.private keeps only these): what was heard and said, how it was understood
 OWN_KINDS = frozenset({"listen", "heard", "dictated", "typed", "audio", "understood", "say", "end", "cut"})
 _write = threading.Lock()
+_going_on: "weakref.WeakSet[Trace]" = weakref.WeakSet()   # (only_own_words)
 
 
 def enabled() -> bool:
@@ -65,6 +67,7 @@ class Trace:
         self._size = 0
         self._own_only = False   # private(): what this turn was shown or found is left out
         self.questions: dict[str, str] = {}   # what the model was shown -> the question in it (asked())
+        _going_on.add(self)
 
     def add(self, kind: str, **fields) -> None:
         """Never raises: the rich log must not cost anyone an answer (a numpy number once did, in a test)."""
@@ -147,10 +150,23 @@ def begin(device: str, session: str, via: str = "") -> Trace:
     if (old := CURRENT.get()) is not None and not old.done:
         old.finish()
     t = Trace(device, session, via)
+    go_on_with(t)
+    return t
+
+
+def go_on_with(t: Trace) -> None:
+    """What happens in this context from here on is part of that turn."""
     CURRENT.set(t)
     privlog.TURN.set(t.id)
-    privlog.DEVICE.set(device)   # (on its lines with its id: which device it was said to, known, never guessed)
-    return t
+    privlog.DEVICE.set(t.device)   # (on its lines with its id: which device it was said to, known, never guessed)
+
+
+def only_own_words() -> None:
+    """Something is being deleted for good (forget.strip_conversations), and every turn going on now may have been shown
+    it. Their lines are written when they end, after the check: only their own words go into them (Trace.private)."""
+    for t in list(_going_on):
+        if not t.done:
+            t.private()
 
 
 def current() -> Trace | None:
@@ -191,13 +207,15 @@ def asked(shown: str, question: str) -> None:
         t.questions[shown] = question
 
 
-def messages(msgs: list[dict]) -> list[dict]:
+def messages(msgs: list[dict], theirs: bool = False) -> list[dict]:
     """What the model was shown, as kept: each system message by its fingerprint, the rest whole, and a question
-    with something added to it (asked()) as the question and what was added, apart."""
+    with something added to it (asked()) as the question and what was added, apart. `theirs`: a skill wrote the system
+    message, and may have put what was said into it. Kept whole, it is deleted with its exchange; the prompts' folder
+    is for Puck's own instructions, which nobody's words go into."""
     out = []
     questions = t.questions if (t := current()) is not None else {}
     for m in msgs:
-        if m.get("role") == "system" and isinstance(m.get("content"), str):
+        if m.get("role") == "system" and isinstance(m.get("content"), str) and not theirs:
             out.append({"role": "system", "prompt": prompt_ref(m["content"])})
             continue
         kept = {k: v for k, v in m.items() if k in ("role", "content", "query", "found", "own")}

@@ -4,6 +4,8 @@ Both answers used to come from the model, which had not looked: it said "I don't
 signal meter" (it does) and "everything's running fine on my end" (it had not checked).
 """
 
+import time
+import types
 import unittest
 
 from puck_server import commands, health
@@ -123,6 +125,55 @@ class WhatIsBroken(unittest.TestCase):
         said = health.say_health(reading, ALL_WELL)
         self.assertTrue(said.startswith("5 things."), said)
         self.assertIn("And 2 more", said)
+
+
+    def test_what_it_could_not_read_is_said_beside_what_is_wrong(self):
+        """With one thing wrong, what couldn't be checked passed for fine."""
+        reading = device(network={"rssi": -88})
+        del reading["microphone"]
+        said = health.say_health(reading, {**ALL_WELL, "tts": None})
+        self.assertIn("Wi-Fi is weak", said)
+        self.assertIn("I couldn't check my microphone, my voice", said)
+        self.assertIn("isn't working; I couldn't check my voice.",
+                      health.say_server_health({**ALL_WELL, "stt": False, "tts": None}))
+
+    def test_only_what_the_puck_told_of_is_called_working(self):
+        reading = device()
+        for part in ("power", "memory"):
+            del reading[part]
+        self.assertIn("working: microphone, wake word and Wi-Fi.", health.say_health(reading, ALL_WELL))
+        self.assertIn("working: microphone, wake word, Wi-Fi, power and memory.", health.say_health(device(), ALL_WELL))
+
+
+class WhatTheBrainLastDid(unittest.TestCase):
+    """"Is anything not working?" is asked when something seems wrong: often the brain."""
+
+    def said(self, worked: float | None, failed: float | None, waiting: float | None = None, why="") -> str:
+        """...with its brain having answered, failed, and waited for an answer, this many seconds ago."""
+        now = time.monotonic()
+        brain = types.SimpleNamespace(where="the Tiiny box", brain_fault=why, **{
+            name: None if ago is None else now - ago for name, ago in
+            (("last_worked_at", worked), ("last_failure_at", failed), ("waiting_since", waiting))})
+        ctx = types.SimpleNamespace(brain=brain, voice_ready=True, stt=None)
+        return health.say_server_health(health.server_checks(ctx))
+
+    def test_good_answers_since_a_failure_mean_that_it_works(self):
+        """One failure as the watch connected, and it "wasn't working" for two minutes, whatever it answered since."""
+        self.assertIn("all working", self.said(worked=5, failed=20))
+        self.assertIn("my brain on the Tiiny box isn't working: I can't reach the Tiiny box",
+                      self.said(worked=20, failed=5, why="I can't reach the Tiiny box"))
+        self.assertIn("isn't working", self.said(worked=None, failed=5))
+
+    def test_one_that_has_said_nothing_isn_t_called_working(self):
+        """A model server that takes the call and never answers: "My brain, my hearing and my voice are all working"."""
+        for worked, failed, waiting in ((None, None, None), (None, None, 1), (60, None, 8), (60, 300, 8),
+                                        (None, 300, None), (400, 300, None)):
+            with self.subTest(worked=worked, failed=failed, waiting=waiting):
+                self.assertEqual(self.said(worked, failed, waiting),
+                                 "One thing: I couldn't check my brain on the Tiiny box.")
+
+    def test_one_that_is_only_reading_ahead_works(self):
+        self.assertIn("all working", self.said(worked=60, failed=None, waiting=1.5))
 
 
 class Asking(unittest.TestCase):

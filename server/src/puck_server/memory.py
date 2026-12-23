@@ -41,11 +41,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import lab, meaning, notebook, record
+from . import beside, lab, meaning, notebook, record, which
 from . import privlog
 from .config import DATA_DIR, Settings
 from .lookup import keywords
-from .quickparse import normalize, numbers_in
+from .quickparse import lab_quantities, normalize, numbers_in, trimmed
+from .text import speakable
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ HEADER = """# What Puck remembers
 Short facts about your work, one a line. Puck adds to this each night from what you said, and when
 you say "remember that ...". Change or delete any line: it counts from the next question.
 """
-MAX_FACTS = 400            # past this the oldest go (they stay in the log)
+MAX_FACTS = 400            # past this the oldest it learned itself go (they stay in the log)
 MAX_FACT_CHARS = 200       # of one it learned; what they said to remember may be longer
 MAX_TOLD_CHARS = 400
 SHOWN, SHOWN_CHARS = 5, 600   # facts that go along with a question: ~0.2 s of reading for the box
@@ -106,7 +107,8 @@ def read() -> list[Fact]:
         stat = file().stat()
         key = (str(file()), stat.st_mtime_ns, stat.st_size)
         if _cached is None or _cached[0] != key:
-            found = [_FACT.match(line) for line in file().read_text(encoding="utf-8", errors="replace").splitlines()]
+            text = file().read_text(encoding="utf-8", errors=notebook.AS_SAVED)
+            found = [_FACT.match(line) for line in text.splitlines()]
             _cached = key, [Fact(m["text"], m["on"] or "") for m in found if m]
         return list(_cached[1])
     except OSError:
@@ -123,13 +125,38 @@ def _locked():
 
 
 def links() -> dict[str, dict]:
-    """By the text of a fact: {"kind": "result", "about": ["tomato", "TDZ"], "from": [their words], "told": True
-    if they said "remember that"}. What is not known yet is not there."""
+    """By the text of a fact: {"kind": "result", "about": ["tomato", "TDZ"], "from": [their words], "when": [the times
+    each of them was said], "told": True if they said "remember that"}. What is not known yet is not there."""
     try:
         found = json.loads((STATE_DIR / "links.json").read_text(encoding="utf-8"))
         return {t: link for t, link in found.items() if isinstance(link, dict)}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def said_when(link: dict) -> list[tuple[str, str]]:
+    """The words a fact is from (by its link, or its line in the log), each with when it was said: the time; or the day,
+    for a line of the notebook; or "", where that wasn't kept (before 2026-12-22)."""
+    words, when = (link[k] if isinstance(link.get(k), list) else [] for k in ("from", "when"))
+    if len(when) != len(words):
+        when = [[""]] * len(words)
+    return [(w, t) for w, times in zip(words, when) if isinstance(w, str) and isinstance(times, list)
+            for t in times if isinstance(t, str)]
+
+
+def now() -> str:
+    """The time, as a fact's link has it."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _from(links: list[dict], words: list[str], when: list[str]) -> dict:
+    """What a fact is from, for its link: what it was from already (or the facts it takes the place of were), and now
+    these words, each with every time it was said."""
+    came: dict[str, list[str]] = {}
+    for w, t in [*(said for link in links for said in said_when(link)), *zip(words, when)]:
+        if t not in came.setdefault(w, []):
+            came[w].append(t)
+    return {"from": [*came][-12:], "when": [*came.values()][-12:]}
 
 
 def _save_links(all_of_them: dict[str, dict], facts: list[Fact]) -> None:
@@ -160,7 +187,7 @@ def _write(facts: list[Fact]) -> None:
     """In place: a fact that went loses its line and a new one goes at the end. Their headings, remarks and
     the order they put things in stay as they are."""
     try:
-        old = file().read_text(encoding="utf-8", errors="replace").splitlines()
+        old = file().read_text(encoding="utf-8", errors=notebook.AS_SAVED).splitlines()
     except FileNotFoundError:
         old = HEADER.splitlines()
     left, lines = Counter(facts), []
@@ -181,57 +208,112 @@ def _write(facts: list[Fact]) -> None:
 
 
 def _logged(**what) -> None:
-    with open(STATE_DIR / "log.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), **what}, ensure_ascii=False) + "\n")
+    line = json.dumps({"at": datetime.now().isoformat(timespec="seconds"), **what}, ensure_ascii=False) + "\n"
+    with open(STATE_DIR / "log.jsonl", "ab+") as f:
+        privlog.append_line(f.fileno(), line.encode("utf-8", "replace"))   # (never glued onto one cut short before it)
     (STATE_DIR / "log.jsonl").chmod(0o600)
 
 
 def tidy(text: str, most: int = MAX_FACT_CHARS) -> str:
-    text = re.sub(r"\s+", " ", text).strip(" -*\t")
+    text = trimmed(re.sub(r"\s+", " ", text), " -*\t")
     if len(text) > most:   # whole sentences if there are any, else whole words
         text = (re.match(rf".{{40,{most}}}[.!?;](?=\s)", text) or re.match(rf".{{1,{most}}}(?=\s)", text) or re.match(rf".{{1,{most}}}", text))[0]
-    return text[:1].upper() + text[1:].strip()
+    return text[:1].upper() + text[1:].rstrip()   # (strip() made "I select them" into "Iselect them", until 2026-12-22)
 
 
 _NOT = re.compile(r"\b(?:not|no|never|none|without|no longer|stopped|\w+n't)\b", re.I)
+# The words of one or two letters that don't say which thing is meant. Any other does, and so does the letter A.
+_LITTLE = frozenset("a am an as at be by do go he hi i if in is it me my no of oh ok on or pm so to uh um up us vs "
+                    "we".split())
+_THE_LETTER_A = re.compile(r"(?<=[a-z0-9] )A\b|"
+                           r"\ba(?= (?:is|was|has|and|or|in|on|at|to|from|with|for|goes|went)\b|[.,;]|$)")
+_CLIPPED = re.compile(r"(?<=\w)['’](?:s|t|d|m|ll|re|ve)\b", re.I)
+_BELOW_ZERO = re.compile(r"(?<![\w.)\]])[-–−]\s?(?=\d)")
+_HOW_LONG = re.compile(r"\d[ -]?(second|minute|hour|day|week|month)")
+
+
+def _as_said(text: str) -> str:
+    """Its words, with each amount one way, however it was put: "5 µM" and "five micromolar" are the same."""
+    return normalize(speakable(_BELOW_ZERO.sub("minus ", _CLIPPED.sub("", text)))).lower()
+
+
+def _finer(text: str) -> tuple[set, set]:
+    """What tells two things apart, and _stems leaves out or cuts off: the letter of "plasmid A", "LB" and "MS", the
+    end of "pHREAC124", a minus sign, the unit of an amount (whether written out or not: "5 mM", "5 millimolar")."""
+    t = _as_said(text)
+    words = set(re.findall(r"[^\W\d_][^\W_]*", t))
+    return lab_quantities(t), {w for w in words - _LITTLE if len(w) <= 2 or w == "minus" or re.search(r"\d", w)} | \
+        set(_HOW_LONG.findall(t)) | {a.upper() for a in _THE_LETTER_A.findall(text)}
 
 
 def same(a: str, b: str) -> bool:
     """Whether two facts say the same thing, near enough. Never with another number in it, or a "not" in one
-    of them only: "my bike is at rack 14" was "known already", from when it was rack 12."""
+    of them only: "my bike is at rack 14" was "known already", from when it was rack 12. Nor with another letter or
+    unit: told of plasmid B after plasmid A, or of 5 µM after 5 mM, Puck knew that already, and kept neither
+    (2026-12-22)."""
     x, y = _stems(a), _stems(b)
     if numbers_in(a) != numbers_in(b) or bool(_NOT.search(a)) != bool(_NOT.search(b)):
         return False
-    return bool(x and y) and len(x & y) / min(len(x), len(y)) >= 0.75 and len(x & y) / max(len(x), len(y)) >= 0.5 or \
-        tidy(a).lower().rstrip(".") == tidy(b).lower().rstrip(".")
+    return bool(x and y) and len(x & y) / min(len(x), len(y)) >= 0.75 and len(x & y) / max(len(x), len(y)) >= 0.5 \
+        and _finer(a) == _finer(b) or tidy(a).lower().rstrip(".") == tidy(b).lower().rstrip(".")
+
+
+def _another(a: str, b: str) -> bool:
+    """Two short facts that are nearly the same, each with a word the other has in no form: "... in the red incubator" and
+    "... in the blue incubator" are two; "every two days" and "every 2 days" are not (the night learned those again)."""
+    x, y = _stems(_as_said(a)), _stems(_as_said(b))
+
+    def has_its_own(x: set[str], y: set[str]) -> bool:   # ("45 min" is "45 minutes")
+        return any(not any(w.startswith(v[:4]) or v.startswith(w[:4]) for v in y) for w in x)
+    return min(len(_stems(a)), len(_stems(b))) < 7 and has_its_own(x, y) and has_its_own(y, x)
+
+
+def _all_in(a: str, b: str) -> bool:
+    """Whether every word of the one fact is in the other: then what they tell Puck is known already."""
+    return _stems(a) <= _stems(b) or _stems(_as_said(a)) <= _stems(_as_said(b))
 
 
 def add(text: str, on: date | None = None, words: list[str] | None = None, instead_of: Fact | list[Fact] | None = None,
-        told: bool = False, unless=None) -> bool:
-    """Keep a fact. False if it was known already. `words`: what it is from; `told`: they asked for it to be
+        told: bool = False, unless=None, when: list[str] | None = None) -> bool:
+    """Keep a fact. False if it was known already. `words`: what it is from; `when`: the time each of them was said,
+    or its day (without it, now for what they tell it, and else the day the fact is of); `told`: they asked for it to be
     remembered; `unless`: asked with the lock held, True keeps nothing (what it came from was deleted for good:
-    forget.py tombstones an exchange first, then takes what was learned from it out under this lock). Raises OSError."""
+    forget.py tombstones an exchange first, then takes what was learned from it out under this lock). Raises
+    OSError."""
     old = [instead_of] if isinstance(instead_of, Fact) else instead_of or []
     fact = Fact(tidy(text, MAX_TOLD_CHARS if told else MAX_FACT_CHARS), f"{on or date.today():%Y-%m-%d}")
+    # (by the day alone, a fact told in the morning was called left behind of the question it was read out to at noon)
+    when = when or [now() if told and on is None else fact.on] * len(words or [])
     with _locked():
         if unless is not None and unless():
             return False
         _by_hand()
         facts, known = read(), links()
-        # What they say to remember is known only if every word of it is: "the red incubator" isn't "the blue".
-        if any(same(fact.text, f.text) and (not told or _stems(fact.text) <= _stems(f.text)) for f in facts if f not in old):
+        # What they say to remember is known only if every word of it is: "the red incubator" isn't "the blue". And what
+        # it learns by itself isn't when each of the two has a word of its own: the blue one was never written down.
+        here = next((f for f in facts if f not in old and same(fact.text, f.text)
+                     and (_all_in(fact.text, f.text) if told else not _another(fact.text, f.text))), None)
+        if here is not None:
+            if told and here.on:   # "I know that already" is a promise too: from now on no night replaces it
+                # (and it is from this time as well: deleted, the fact stayed, and "nothing of it is left" was said)
+                link = known.get(here.text, {})
+                known[here.text] = {**link, **_from([link], words or [], when), "told": True}
+                _save_links(known, facts)
             return False
         facts = [f for f in facts if f not in old] + [fact]
-        # Too many: the oldest that it learned itself go first, never what they said or wrote.
-        theirs = {f for f in facts if not f.on or known.get(f.text, {}).get("told")}
-        for gone in sorted(facts[:-1], key=lambda f: (f in theirs, facts.index(f)))[:max(0, len(facts) - MAX_FACTS)]:
+        # Too many: the oldest that it learned itself go, never what they said or wrote, however much that is: 450
+        # lines of theirs, pasted in, lost the first 51 at the next "remember that ..." (2026-12-22). A list as long as
+        # that leaves room for half as many of its own.
+        its_own = [f for f in facts[:-1] if f.on and not known.get(f.text, {}).get("told")]
+        room = max(MAX_FACTS - (len(facts) - len(its_own)), MAX_FACTS // 2)
+        for gone in its_own[:max(0, len(its_own) - room)]:
             _logged(dropped=gone.line(), why=f"more than {MAX_FACTS}")
             facts.remove(gone)
         _write(facts)
-        before = [w for f in old for w in known.get(f.text, {}).get("from", [])]   # a newer fact stands on the older one's words too
-        known[fact.text] = {"from": list(dict.fromkeys([*before, *(words or [])]))[-12:], "told": told}
+        # a newer fact stands on the older one's words too
+        known[fact.text] = {**_from([known.get(f.text, {}) for f in old], words or [], when), "told": told}
         _save_links(known, facts)
-        _logged(added=fact.line(), **({"from": words} if words else {}),
+        _logged(added=fact.line(), **({"from": words, "when": [[t] for t in when]} if words else {}),
                 **({"instead_of": " / ".join(f.line() for f in old)} if old else {}))
     return True
 
@@ -276,18 +358,17 @@ def clear_day() -> None:
 
 
 def find(about: str) -> Fact | None:
-    """The fact they mean by "forget that ...": most of their words are in it."""
-    asked = _stems(about)
-    if not asked:
+    """The fact they mean by "forget that ...": all their words are in it (which.py), and in no other."""
+    facts = read()
+    fit = which.fitting(about, [f.text for f in facts])
+    if len(fit) != 1:
         return None
-    best = max(read(), key=lambda f: (len(asked & _stems(f.text)), f.on), default=None)
-    if best is None:
-        return None
-    common, whole = len(asked & _stems(best.text)), len(_stems(best.text))
     # Two words of theirs in it at least, or the whole of a short one ("I'm a postdoc"): on one word of a longer fact
     # ("forget about the PCR"), a fact was deleted for good without a word (the audit, 2026-12-19). Then it is asked
     # instead (session: "Do you mean ...? Say yes"), and the yes names all of it.
-    return best if (common >= 2 or common == whole) and common * 2 > len(asked) else None
+    asked = which.words(about)
+    return max((f for f in facts if f.text == fit[0]), key=lambda f: f.on) \
+        if len(asked) >= 2 or asked == which.words(fit[0]) else None
 
 
 def find_loosely(about: str) -> Fact | None:
@@ -337,13 +418,17 @@ def forget_exactly(text: str, on: str = "") -> Fact | None:
 def said_to_forget(fact: str, since: str = "") -> bool:
     """A fact they said to forget whose words were since deleted for good (forget.py keeps it as a keyed hash, so as
     not to keep the words): it is refused when it comes again, word for word."""
-    hashed = {f["key"] for f in _state()["forgotten"] if isinstance(f, dict) and isinstance(f.get("key"), str)
-              and f.get("on", "") >= since}
+    gone = [f for f in _state()["forgotten"] if isinstance(f, dict) and f.get("on", "") >= since]
+    hashed = {f["key"] for f in gone if isinstance(f.get("key"), str)}
+    text = tidy(fact)
+    as_before = text[:1] + text[1:].lstrip()   # "Iselect them": as it was kept, and forgotten, until 2026-12-22 (tidy)
+    if as_before != text and any(same(as_before, f["text"]) for f in gone if isinstance(f.get("text"), str)):
+        return True
     if not hashed:
         return False
     from . import forget
     key = forget._secret(create=False)
-    return key is not None and forget._h(key, forget._norm(tidy(fact))) in hashed
+    return key is not None and any(forget._h(key, forget._norm(t)) in hashed for t in (text, as_before))
 
 
 def relevant(question: str, loosely: bool = False) -> list[Fact]:
@@ -495,6 +580,60 @@ def putting_right(heard: str) -> bool:
     return rest == heard or not _ASKED_AGAIN.match(rest) or bool(_PUTTING_RIGHT.search(rest))
 
 
+# "It's 72 degrees", "the plasmid is AB1234", "I said we use agarose". And not what is asked of someone.
+_SAYS_WHAT_IS = re.compile(r"\b(?:is|are|was|were|should be|(?:it|that|they|those|these)['’](?:s|re)|use[sd]?|"
+                           r"i (?:said|meant))\b", re.I)
+_ASKS_FOR = re.compile(r"(?:please |now |just |then )*(?:tell|show|give|hand|pass|grab|fetch|remind|forget|put|get|set|"
+                       r"look|search|find|ask|"
+                       r"stop|go|let|make|take|play|read|say|open|close|turn|add|note|check|call|try|repeat|explain|"
+                       r"compare|skip|leave|start|cancel|remember|wait|hold|bring|move|"
+                       r"i (?:want|need|asked|was asking)|(?:i['’]d|i would) like|"
+                       r"that['’]s (?:all|it|enough|fine|okay|good|great)\b)", re.I)
+_OF_NO_SUBJECT = frozenset(w[:7] for w in """one ones other others first last next same good right wrong time times well
+    okay yes yeah actually really said meant more here new old should instead anyway maybe sorry please""".split())
+_NOT_THIS = re.compile(r"\bnot (?:the |an? |in |on |at |with )?([\w.-]+)")
+_NO_UNIT = {"of", "and", "or", "to", "in", "at", "for", "x", "is"}
+# "No, I already added 250 microliters.", "No, I spilled 250 microliters of it.": once, today, and nothing to keep
+_ONLY_ONCE = re.compile(r"\b(?:already|just|left|spill\w*|thr[eo]w\w*|los[et]|dropp\w*|took|ran out|used up|only have|"
+                        r"have only|borrow\w*)\b")
+_WE_USE, _IN_USE = re.compile(r"\b(?:i|we) use\b"), re.compile(r"\bus(?:e[sd]?|ing)\b")
+_TIME_WORDS = frozenset(w + s for w in "second minute hour day week month year".split() for s in ("", "s"))
+
+
+def says_what_is_right(heard: str, asked: str, answer: str) -> bool:
+    """Whether what puts Puck right is worth keeping the minute it's said: it says what is right, about something in
+    the answer or the question before it. "No, Kim took the plates home" was said to somebody else, "No, I'm good for
+    now" corrects nothing, and both were kept for good (an audit, 2026-12-22). What is put more loosely waits for the
+    night, which reads what was said around it; not a plain "No, the tomatoes get ten micromolar TDZ", or Puck goes on
+    with the wrong amount until then."""
+    heard = " ".join(heard.split())
+    if not putting_right(heard):
+        return False
+    said, before = normalize(_LEADING_NO.sub("", heard, count=1)).lower(), normalize(f"{asked}\n{answer}").lower()
+    subjects = (_stems(before) | _units(before)) - _OF_NO_SUBJECT - _SCAFFOLD
+    if any(_stems(m[1]) & subjects for m in _NOT_THIS.finditer(said)):
+        return True   # "add 5, not 10"
+    about = (_stems(said) | _units(said)) & subjects
+    if _ASKS_FOR.match(said):
+        return False
+    if about and _SAYS_WHAT_IS.search(said) or _WE_USE.search(said) and _IN_USE.search(before):
+        return True
+    # An amount, or a number where there was one ("I moved it to rack 14"), of something that was spoken of: not how
+    # long somebody will be, whatever took five minutes before, nor what they have done with it just now.
+    return not _ONLY_ONCE.search(said) and any(w not in _TIME_WORDS and not w[0].isdigit() for w in about) and \
+        bool(lab_quantities(said) or _beside_numbers(said) & _beside_numbers(before) & subjects)
+
+
+def _units(text: str) -> set[str]:
+    """The words that stand right behind its numbers: "72 degrees" can put "68 degrees" right."""
+    return {m[1] for m in re.finditer(r"\d ?([a-z%°]+)", text)} - _NO_UNIT
+
+
+def _beside_numbers(text: str) -> set[str]:
+    """What its numbers are of: "72 degrees", "rack 12"."""
+    return _units(text) | _stems(" ".join(re.findall(r"([a-z]+) \d", text)))
+
+
 def worth_reading(day: list[dict]) -> list[dict]:
     """The exchanges to learn from: talk, not commands, and nothing from before they had Puck forget the
     day ("clear your memory"; a "fresh start" is only about the conversation)."""
@@ -567,6 +706,17 @@ def _names(text: str) -> list[str]:
             if any(c.isdigit() for c in w) or (any(c.isupper() for c in w) and (i > 0 or w[1:] != w[1:].lower()))]
 
 
+def lost(old: str, new: str) -> list[str]:
+    """The names and numbers of a fact that a new one in its place has neither itself nor another of the kind for: BAP
+    may stand where TDZ stood, but not "Waters the tomatoes" where "Selects the LucZ3 tomatoes on 25 mg/L spectinomycin" did."""
+    def missing(of: str, there: str, numbers: bool) -> list[str]:
+        whole = re.sub(r"[^a-z0-9]", "", there.lower())
+        return [n for n in _names(of) if n not in _UNIT_SAID and bool(re.fullmatch(r"[\d.,]+%?", n)) == numbers
+                and re.sub(r"[^a-z0-9]", "", n.lower()) not in whole]
+    return [n for numbers in (False, True) for gone in [missing(old, new, numbers)]
+            if len(gone) > len(missing(new, old, numbers)) for n in gone]
+
+
 # A unit as a fact writes it, and the words it is said in: "mg/L" is said "milligrams per liter", and a true fact about
 # selection plates "at 100 mg/L" was dropped because "L" wasn't in their words (the night of 2026-12-21).
 # Whole words only, and each unit its own: a review found "um" (for uM) in "medium", and "M" taking "nanomolar" -- a
@@ -603,7 +753,8 @@ _SCAFFOLD = frozenset(w[:7] for w in """use uses used using look looks looking l
 
 def why_not(fact: str, lines: list[int], talk: list[dict]) -> str:
     """Why this proposal isn't kept; "" if it is."""
-    theirs = [talk[i - 1]["heard"] for i in lines if isinstance(i, int) and 1 <= i <= len(talk)]
+    those = [talk[i - 1] for i in lines if isinstance(i, int) and 1 <= i <= len(talk)]
+    theirs = [e["heard"] for e in those]
     if not theirs:
         return "no line it comes from"
     said = " ".join(theirs)
@@ -642,6 +793,12 @@ def why_not(fact: str, lines: list[int], talk: list[dict]) -> str:
     # One question is not a subject they are looking into. A statement may stand alone.
     if len(set(theirs)) < 2 and theirs[0].rstrip().endswith("?"):
         return "one question only"
+    # Every number is theirs, but is it said of the right thing? "Runs lysate with the short column at 1500 psi" was
+    # kept out of a note that has 1100 for the short one and 1500 for the long one, and vouched for itself from then on.
+    # By day such a sentence isn't spoken (an audit, 2026-12-22). Not by the words of a fact it replaces: there the old
+    # number stands beside the very same words.
+    if beside.says_it_of_the_wrong_thing(fact, "\n".join(e["heard"] for e in those if not e.get("old"))):
+        return "one of its numbers belongs to something else in their words"
     return ""
 
 
@@ -697,12 +854,13 @@ def learn(day: date, settings: Settings, only_try: bool = False) -> list[str]:
                 continue
             n = p.get("updates")
             old = known[n - 1] if isinstance(n, int) and 1 <= n <= len(known) else None
-            if old is not None and not _stems(old.text) & _stems(fact):
+            if old is not None and (not _stems(old.text) & _stems(fact) or lost(old.text, fact)):
                 old = None   # about something else: both stay
             if old is not None and (not old.on or links().get(old.text, {}).get("told")):
                 old = None   # what they wrote or said to remember is never replaced by what it made of a day
-            if only_try or add(fact, day, [part[i - 1]["heard"] for i in lines if isinstance(i, int) and 1 <= i <= len(part)],
-                               old, unless=lambda part=part: bool(deleted(part))):
+            said = [part[i - 1] for i in lines if isinstance(i, int) and 1 <= i <= len(part)]
+            if only_try or add(fact, day, [e["heard"] for e in said], old, when=[e["at"] for e in said],
+                               unless=lambda part=part: bool(deleted(part))):
                 new.append(fact)
                 log.info("%s: %s%s", day, fact, f"   (instead of: {old.text})" if old else "")
     return new
@@ -742,10 +900,11 @@ def link(settings: Settings, only_try: bool = False) -> dict[str, list[str]]:
         things = {_one(t): t for known in [*all_of_them.values()] for t in known.get("about", [])}
         answer = box(settings, LINK_PROMPT, "Things already named: " + (", ".join(things.values()) or "(none yet)") + "\n\n"
                      + "\n".join(f"{i}. {f.text}" for i, f in enumerate(part, 1)), LINK_SCHEMA, most=2000)
+        here = read()
         for a in answer["facts"]:
             n = a.get("number")
-            if not isinstance(n, int) or not 1 <= n <= len(part):
-                continue
+            if not isinstance(n, int) or not 1 <= n <= len(part) or part[n - 1] not in here:   # (deleted meanwhile:
+                continue                                                      # its words don't go into the log again)
             text = part[n - 1].text
             whole = re.sub(r"[^a-z0-9]", "", text.lower())
             # Only what the fact itself names: the model adds what it knows ("cytokinin" to TDZ).
@@ -759,7 +918,8 @@ def link(settings: Settings, only_try: bool = False) -> dict[str, list[str]]:
                 now = links()
                 for text in named:
                     if text in all_of_them:
-                        now[text] = {**all_of_them[text], **{k: v for k, v in now.get(text, {}).items() if k in ("from", "told")}}
+                        now[text] = {**all_of_them[text],
+                                     **{k: v for k, v in now.get(text, {}).items() if k in ("from", "when", "told")}}
                 _save_links(now, read())
     return named
 

@@ -535,6 +535,19 @@ class ThinkingHard(test_lookup.Lookups):
         self.assertIn(tiiny_brain.DEEP_NOTHING, self.prompt())
         self.assertEqual(said[-1], "Nothing of yours on it, but here's what I think.")
 
+    async def test_a_subject_of_its_own_is_not_mixed_with_the_question_before(self):
+        """(It stood in a class that doesn't wait for its tests, and never ran, until 2026-12-22.)"""
+        brain, about = await self.brain(["Silica, I think."], ["Tomato explants."], ["TDZ."]), []
+        for what in ("whether to use agarose or silica", ""):
+            convo = Conversation()
+            convo.messages += [{"role": "user", "content": "What have I tried on tomato?"},
+                               {"role": "assistant", "content": "TDZ and BAP."}]
+            with mock.patch.object(brain.own, "everything_about", side_effect=lambda a, talk: about.append(a) or ""):
+                async for _ in brain.think(convo, f"Think hard about {what or 'that'}.", what):
+                    pass
+        self.assertEqual(about[0], "whether to use agarose or silica")
+        self.assertIn("What have I tried on tomato?", about[1], "pointing back: what was asked before is the subject")
+
 
 class AskingForIt(unittest.TestCase):
     def test_think_hard(self):
@@ -566,19 +579,6 @@ class AskingForIt(unittest.TestCase):
                      "What have people tried on tomatoes?", "What should I try next on tomato?", "How many steps have I done?",
                      "What do you know about tomatoes?", "Which timer was I using?", "How did the moon form?"):
             self.assertNotEqual(getattr(commands.parse(text), "kind", None), "lookup_own", text)
-
-    async def test_a_subject_of_its_own_is_not_mixed_with_the_question_before(self):
-        brain = await self.brain(["Agarose, I think."], ["Agarose, I think."])
-        convo = Conversation()
-        convo.messages += [{"role": "user", "content": "What have I tried on tomato?"}, {"role": "assistant", "content": "TDZ and BAP."}]
-        with mock.patch.object(brain.own, "everything_about", side_effect=lambda about, talk: self.about.append(about) or "") as _:
-            self.about = []
-            async for _ in brain.think(convo, "Think hard about whether to use agar or agarose.", "whether to use agar or agarose"):
-                pass
-            self.assertEqual(self.about, ["whether to use agar or agarose"])
-            async for _ in brain.think(convo, "Think hard about that.", ""):
-                pass
-            self.assertIn("tomato", self.about[1], "pointing back: what was asked before is the subject")
 
 
 class TwoPasses(test_lookup.Lookups):

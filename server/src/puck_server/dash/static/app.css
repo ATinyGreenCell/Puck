@@ -49,8 +49,9 @@ p { margin: 6px 0; }
   backdrop-filter: blur(2px); }
 .card.warn { border-color: rgba(255, 181, 71, .45); box-shadow: 0 0 30px rgba(255, 181, 71, .08); }
 .card.bad { border-color: rgba(255, 77, 94, .5); }
-.card + .card { margin-top: 0; }
-.stack > * + * { margin-top: 14px; }
+/* (a rule for cards beside cards took this gap away again: they stood glued together, a list to its heading, 2026-12-22) */
+.card:empty { display: none; }
+.stack > * + *, main > * + .card, main > .card + * { margin-top: 14px; }
 .row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; border-bottom: 1px dashed rgba(94, 242, 214, .1); }
 .row:last-child { border-bottom: 0; }
 .row .grow { flex: 1; min-width: 0; }
@@ -163,6 +164,7 @@ label.field { display: block; font-size: 13px; color: var(--dim); margin: 10px 0
 .log .line:hover { background: rgba(94, 242, 214, .05); }
 .log .WARNING .lvl { color: var(--amber); } .log .ERROR .lvl, .log .CRITICAL .lvl { color: var(--red); }
 .log .ERROR, .log .CRITICAL { background: rgba(255, 77, 94, .06); }
+.log .WARNING { background: rgba(255, 181, 71, .05); }   /* (on a phone the level itself isn't shown) */
 .log .lvl { color: var(--faint); } .log .at { color: var(--dim); }
 .log .msg { white-space: pre-wrap; overflow-wrap: anywhere; } .log .from { color: var(--teal); opacity: .75; }
 
@@ -189,7 +191,9 @@ details[open] > summary::before { content: "⌄ "; }
   .hero canvas { width: 150px; height: 150px; }
   nav { top: 60px; } .top { padding: 8px 12px; }
   .log .line { grid-template-columns: 58px 1fr; } .log .lvl { display: none; }
+  .log .WARNING { box-shadow: inset 3px 0 var(--amber); } .log .ERROR, .log .CRITICAL { box-shadow: inset 3px 0 var(--red); }
   main { padding: 4px 10px 80px; }
+  .row { flex-wrap: wrap; } .row .grow { flex-basis: 60%; }   /* (its buttons go below: a fact stood one word a line beside them) */
 }
 @media (prefers-reduced-motion: reduce) { .spark { display: none; } * { transition: none !important; } }
 

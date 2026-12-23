@@ -102,9 +102,13 @@ def faults(health: dict, server: dict | None = None) -> list[str]:
     found += theirs
     unknown += unsure
 
-    if unknown and not found:
-        found.append("I couldn't check " + ", ".join(unknown))
-    return found
+    return found + _unchecked(unknown)
+
+
+def _unchecked(unknown: list[str]) -> list[str]:
+    """What couldn't be told is said, whatever else is wrong. (With one fault found it wasn't mentioned any more, and
+    passed for fine: a review, 2026-12-22.)"""
+    return ["I couldn't check " + ", ".join(unknown)] if unknown else []
 
 
 def _server_faults(server: dict) -> tuple[list[str], list[str]]:
@@ -133,8 +137,7 @@ def say_server_health(server: dict) -> str:
     """"Is anything not working?" asked on the watch, which has no self.system.health to read: the
     half that is the same for every body, and a word that the watch itself wasn't checked."""
     found, unknown = _server_faults(server)
-    if not found and unknown:
-        found = ["I couldn't check " + ", ".join(unknown)]
+    found += _unchecked(unknown)
     if not found:
         return "My brain, my hearing and my voice are all working. I can't check the watch itself."
     return _say_problems(found)
@@ -157,7 +160,10 @@ def say_health(health: dict | None, server: dict | None = None) -> str:
     problems = faults(health, server)
     if not problems:
         up = health.get("uptime_s")
-        said = "Everything I can check is working: microphone, wake word, Wi-Fi, power and memory."
+        # (faults() has seen the microphone and the wake word; the rest is named only if the puck told of it)
+        read = ["microphone", "wake word"] + [name for name, key in (("Wi-Fi", "network"), ("power", "power"),
+                                                                     ("memory", "memory")) if health.get(key)]
+        said = f"Everything I can check is working: {', '.join(read[:-1])} and {read[-1]}."
         if isinstance(up, (int, float)) and up > 0:
             said += f" I've been up {say_uptime(up)}."
         return said
@@ -177,18 +183,32 @@ def say_uptime(seconds: float) -> str:
     return f"{hours / 24:.0f} days"
 
 
+FAILED_S = 120.0   # a failure is said for this long, if nothing has worked since
+HUNG_S = 5.0       # a request the brain has let wait this long says nothing of whether it works
+
+
+def _brain_works(brain) -> bool | None:
+    """What the brain last did: answered (True), or failed (False, for FAILED_S). None when nobody can say: it hasn't
+    been asked anything yet, or takes what it is asked and says nothing. (A model server that never answered was "My
+    brain is working", and one failure as the watch connected was "isn't working" for two minutes, through good answers
+    since: a review, 2026-12-22.)"""
+    if brain is None:
+        return None
+    if not hasattr(brain, "last_worked_at"):   # (a brain that keeps no such marks: nothing is known against it)
+        return True
+    now, worked, failed = time.monotonic(), brain.last_worked_at, getattr(brain, "last_failure_at", None)
+    if failed is not None and (worked is None or worked < failed):
+        return False if now - failed < FAILED_S else None
+    waiting = getattr(brain, "waiting_since", None)
+    return None if worked is None or waiting is not None and now - waiting >= HUNG_S else True
+
+
 def server_checks(ctx) -> dict:
     """What the server knows about its own parts, for faults(): True, False, or None when it
     can't be told from here."""
     checks: dict[str, bool | None] = {}
     brain = getattr(ctx, "brain", None)
-    failed_at = getattr(brain, "last_failure_at", None) if brain is not None else None
-    if brain is None:
-        checks["brain"] = None
-    elif isinstance(failed_at, (int, float)) and time.monotonic() - failed_at < 120:
-        checks["brain"] = False   # it couldn't be reached in the last two minutes
-    else:
-        checks["brain"] = True
+    checks["brain"] = _brain_works(brain)
     checks["brain_why"] = getattr(brain, "brain_fault", "") if checks.get("brain") is False else ""
     checks["brain_where"] = getattr(brain, "where", "") if isinstance(getattr(brain, "where", None), str) else ""
     ready = getattr(ctx, "voice_ready", None)

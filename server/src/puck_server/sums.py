@@ -86,6 +86,7 @@ _worth(604800.0, "week", "weeks")
 # "or" or a bare comma: "use 200 milliliters of stock, or 1.8 liters of diluent" is two different amounts.
 _AN_AMOUNT = r"-?\d[\d,]*(?:\.\d+)?"
 _A_UNIT_SAID = r"[a-zµμ]+(?: ounces?)?"
+_PER_IT = rf"(?:\s*(?:/|per\b)\s*(?:{_AN_AMOUNT}\s*)?[a-zµμ]+)?"   # what it is per: compared below (_PER_WHAT)
 _ROUGHLY = r"(?:about|roughly|around|approximately|nearly|almost|just (?:over|under))"
 _AGAIN_AS = (
     re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID})\b[^.!?]{{0,30}}?"
@@ -93,32 +94,55 @@ _AGAIN_AS = (
                rf"(?:{_ROUGHLY} )?(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID})\b", re.I),
     # "540 liters, roughly 47.55 gallons", "540 liters, so about...", "540 liters so about...": the same amount
     # again only where it follows the unit at once. "200 mL of stock, about 1.8 L of diluent" is two amounts.
-    re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID})\b(?:,\s*(?:so\s+)?|\s+so\s+){_ROUGHLY}\s+"
-               rf"(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID})\b", re.I),
+    re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID})\b{_PER_IT}(?:,\s*(?:so\s+)?|\s+so\s+)"
+               rf"{_ROUGHLY}\s+(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID})\b", re.I),
     # "A 25 kilogram sack is about 25 pounds" (it is 55): two words at most between the amount and the "is".
     re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID})\b(?:\s+[a-z]+){{0,2}}\s+is\s+{_ROUGHLY}\s+"
                rf"(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID})\b", re.I),
     # "540 liters (about 47.55 gallons)": brackets that hold the amount and nothing else. "1 L (500 mL per
     # flask)" is a share of it, not the same amount, and is left alone.
-    re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID})\s*\(\s*(?:~\s*|{_ROUGHLY}\s+|or\s+)?"
-               rf"(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID})\s*\)", re.I),
+    re.compile(rf"(?<![\d,.])(?P<a>{_AN_AMOUNT})\s*(?P<ua>{_A_UNIT_SAID}){_PER_IT}\s*\(\s*(?:~\s*|{_ROUGHLY}\s+|or\s+)?"
+               rf"(?P<b>{_AN_AMOUNT})\s*(?P<ub>{_A_UNIT_SAID}){_PER_IT}\s*\)", re.I),
 )
 CONVERSION_IS_WRONG = "\ue002"   # put where one was: the sentence is not said
+
+
+# What an amount is per, right behind it: "50 micrograms per milliliter", "30 g per 500 mL".
+_PER_WHAT = re.compile(rf"\s*(?:/|per\b)\s*(?P<n>{_AN_AMOUNT})?\s*(?P<u>[a-zµμ]+)", re.I)
 
 
 def conversion_checks_out(text: str) -> bool:
     """False when the text says an amount is another amount, in units of the same kind, and the two do not agree."""
     for m in (m for pattern in _AGAIN_AS for m in pattern.finditer(text)):
         ua, ub = m["ua"].lower(), m["ub"].lower()
-        if ua not in _WORTH or ub not in _WORTH or ua == ub:
+        if ua not in _WORTH or ub not in _WORTH:
             continue
         if _UNIT_KIND.get(ua) and _UNIT_KIND.get(ua) != _UNIT_KIND.get(ub):
             continue
-        a = float(m["a"].replace(",", "")) * _WORTH[ua]
-        b = float(m["b"].replace(",", "")) * _WORTH[ub]
+        size_a, size_b = _WORTH[ua], _WORTH[ub]
+        per_a, per_b = _PER_WHAT.match(text, m.end("ua")), _PER_WHAT.match(text, m.end("ub"))
+        if bool(per_a) != bool(per_b):
+            continue   # a strength and an amount: "15 g per liter, which is 7.5 grams for your bottle"
+        if per_a:   # "50 micrograms per milliliter, which is 50 milligrams per liter": the same strength
+            xa, xb = per_a["u"].lower(), per_b["u"].lower()
+            if xa != xb and (xa not in _WORTH or xb not in _WORTH or _UNIT_KIND.get(xa) != _UNIT_KIND.get(xb)):
+                continue
+            each_a = float((per_a["n"] or "1").replace(",", "")) * _WORTH.get(xa, 1.0)
+            each_b = float((per_b["n"] or "1").replace(",", "")) * _WORTH.get(xb, 1.0)
+            if ua == ub and each_a == each_b:
+                # Both sides in the same unit, per the same amount: nothing was converted, so the second is another
+                # strength -- the other antibiotic, half of it, the middle of a range -- and no claim about the
+                # first. "50 mg/L, twice the usual, which is 25 mg/L" was dropped as a wrong conversion (an audit).
+                continue
+            size_a /= each_a or math.inf
+            size_b /= each_b or math.inf
+        elif ua == ub:
+            continue   # the same unit and nothing it is per: one amount written again as itself says nothing
+        a = float(m["a"].replace(",", "")) * size_a
+        b = float(m["b"].replace(",", "")) * size_b
         if abs(a - b) > 0.01 * max(abs(a), abs(b)):
             log.warning("the model's own conversion is wrong (%s %s is not %s %s, it is %s): not spoken",
-                        m["a"], ua, m["b"], ub, spoken(a / _WORTH[ub]))
+                        m["a"], ua, m["b"], ub, spoken(a / size_b) if size_b else "?")
             return False
     return True
 
@@ -172,7 +196,8 @@ def _round(x: float, n: float = 0) -> float:
 
 
 _FUNCTIONS = {"round": _round, "ceil": math.ceil, "floor": math.floor, "sqrt": math.sqrt, "abs": abs,
-              "min": min, "max": max, "log10": math.log10, "ln": math.log, "log": math.log10, "exp": math.exp}
+              "min": min, "max": max, "log10": math.log10, "ln": math.log, "log": math.log10, "exp": math.exp,
+              "pct": lambda share: share / 100}      # what "10%" is read as
 # A sum with a number said in words is refused, not read: the words between the numbers are dropped as what they
 # count ("3 people * 90 days"), and that dropped "million" from "[= 1.5 million / 3]" (said as 0.5 cells), "half"
 # from "[= half of 250] milliliters" (said as 250) and "squared" from "[= pi * 4.5 squared]" (audit, 2026-12-19).
@@ -187,9 +212,18 @@ _WORDS = [(re.compile(p, re.I), r) for p, r in (
     (r"[×✕✖·∙⋅]", "*"), (r"÷", "/"), (r"[−–—]", "-"), (r"\^", "**"),
     (r"\bdivided by\b", "/"), (r"\bmultiplied by\b", "*"), (r"\btimes\b", "*"), (r"\bplus\b", "+"),
     (r"\bminus\b", "-"), (r"\bover\b", "/"), (r"(?<=\d)\s*x\s*(?=[\d(])", " * "),
-    (r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", r"(\1/100)"), (r"(?<=\))\s*of\b", " *"),
+    (r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", r"pct(\1)"), (r"(?<=\))\s*of\b", " *"),
     (r"\bper\s+[a-z]+\b", ""),                # "2 liters per day * 3 * 90": the rate's "per day" is the sum's business
 )]
+
+
+def _is_share(node: ast.AST) -> bool:
+    """"10%", or "5% + 10%"."""
+    if isinstance(node, ast.UnaryOp):
+        return _is_share(node.operand)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        return _is_share(node.left) and _is_share(node.right)
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "pct"
 
 
 def _value(node: ast.AST) -> float:
@@ -206,6 +240,11 @@ def _value(node: ast.AST) -> float:
         a, b = _value(node.left), _value(node.right)
         if isinstance(node.op, ast.Pow) and (abs(b) > 64 or abs(a) > 1e6):
             raise ValueError("too big a power")
+        if isinstance(node.op, (ast.Add, ast.Sub)) and _is_share(node.left) != _is_share(node.right):
+            # "480 + 10%" is a tenth of the 480 on top, as on any calculator: it came to 480.1 (2026-12-22)
+            if _is_share(node.left):
+                raise ValueError("a share of what?")
+            b *= a
         return float(_OPS[type(node.op)](a, b))
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCTIONS \
             and not node.keywords and 1 <= len(node.args) <= 4:
@@ -252,6 +291,24 @@ def _small_whole(node: ast.AST) -> bool:
 def made_of(text: str) -> list[float] | None:
     """The numbers a sum is made of: what had to come from somewhere. Not an exponent ("10^9", "4.5^2") and not the
     places round() keeps, which are how it is written rather than what it is about. None for no sum."""
+    read = _numbers_of(text)
+    return None if read is None else [float(place.value) for place in read[1]]
+
+
+def with_numbers(text: str, numbers: list[float]) -> float | None:
+    """What the same sum comes to with other numbers in it, in the order made_of gives them; None if it can't be."""
+    read = _numbers_of(text)
+    if read is None or len(read[1]) != len(numbers):
+        return None
+    for place, n in zip(read[1], numbers):
+        place.value = n
+    try:
+        return _value(read[0])
+    except (ValueError, TypeError, ArithmeticError, RecursionError):
+        return None
+
+
+def _numbers_of(text: str) -> tuple[ast.Expression, list[ast.Constant]] | None:
     s = _prepared(text)
     if s is None:
         return None
@@ -259,13 +316,13 @@ def made_of(text: str) -> list[float] | None:
         tree = ast.parse(s, mode="eval")
     except (SyntaxError, ValueError, RecursionError):
         return None
-    found: list[float] = []
+    found: list[ast.Constant] = []
 
     def walk(node: ast.AST) -> None:
         if isinstance(node, ast.Expression):
             walk(node.body)
         elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            found.append(float(node.value))
+            found.append(node)
         elif isinstance(node, ast.UnaryOp):
             walk(node.operand)
         elif isinstance(node, ast.BinOp):
@@ -281,7 +338,7 @@ def made_of(text: str) -> list[float] | None:
         walk(tree)
     except RecursionError:
         return None
-    return found
+    return tree, found
 
 
 # Numbers a sum may use without anyone having said them: a minute, an hour, a day. Powers of ten are allowed too,
@@ -383,10 +440,10 @@ def work_out(inside: str) -> str | None:
     return None if value is None else spoken(value)
 
 
-def work_out_in(sentence: str, worked: list[float] | None = None, inputs: list[list[float]] | None = None) -> str:
+def work_out_in(sentence: str, worked: list[float] | None = None, inputs: list[str] | None = None) -> str:
     """A sentence with every sum in it worked out; FAILED in it if one couldn't be, or one was left unfinished.
     `worked` gets the values, so a number the guard sees can be told apart from one the model made up, and
-    `inputs` the numbers each was made of (made_of), in the same order."""
+    `inputs` each sum as it was written (made_of), in the same order."""
     out, pos = "", 0
     for m in MARK.finditer(sentence):
         if m.start() < pos:
@@ -403,7 +460,7 @@ def work_out_in(sentence: str, worked: list[float] | None = None, inputs: list[l
             if worked is not None:
                 worked.append(value)
             if inputs is not None:
-                inputs.append(made_of(m[1]) or [])
+                inputs.append(m[1])
             if (again := _SAID_AGAIN.match(after)) and _same(again["n"] or again["words"] or again["digits"], value):
                 pos = m.end() + again.end()          # its own copy of the result goes, ours stays
             if (again := _SAID_BEFORE.search(before)) and _same(again["n"], value):
@@ -414,6 +471,12 @@ def work_out_in(sentence: str, worked: list[float] | None = None, inputs: list[l
         log.warning("a sum the model began was never finished: %r", out[out.index("[="):][:80])
         out = out[:out.index("[=")] + FAILED
     return out
+
+
+def really_worked_out(worked: list[float], inputs: list[str]) -> list[float]:
+    """The values that aren't already in their own sum: "[= 1500] psi" is a number the model gave."""
+    return [v for v, made_of in zip(worked, inputs)
+            if not any(_same(n, v) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", made_of))]
 
 
 def only_a_number(sentence: str) -> bool:

@@ -4,6 +4,8 @@ data/logs/puck.log, so the puck can be debugged without a USB cable:
     tail -f ~/puck/server/data/logs/puck.log
 
 Lines worth seeing at a glance (wake word, timers, errors, reboots) also go to the server log.
+What was said to it and what it said are left out (Puck's own log has them: tools/puck-log -f).
+
 Anyone on the LAN can send to the port, so what's written is made harmless: every line carries the
 sender's address, terminal escape sequences and control characters are removed (a fake "erase the
 line above" can't hide anything in `tail -f`), lines are capped, the file is rotated at
@@ -29,6 +31,9 @@ MAX_DATAGRAM = 8192    # ...in one packet, and UDP allows 64 KB
 # ANSI/VT escape sequences: CSI (colours, cursor moves, erase), OSC (window title...), and the rest.
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]?|\x9b[0-?]*[ -/]*[@-~]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")  # all but \t and \n
+# What was heard, and each sentence as it is said, as the firmware writes them (application.cc). A deletion can't take a
+# line out of this file, which is open and has no day on its lines: they aren't written into it (2026-12-22).
+_WORDS = re.compile(r"(\bApplication: (?:>>|<<) ).+")
 _NOTABLE = re.compile(r"CustomWakeWord|Wake word|PuckTimers|silenced|^E \(|Rebooting|rolling back|"
                       r"Not rebooting|not rebooting|RemoteLog|Ending the conversation")
 
@@ -37,7 +42,7 @@ def clean_lines(data: bytes) -> list[str]:
     """The printable lines of a datagram: no escape sequences or control characters."""
     text = _ESCAPES.sub("", data[:MAX_DATAGRAM].decode("utf-8", "replace"))
     text = _CONTROL.sub(" ", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return [line.rstrip()[:MAX_LINE] for line in text.split("\n") if line.strip()][:MAX_LINES]
+    return [_WORDS.sub(r"\1...", line.rstrip()[:MAX_LINE]) for line in text.split("\n") if line.strip()][:MAX_LINES]
 
 
 class DeviceLog(asyncio.DatagramProtocol):

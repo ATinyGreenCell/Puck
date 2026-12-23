@@ -8,12 +8,16 @@
   tools/puck api                the API's index: every endpoint, what it does, whether it changes anything
   tools/puck api GET /api/v1/status
   tools/puck api POST /api/v1/todo '{"text": "pour plates"}'
+  tools/puck api GET /api/v1/conversations/live      one marked "stream": each event as it comes, a line of JSON each,
+                                until you stop it
 
 The dashboard is at https://<the box's tailnet name>:8444 (`tailscale serve` on the box, for your tailnet only; this
-machine must be on it too): tools/puck dash asks the box for that name. PUCK_DASH_URL overrides the whole address
+machine must be on it too): tools/puck dash asks the box for that name. With no box named and Puck installed on this
+machine it is at http://127.0.0.1:8445, for this machine alone. PUCK_DASH_URL overrides the whole address
 (http://192.0.2.5:8000 reaches the box's home listener, when PUCK_DASH_LAN=on there). The token travels over ssh only;
 tools/puck api sends it to that address in a header, over HTTPS, and never prints it."""
 
+import http.client
 import json
 import os
 import shlex
@@ -50,14 +54,20 @@ def base_url() -> str:
         return URL_FILE.read_text().strip().rstrip("/")
     except OSError:
         pass
-    return tailnet_url()
+    return puck_url()
 
 
-def tailnet_url() -> str:
-    """https://<the box's name on the tailnet>:8444, as the box's own Tailscale gives it."""
+def puck_url() -> str:
+    """https://<the box's name on the tailnet>:8444, as the box's own Tailscale gives it; or this machine's own Puck's."""
     b = box()
     if not b.get("BOX"):
-        sys.exit("tools/puck dash: no BOX in ~/.config/puck/box, and no PUCK_DASH_URL: where is Puck?")
+        if not (CONF / "puck.env").exists():
+            sys.exit("tools/puck dash: no BOX in ~/.config/puck/box, no Puck installed on this machine, and no "
+                     "PUCK_DASH_URL: where is Puck?")
+        port = os.environ.get("PUCK_DASH_PORT") or "8445"   # (from puck.env, which tools/puck has read)
+        if port == "0":
+            sys.exit("tools/puck dash: the dashboard's own listener is off (PUCK_DASH_PORT=0): say where with PUCK_DASH_URL")
+        return f"http://127.0.0.1:{port}"
     done = subprocess.run(["ssh", "-p", b.get("BOX_SSH_PORT") or "22", "-o", "BatchMode=yes", b["BOX"],
                            f"{TS} status --json"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     try:
@@ -99,7 +109,7 @@ def fetch_token() -> str:
 def dash(args: list[str]) -> int:
     token = fetch_token()
     keep(TOKEN, token)
-    url = os.environ.get("PUCK_DASH_URL", "").rstrip("/") or tailnet_url()
+    url = os.environ.get("PUCK_DASH_URL", "").rstrip("/") or puck_url()
     keep(URL_FILE, url)
     print(f"the dashboard:  {url}/dash/")
     print(f"its token:      {TOKEN} (paste it into the page once; agents: tools/puck api)")
@@ -115,6 +125,29 @@ def dash(args: list[str]) -> int:
             print("no clipboard tool here (wl-copy, xclip, xsel): use --show")
     if "--show" in args:
         print(token)
+    return 0
+
+
+def follow(stream) -> int:
+    """A stream (Server-Sent Events) has no end to wait for: each event is printed as it comes."""
+    kind, data = "message", []
+    try:
+        for line in stream:
+            field, _, value = line.decode(errors="replace").rstrip("\r\n").partition(":")
+            if field == "event":
+                kind = value.strip()
+            elif field == "data":
+                data.append(value)
+            elif not field and not value:   # (an empty line ends an event; one that begins with ":" is a sign of life)
+                if data:
+                    print(json.dumps({"event": kind, "data": json.loads("\n".join(data))}, ensure_ascii=False), flush=True)
+                kind, data = "message", []
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:   # (whoever read it has enough: | head -3)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # (or Python says so once more as it ends)
+    except (OSError, http.client.HTTPException) as e:
+        sys.exit(f"tools/puck api: the stream broke off: {e}")
     return 0
 
 
@@ -140,6 +173,8 @@ def api(args: list[str]) -> int:
     req = urllib.request.Request(base_url() + path, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
+            if r.headers.get_content_type() == "text/event-stream":
+                return follow(r)
             out, status = r.read(), r.status
     except urllib.error.HTTPError as e:
         out, status = e.read(), e.code

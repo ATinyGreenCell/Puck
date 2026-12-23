@@ -114,7 +114,7 @@ class Written(unittest.TestCase):
         import re
         evil = "x\" + __import__('os').system('touch /tmp/pwned') + \""
         line = fixes.learned_line("_ABOUT", evil, "20261221-0450-1")
-        ns = {"re": re, "_ABOUT": re.compile("a")}
+        ns = {"re": re, "_ABOUT": re.compile("a"), "_all_said": commands._all_said}
         exec(compile(line, "commands.py", "exec"), ns)   # (a string: the pattern holds the words, nothing ran)
         self.assertIn("__import__", ns["_ABOUT"].pattern)
         for bad in ("os.system", "_ABOUT; import os", ""):
@@ -265,6 +265,18 @@ class Guard(Folder):
         done = self.run_as_systemd()
         self.assertIn("left alone", done.stderr)
         self.assertEqual(self.live(), b"SOMEONE ELSE'S CODE\n")
+
+    def test_and_the_copy_beside_the_fix_when_active_jsons_own_is_damaged(self):
+        """The first was tried, and what was wrong with it ended the guard: Puck stayed as it couldn't start."""
+        fix = self.drafted()
+        fixes.ship(fix.id, self.root)
+        act = json.loads((fixes.folder() / "active.json").read_text(encoding="utf-8"))
+        for f in act["files"]:
+            f["before_b64"] = "%damaged%" if f["before_b64"] else f["before_b64"]
+        (fixes.folder() / "active.json").write_text(json.dumps(act), encoding="utf-8")
+        guard.run(), guard.run()
+        self.assertIn("didn't start with it", self.run_as_systemd().stderr)
+        self.assertEqual(self.live(), b"WORDS = ['timer']\n")
 
     def test_a_ship_stopped_in_the_middle_is_finished_before_the_next_start_never_claimed_half_in(self):
         class Killed(BaseException):   # (the process dying: nothing of Puck's catches it, nothing is put back)
@@ -618,10 +630,12 @@ class OnTheWatch(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skills.read_approved(), {}, said)
         # A draft named as its file is described, and approved, from those bytes
         (folder / "coin_flip.py").write_text(coin)
+        _draft.note_drafted("coin_flip", coin.encode())   # (as the night does)
         said = [l async for l in s._fixes(commands.Command("skill_approve", label="coin flip"))]
         self.assertIn("flip a coin", said[0])
         (folder / "coin_flip.py").write_text(coin.replace("Heads.", "Heads!"))   # (changed after it was described)
         self.assertIn("changed since", [l async for l in s._fixes(s._meant[0])][0])
+        (folder / "coin_flip.py").write_text(coin)
         said = [l async for l in s._fixes(commands.Command("skill_approve", label="coin flip"))]
         said += [l async for l in s._fixes(s._meant[0])]
         self.assertIn("It's on", said[-1])
@@ -684,6 +698,18 @@ class Pulled(unittest.TestCase):
         return {"id": f"20261221-0450-{n}", "undo": undo, "pattern": "_ABOUT", "alternative": f"wording {n}",
                 "heard": f"sentence {n}", "meant": "about", "message": f"Puck's own fix {n}"}
 
+    def test_what_they_said_yes_to_goes_along_and_a_fix_that_doesnt_say_is_taken_as_before(self):
+        light = {**self.fix(1), "pattern": "_FLASHLIGHT_OFF", "alternative": "shut off the light",
+                 "meant": "flashlight", "heard": "Shut off the light."}
+        done = self.pull([{**light, "like": "flashlight off"}, self.fix(2)])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        learned = (self.repo / "server/tests/test_learned.py").read_text()
+        self.assertIn("('Shut off the light.', 'flashlight', 'flashlight off'),", learned)
+        self.assertIn("('sentence 2', 'about'),", learned)
+        for bad in ("set a timer for 5 minutes", "no such words", "x" * 200, 7, None):
+            with self.subTest(bad):
+                self.assertIn("nothing taken", self.pull([{**light, "id": "20261221-0450-3", "like": bad}]).stderr)
+
     def test_each_fix_is_written_again_here_and_undone_in_any_order(self):
         done = self.pull([self.fix(1), self.fix(2)])
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -734,6 +760,51 @@ class Pulled(unittest.TestCase):
         done = self.pull([self.fix(2)])   # (the fix there, and an edit of yours beside it: neither taken nor lost)
         self.assertEqual(done.returncode, 1)
         self.assertTrue(path.read_text().endswith("# mine\n"))
+
+    def written_here(self, fix) -> None:
+        """As Puck itself writes a fix into the checkout it runs from, or takes one out."""
+        for name, put, take in (("src/puck_server/commands.py", lambda text: fixes.with_learned(
+                                 text, fix["pattern"], fix["alternative"], fix["id"]), fixes.without_learned),
+                                ("tests/test_learned.py", lambda text: fixes.with_case(
+                                 text, fix["heard"], fix["meant"], fix["id"]), fixes.without_case)):
+            path = self.repo / "server" / name
+            path.write_text(take(path.read_text(), fix["id"]) if fix["undo"] else put(path.read_text()))
+
+    def test_where_puck_runs_from_the_checkout_each_of_several_fixes_is_a_commit_of_its_own(self):
+        """Two approved before the first was taken in: Puck's own lines were called changes of yours."""
+        self.assertEqual(self.pull([self.fix(1)]).returncode, 0)
+        sent = [self.fix(2), {**self.fix(3), "pattern": "_BATTERY", "meant": "battery"}, self.fix(1, undo=True)]
+        for fix in sent:
+            self.written_here(fix)
+        files = [self.repo / "server" / name for name in ("src/puck_server/commands.py", "tests/test_learned.py")]
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+        done = self.pull(sent)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in files], before, "left as they are")
+        for back, fix, change in ((2, sent[0], "+"), (1, sent[1], "+"), (0, sent[2], "-")):
+            shown = self.git("show", "--format=", "-U0", f"HEAD~{back}")
+            changed = [line for line in shown.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")]
+            self.assertEqual([(line[0], line.endswith(fix["id"])) for line in changed], [(change, True)] * 2, shown)
+        self.assertEqual(self.marked.read_text().splitlines()[1:], [f"{sent[0]['id']} ", f"{sent[1]['id']} ",
+                                                                    f"{sent[2]['id']} --undo"])
+
+    def test_nor_does_an_edit_of_yours_slip_in_with_several(self):
+        sent = [self.fix(1), self.fix(2)]
+        for fix in sent:
+            self.written_here(fix)
+        path = self.repo / "server/src/puck_server/commands.py"
+        its = path.read_text()
+        for what, text in (("beside them", its + "# mine\n"),
+                           ("in one of them", its.replace("wording 2", "my wording")),
+                           ("one taken out again", fixes.without_learned(its, sent[0]["id"]))):
+            with self.subTest(what):
+                path.write_text(text)
+                done = self.pull(sent)
+                self.assertEqual((done.returncode, path.read_text()), (1, text))
+                self.assertIn("changes of yours", done.stderr)
+                self.assertEqual(len(self.git("log", "--oneline").splitlines()), 1)
+                self.assertEqual(self.git("diff", "--cached"), "")
 
     def test_your_own_changes_in_those_files_stop_it(self):
         path = self.repo / "server/src/puck_server/commands.py"

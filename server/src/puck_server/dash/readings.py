@@ -16,7 +16,7 @@ from aiohttp import web
 
 from .. import machines
 from ..machines import nanodrop
-from . import Refused, _day, route
+from . import Refused, _day, look, route
 
 STEM = re.compile(r"(\d{2})(\d{2})(\d{2})-([a-z0-9][a-z0-9-]{0,40})")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -26,6 +26,12 @@ WIDE_NM = (220, 750)   # the whole lit range, every 2 nm, for "the whole spectru
 
 def root() -> Path:
     return machines.machines_file().with_name("instruments")
+
+
+def kept(path: Path):
+    """What a reading's file says. NaN in one, as the Qubit's cells came in until 2026-12-22, is no number: JSON has no
+    word for it, and with one such reading the page couldn't read the list of any."""
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: None)
 
 
 def _brief(machine: str, day: str, stem: str, s: dict) -> dict:
@@ -60,7 +66,7 @@ def listing(machine: str = "") -> list[dict]:
             if not DAY.fullmatch(day) or f.parent.parent.name != day[:4] or not STEM.fullmatch(f.stem):
                 continue
             try:
-                s = json.loads(f.read_text(encoding="utf-8"))
+                s = kept(f)
             except (OSError, ValueError):
                 continue
             if isinstance(s, dict):
@@ -103,13 +109,14 @@ def spectrum(csv_path: Path) -> tuple[np.ndarray, np.ndarray]:
 def reading(machine: str, day: str, stem: str) -> dict:
     jf, cf = _files(machine, day, stem)
     try:
-        s = json.loads(jf.read_text(encoding="utf-8"))
+        s = kept(jf)
     except FileNotFoundError:
         raise Refused(404, "no such reading") from None
     except (OSError, ValueError):
         raise Refused(500, "that reading's summary can't be read") from None
     if not isinstance(s, dict):
         raise Refused(500, "that reading's summary can't be read")
+    s.update({k: look.in_full(s[k]) for k in ("at", "imported") if k in s})
     out = _brief(machine, day, stem, s)
     if out["instrument"] == "qubit":   # (no spectrum: what the Qubit's row said, every column of it)
         out.update(summary={k: v for k, v in s.items() if k != "instrument"}, curve=None, wide=None, csv=None)

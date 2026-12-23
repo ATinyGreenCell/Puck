@@ -112,6 +112,8 @@ _UNIT_WORDS = [
     (_PHONE.pattern, lambda m: m[0].replace("-", _HYPHEN)),
     (_CATALOG.pattern, rf"\1{_JOINER}\2"),
     (_PART_NAME.pattern, lambda m: re.sub(rf"[{_DASH}]", _HYPHEN, m[0])),
+    # 5 x 10-3 M, its "-3" no longer raised: said as "10 to 3" (2026-12-22). But 3 x 10-15 minutes is a range.
+    (rf"(?<=\d)(\s*[x×]\s*10)\s?[{_DASH}]([1-9])\b(?![.,]?\d)", r"\1^-\2"),
     (r"(?<=\d)\s*[x×]\s*(?=10\s*(?:\^|[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]|to the\b))", " times "),  # 8 x 10^8 cells
     (r"(?:\bUS)?([$€£])\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?:\s*(thousand|million|billion|trillion)\b)?", _money),
     (r"(\d(?:\.\d+)?)[eE]([+-]?)(\d+)\b", _scientific),          # 1.5e-3 (before ranges)
@@ -216,7 +218,7 @@ _MARKDOWN = [
     (re.compile(r"`([^`]*)`"), r"\1"),
     (re.compile(r"\*\*|__|(?<!\w)\*(?!\s)|(?<=\S)\*(?!\w)"), ""),
     (re.compile(r"^\s{0,3}#{1,6}\s*", re.M), ""),
-    (re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+", re.M), ""),  # list bullets / numbers
+    (re.compile(r"^\s*(?:[-*•]|\d+\))\s+", re.M), ""),  # list bullets / numbers (with a full stop: _ITEM_NUMBER)
     (re.compile(r"^\s*>\s?(?!\d)", re.M), ""),
     (re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),  # [label](url) -> label
     (re.compile(r"https?://\S+"), "a link"),
@@ -231,10 +233,26 @@ _EMOJI = re.compile(
 )
 
 
-def speakable(text: str) -> str:
-    """Plain text for the voice and the caption: no markdown, emoji or unit symbols."""
+_ITEM_NUMBER = re.compile(r"^\s*(\d{1,3})\.\s+", re.M)
+
+
+def numbers_an_item(n: int, counted: list[int]) -> bool:
+    """Is "2." at the front only there because it is the second thing in a list? It is left out aloud, and that is so
+    for 1 and for one more than the last (`counted`, the list's numbers so far). Any other is what they asked for:
+    "96. That's the standard plate." was said without the 96 (2026-12-22)."""
+    if n != 1 and n - 1 not in counted[-1:]:
+        return False
+    counted.append(n)
+    return True
+
+
+def speakable(text: str, counted: list[int] | None = None) -> str:
+    """Plain text for the voice and the caption: no markdown, emoji or unit symbols. `counted` is for an answer that
+    comes in pieces (numbers_an_item)."""
+    counted = [] if counted is None else counted
     for pattern, repl in _MARKDOWN:
         text = pattern.sub(repl, text)
+    text = _ITEM_NUMBER.sub(lambda m: "" if numbers_an_item(int(m[1]), counted) else m[0], text)
     text = _EMOJI.sub("", text)
     text = _CONTROL.sub("", text)
     text = _cas_numbers(text, spell=False)  # before the range rules read their hyphens as "to"

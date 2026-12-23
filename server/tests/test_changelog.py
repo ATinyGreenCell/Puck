@@ -80,6 +80,30 @@ class ReadingTheNotes(unittest.TestCase):
     def test_what_kind_of_release_it_was(self):
         self.assertEqual(changelog.latest(self.path).counted(), "two bug fixes and three new features")
 
+    def test_any_heading_is_counted_in_words_that_agree(self):
+        """"Version 1.28.1, today: one fixes." (2026-12-22): the headings were in a table, and the newest four releases
+        used one that wasn't."""
+        def counted(name, n):
+            return changelog.Release("1", "2026-12-22", ((name, ("x.",) * n),)).counted()
+        for name, one, many in (("Fixes", "one fix", "two fixes"), ("Other fixes", "one other fix", "two other fixes"),
+                                ("Deletion fixes", "one deletion fix", "two deletion fixes"),
+                                ("Known issues", "one known issue", "two known issues"),
+                                ("Breaking changes", "one breaking change", "two breaking changes"),
+                                ("Abilities", "one ability", "two abilities"), ("Patches", "one patch", "two patches"),
+                                ("Security", "one security change", "two security changes"),
+                                ("Bug fixes", "one bug fix", "two bug fixes"), ("Performance", "one speed-up", "two speed-ups")):
+            with self.subTest(name):
+                self.assertEqual(counted(name, 1), one)
+                self.assertEqual(counted(name, 2), many)
+
+    def test_every_heading_of_the_real_notes_too(self):
+        for name in {name for r in changelog.releases() for name, _ in r.sections}:
+            one, many = changelog.section_said(name)
+            with self.subTest(name):
+                self.assertNotEqual(one, many)
+                self.assertRegex(many, r"s$|s of ")
+                self.assertNotRegex(one, r"(?:x|ch|sh|ss)es$|[^s]s$")
+
     def test_when_it_went_out_is_said_not_spelled(self):
         """An ISO date read by the voice is a string of digits nobody follows."""
         r = changelog.latest(self.path)
@@ -133,6 +157,28 @@ class AskingForThem(unittest.TestCase):
                      "Hey Puck, tell me about your latest release"):
             with self.subTest(text):
                 self.assertEqual(getattr(commands.parse(text), "kind", None), "whats_new", text)
+
+    def test_named_as_puck_or_by_when(self):
+        """"What is the latest with the Puck OS?" and "What was updated today?" searched the web, and answered about another
+        Puck (2026-12-21)."""
+        for text in ("What is the latest with the Puck OS?", "What was updated today?", "What's new in Puck?",
+                     "What's new with Puck?", "What's new with you?", "What changed today?", "What got updated today?",
+                     "What's the latest on Puck OS?", "What has been updated this week?", "What's been fixed in you lately?",
+                     "What changed in Puck since yesterday?", "What was changed in your software today?",
+                     "Anything new in the Puck app?", "What's new in the watch app?", "Is there anything new with you?",
+                     "What was upgraded last night?", "What's different about you today?", "So what's new today?",
+                     "What have they updated in you?", "Hey Puck, what got fixed in your code yesterday?"):
+            with self.subTest(text):
+                self.assertEqual(getattr(commands.parse(text), "kind", None), "whats_new", text)
+
+    def test_but_what_is_new_in_the_world_is_not_puck_s(self):
+        for text in ("What's new in plant biotech?", "What's the latest?", "What's the latest in gene editing?",
+                     "What was updated in the protocol today?", "What changed in the media today?", "What was added today?",
+                     "What's new with the strain?", "What's the latest on the Ebola outbreak?", "What's new at Benchling?",
+                     "What was fixed with paraformaldehyde?", "What's different about these plates today?",
+                     "What's new in Python?", "What has changed in the leaves since yesterday?", "What was updated in SnapGene?"):
+            with self.subTest(text):
+                self.assertNotEqual(getattr(commands.parse(text), "kind", None), "whats_new", text)
 
     def test_a_phrasing_it_does_not_know_still_stays_off_the_web(self):
         """`_WHATS_NEW` reads the notes for what it recognises; `about_puck_itself` keeps the rest from

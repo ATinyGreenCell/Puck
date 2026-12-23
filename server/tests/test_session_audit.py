@@ -23,6 +23,16 @@ from puck_server.session import BREATH_CHARS, Session, in_breaths
 RINGING = {"label": "gel", "remaining": 0, "ringing": True, "snoozed": True}
 
 
+class Room(test_realtime.Mic):
+    """A microphone in a quiet room, some 60 dB down: one that gives nothing but zeros isn't on (NO_ROOM_BELOW_DBFS)."""
+
+    def frame(self, loud: bool) -> bytes:
+        if loud:
+            return super().frame(loud)
+        self.n += 960
+        return self.enc.encode(np.random.default_rng(self.n).normal(0, 33, 960).astype(np.int16).tobytes(), 960)
+
+
 class Talk(unittest.IsolatedAsyncioTestCase):
     def session(self, ctx, ws=None, watch=False):
         self.ws = ws or PuckWS()
@@ -145,6 +155,141 @@ class TappedToSayTheyWereDone(Talk):
             await self.settle()
             await asyncio.sleep(0.05)
             self.assertEqual([o["state"] for o in self.of("tts")], ["start", "stop"], repr(words))
+
+    async def then_ask(self, question="How do I store competent cells?"):
+        """A tap, and a question. What Puck says to it"""
+        await self.tell(type="listen", state="stop")
+        await self.settle()
+        n = len(self.said())
+        self.s.ctx.stt.transcribe = lambda audio: question
+        await self.tell(type="listen", state="start", mode="auto")
+        await asyncio.sleep(0.05)
+        await self.settle()
+        await self.feed(600, True, realtime=False)
+        await self.feed(1500, False, realtime=False)
+        await self.settle()
+        return " ".join(self.said()[n:])
+
+    async def test_the_recording_of_the_room_is_over(self):
+        """The watch's microphone went off, and here it was still being recorded: what they asked next went into it."""
+        for asked, seconds, kept in (("Record background noise.", 12, 1), ("Record background noise.", 4, 0),
+                                     ("Measure the room.", 12, 1)):
+            with self.subTest(asked, seconds=seconds), mock.patch.object(session_mod.training, "save") as save:
+                s = self.session(Recorder(text=asked), watch=True)
+                await self.feed(600, True)
+                await self.feed(1500, False)
+                await self.settle()
+                self.mic = Room()
+                await self.feed(seconds * 1000, False, realtime=False)
+                self.assertGreater(len(s._noise), 0)
+                self.assertEqual(await self.then_ask(), "Keep them frozen. Thaw on ice.")
+                self.assertEqual((s._noise, s._calibrating, save.call_count), (None, False, kept))
+
+    async def test_training_is_picked_up_by_the_next_tap(self):
+        """...and was still on when nothing had said so: "What time is it?" was kept as a "Hey Puck", unanswered."""
+        s = self.session(Recorder(text=""), watch=True)
+        s._training, s._training_counts = "wake_word", {"wake_word": 3}
+        said = await self.then_ask("Done.")
+        self.assertIn("Back to it: 3 recordings so far.", said)
+        self.assertIn("Saved 3 recordings: 3", said)
+        self.assertIsNone(s._training)
+
+    async def test_or_is_over_with_nothing_recorded(self):
+        for kind in ("wake_word", "speech", "flick", "menu"):
+            with self.subTest(kind):
+                s = self.session(Recorder(text=""), watch=True)
+                s._training = kind
+                self.assertEqual(await self.then_ask(), "Keep them frozen. Thaw on ice.")
+                self.assertEqual([o["state"] for o in self.of("gesture")], ["stop"] if kind == "flick" else [])
+
+    async def test_but_a_tap_right_behind_the_words_is_the_end_of_those(self):
+        """"Hey Puck", and a tap to say that was it: one more recording, and the training goes on."""
+        s = self.session(Recorder(text="Hey Puck."), watch=True)
+        s._training, s._training_counts = "wake_word", {"wake_word": 3}
+        with mock.patch.object(s, "_record_sample", mock.AsyncMock()) as record:
+            await self.feed(600, True)
+            await self.tell(type="listen", state="stop")
+            await self.settle()
+        self.assertEqual((record.await_count, s._training), (1, "wake_word"))
+
+
+class TappedToAskSomething(Talk):
+    """How long the conversation waits for it is counted from the tap, not from what was heard before."""
+
+    async def hung_up(self, after_s, tap=True, quick=False, talking=False):
+        """Answered 30 s ago, a tap, and [after_s] later: has the server hung up?"""
+        s = self.session(Recorder(), watch=True)
+        s._last_words = s._last_activity = time.monotonic() - 30
+        s._quick_follow_up = quick          # (the answer was "Timer set for ten minutes.")
+        s._handed_back = None if tap else time.monotonic()
+        await self.tell(type="listen", state="start", mode="auto")
+        s._last_words -= after_s
+        s._last_activity -= after_s
+        if talking:
+            await self.feed(600, True, realtime=False)
+        return await s._watch_once()
+
+    async def test_a_long_question_is_heard_to_its_end(self):
+        self.assertFalse(await self.hung_up(28, talking=True))
+
+    async def test_but_noise_is_no_question_for_ever(self):
+        self.assertTrue(await self.hung_up(46, talking=True))
+        self.assertTrue(await self.hung_up(16, tap=False, talking=True), "the microphone came on by itself")
+
+    async def test_after_a_timer_they_have_as_long_as_ever(self):
+        self.assertFalse(await self.hung_up(15, quick=True))
+        self.assertTrue(await self.hung_up(21, quick=True))
+        self.assertTrue(await self.hung_up(7, quick=True, tap=False), "the microphone came on by itself")
+
+
+class WristTraining(Talk):
+    """What Puck said in it was spoken from inside the loop that reads the watch's messages: a tap waited behind it."""
+
+    def training(self, place=0):
+        class Slow(Recorder):
+            async def synthesize(self, text):   # as long as it takes to say
+                return np.zeros(int(24000 * len(text) / 40), np.int16)
+        s = self.session(Slow(text=""), watch=True)
+        s._training, s._flick_place = "flick", place
+        self.enterContext(mock.patch.object(session_mod.gestures, "save"))
+        return s
+
+    async def move(self, *decided):
+        samples = [[i * 20_000_000, 0.1, 0.2, 3.0] for i in range(40)]
+        for d in decided:
+            await self.tell(type="gesture", seen="", decided=d, samples=samples)
+
+    async def test_a_tap_hushes_it(self):
+        s = self.training()
+        await self.move(*[False] * 8)
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.said()[:1], ["Now just raise your wrist to look at me,"])
+        self.assertTrue(s.busy, "still being said")
+        await self.tell(type="abort", reason="user")
+        said = self.said()
+        await asyncio.sleep(0.4)
+        self.assertEqual((s.busy, self.said()), (False, said))
+        self.assertEqual(s._training, "flick", "and the training goes on")
+
+    async def test_what_to_do_next_is_said_behind_what_is_being_said(self):
+        s = self.training(place=1)
+        await self.move(*[False] * 6, True, False)   # (the seventh counted as a flick, and shouldn't have)
+        await asyncio.sleep(0.1)
+        await self.settle()
+        await asyncio.sleep(0.1)
+        await self.settle()
+        said = " ".join(self.said())
+        self.assertIn("it shouldn't have", said)
+        self.assertTrue(said.endswith(session_mod.FLICK_THINGS[2][1]), said)
+
+    async def test_done_meanwhile_there_is_no_next_thing(self):
+        s = self.training(place=1)
+        await self.move(*[False] * 6, True, False)
+        s._training = None
+        await asyncio.sleep(0.1)
+        await self.settle()
+        await asyncio.sleep(0.1)
+        self.assertNotIn("shake a tube", " ".join(self.said()))
 
 
 class ALabEntryCutShort(Talk):

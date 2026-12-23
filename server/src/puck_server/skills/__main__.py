@@ -20,10 +20,12 @@ import sys
 
 from .. import commands, notebook, routines, wishes
 from ..situation import NEEDS, PREFIXED
-from . import NAME, Registry, approve, approved_file, file_hash, read_approved, read_file, readable, revoke, yours_dir
+from . import (NAME, TRIED_AGAIN, Registry, Skill, approvals_locked, approve, approved_file, file_hash, read_approved,
+               read_file, readable, registry, revoke, was_read, write_approved, yours_dir)
 
 
 log = logging.getLogger(__name__)
+SHUT_IN = "turned on by voice, unread: no files, network or other programs until you approve it here"
 
 def _registry() -> Registry:
     from .. import review
@@ -65,7 +67,7 @@ def _list() -> int:
     if not mine and not reg.waiting:
         print("  none yet: put NAME.py there, then tools/puck skills approve NAME")
     for s in mine:
-        print(f"  {s.name:22} runs     {s.said}")
+        print(f"  {s.name:22} runs     {s.said}" + (f"   ({SHUT_IN})" if s.run.worker.confined else ""))
     for name, why in sorted(reg.waiting.items()):
         draft = why == "not approved yet" and _is_draft(name)
         wish = _drafted_from(name) if draft else None
@@ -98,8 +100,8 @@ def _show(name: str) -> tuple[int, bytes | None]:
         return 1, None
     digest = file_hash(source)
     entry = read_approved().get(name)
-    state = "not approved" if entry is None else \
-        f"approved {entry.get('at', '')}" if entry["sha256"] == digest else "changed since you approved it"
+    state = "not approved" if entry is None else "changed since you approved it" if entry["sha256"] != digest else \
+        f"approved {entry.get('at', '')[:19]}" + ("" if was_read(entry, text) else f"; {SHUT_IN}")
     print(f"── sha256 {digest}  ({state})")
     return 0, source
 
@@ -117,22 +119,48 @@ def _approve(name: str, yes: bool) -> int:
                  "Type yes: ").strip().lower() != "yes":
             print("Not approved.")
             return 1
-    approve(name, source)   # what was shown is what is approved: a file changed since then won't load
-    reg = _registry()
-    skill = reg.get(name)
-    reg.stop()
-    if skill is not None:
-        if _is_draft(name) and (wish := _drafted_from(name)) is not None:   # (granted: ticked off the wish list)
-            wishes.note(wish.key, "Granted", name)
-        print(f"Approved. Puck loads it within seconds: \"{skill.said}\". Try: {skill.examples[0]!r}")
-        return 0
-    print(f"Approved, but it won't load: {reg.waiting.get(name, 'unknown reason')}", file=sys.stderr)
-    return 1
+    from .. import review
+    notebook.NOTEBOOK_DIR = review.notebook_dir()
+    skill, why = turn_on(name, source)   # what was shown is what is approved: a file changed since then won't load
+    if skill is None:
+        print(f"Not approved, as it won't load: {why}", file=sys.stderr)
+        return 1
+    print(f"Approved. Puck loads it within seconds: \"{skill.said}\". Try: {skill.examples[0]!r}")
+    return 0
+
+
+def turn_on(name: str, source: bytes, how: str = "read") -> "tuple[Skill | None, str]":
+    """Approve your skill NAME, these bytes of it, and see whether it loads: (it, ''), and its wish ticked off -- or
+    (None, why not), and the approval taken back. One way for a yes typed and one said aloud: that one had said "It's
+    on" of a skill that couldn't load, and left the wish of one that could waiting for you to approve it
+    (2026-12-22)."""
+    server = registry()   # (with your skills in it only where the server runs: there it answers at once)
+    reg = server if server.yours is not None else Registry(yours=yours_dir(), approved=approved_file(), routines=True)
+    before = read_approved().get(name)
+    digest = approve(name, source, how=how)
+    try:
+        reg.refresh(force=True)
+        skill = next((s for s in reg.all() if s.name == name and s.origin == "yours"), None)
+        why = reg.waiting.get(name, "its file has gone").removesuffix(TRIED_AGAIN)
+    finally:
+        if reg is not server:
+            reg.stop()
+    if skill is None:
+        with approvals_locked():
+            approved = read_approved()
+            if approved.get(name, {}).get("sha256") == digest:
+                del approved[name]
+                write_approved(approved | ({name: before} if before is not None else {}))
+        return None, why
+    if _is_draft(name) and (wish := _drafted_from(name)) is not None:   # (granted: ticked off the wish list)
+        wishes.note(wish.key, "Granted", name, draft=name)
+    return skill, ""
 
 
 def decline_draft(name: str) -> str:
     """No to a draft: its file goes (and its approval, if it had one), and its wish says so. What came of it, in words
     (said by Puck when it is declined by voice: session._fixes)."""
+    from ._draft import forget_drafted
     if not NAME.fullmatch(name) or not _is_draft(name):
         return f"{name} isn't a draft from your wish list, so I left it alone."
     wish = _drafted_from(name)
@@ -142,7 +170,8 @@ def decline_draft(name: str) -> str:
     except OSError as e:
         log.error("couldn't delete the draft %s: %s", name, e)
         return f"I couldn't delete the draft {name}."
-    if wish is not None and wishes.note(wish.key, "Declined", f"you said no to {name}"):
+    forget_drafted(name)
+    if wish is not None and wishes.note(wish.key, "Declined", f"you said no to {name}", draft=name):
         return (f"Declined: {name.replace('_', ' ')} is deleted, and your wish list says so. Make the wish again, in "
                 "other words, for another try.")
     return f"Declined: {name.replace('_', ' ')} is deleted."

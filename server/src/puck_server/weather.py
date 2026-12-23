@@ -29,6 +29,8 @@ TTL_S = 10 * 60
 TIMEOUT_S = 5.0
 DAYS = 8                      # today and a week: "on Sunday", said on a Sunday, is the next one
 LIKELY = 50                   # percent: from here on an hour counts as rain
+NIGHT_FROM, NIGHT_TO = 18, 7  # "tonight" goes on past midnight
+NIGHT_LATE = 5                # asked before this hour, it is what is left of this night
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _FAHRENHEIT = {"US", "BS", "BZ", "KY", "LR", "PW", "FM", "MH"}   # where the forecast is in Fahrenheit
 _MPH = _FAHRENHEIT | {"GB"}
@@ -136,29 +138,40 @@ def _hours(data: dict, day: date, first: int, last: int) -> list[tuple[int, dict
     return out
 
 
+def _night(data: dict, day: date, now_hour: int) -> list[tuple[int, dict]]:
+    """Tonight's hours, those after midnight too: the frost and the rain of a night mostly come then, and it was told
+    up to eleven (an audit, 2026-12-22)."""
+    if now_hour < NIGHT_LATE:
+        return _hours(data, day, now_hour, NIGHT_TO - 1)
+    return _hours(data, day, max(NIGHT_FROM, now_hour), 23) + _hours(data, day + timedelta(days=1), 0, NIGHT_TO - 1)
+
+
 def _wet_spell(hours: list[tuple[int, dict]]) -> tuple[str, int, int] | None:
-    """("rain", 15, 18): the first run of hours in which it is more likely wet than dry."""
+    """("rain", 3, 6): the first run of hours in which it is more likely wet than dry, as places in the list (a night's
+    hours go on past midnight)."""
     start = end = None
     snow = False
-    for hour, row in hours:
+    for i, (_, row) in enumerate(hours):
         if (_number(row.get("precipitation_probability"), 0, 100) or 0) >= LIKELY:
-            start, end = hour if start is None else start, hour
+            start, end = i if start is None else start, i
             snow = snow or row.get("weather_code") in _SNOW
         elif start is not None:
             break
     return None if start is None else ("snow" if snow else "rain", start, end)
 
 
-def _say_wet(hours: list[tuple[int, dict]], now_hour: int | None = None) -> str | None:
+def _say_wet(hours: list[tuple[int, dict]], now_hour: int | None = None, rest: str = "day") -> str | None:
+    """now_hour: the hour it is there, when these hours begin with it. rest: of what they are the rest."""
     spell = _wet_spell(hours)
     if spell is None:
         return None
     what, start, end = spell
-    if now_hour is not None and start <= now_hour:
-        return f"{what} until about {_clock((end + 1) % 24)}" if end < hours[-1][0] else f"{what} for the rest of the day"
-    if end >= hours[-1][0]:
-        return f"{what} likely from about {_clock(start)} on"
-    return f"{what} likely from about {_clock(start)} to {_clock((end + 1) % 24)}"
+    until, to_the_end = _clock((hours[end][0] + 1) % 24), end == len(hours) - 1
+    if start == 0 and hours[0][0] == now_hour:
+        return f"{what} for the rest of the {rest}" if to_the_end else f"{what} until about {until}"
+    if to_the_end:
+        return f"{what} likely from about {_clock(hours[start][0])} on"
+    return f"{what} likely from about {_clock(hours[start][0])} to {until}"
 
 
 def _sky(code, day: bool = False) -> str | None:
@@ -171,8 +184,34 @@ def _high_low(row: dict) -> str | None:
     return f"a high of {high} and a low of {low}" if high and low else None
 
 
+def _say_whether(asked: str, spans: list[list[tuple[int, dict]]], chance: float | None, where: str, on: str,
+                 now_hour: int | None = None, asks_now: bool = False) -> str:
+    """Yes or no to what they asked: "rain", "snow" or "dry". All three used to be answered as "will it rain":
+    "Will it be dry tomorrow?" got "Yes: rain likely", and "Will it snow?" a yes for rain (an audit, 2026-12-22).
+    spans: the hours to look at, a span after the other. asks_now: they asked about this moment, or the next hour."""
+    # (what they asked about first: rain in the morning is no answer to whether it snows in the evening)
+    only = [] if asked == "dry" else [
+        [(h, r if (r.get("weather_code") in _SNOW) == (asked == "snow") else {}) for h, r in span] for span in spans]
+    if hours := next((h for h in only + spans if _wet_spell(h)), None):
+        falls, start, _ = _wet_spell(hours)
+        yes = "No" if asked == "dry" else "Yes" if asked == falls else f"{falls.capitalize()} rather than {asked}"
+        if asks_now and start:   # it comes later
+            yes = "For now, yes" if asked == "dry" else "Not right now"
+        wet = _say_wet(hours, now_hour, "night" if on == "tonight" else "day")
+        day = "" if on in ("today", "tonight") else ", tomorrow" if on == "tomorrow" else " " + on
+        return f"{yes}: Open-Meteo has {wet} in {where}{day}."
+    if chance is None:
+        raise NoWeather("no chance of rain in the answer")
+    if chance < 20:
+        return (f"{'Yes' if asked == 'dry' else 'No'}, it looks dry in {where} "
+                f"{'for the rest of today' if on == 'today' else on}, says Open-Meteo.")
+    probably = "Probably" if (chance >= LIKELY) != (asked == "dry") else "Probably not"
+    it = {"rain": "it", "snow": "rain or snow", "dry": "rain"}[asked]
+    return f"{probably}: Open-Meteo gives {it} a {round(chance)} percent chance in {where} {on}."
+
+
 def say(data: dict, where: str, what: str = "", when: str = "", now: datetime | None = None) -> str:
-    """One or two spoken sentences. `what`: "", "rain", "wind" or "sun"; `when`: "now", "tonight",
+    """One or two spoken sentences. `what`: "", "rain", "snow", "dry", "wind" or "sun"; `when`: "now", "tonight",
     "tomorrow", a weekday, or "week". Raises NoWeather when the answer isn't in there."""
     current = data.get("current") if isinstance(data.get("current"), dict) else {}
     local = now or datetime.now()
@@ -194,23 +233,24 @@ def say(data: dict, where: str, what: str = "", when: str = "", now: datetime | 
     row = _row(data, "daily", i)
     name = {today: "Today", today + timedelta(days=1): "Tomorrow"}.get(day, f"{day:%A}")
     here = day == today
-    hours = _hours(data, day, local.hour if here else 7, 23)
-    if when == "tonight":
-        hours = [(h, r) for h, r in hours if h >= 18] or hours
+    if asks_now := when == "now" and what in ("rain", "snow", "dry"):
+        when = "today" if NIGHT_LATE <= local.hour < NIGHT_FROM else "tonight"   # (the next hour may be past midnight)
+    hours = _night(data, day, local.hour) if when == "tonight" else _hours(data, day, local.hour if here else 7, 23)
     if what == "sun":
         return _say_sun(row, where, name)
-    if what == "rain":
+    if what in ("rain", "snow", "dry"):
         chance = _number(row.get("precipitation_probability_max"), 0, 100)
-        wet = _say_wet(hours, local.hour if here else None)
-        if wet:
-            return f"Yes: Open-Meteo has {wet} in {where}{'' if here else ', ' + name.lower() if name == 'Tomorrow' else ' on ' + name}."
         if here:   # what is left of today, not the rain that has already fallen
-            chance = max((_number(r.get("precipitation_probability"), 0, 100) or 0 for _, r in hours), default=chance or 0)
-        if chance is None:
-            raise NoWeather("no chance of rain in the answer")
-        if chance < 20:
-            return f"No, it looks dry in {where} {'for the rest of today' if here and when != 'tonight' else 'tonight' if here else name.lower() if name == 'Tomorrow' else 'on ' + name}, says Open-Meteo."
-        return f"Probably not: Open-Meteo gives it a {round(chance)} percent chance in {where} {'today' if here and when != 'tonight' else 'tonight' if here else name.lower() if name == 'Tomorrow' else 'on ' + name}."
+            chances = [_number(r.get("precipitation_probability"), 0, 100) for _, r in hours]
+            chance = max((n for n in chances if n is not None), default=chance)
+            if hours and hours[0][0] == local.hour and current.get("weather_code") in _WET:
+                # It is falling, whatever the chance was
+                hours[0] = (local.hour, {"precipitation_probability": 100, "weather_code": current["weather_code"]})
+        # Another day's small hours too, when the day itself is dry: rain until seven was "Probably not: ... a
+        # 95 percent chance" (2026-12-22)
+        spans = [hours] if here else [hours, _hours(data, day, 0, 23)]
+        on = "tonight" if when == "tonight" else "today" if here else "tomorrow" if name == "Tomorrow" else f"on {name}"
+        return _say_whether(what, spans, chance, where, on, local.hour if here else None, asks_now)
     if here and when != "tonight":
         return _say_now(current, row, where, what, _say_wet(hours, local.hour))
     if when == "tonight":
@@ -218,7 +258,7 @@ def say(data: dict, where: str, what: str = "", when: str = "", now: datetime | 
         if not lows:
             raise NoWeather("no hours tonight")
         sky = _sky(hours[len(hours) // 2][1].get("weather_code"), day=True)
-        wet = _say_wet(hours)
+        wet = _say_wet(hours, local.hour, "night")
         return f"Tonight in {where}, Open-Meteo has {sky + ', ' if sky else ''}down to {_degrees(min(lows))} degrees{', with ' + wet if wet else ''}."
     sky, temps = _sky(row.get("weather_code"), day=True), _high_low(row)
     if not temps:
@@ -272,13 +312,14 @@ def _say_week(data: dict, where: str, today: date, now_hour: int = 0) -> str:
             chance = max((_number(r.get("precipitation_probability"), 0, 100) or 0
                           for _, r in _hours(data, day, now_hour, 23)), default=chance)
         if high is not None and low is not None:
-            days.append((day, high, low, chance))
+            days.append((day, high, low, chance, row.get("weather_code") in _SNOW))
     if len(days) < 3:
         raise NoWeather("not enough days in the answer")
-    wet = ["today" if d == today else f"{d:%A}" for d, _, _, chance in days if chance >= LIKELY]
+    wet = [("today" if d == today else f"{d:%A}", snow) for d, _, _, chance, snow in days if chance >= LIKELY]
     warmest, coldest = max(days, key=lambda d: d[1]), min(days, key=lambda d: d[2])
-    rain = "dry all week" if not wet else "wet most days" if len(wet) > 4 else \
-        "rain likely " + (wet[0] if len(wet) == 1 else ", ".join(wet[:-1]) + " and " + wet[-1])
+    rain = "dry all week" if not wet else "wet most days" if len(wet) > 4 else ", ".join(
+        f"{falls} likely " + (on[0] if len(on) == 1 else ", ".join(on[:-1]) + " and " + on[-1])
+        for falls, is_snow in (("rain", False), ("snow", True)) if (on := [d for d, snow in wet if snow == is_snow]))
     name = lambda d: "today" if d == today else f"{d:%A}"
     return (f"The next seven days in {where}, says Open-Meteo: {rain}. Warmest {name(warmest[0])} at {_degrees(warmest[1])}, "
             f"coldest {name(coldest[0])} at {_degrees(coldest[2])}.")

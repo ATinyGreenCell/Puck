@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -115,6 +116,7 @@ class WayTest {
         val plain = check.away(http)
         assertTrue(plain.alerts.isEmpty())
         assertEquals(-1, plain.alertsEvery)
+        assertNull(plain.alertsStill)
         assertTrue("alerts" !in funnel.takeRequest().body.readUtf8())
         val given = (1..7).joinToString(",") { """{"id": $it, "text": "The Prusa needs you ($it)."}""" }
         funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) +
@@ -124,6 +126,24 @@ class WayTest {
         assertEquals(listOf(1, 2, 3, 4, 5), asked.alerts.map { it.id })
         assertEquals("The Prusa needs you (1).", asked.alerts[0].text)
         assertEquals(20, asked.alertsEvery)
+    }
+
+    // That the list is there tells the server that this app names what it has had: without it each alert is given once.
+    @Test fun `the background check always names the alerts this watch has had, and hears which are still so`() = runBlocking {
+        fun named() = org.json.JSONObject(funnel.takeRequest().body.readUtf8()).getJSONArray("alerts_had").toString()
+        val alert = """"alerts": [{"id": 9, "text": "The Prusa needs you."}]"""
+        funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) + """, $alert, "alerts_every": 20}"""))
+        val old = check.away(http, alerts = true)
+        assertEquals("[]", named())
+        assertNull("a server that doesn't say", old.alertsStill)
+        assertFalse(old.alerts.single().kept)
+        funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) + """, $alert, "alerts_still": [2147400001], "alerts_every": 20}"""))
+        val asked = check.away(http, alerts = true, had = listOf(7, 2147400001))
+        assertEquals("[7,2147400001]", named())
+        assertEquals(listOf(2147400001), asked.alertsStill)
+        assertTrue(asked.alerts.single().kept)
+        funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) + """, "alerts": [], "alerts_still": [], "alerts_every": 0}"""))
+        assertEquals("none is, or they are switched off", emptyList<Int>(), check.away(http, alerts = true, had = listOf(7)).alertsStill)
     }
 
     // The server's alert ids are time-based since 2026-12-21: large (under 2^31), not 1, 2, 3 from its start.
@@ -308,6 +328,93 @@ class WayTest {
         funnel.enqueue(MockResponse().setBody(awayReply))
         runBlocking { check.away(http) }
         assertNull("away carries the key itself, over https", funnel.takeRequest().getHeader("X-Puck-Proof"))
+    }
+
+    // ---- a paired watch's voice token at home: worked out by both sides, never sent (server/README.md) ----
+
+    // The server's own test has the same bytes (test_audit_blind_network.py, AProofPassedOn).
+    @Test fun `the example that the server is held to as well - nonce, proof, signature and token`() = runBlocking {
+        val example = object : ServerCheck.Who {
+            override val deviceId = "0a:bb:cc:dd:ee:01"
+            override val clientId = "test"
+            override val key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            override var paired = true
+        }
+        val body = """{"websocket": {"url": "ws://192.168.1.10:8000/xiaozhi/v1/", "salt": "ffeeddccbbaa99887766554433221100"}, """ +
+            """"server_time": {"timestamp": 1798000000000, "timezone_offset": 0}, "firmware": {"version": "1.8.0", "url": ""}}"""
+        assertEquals(216, body.length)
+        var asked: okhttp3.Request? = null
+        val puck = OkHttpClient.Builder().addInterceptor { chain ->   // (at an address that isn't here: answered on the way out)
+            asked = chain.request()
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .header("X-Puck-Sig", "dbcfa005dd617eb4d8d9fe5f72a0e7189043be423c653efce052247f8e8c41e9").body(body.toResponseBody()).build()
+        }.build()
+        val itsCheck = ServerCheck("http://192.168.1.10:8000", "", example, "test").apply { random = { "00112233445566778899".take(2 * it) } }
+        val voice = itsCheck.home(puck) { false }
+        assertEquals("5ea1ed5ea1ed00112233445566778899", asked!!.header("X-Puck-Nonce"))
+        assertEquals("3ec32c9162bf66e4fa2bf7b7f14f3be946daa38a4863be35b818034a3a0839da", asked!!.header("X-Puck-Proof"))
+        assertEquals("ws://192.168.1.10:8000/xiaozhi/v1/", voice.url)
+        assertEquals("5eb399c4ebce220fede7222dcac62a72f1c281e648b66839c0411cee51a71eab", voice.token)
+    }
+
+    private fun salted(salt: String, more: String = "") = """{"websocket": {"url": "ws://localhost:${lan.port}/xiaozhi/v1/", "salt": "$salt"$more}}"""
+    private val salt = "00ff".repeat(8)
+
+    @Test fun `paired, its nonce asks for that, with a new number every time - unpaired it never does`() {
+        watch.paired = true
+        lanAnswers { sign(it, lanReply) }
+        val nonces = List(3) { runBlocking { check.home(http) { true } }; lan.takeRequest().getHeader("X-Puck-Nonce")!! }
+        assertTrue("$nonces", nonces.all { it.matches(Regex("5ea1ed5ea1ed[0-9a-f]{20}")) } && nonces.toSet().size == 3)
+        watch.paired = false
+        lanAnswers { null }
+        repeat(3) {
+            runBlocking { check.home(http) { true } }
+            val asked = lan.takeRequest()
+            assertNull(asked.getHeader("X-Puck-Proof"))
+            assertTrue(asked.getHeader("X-Puck-Nonce")!!.let { n -> n.matches(Regex("[0-9a-f]{32}")) && !n.startsWith("5ea1ed5ea1ed") })
+        }
+    }
+
+    // The wish without its proof is refused by the server, as one that somebody on the way took out (403).
+    @Test fun `paired or unpaired by another answer meanwhile - the wish and its proof go out together, or neither`() {
+        lanAnswers { sign(it, lanReply) }
+        for (first in listOf(true, false)) {
+            var reads = 0
+            val changing = object : ServerCheck.Who by watch { override var paired: Boolean
+                get() = (reads++ % 2 == 0) == first
+                set(_) {} }
+            runCatching { runBlocking { ServerCheck("http://localhost:${lan.port}", "", changing, "test").home(http) { true } } }
+            val asked = lan.takeRequest()
+            assertEquals("${asked.headers}", asked.getHeader("X-Puck-Proof") != null, asked.getHeader("X-Puck-Nonce")!!.startsWith("5ea1ed5ea1ed"))
+        }
+    }
+
+    @Test fun `a server from before that sends its token, and that is taken as ever`() = runBlocking {
+        watch.paired = true
+        lanAnswers { sign(it, lanReply) }
+        assertEquals("t", check.home(http) { true }.token)
+        assertEquals("t", check.home(http, "http://localhost:${lan.port}", signedOnly = true) { true }.token)
+        lanAnswers(salted(salt, """, "token": "t"""")) { sign(it, salted(salt, """, "token": "t"""")) }   // (both: no server does)
+        assertEquals("the one that wasn't sent", 64, check.home(http) { true }.token.length)
+    }
+
+    @Test fun `a salt counts only in a signed answer to a question that carried a proof, and only a whole one`() {
+        lanAnswers(salted(salt)) { null }
+        refused { check.home(http) { true } }   // unpaired, not signed
+        assertFalse(watch.paired)
+        lanAnswers(salted(salt)) { sign(it, salted(salt)) }
+        refused { check.home(http) { true } }   // signed, but the watch didn't know yet that it is paired, and proved nothing
+        assertTrue("(it does now)", watch.paired)
+        assertEquals(64, runBlocking { check.home(http) { true } }.token.length)
+        lanAnswers(salted(salt)) { null }
+        assertTrue(refused { check.home(http) { true } } is ServerCheck.NotOurs)
+        for (bad in listOf("", "00", salt.dropLast(1), salt + "0", salt.uppercase(), salt.dropLast(1) + "g", "$salt\\n")) {
+            lanAnswers(salted(bad)) { sign(it, salted(bad)) }
+            val e = refused { check.home(http) { true } }
+            assertTrue("'$bad': $e", e is IOException && "isn't Puck's" in e.message!!)
+        }
+        funnel.enqueue(MockResponse().setBody(salted(salt).replace("ws://localhost:${lan.port}", "wss://localhost:${funnel.port}")))
+        refused { check.away(http) }   // from away the token comes over https, as ever
     }
 
     @Test fun `unpaired, an unsigned answer counts only from an address on the watch's own Wi-Fi`() {

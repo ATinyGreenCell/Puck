@@ -18,7 +18,9 @@ N "|" C) (as bytes, the session key), DIR "B" from Puck and "S" from the stick, 
 the last one sent that way. HMACs are SHA-256, written as lower-case hex. Anything that doesn't check out ends it.
 
     Puck  -> stick  {"type": "usb", "seq", "id": K, "op": OP, "dev": "2457:1002", "serial": "", ...}
-        open                                         claim the device (interface 0)
+        open        "lost": {"write": [[2, BASE64], ...], "reset": true}
+                                                     claim the device (interface 0). "lost", for a device that needs it:
+                                                     what to do with it if this connection ends while it is open
         write       "ep": 2, "data": BASE64, "timeout_ms"
         read        "ep": 130, "size": 4096, "timeout_ms"
         clear_halt  "ep"
@@ -113,12 +115,13 @@ def set_stick_key(stick: str, key_hex: str | None) -> None:
         raise ValueError(f"{stick!r} isn't a stick name: lower-case letters, digits, - and _")
     if key_hex is not None and not HEX64.fullmatch(key_hex):
         raise ValueError("a stick's key is 64 lower-case hex characters")
-    keys = stick_keys()
+    from . import to_change
+    path = keys_file()
+    keys = to_change(path)
     if key_hex is None:
         keys.pop(stick, None)
     else:
         keys[stick] = key_hex
-    path = keys_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -183,6 +186,7 @@ class Hub:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.loop_thread: threading.Thread | None = None
         self._tries: dict[str, list[float]] = {}
+        self._closing: set[asyncio.Task] = set()   # held: a task nobody holds can be collected mid-way
 
     def _too_often(self, peer: str) -> bool:
         now = time.monotonic()
@@ -208,13 +212,15 @@ class Hub:
         # connection dropped, where a stick that proves nothing is turned away: the review, 2026-12-21)
         except (asyncio.TimeoutError, ValueError, TypeError, RecursionError):
             hello = None
-        stick = str((hello or {}).get("stick") or "")
-        cnonce = str((hello or {}).get("cnonce") or "")
+        if not isinstance(hello, dict):   # (nor a string or a number, which went up as errors too)
+            hello = {}
+        stick = str(hello.get("stick") or "")
+        cnonce, proof = str(hello.get("cnonce") or ""), str(hello.get("mac") or "")
         key_hex = stick_keys().get(stick) if STICK_ID.fullmatch(stick) else None
-        if (not isinstance(hello, dict) or hello.get("type") != "hello" or not HEX64.fullmatch(cnonce)
-                or key_hex is None or not isinstance(hello.get("mac"), str)
-                or not hmac.compare_digest(hello["mac"], mac(bytes.fromhex(key_hex),
-                                                             f"puck-stick v1 hello|{nonce}|{cnonce}|{stick}"))):
+        if (hello.get("type") != "hello" or not HEX64.fullmatch(cnonce) or not HEX64.fullmatch(proof)
+                or key_hex is None
+                or not hmac.compare_digest(proof, mac(bytes.fromhex(key_hex),
+                                                      f"puck-stick v1 hello|{nonce}|{cnonce}|{stick}"))):
             log.warning("a stick from %s didn't prove who it is%s", peer,
                         f" (said {stick!r})" if STICK_ID.fullmatch(stick) else "")
             await ws.close(code=4401, message=b"who are you")
@@ -270,7 +276,9 @@ class Hub:
                 if self.conns.get(stick) is conn:
                     del self.conns[stick]
                 conn.fail_all()
-                asyncio.ensure_future(conn.ws.close(code=4403, message=b"forgotten"))
+                closing = asyncio.ensure_future(conn.ws.close(code=4403, message=b"forgotten"))
+                self._closing.add(closing)
+                closing.add_done_callback(self._closing.discard)
             loop.call_soon_threadsafe(let_go)
         return None
 
@@ -280,14 +288,15 @@ HUB = Hub()
 
 class StickUsb:
     """usb.Transport over a stick: one device on it, by vendor:product (and serial). Blocking, from a worker thread
-    only: it waits on the event loop, which mustn't be the thread it is called from."""
+    only: it waits on the event loop, which mustn't be the thread it is called from. lost: see "open" above."""
 
-    def __init__(self, stick: str, dev: str, serial: str = "", hub: Hub | None = None) -> None:
+    def __init__(self, stick: str, dev: str, serial: str = "", hub: Hub | None = None,
+                 lost: dict | None = None) -> None:
         self.hub = hub or HUB
         self.stick, self.dev, self.serial = stick, dev, serial
         if self.hub.live(stick) is None or self.hub.loop is None:
             raise Gone(f"the {stick} stick isn't connected")
-        self._call("open", 3000)
+        self._call("open", 3000, **({"lost": lost} if lost else {}))
 
     def _call(self, op: str, timeout_ms: int = 1000, **kw) -> dict:
         conn = self.hub.conns.get(self.stick)

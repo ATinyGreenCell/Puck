@@ -1,4 +1,4 @@
-"""The periodic table, against the three tables it was read from and checked on, and against 93 bottles.
+"""The periodic table, against the three tables it was read from and checked on, and against 95 bottles.
 
 The scientist asked for this to be iron clad. So the sources are here word for word, and this fails if
 the table in elements.py ever drifts from them:
@@ -243,6 +243,7 @@ BOTTLES = {
     ("calcium chloride", "dihydrate"): "CaCl2.2H2O", ("calcium chloride", "anhydrous"): "CaCl2",
     ("sodium hydroxide", ""): "NaOH", ("potassium hydroxide", ""): "KOH",
     ("Tris", "base"): "C4H11NO3", ("Tris", "hydrochloride"): "C4H11NO3.HCl",
+    ("Bis-Tris", ""): "C8H19NO5", ("Bis-Tris propane", ""): "C11H26N2O6",
     ("EDTA", "free acid"): "C10H16N2O8", ("EDTA", "disodium dihydrate"): "C10H14N2Na2O8.2H2O",
     ("glucose", "anhydrous"): "C6H12O6", ("glucose", "monohydrate"): "C6H12O6.H2O",
     ("sucrose", ""): "C12H22O11", ("glycerol", ""): "C3H8O3", ("glycine", ""): "C2H5NO2",
@@ -296,7 +297,7 @@ class TheBottles(unittest.TestCase):
                 checked += 1
                 self.assertAlmostEqual(weigh(formula).mass, printed, delta=0.06,
                                        msg=f"{entry.name} {form} ({formula})".replace("  ", " "))
-        self.assertGreaterEqual(checked, 93)
+        self.assertGreaterEqual(checked, 95)
 
     def test_a_wrong_atomic_weight_would_be_caught_here(self):
         """The point of the check above: break one element and the reagents stop matching."""
@@ -408,6 +409,46 @@ class WhatTheAuditFound(unittest.TestCase):
         """"SO4 2-" heard without the minus made sulfate weigh 704 instead of 96."""
         self.assertRaises(FormulaError, weigh, "SO4 2")
         self.assertIsNone(elements.answer("What's the molar mass of SO4 2?"))
+
+    def test_lost_brackets_and_dots_are_asked_about_with_the_weight_they_would_make(self):
+        """2026-12-22: nobody says them. CaOH2 weighed 58.09, with one oxygen, and CuSO45H2O had 46."""
+        for lost, whole, has, mass in (
+                ("CaOH2", "Ca(OH)2", "two OH groups", "74.09"), ("MgOH2", "Mg(OH)2", "two OH groups", "58.32"),
+                ("CaNO32", "Ca(NO3)2", "two NO3 groups", "164.09"),
+                ("Ca3PO42", "Ca3(PO4)2", "two PO4 groups", "310.17"),
+                ("NH42SO4", "(NH4)2SO4", "two NH4 groups", "132.13"),
+                ("Al2SO43", "Al2(SO4)3", "three SO4 groups", "342.13"),
+                ("CaH2PO42", "Ca(H2PO4)2", "two H2PO4 groups", "234.05"),
+                ("ZnCH3COO2", "Zn(CH3COO)2", "two CH3COO groups", "183.47"),
+                ("K3FeCN6", "K3Fe(CN)6", "six CN groups", "329.25"),
+                ("CuSO45H2O", "CuSO4.5H2O", "five water", "249.68"),
+                ("CuSO4 5H2O", "CuSO4.5H2O", "five water", "249.68"),
+                ("MgCl26H2O", "MgCl2.6H2O", "six water", "203.30"),
+                ("Na2SO410H2O", "Na2SO4.10H2O", "ten water", "322.19"),
+                ("C12H22O112H2O", "C12H22O11.2H2O", "two water", "378.33"),
+                ("NaH2PO42H2O", "NaH2PO4.2H2O", "two water", "156.01"),
+                ("NaCH3COO3H2O", "NaCH3COO.3H2O", "three water", "136.08"),
+                ("CaNO324H2O", "Ca(NO3)2.4H2O", "two NO3 groups and four water", "236.15"),
+                ("NH42FeSO426H2O", "(NH4)2Fe(SO4)2.6H2O", "two NH4 groups, two SO4 groups and six water", "392.12")):
+            with self.subTest(lost):
+                self.assertEqual(elements.answer(f"What's the molar mass of {lost}?"),
+                                 f"Is that {whole}, with {has}? Then it's {mass} grams per mole.")
+
+    def test_but_a_formula_that_lost_nothing_is_weighed_as_it_stands(self):
+        """With one water the dot changes nothing, and neither a sugar's nor a drug's oxygens are anything's group."""
+        for formula in {*BOTTLES.values(), "C6H12O6", "CH2O2", "C17H19NO3", "NH4NO3", "K2Cr2O7", "Ca(OH)2",
+                        "KAl(SO4)2.12H2O", "NaH2PO4H2O", "C12H22O11H2O", "C6H8O7H2O", "C2H5OH", "CO2", "H2O2", "OH2"}:
+            if elements.looks_like_formula(formula):
+                with self.subTest(formula):
+                    said = elements.answer(f"What's the molar mass of {formula}?")
+                    self.assertTrue(said.startswith(formula), said)
+                    self.assertIn(f" is {weigh(formula).mass:.2f} grams per mole.", said)
+
+    def test_a_number_that_is_neither_is_not_weighed(self):
+        """A charge with its sign lost, or a hydrate cut off before its water: not 42 oxygen, or 47."""
+        for formula in ("SO42", "PO43", "HPO42", "CO32", "CuSO45", "MgSO47"):
+            with self.subTest(formula):
+                self.assertIsNone(elements.answer(f"What's the molar mass of {formula}?"))
 
     def test_none_of_something_is_not_a_formula(self):
         for bad in ("C0", "C0H4", "Ca(NO3)0"):

@@ -142,7 +142,7 @@ class Answering(unittest.IsolatedAsyncioTestCase):
         self.asked = []
         s = session_mod.Session.__new__(session_mod.Session)
         s.ctx = types.SimpleNamespace(locator=types.SimpleNamespace(where=where, enabled=enabled))
-        s.via, s.place, s.conversation = via, None, Conversation()
+        s.via, s.place, s.conversation, s._utterance = via, None, Conversation(), ""
         return s
 
     async def say(self, s, text):

@@ -12,7 +12,9 @@ from there refuses: it would undo the fix without anyone noticing.
 
 Kept in <data>/fixes/<id>/: fix.json, before/ and after/ (the files as they were and as the fix leaves them, by their
 path under the server folder), patch.diff (for git and for reading), notes.txt (the model's answer, the test runs).
-<data>/fixes/active.json says which fix is being shipped or undone, until Puck has started with it.
+<data>/fixes/active.json says which fix is being shipped or undone, until Puck has started with it. Beside it, with none
+of your words: tried.json (the cases that came to nothing, by when they were said) and told-stopped.json (the routines
+and skills that can't run and were said to, hashed). .work-*/ are a run's copies of Puck, gone when it is.
 """
 
 from __future__ import annotations
@@ -20,12 +22,14 @@ from __future__ import annotations
 import ast
 import base64
 import difflib
+import fcntl
 import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field, fields
@@ -54,6 +58,7 @@ MOST_OPTIONAL = 8                    # "?" in a wording: each doubles the ways a
 
 # drafted -> shipping -> shipped -> undoing -> undone; drafted -> declined | stale; shipping -> failed (guard.py)
 STATES = ("drafted", "declined", "stale", "shipping", "shipped", "failed", "undoing", "undone")
+STILL_AT_ONE = "I'm still putting a fix in, or taking one out. Try again in a minute."
 
 
 def folder() -> Path:
@@ -77,6 +82,7 @@ class Fix:
     files: list[dict] = field(default_factory=list)   # {"path", "before" (sha256, "" = no such file), "after", "added", "removed"}
     pattern: str = ""            # the pattern of commands.py it widens
     alternative: str = ""        # the wording it adds to it, a regular expression (only ever a string in the code)
+    like: str = ""               # what Puck offered for it and they said yes to ("flashlight off"): it does just that
     code: str = ""               # all of Puck's code and tests when it was checked (code_hash): shipped only onto that
     model: str = ""
     seconds: float = 0.0         # the model's time
@@ -121,13 +127,72 @@ def _now() -> str:
 
 
 def new_id(now: datetime | None = None) -> str:
+    """An id no other fix has or gets: its folder is made with it. Chosen when a draft began, and its folder made only
+    when it was done, two begun in the same minute had one id between them -- and a yes on the watch to the one put the
+    other into Puck's code (2026-12-22)."""
     now = now or datetime.now()
-    taken = {p.name for p in folder().glob("*")} if folder().exists() else set()
+    folder().mkdir(parents=True, exist_ok=True, mode=0o700)
     for n in range(1, 1000):
         candidate = f"{now:%Y%m%d-%H%M}-{n}"
-        if candidate not in taken:
-            return candidate
+        try:
+            (folder() / candidate).mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return candidate
     raise RuntimeError("no free id for a fix this minute")
+
+
+# ---- a run's own copies of Puck ----
+
+_HELD: dict[Path, int] = {}
+
+
+def work_folder() -> Path:
+    """A folder for one run's copies of Puck, held by it for as long as it lives (a lock on it: _HELD), whichever way it
+    ends: a try from the command line and the night's run may overlap, and each takes its own away (done_with)."""
+    folder().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with privlog.Locked(folder()):   # (or it could be cleared away before it is held)
+        work = Path(tempfile.mkdtemp(prefix=".work-", dir=folder()))
+        _HELD[work] = os.open(work, os.O_RDONLY)
+        fcntl.flock(_HELD[work], fcntl.LOCK_EX)
+    return work
+
+
+def done_with(work: Path) -> None:
+    with privlog.Locked(folder()):   # (never from under a deletion that is looking through it: clear_work)
+        shutil.rmtree(work, ignore_errors=True)
+        os.close(_HELD.pop(work))
+
+
+def new_cases(text: str) -> str:
+    """What a copy's tests/test_learned.py has that Puck's own hasn't: the case of a fix being tried in it."""
+    own = set((_live(SERVER_ROOT, LEARNED_TEST) or b"").decode("utf-8", "replace").splitlines())
+    return "\n".join(line for line in text.splitlines() if line not in own)
+
+
+def clear_work(where: Path | None = None, holds=lambda text: False) -> int:
+    """Take away what runs cut short left behind -- the power, a reboot: copies of Puck with the sentence they were
+    about in its tests, which no night looked at again, and no deletion could take away (2026-12-22). Of a run that is
+    alive, only a copy whose new sentence `holds` says yes to: it is being deleted, and nothing may come of it. How many
+    went."""
+    where, n = where or folder(), 0
+    if not where.is_dir():
+        return 0
+    with privlog.Locked(where):
+        for work in where.glob(".work-*"):
+            fd = os.open(work, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                gone = [work]
+            except BlockingIOError:
+                gone = [p.parents[1] for p in work.glob(f"*/{LEARNED_TEST}")
+                        if holds(new_cases(p.read_text(encoding="utf-8", errors="replace")))]
+            finally:
+                os.close(fd)
+            for p in gone:
+                shutil.rmtree(p, ignore_errors=True)
+                n += 1
+    return n
 
 
 # ---- kept ----
@@ -193,15 +258,21 @@ def get(fix_id: str) -> Fix | None:
             _SAID_BAD.add(fix_id)
             log.error("fix %s can't be read: its fix.json doesn't hold together", fix_id)
         return None
+    if fix.state in _ON_ITS_WAY and (act := active()) is not None and act["id"] == fix.id:
+        # active.json is written first, the fix's own record after it: stopped between the two (the power), guard.py
+        # finished the files and the record said "drafted" of a fix in Puck's code for good -- on the watch to approve
+        # or decline, and never taken into the repository -- or "shipped" of one taken out (2026-12-22)
+        fix.state = _ON_ITS_WAY[fix.state].get(act["action"], fix.state)
     return fix
 
 
 _SAID_BAD: set[str] = set()
+_ON_ITS_WAY = {"drafted": {"ship": "shipping"}, "shipped": {"undo": "undoing"}}
 
 
 def _types_ok(fix: Fix) -> bool:
     texts = (fix.made, fix.heard, fix.meant, fix.does, fix.day, fix.at, fix.kind, fix.pattern, fix.alternative,
-             fix.code, fix.model, fix.state, fix.decided, fix.shipped, fix.undone, fix.why)
+             fix.like, fix.code, fix.model, fix.state, fix.decided, fix.shipped, fix.undone, fix.why)
     return (all(isinstance(t, str) for t in texts) and isinstance(fix.checks, dict) and len(fix.heard) <= 400
             and KIND.fullmatch(fix.meant) is not None and (not fix.pattern or PATTERN.fullmatch(fix.pattern) is not None)
             and all(isinstance(f.get("added", 0), int) and isinstance(f.get("removed", 0), int) for f in fix.files)
@@ -236,13 +307,38 @@ def for_heard(heard: str, meant: str) -> Fix | None:
     return next((f for f in all_fixes() if _key(f.heard) == key and f.meant == meant and f.state != "stale"), None)
 
 
+def outdated(fix: Fix, root: Path | None = None) -> str:
+    """What of Puck's code changed since this fix was checked, or '': it goes in only onto what it was checked with."""
+    root = root or SERVER_ROOT
+    return _changed_since(fix, root, "before") or ("the rest of Puck's code" if fix.code != code_hash(root) else "")
+
+
+def to_check_again(root: Path | None = None) -> list[Fix]:
+    """The fixes Puck's code changed under: first those you approved when it was too late ("I'll draft it again
+    tonight"), then those still waiting, which can't go in as they are. One of them for the same words, the last; none
+    whose words you deleted (they are nowhere any more)."""
+    if active() is not None:
+        return []   # (one is on its way in, or out: the code isn't yet what it will be)
+    out = {(_key(f.heard), f.meant): f for f in all_fixes() if f.alternative and (
+        for_heard(f.heard, f.meant) is None if f.state == "stale" else f.state == "drafted" and outdated(f, root))}
+    return sorted(out.values(), key=lambda f: f.state != "stale")
+
+
+@one_at_a_time
+def set_aside(fix_id: str, state: str, why: str) -> None:
+    """A fix nobody decided, or approved too late, is over: no longer needed ("stale"), or "failed", which is told."""
+    if (fix := get(fix_id)) is not None and fix.state in ("drafted", "stale"):
+        fix.state, fix.why = state, why
+        save(fix)
+
+
 def _key(text: str) -> str:
     return " ".join(re.sub(r"[^\w' ]", " ", text.lower()).split())
 
 
 _WORDING_CHARS = re.compile(r"[a-z0-9 '\-.,!?()|:\\]*")
-_NEVER_MATCH = ("", "thank you", "how do i stop rnase degradation", "what's the melting point of agarose",
-                "incubate for 30 minutes at 37 degrees right", "set a timer for five minutes")
+_NEVER_MATCH = ("what's the melting point of agarose", "incubate for 30 minutes at 37 degrees right",
+                "set a timer for five minutes")   # (and everyday talk: skills.ORDINARY)
 
 
 def wording_problem(wording: str) -> str:
@@ -250,7 +346,7 @@ def wording_problem(wording: str) -> str:
     "(?:...)", choices "|" and optional parts "?" -- no repeats ("*", "+", "{...}"), which is what lets a pattern take
     seconds, or minutes, on a long sentence (one with six of them took 100 s on 200 letters: the review), and at most
     MOST_OPTIONAL optional parts. Then it must compile, can't run away (skills.runaway), and match no ordinary talk."""
-    from ..skills import runaway
+    from ..skills import ORDINARY, runaway
     if not isinstance(wording, str) or not wording or len(wording) > 300 or "\n" in wording:
         return "The wording must be one line of at most 300 characters."
     if _WORDING_CHARS.fullmatch(wording) is None or re.search(r"[*+{}]", wording):
@@ -266,15 +362,16 @@ def wording_problem(wording: str) -> str:
         return f"That isn't a regular expression Python compiles: {e}."
     if runaway(wording):
         return "That wording can take Python exponentially long on some sentences: write it more plainly."
-    if any(compiled.fullmatch(t) for t in _NEVER_MATCH):
+    if any(compiled.fullmatch(t) for t in (*ORDINARY, *_NEVER_MATCH)):
         return "That wording matches ordinary talk too: make it match only this request and its rewordings."
     return ""
 
 
 def combined_problem(compiled_pattern, wording: str) -> str:
     """'' when the pattern and the wording compile together as learned_line puts them, else why not."""
+    from ..commands import _all_said
     try:
-        re.compile("(?:" + compiled_pattern.pattern + ")|(?:" + wording + ")", compiled_pattern.flags)
+        re.compile("(?:" + compiled_pattern.pattern + ")|" + _all_said(wording), compiled_pattern.flags)
     except (re.error, AttributeError, TypeError) as e:
         return f"the pattern and the wording don't compile together: {e}"
     return ""
@@ -293,11 +390,12 @@ def pattern_names(source: str) -> set[str]:
 
 def learned_line(pattern: str, alternative: str, fix_id: str) -> str:
     """The one line a fix adds to commands.py, written here and never by the model: the pattern as it was, or the new
-    wording. The wording goes in as a string literal (repr): whatever the model said, it stays a string."""
+    wording and nothing else said (commands._all_said). The wording goes in as a string literal (repr): whatever the
+    model said, it stays a string."""
     if PATTERN.fullmatch(pattern) is None or ID.fullmatch(fix_id) is None or not isinstance(alternative, str) \
             or "\n" in alternative or len(alternative) > 300:
         raise ValueError("not a pattern, a wording and a fix's id")
-    return (f'{pattern} = re.compile("(?:" + {pattern}.pattern + ")|(?:" + {alternative!r} + ")", {pattern}.flags)'
+    return (f'{pattern} = re.compile("(?:" + {pattern}.pattern + ")|" + _all_said({alternative!r}), {pattern}.flags)'
             f"   {LEARNED_MARK}{fix_id}\n")
 
 
@@ -316,16 +414,16 @@ def without_learned(source: str, fix_id: str) -> str:
     return "".join(line for line in source.splitlines(keepends=True) if not line.endswith(mark))
 
 
-def case_line(heard: str, meant: str, fix_id: str) -> str:
+def case_line(heard: str, meant: str, fix_id: str, like: str = "") -> str:
     if KIND.fullmatch(meant) is None or ID.fullmatch(fix_id) is None:
         raise ValueError("not a command and a fix's id")
-    return f"    ({heard!r}, {meant!r}),   {CASE_MARK}{fix_id}\n"
+    return f"    ({heard!r}, {meant!r}{f', {like!r}' if like else ''}),   {CASE_MARK}{fix_id}\n"
 
 
-def with_case(test_source: str, heard: str, meant: str, fix_id: str) -> str:
+def with_case(test_source: str, heard: str, meant: str, fix_id: str, like: str = "") -> str:
     if CASES_GO_UNDER not in test_source:
         raise ValueError(f"{LEARNED_TEST} hasn't the line new cases go under")
-    return test_source.replace(CASES_GO_UNDER, CASES_GO_UNDER + case_line(heard, meant, fix_id), 1)
+    return test_source.replace(CASES_GO_UNDER, CASES_GO_UNDER + case_line(heard, meant, fix_id, like), 1)
 
 
 def without_case(test_source: str, fix_id: str) -> str:
@@ -437,9 +535,8 @@ def ship(fix_id: str, root: Path | None = None) -> str:
         return "I'm standing down, so I won't change my own code. Say stand up first."
     if active() is not None:
         return "I'm still putting another fix in, or taking one out. Try again in a minute."
-    changed = _changed_since(fix, root, "before") or ("the rest of Puck's code" if fix.code != code_hash(root) else "")
-    if changed:
-        fix.state, fix.why = "stale", f"{changed} changed after it was checked"
+    if (changed := outdated(fix, root)):
+        fix.state, fix.why, fix.told = "stale", f"{changed} changed after it was checked", False   # (then it is news)
         save(fix)
         return ("My code changed since I checked that fix, so I've set it aside. I'll draft it again tonight if it's "
                 "still needed.")
@@ -512,6 +609,29 @@ def last_shipped() -> Fix | None:
     return max(shipped, key=lambda f: f.shipped) if shipped else None
 
 
+def _kept_anew(fix: Fix, root: Path) -> bool:
+    """The way back from the last fix, made for the files as they are now: with its one line in each, and without, all
+    else as it is. For after a deploy, which takes in the fix and more (tools/puck-fixes-pull, tools/box-install):
+    compared whole with what the fix had left, the files had changed, and the last fix could never be undone -- "undo
+    the later fixes first", and there were none (2026-12-22). False, and nothing kept, when a file hasn't exactly one
+    line with the fix's mark, or isn't Python without it."""
+    now, without = {}, {}
+    for path in (f["path"] for f in fix.files):
+        try:
+            text = (_live(root, path) or b"").decode("utf-8")
+            out = without_case(text, fix.id) if path == LEARNED_TEST else without_learned(text, fix.id)
+            compile(out, path, "exec")
+        except (ValueError, SyntaxError):
+            return False
+        if text.count("\n") - out.count("\n") != 1:
+            return False
+        now[path], without[path] = text.encode("utf-8"), out.encode("utf-8")
+    keep_files(fix, without, now)
+    save(fix)
+    log.info("fix %s: Puck's code has changed since it went in: only its own lines are taken out", fix.id)
+    return True
+
+
 @one_at_a_time
 def undo(fix_id: str | None = None, root: Path | None = None) -> str:
     """Take a shipped fix out again (the last one, unless one is named): '' when the old files are back and Puck should
@@ -523,10 +643,14 @@ def undo(fix_id: str | None = None, root: Path | None = None) -> str:
     if fix.state != "shipped":
         return f"That fix is {fix.state}, so there's nothing to undo."
     if active() is not None:
-        return "I'm still putting a fix in, or taking one out. Try again in a minute."
+        return STILL_AT_ONE
     if (changed := _changed_since(fix, root, "after")):
-        return (f"{Path(changed).name} has changed since that fix went in, so undoing it would undo more. "
-                "Undo the later fixes first.")
+        if last_shipped().id != fix.id:
+            return (f"{Path(changed).name} has changed since that fix went in, so undoing it would undo more. "
+                    "Undo the later fixes first.")
+        if not _kept_anew(fix, root):
+            return (f"{Path(changed).name} has changed since that fix went in, and what it added isn't there any more "
+                    "as I wrote it, so I can't take it out myself.")
     try:
         old = {f["path"]: _kept(fix, "before", f["path"]) for f in fix.files}
     except (OSError, ValueError) as e:
@@ -628,6 +752,19 @@ def does(kind: str) -> str:
     return kind.replace("_", " ")
 
 
+def does_as(cmd) -> str:
+    """What Puck does for this very command, for "I'll ..." and "understand X as: ...". Its kind doesn't say which way:
+    "Shut off the flashlight", taught as the flashlight on, stood on the watch as "I'll change my screen: brightness,
+    blackout mode, a flashlight" -- and approved, it switched the light on (an audit, 2026-12-22)."""
+    from .. import commands, meant, routines
+    if (words := routines.described(cmd, "")):
+        return words
+    for _, offer in meant.WAYS.get(cmd.kind, ()):
+        if commands.parse(offer) == cmd:
+            return f"do as for \u201c{offer}\u201d"
+    return does(cmd.kind)
+
+
 def untold() -> list[Fix]:
     return [f for f in waiting() if not f.told]
 
@@ -643,11 +780,13 @@ def mark_told(fixes: list[Fix]) -> None:
 def said_waiting(fixes: list[Fix]) -> str:
     if not fixes:
         return ""
+    checked = [str(f.checks.get("said", "")) for f in fixes]   # (as the watch shows it: some tests may fail anyway)
     if len(fixes) == 1:
+        how = f"{checked[0][0].upper()}{checked[0][1:].rstrip('.')}. " if checked[0] else ""
         return (f"I drafted a fix to my own code: to understand \u201c{_short(fixes[0].heard)}\u201d as: "
-                f"{fixes[0].does}. All my tests pass with it. It's waiting for you on your watch's screen.")
-    return (f"I drafted {len(fixes)} fixes to my own code, and all my tests pass with each. They're waiting for you "
-            "on your watch's screen.")
+                f"{fixes[0].does}. {how}It's waiting for you on your watch's screen.")
+    how = ", and all my tests pass with each" if all(c.startswith("all ") for c in checked) else ""
+    return f"I drafted {len(fixes)} fixes to my own code{how}. They're waiting for you on your watch's screen."
 
 
 # ---- into the repository ----
@@ -678,7 +817,7 @@ def export() -> list[dict]:
                                                               else "") + ".")
         (undos if undoing else ships).append((fix.undone if undoing else fix.shipped, {
             "id": fix.id, "undo": undoing, "pattern": fix.pattern, "alternative": fix.alternative,
-            "heard": fix.heard, "meant": fix.meant, "message": message}))
+            "heard": fix.heard, "meant": fix.meant, "like": fix.like, "message": message}))
     return [d for _, d in sorted(ships, key=lambda x: x[0])] + [d for _, d in sorted(undos, key=lambda x: x[0],
                                                                                     reverse=True)]
 
@@ -715,11 +854,19 @@ def _told_skills_file() -> Path:
 
 
 def untold_skills() -> list:
+    from ..skills import read_file, yours_dir
+    from ..skills._draft import as_drafted
+
+    def mine(name: str) -> bool:   # (what somebody else wrote under my heading is no news of mine: 2026-12-22)
+        try:
+            return as_drafted(name, read_file(yours_dir() / f"{name}.py"))
+        except (OSError, ValueError):
+            return False
     try:
         told = set(json.loads(_told_skills_file().read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
         told = set()
-    return [s for s in waiting_skills() if s.name not in told]
+    return [s for s in waiting_skills() if s.name not in told and mine(s.name)]
 
 
 def mark_skills_told(skills: list) -> None:
@@ -730,23 +877,69 @@ def mark_skills_told(skills: list) -> None:
     _write(_told_skills_file(), json.dumps(sorted(told | {s.name for s in skills})).encode())
 
 
-def skill_called(words: str, drafts: list) -> object | None:
-    """The waiting draft these words name: by its name ("coin flip" for coin_flip) or what it says it does; the only
-    one there is, for "the new skill"."""
+def _told_stopped_file() -> Path:
+    return folder() / "told-stopped.json"
+
+
+def _told_stopped() -> set[str]:
+    try:
+        return set(json.loads(_told_stopped_file().read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _stopped_key(stopped: tuple[str, str]) -> str:   # (a routine's words are theirs: not written down here)
+    return sha("\n".join(stopped).encode())[:16]
+
+
+def untold_stopped() -> list[tuple[str, str]]:
+    """(which, why) for each routine and skill of yours that can't run any more, and that Puck hasn't said so of yet. A
+    new version with a command of the same words ended a routine, and only the log said it (2026-12-22)."""
+    from ..skills import registry
+    if (stopped := registry().stopped()) is None:
+        return []
+    told, now = _told_stopped(), {_stopped_key(s) for s in stopped}
+    if told - now:   # (it runs again: should it stop another time, that is news again)
+        _write(_told_stopped_file(), json.dumps(sorted(told & now)).encode())
+    return [s for s in stopped if _stopped_key(s) not in told][:2]
+
+
+def mark_stopped_told(stopped: list[tuple[str, str]]) -> None:
+    if stopped:
+        _write(_told_stopped_file(), json.dumps(sorted(_told_stopped() | {_stopped_key(s) for s in stopped})).encode())
+
+
+def said_stopped(stopped: list[tuple[str, str]]) -> str:
+    return " ".join(f"Your {which} can't run: {_short(why.split('; ')[0].replace('_', ' '), 200).rstrip('.')}."
+                    for which, why in stopped)
+
+
+_LITTLE_WORDS = frozenset("the a an my your new one that which it me for to of and in on with".split())
+
+
+def _fits(word: str, words: list[str]) -> bool:
+    """Is it one of these, or another form of one ("flipping" for flip, "calculator" for calculate)?"""
+    return any(word.rstrip("s") == w.rstrip("s") or
+               len(os.path.commonprefix([word, w])) >= max(4, min(len(word), len(w)) - 1) for w in words)
+
+
+def skill_called(words: str, drafts: list, on: list = (), on_first: bool = False) -> object | None:
+    """The skill of yours these words name, waiting (`drafts`) or turned on (`on`): by its name ("coin flip" for
+    coin_flip), or by words that all fit its name or what it says it does; the only draft there is, for "the new skill".
+    All of them: for one word in common, "delete the dilution calculator skill" -- a skill that is on -- had deleted
+    the draft of a serial dilution (2026-12-22). `on_first`: which of the two is meant when the words fit both."""
     said = " ".join(re.sub(r"[^a-z0-9 ]", " ", words.lower()).split())
-    if not drafts:
-        return None
-    if said in ("", "new", "drafted", "new drafted", "that", "this", "last", "latest", "wished", "wished for") \
-            and len(drafts) == 1:
-        return drafts[0]
-    for d in drafts:
-        if said == d.name.replace("_", " ") or said == d.name:
-            return d
-    want = set(said.split()) - {"the", "a", "an", "my", "your", "new"}
-    scored = sorted(((len(want & set(d.name.replace("_", " ").split()) | want & set(d.said.lower().split())), d)
-                     for d in drafts), key=lambda x: -x[0])
-    if scored and scored[0][0] and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-        return scored[0][1]
+    if said in ("", "new", "drafted", "new drafted", "that", "this", "last", "latest", "wished", "wished for"):
+        return drafts[0] if len(drafts) == 1 else None
+    for s in (*on, *drafts):
+        if said == s.name.replace("_", " ") or said == s.name:
+            return s
+    want = [w for w in said.split() if w not in _LITTLE_WORDS]
+    for some in ((on, drafts) if on_first else (drafts, on)):
+        fit = [s for s in some if want and
+               all(_fits(w, re.findall(r"[a-z0-9]+", f"{s.name.replace('_', ' ')} {s.said}".lower())) for w in want)]
+        if fit:
+            return fit[0] if len(fit) == 1 else None
     return None
 
 

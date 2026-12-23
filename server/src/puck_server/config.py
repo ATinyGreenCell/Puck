@@ -159,6 +159,7 @@ class Tunable:
     default: str             # what it is when neither puck.env nor settings.json says
     takes: str               # "now"; "restart": the next time Puck starts; "night": the nightly jobs' next run
     about: str
+    job: str = ""            # "night": the job whose run it is (as in dash/look.NIGHTLY)
     on: str = ""             # a switch: what turning it on does
     off: str = ""            # ...and off
     low: float = 0
@@ -166,6 +167,7 @@ class Tunable:
     unit: str = ""
     off_words: tuple[str, ...] = _OFF   # what its reader takes for off (written as "0": every reader takes that)
     whole: bool = False      # a number its reader takes whole (int(...)): a fraction would be shown and not used
+    when: str = ""           # `takes` in words, where the usual ones don't say all
 
     def value(self, raw: str | None):
         """What its reader makes of this text: True/False for a switch, a number, or the default for what it can't
@@ -199,9 +201,12 @@ TUNABLES: tuple[Tunable, ...] = (
             "When a print stops for you (the printer needs you at its screen, has an error, paused or stopped by "
             "itself, can't be reached) or finishes, Puck says so on your watch at once, over whatever it is doing. "
             "The watch asks every 20 s while something prints, every minute while a print waits for you (paused, or "
-            "at the printer's screen), every 5 minutes otherwise.",
+            "at the printer's screen) or its printer can't be reached, every 5 minutes otherwise, and every half hour "
+            "while this is off.",
             on="Puck tells your watch at once when a printer needs you, or finishes.",
-            off="Puck says nothing unasked about the printers, and the watch stops asking."),
+            off="Puck says nothing unasked about the printers.",
+            when="at once; your watch learns of it when it next asks, within half an hour or so, or right after you "
+                 "talk to Puck on it"),
     Tunable("PUCK_LOOKUPS", "Look things up online", "switch", "1", "restart",
             "Searching the web when Puck doesn't know something (only the search words are sent), the weather, "
             "where it is from its internet address, and finding papers.",
@@ -214,7 +219,7 @@ TUNABLES: tuple[Tunable, ...] = (
             off="No more exchanges go into the rich log. What is there stays until it is deleted."),
     Tunable("PUCK_LOG_DAYS", "Days of Puck's own log", "number", "30", "now",
             "How many days Puck keeps its own log (data/log): what was heard and said, line by line. Older days "
-            "are deleted when the next line is written.", low=1, high=365, unit="days", whole=True),
+            "are deleted, at once when you save fewer.", low=1, high=365, unit="days", whole=True),
     Tunable("PUCK_SAVE_AUDIO", "Keep recordings", "switch", "1", "restart",
             "A recording of everything Puck hears (data/audio, up to 2 GB), for training its ear.",
             on="What Puck hears is kept as recordings again.",
@@ -233,7 +238,8 @@ TUNABLES: tuple[Tunable, ...] = (
     Tunable("PUCK_DRAFT_THINK", "Think before drafting skills", "switch", "1", "night",
             "Whether the box's model thinks first when it drafts a skill from your wish list at night: slower, "
             "and better drafts.",
-            on="Tonight's drafts are thought through first.", off="Tonight's drafts are written straight away."),
+            on="Tonight's drafts are thought through first.", off="Tonight's drafts are written straight away.",
+            job="puck-wishes"),
     Tunable("PUCK_SKILL_MEMORY_GB", "Memory for each of your skills", "number", "4", "restart",
             "The most memory one of your skills may use, in the process of its own it runs in.",
             low=1, high=16, unit="GB"),

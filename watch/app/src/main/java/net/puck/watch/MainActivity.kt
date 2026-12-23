@@ -72,11 +72,19 @@ class MainActivity : ComponentActivity() {
     // and nothing (onStop came with the screen off) ended the conversation behind it.
     private val lit = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
-            window.decorView.postDelayed({
-                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) client.hush("behind the watch face", finish = true)
-            }, 1000)
+            window.decorView.postDelayed({ outOfSight("behind the watch face") }, 1000)
         }
     }
+
+    /** Puck isn't on the lit screen, and nobody left it by hand (onUserLeaveHint): quiet, unless ([unseen]) it is to go on. */
+    private fun outOfSight(why: String, onScreen: Boolean = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+        when (unseen(onScreen, client.outlivesScreen, AlarmActivity.up)) {
+            Unseen.GoesOn -> {}
+            Unseen.LookAgain -> window.decorView.postDelayed({ if (screenLit()) outOfSight(why) }, 1000)   // (dark: lit looks again)
+            Unseen.Quiet -> client.hush(why, finish = true)
+        }
+    }
+    private fun screenLit() = getSystemService(android.os.PowerManager::class.java).isInteractive
 
     private val finish = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: android.content.Intent) = finishAndRemoveTask()
@@ -227,9 +235,20 @@ class MainActivity : ComponentActivity() {
          *  can't wait: at once, and that opening asks for nothing (asked the next time). It was dropped: with any
          *  permission declined for good, every alert that had to make the screen was lost (review, 2026-12-21). */
         internal fun opening(wanted: Boolean, alert: Boolean) = Opening(now = !wanted || alert, ask = wanted && !alert)
+
+        /** A lit screen without Puck on it, though they didn't leave: what becomes of the conversation. A [recording] they
+         *  started goes on (PuckClient.outlivesScreen), also when they raise the wrist to look: that ended a lab entry
+         *  dictated behind the watch face, and nothing was felt. Under a timer's alert ([ownAlarm]) it is looked at again once
+         *  that is gone: Puck was cut off in the middle of an answer by its own timer (2026-12-22). */
+        internal fun unseen(onScreen: Boolean, recording: Boolean, ownAlarm: Boolean) = when {
+            onScreen || recording -> Unseen.GoesOn
+            ownAlarm -> Unseen.LookAgain
+            else -> Unseen.Quiet
+        }
     }
 
     internal data class Opening(val now: Boolean, val ask: Boolean)
+    internal enum class Unseen { GoesOn, LookAgain, Quiet }
 
     // Puck left for something else (the crown, another app): it goes quiet. It used to talk on from
     // behind the watch face, where no tap could reach it, about something it had overheard
@@ -239,7 +258,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         client.gauges.close()   // the sensors ran on for five minutes behind the watch face
-        client.hush("left", finish = true)
+        client.hush("left", finish = true, byHand = true)
     }
 
     override fun onStop() {
@@ -248,9 +267,8 @@ class MainActivity : ComponentActivity() {
         // A recording they started on purpose outlives the screen. The watch face takes over while
         // they walk, with the display still lit, and that used to end a wake-word session: told to say
         // it "with your gloves on and your hands in the hood", they walked to the hood and the session
-        // died on the way (2026-12-18). Going to another app is still leaving; recording is not.
-        if (client.capturing) return
-        if (getSystemService(android.os.PowerManager::class.java).isInteractive && !isChangingConfigurations) client.hush("out of sight", finish = true)
+        // died on the way (2026-12-18). Going to another app is still leaving; recording is not. (outOfSight)
+        if (screenLit() && !isChangingConfigurations) outOfSight("out of sight", onScreen = false)
     }
 
     override fun onDestroy() {

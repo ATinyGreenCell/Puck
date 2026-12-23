@@ -16,7 +16,8 @@ class Protocol(context: Context) {
     data class Step(val cue: String, val seconds: Int)
 
     /** [step] from 1. [moved]: when, for the server and for "still at it?". [told]: the server knows.
-     *  [timerAt]: the step whose timer was started from here, 0 for none. */
+     *  [timerAt]: the step whose timer was started from here, 0 for none: for the server. (Whether it still runs, the
+     *  timers say: PuckClient.stepTimerRuns.) */
     data class Open(val slug: String, val title: String, val steps: List<Step>, val step: Int, val moved: Long,
                     val told: Boolean = true, val timerAt: Int = 0) {
         val now get() = steps[step - 1]

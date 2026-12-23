@@ -19,7 +19,7 @@ from test_commands import PuckWS
 from test_realtime import Recorder, setUpModule, tearDownModule  # noqa: F401 (a fake voice detector)
 
 from puck_server import audio as audio_mod
-from puck_server import audio_archive, commands, dictation, notebook
+from puck_server import app, audio_archive, commands, dictation, memory, notebook, todo
 from puck_server import session as session_mod
 from puck_server.dictation import join
 from puck_server.session import GO_ON_OFFER, Session
@@ -141,6 +141,26 @@ class AnAlertInTheMiddle(Entry):
         await self.say("second part")
         self.assertIn("The Prusa needs you.", self.spoken())
         self.assertEqual(self.s._dictation.text.lower().replace(".", "").split(), ["first", "part", "second", "part"])
+
+    async def test_what_they_say_until_its_voice_is_there_is_written_down(self):
+        """The microphone is on until the first word of the alert, and its voice takes up to a second to make."""
+        await self.say("Start a lab entry.")   # (an answer was said before it: "Go ahead, I'm writing.")
+        said, made = self.ctx.synthesize, asyncio.Event()
+
+        async def in_a_moment(text):
+            await made.wait()
+            return await said(text)
+        self.ctx.synthesize = in_a_moment
+        await self.s.alert(["The Prusa needs you."])
+        self.words += ["I put twelve micrograms", "of plasmid", "in the tube."]
+        for words in self.words[-3:]:
+            await self.sound(0.6, self.words.index(words))
+            await self.sound(0.12)
+        made.set()
+        await self.settle()
+        await self.say("End entry.")
+        self.assertIn("The Prusa needs you.", self.spoken())
+        self.assertEqual(self.entries(), ["I put twelve micrograms of plasmid in the tube."])
 
 
 class NothingIsLost(Entry):
@@ -278,6 +298,50 @@ class Seams(unittest.TestCase):
         self.assertEqual(join("so then", "I left it", ""), "so then I left it")
         self.assertEqual((join("", "First."), join("Last.", "")), ("First.", "Last."))
 
+    def test_but_a_number_with_a_breath_in_it_is_one_number(self):
+        """"We added two" - "point five grams of agar" stood there as two numbers, though the seam was heard right."""
+        for before, after, heard in (
+                ("We added two.", "Point five grams of agar.", "We added 2.5 grams of agar."),
+                ("We added 2.5.", "5 grams of agar.", "We added 2.5 grams of agar."),   # (cut within the "point")
+                ("We added 2.", "5 grams of agar.", "We added 2.5 grams of agar."),
+                ("We added two point.", "Five grams of agar.", "We added 2.5 grams of agar."),
+                ("Two.", "Point five grams of agar.", "2.5 grams of agar."),
+                ("It weighs one point.", "Two five, so I left it.", "It weighs 1.25, so I left it."),
+                ("The OD was zero.", "Point zero six.", "The OD was 0.06."),
+                ("The gel ran at one hundred.", "And twenty volts.", "The gel ran at 120 volts."),
+                ("The gel ran at a hundred and.", "Twenty volts.", "The gel ran at 120 volts."),
+                ("The gel ran at 100.", "20 volts.", "The gel ran at 120 volts."),
+                ("Then five.", "Hundred microliters of water.", "Then 500 microliters of water."),
+                ("Then one.", "Fifty microliters of water.", "Then 150 microliters of water."),
+                ("It spun at twelve thousand.", "Five hundred g.", "It spun at 12,500 g."),
+                ("We made 0.", "5% agar.", "We made 0.5% agar."),
+                ("We stopped at 10.", "30 and went home.", "We stopped at 10:30 and went home.")):
+            self.assertEqual(join(before, after, heard), heard, before)
+
+    def test_only_where_the_pieces_are_its_two_parts(self):
+        for before, after, heard, joined in (
+                ("We added two.", "Point five grams.", "We added 3.5 grams.", "We added two point five grams."),
+                ("We added two.", "Point five grams.", "Something else.", "We added two point five grams."),
+                ("We added two.", "Point five grams.", "", "We added two point five grams."),
+                ("There were ten.", "Twelve got none.", "There were 1012 got none.", "There were ten twelve got none."),
+                ("There were 15.", "5 were empty.", "There were 15 were empty.", "There were 15 5 were empty."),
+                ("It is plate 2.", "5 grams went in.", "It is plate 2. 5 grams went in.",
+                 "It is plate 2. 5 grams went in."),
+                ("Tubes 1, 2, 3.", "4 and 5 broke.", "Tubes 1, 2, 3, 4 and 5 broke.", "Tubes 1, 2, 3, 4 and 5 broke."),
+                ("It ran at a hundred.", "And twenty wells leaked.", "",
+                 "It ran at a hundred. And twenty wells leaked."),
+                ("We stopped at two.", "Point taken.", "", "We stopped at two. Point taken.")):
+            self.assertEqual(join(before, after, heard), joined)
+
+    def test_a_seam_made_to_be_hard(self):
+        hard = ["9" * 60, "one hundred and " * 40, "twenty-five " * 40, "point five " * 40, "two and " * 50,
+                "1.2,3:4" * 30, "half an " * 50, "point " * 60 + "x"]
+        start = time.perf_counter()
+        for a in hard:
+            for b in hard:
+                join(f"We added {a}.", f"{b} grams", f"We added {a} {b} grams")
+        self.assertLess(time.perf_counter() - start, 2.0)
+
 
 class ItsEnd(Entry):
     async def test_said(self):
@@ -392,6 +456,103 @@ class WhoseTurnItIs(Entry):
         self.assertEqual((self.entries(), self.spoken()[-1]), (["First. Second."], "Saved to your notebook."))
 
 
+class InOneBreath(Entry):
+    """A breath makes no new piece for the recognizer: an order, the end, and what belongs in the notebook come in one.
+    A piece was one thing or the other, and the rest of it was lost without a word (2026-12-22)."""
+
+    def timers(self):
+        return [t["remaining"] for t in self.ws.timers]
+
+    async def test_an_order_and_a_sentence_for_the_notebook(self):
+        await self.say("Start a lab entry.")
+        await self.say("We loaded the ladder.")
+        await self.say("Set a timer for thirty minutes.", "The gel is running at 120 volts.")
+        self.assertEqual((self.timers(), self.spoken()[-1]), ([1800], "Timer set for 30 minutes."))
+        await self.say("I added the ligase.", "Set a timer for ten minutes.")
+        self.assertEqual(self.timers(), [1800, 600])
+        await self.say("End entry.")
+        self.assertEqual(self.entries(), ["We loaded the ladder. The gel is running at 120 volts. I added the ligase."])
+        self.assertEqual(self.ctx.convo.keep_notes_home("gel 120 volts ligase"), "", "words of an entry stay home")
+
+    async def test_a_step_that_begins_with_a_timer_is_set_and_written_down_whole(self):
+        steps = ("Set a timer for five minutes and then add 350 microliters of N3.",
+                 "Start a 10 minute timer for the elution, then spin at 13,000 g for one minute.",
+                 "Set a timer for 2 minutes while it sits at 65 degrees.")
+        await self.say("Start a lab entry.")
+        for step in steps:
+            await self.say(step)
+        self.assertEqual(self.timers(), [300, 600, 120])
+        self.assertNotIn("350", self.ctx.convo.their_words(), "nothing of an entry words a web search")
+        await self.say("End entry.")
+        self.assertEqual(self.entries(), [" ".join(steps)])
+
+    async def test_the_end_with_more_behind_it(self):
+        await self.say("Start a lab entry.")
+        await self.say("We loaded the ladder.")
+        await self.say("End entry.", "Set a timer for ten minutes.")
+        await self.settle()
+        self.assertEqual((self.entries(), self.timers()), (["We loaded the ladder."], [600]))
+        self.assertEqual(self.spoken()[-2:], ["Saved to your notebook.", "Timer set for 10 minutes."])
+
+    async def test_the_end_and_thanks(self):
+        await self.say("Start a lab entry.")
+        await self.say("We loaded the ladder.", "End entry.", "Thank you, Puck.")
+        await self.settle()
+        self.assertEqual((self.entries(), self.spoken()[-1]), (["We loaded the ladder."], "Saved to your notebook."))
+
+    async def test_an_order_and_the_end(self):
+        await self.say("Start a lab entry.")
+        await self.say("We loaded the ladder.")
+        await self.say("The gel runs at 120 volts.", "Set a timer for ten minutes.", "End entry.")
+        self.assertEqual((self.entries(), self.timers()), (["We loaded the ladder. The gel runs at 120 volts."], [600]))
+        self.assertEqual(self.spoken()[-1], "Saved to your notebook.")
+
+    async def test_how_long_and_a_sentence_behind_it(self):
+        await self.say("Start a lab entry.")
+        await self.say("Set a timer.")
+        await self.say("Ten minutes.", "The gel runs at 120 volts.")
+        self.assertEqual(self.timers(), [600])
+        await self.say("End entry.")
+        self.assertEqual(self.entries(), ["The gel runs at 120 volts."])
+
+    async def test_what_only_sounds_like_one_is_written_and_nothing_else(self):
+        await self.say("Start a lab entry.")
+        said = ("We added the enzyme and then set a timer for ten minutes.", "Did the timer go off before we plated?",
+                "Stop recording.", "Then export the data.", "The map goes at the end of this entry.",
+                "Then we spun it.",
+                "A timer for ten minutes, and then we washed twice.")
+        await self.say(*said)
+        self.assertEqual((self.timers(), self.spoken()[1:]), ([], []))
+        self.assertEqual(self.s._dictation.text, " ".join(said))
+
+    async def test_an_order_alone_is_still_no_part_of_the_entry(self):
+        for order in ("Set a timer for 45 minutes for the second round of washes.", "Kill the timer.",
+                      "Remind me in ten minutes to check the plates.", "Set a timer for an hour and a half.",
+                      "Set a timer for ten minutes and then another one for five minutes.", "Cancel all my timers.",
+                      "Can you set a timer for the gel?", "Set an alarm for ten minutes.",
+                      "Change the restriction digest timer to ten minutes.", "Set timers for five and ten minutes.",
+                      "Hey Puck, set another timer for ten more minutes, please.",
+                      "Set a ten minute timer called gel."):
+            cmd = commands.parse(order)
+            self.assertFalse(commands.says_more_than(cmd, order), order)
+        for more in ("Kill the timer and restart the run.", "Set a timer for thirty minutes for the gel at 120 volts.",
+                     "Set a timer for five minutes and add 350 microliters of N3.",
+                     "Set a timer for five minutes and then stop it.",
+                     "Remind me in ten minutes to add 350 microliters of N3."):
+            self.assertTrue(commands.says_more_than(commands.parse(more), more), more)
+
+    def test_made_to_be_hard(self):
+        """Nobody waits for a sentence that a pattern is slow on."""
+        entry = dictation.Dictation(hear=None)
+        for hard in ("set a timer for " + "1" * 60, "half an " * 50 + "hour", "and then " * 400,
+                     "end entry " * 200 + "x", "set a timer and then " * 200, ", then" * 1000 + ".",
+                     " " * 500 + "then", "remind me in " * 300 + "timer",
+                     "end " * 1000 + "entries. " * 20, "set the " + "gel " * 1000 + "tim", "end entry. " * 300):
+            t0 = time.monotonic()
+            self.s._entry_parts(entry, hard)
+            self.assertLess(time.monotonic() - t0, 1.0, hard[:40])
+
+
 class CutOff(Entry):
     async def cut_off(self, *said):
         """A call comes while they dictate: the watch says abort and hangs up."""
@@ -497,6 +658,29 @@ class CutOff(Entry):
         self.assertEqual(len(self.entries()), 3)
         self.assertRegex(self.entries()[2], r"^\(More on \d\d:\d\d\.\) Then plates three and four\.$")
 
+    async def test_nor_with_one_made_in_the_same_minute(self):
+        """It was known by its time alone: what followed stood under "The gel ran at 120 volts.", as if about that."""
+        await self.cut_off("I poured plates one and two.")
+        day, = notebook.days()
+        notebook.add_entry("The gel ran at 120 volts.", datetime.strptime(f"{day.stem} {dictation.left_off().heading}",
+                                                                          "%Y-%m-%d %H:%M"))
+        self.connect()
+        await self.tell(type="listen", state="start", note="go on")
+        await self.say("Then plates three and four.")
+        await self.say("End entry.")
+        self.assertEqual(self.entries()[1], "The gel ran at 120 volts.")
+        self.assertRegex(self.entries()[2], r"^\(More on \d\d:\d\d\.\) Then plates three and four\.$")
+
+    async def test_gone_on_with_twice_it_is_still_one_entry(self):
+        await self.cut_off("# Transformed plates one and two.")
+        for more in ("Then plates three and four.", "Then I went home."):
+            self.connect()
+            await self.tell(type="listen", state="start", note="go on")
+            await self.say(more)
+            await self.s.close()
+        entry, = self.entries()
+        self.assertTrue(entry.endswith("bottle\n\nThen plates three and four.\n\nThen I went home."), entry)
+
     async def test_cut_off_again_before_a_word(self):
         await self.cut_off("I poured plates one and two.")
         await self.back()
@@ -576,6 +760,351 @@ class TheServerWentDown(Entry):
             dictation.recover()
             self.assertIsNone(dictation.left_off())
         self.assertEqual(self.entries(), [])
+
+
+class TheConnectionGoes(Entry):
+    """...in the second or two between the last word and "Noted." (the Wi-Fi, a flat battery, the server restarting)."""
+
+    BEFORE = "I heard you before the connection went."
+    SOME = "I heard you before the connection went, maybe not to the end."
+    MOMENTS = {"waiting to be sure they have stopped": (0.3, 0.0), "recognizing the words": (1.2, 0.5),
+               "waiting whether they go on": (1.2, 0.0)}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        p = mock.patch.object(memory, "STATE_DIR", Path(self.tmp.name) / "memory")
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def gone_after(self, *said, silence=1.2, takes=0.0):
+        """They say it, and the connection goes so many seconds after the last word."""
+        self.takes = takes
+        self.words += [w for w in said if w not in self.words]
+        for words in said:
+            await self.sound(0.6, self.words.index(words))
+        await self.sound(silence)
+        await asyncio.sleep(0.05)
+        self.ws.closed = True
+        await self.s.close()
+        self.takes = 0.0
+
+    async def back(self, quiet_s=0.8):
+        """They tap, with a new connection: what Puck says by itself."""
+        convo, words = self.ctx.convo, self.words
+        self.connect()
+        self.ctx.convo = self.s.conversation = convo
+        self.words = words
+        await self.tell(type="hello", body={"kind": "watch", "model": "test"})
+        await self.tell(type="listen", state="start", mode="auto")
+        await asyncio.sleep(quiet_s)
+        await self.settle()
+        return " ".join(self.spoken())
+
+    async def test_a_note_is_in_the_notebook_all_the_same_and_they_hear_so_when_they_are_back(self):
+        for n, (moment, (silence, takes)) in enumerate(self.MOMENTS.items(), 1):
+            with self.subTest(moment):
+                self.connect()
+                await self.gone_after(f"Note that plate {n} is mouldy.", silence=silence, takes=takes)
+                self.assertEqual(self.entries()[n - 1:], [f"Plate {n} is mouldy"])
+                self.assertNotIn("Noted.", self.spoken())
+                self.assertEqual(await self.back(), f"{self.BEFORE} Noted.")
+                self.assertEqual(await self.back(), "", "once is enough")
+
+    async def test_a_fact_and_a_to_do_as_well(self):
+        await self.gone_after("Remember that my tobacco is in the north room.")
+        self.assertEqual([f.text for f in memory.read()], ["My tobacco is in the north room"])
+        self.assertEqual(await self.back(), f"{self.BEFORE} I'll remember that.")
+        await self.gone_after("Add filter tips to my to-do list.")
+        self.assertEqual(todo.open_items(), ["Filter tips"])
+        self.assertEqual(await self.back(), f"{self.BEFORE} Added: Filter tips.")
+
+    async def test_the_answer_to_what_should_i_add_is_one(self):
+        await self.say("Add to my to-do list.", pause=1.6)
+        self.assertEqual(self.spoken(), ["What should I add?"])
+        await self.gone_after("Filter tips.")
+        self.assertEqual(todo.open_items(), ["Filter tips"])
+
+    async def test_nothing_else_is_done_for_somebody_who_has_gone(self):
+        self.ws.timers = [{"label": "", "remaining": 60}]
+        for said in ("Set a timer for ten minutes.", "Stop the timer.", "What time is it?", "Start a lab entry.",
+                     "Red flashlight."):
+            with self.subTest(said):
+                timers = self.ws.timers
+                self.connect(timers=timers)
+                await self.gone_after(said)
+                self.assertEqual((self.ws.calls, self.ctx.asked, self.written()), ([], [], ""))
+                self.assertEqual(await self.back(), "")
+
+    async def test_what_may_have_been_cut_off_says_so(self):
+        for said, silence, kept in (("Note that the gel ran at one hundred and", 0.4, "The gel ran at one hundred and"),
+                                    ("Note that the gel ran for forty minutes.", 0.0, "The gel ran for forty minutes")):
+            with self.subTest(said):
+                self.connect()
+                await self.gone_after(said, silence=silence)
+                self.assertEqual(self.entries()[-1], f"{kept} (maybe cut off)")
+                self.assertEqual(await self.back(), f"{self.SOME} Noted.")
+        for said in ("Note that the", "Note that"):   # (nothing to keep yet)
+            self.connect()
+            await self.gone_after(said, silence=0.0)
+            self.assertEqual((len(self.entries()), await self.back()), (2, ""))
+
+    async def test_both_halves_of_a_sentence_with_a_breath_in_it(self):
+        self.words += ["Note that plate three is mouldy.", "And plate four."]
+        await self.sound(0.6, 0)
+        await self.sound(1.2)
+        await self.sound(0.6, 1)
+        self.assertIsNotNone(self.s._carry, "they went on")
+        await self.gone_after(silence=0.4)
+        self.assertEqual(self.entries(), ["Plate three is mouldy. And plate four"])
+
+    async def test_said_again_because_nothing_answered_it_is_there_once(self):
+        note = "Note that plate three is mouldy."
+        await self.gone_after(note)
+        await self.back(quiet_s=0)
+        await self.say(note)
+        self.assertEqual((" ".join(self.spoken()), len(self.entries())), (f"{self.BEFORE} Noted.", 1))
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.spoken()), 1, "told by now")
+        await self.say(note)
+        self.assertEqual(len(self.entries()), 2, "said once more after that, it is one more")
+
+    async def test_nor_twice_when_it_was_two_in_one_breath(self):
+        both = "Note that plate three is mouldy. And note that plate four is fine."
+        await self.gone_after(both)
+        self.assertEqual(self.entries(), ["Plate three is mouldy", "Plate four is fine"])
+        await self.back(quiet_s=0)
+        await self.say(both)
+        self.assertEqual((" ".join(self.spoken()), len(self.entries())), (f"{self.BEFORE} Noted.", 2))
+
+    async def test_what_that_was_is_written_too(self):
+        await self.say("How long do I boil the agarose?", pause=1.6)
+        n = len(self.entries())
+        await self.gone_after("Make a note of that.")
+        self.assertEqual(len(self.entries()), n + 1)
+        self.assertIn("How long do I boil the agarose?", self.entries()[-1])
+        self.assertIn(self.BEFORE, await self.back())
+
+    async def test_nor_twice_when_the_connection_goes_twice(self):
+        note = "Note that plate three is mouldy."
+        await self.gone_after(note)
+        await self.back(quiet_s=0)
+        await self.gone_after(note, silence=0.4)
+        self.assertEqual((len(self.entries()), await self.back()), (1, f"{self.BEFORE} Noted."))
+
+    async def test_but_what_was_cut_off_is_written_whole_when_it_is_said_again(self):
+        note = "Note that plate three is mouldy."
+        await self.gone_after(note, silence=0.0)
+        await self.back(quiet_s=0)
+        await self.say(note)
+        self.assertEqual(self.entries(), ["Plate three is mouldy (maybe cut off)", "Plate three is mouldy"])
+
+    async def test_one_that_was_written_already_is_not_written_twice(self):
+        await self.say("Note that plate three is mouldy.")
+        self.ws.closed = True
+        await self.s.close()
+        self.assertEqual((len(self.entries()), await self.back()), (1, ""))
+
+    async def test_written_by_then_but_nobody_heard_noted(self):
+        """The same second, a little later: the note was in the notebook, they weren't told, and said again it was there
+        twice."""
+        async def gone(text):   # (while the voice for "Noted." is made)
+            self.ws.closed = True
+            return np.zeros(240, np.int16)
+        for again in (False, True):
+            with self.subTest(again=again):
+                self.connect()
+                self.ctx.synthesize = gone
+                note = f"Note that plate {again + 3} is mouldy."
+                await self.say(note)
+                await self.s.close()
+                if again:
+                    await self.back(quiet_s=0)
+                    await self.say(note)
+                    self.assertEqual(" ".join(self.spoken()), f"{self.BEFORE} Noted.")
+                else:
+                    self.assertEqual(await self.back(), f"{self.BEFORE} Noted.")
+                self.assertEqual(await self.back(), "", "once is enough")
+        self.assertEqual(self.entries(), ["Plate 3 is mouldy", "Plate 4 is mouldy"])
+
+    async def test_but_an_entry_that_was_just_opened_is_no_news(self):
+        async def gone(text):
+            self.ws.closed = True
+            return np.zeros(240, np.int16)
+        self.ctx.synthesize = gone
+        await self.say("Start a lab entry.")
+        await self.s.close()
+        self.assertEqual((self.written(), await self.back()), ("", ""))
+
+    async def test_an_entry_begun_with_words_is_there_to_go_on_with(self):
+        await self.gone_after("Start a lab entry. We loaded the gel at noon.")
+        self.assertEqual(self.entries(), ["We loaded the gel at noon."])
+        self.assertEqual(await self.back(), GO_ON_OFFER)
+
+    async def test_not_what_somebody_else_said_in_a_voice_check_nor_over_the_lock_screen(self):
+        for name in ("_guest", "_locked"):
+            with self.subTest(name):
+                self.connect()
+                setattr(self.s, name, True)
+                await self.gone_after("Note that plate three is mouldy.", silence=0.4)
+                self.assertEqual((self.written(), await self.back()), ("", ""))
+
+    async def test_it_is_still_told_after_the_server_has_started_again(self):
+        await self.gone_after("Note that plate three is mouldy.")
+        file = Path(self.tmp.name) / "conversations.json"
+        with mock.patch.object(app, "CONVERSATIONS_FILE", file):
+            ctx = mock.Mock(spec=app.Context, _conversations={"test": self.ctx.convo}, _saving=None)
+            app.Context._write_conversations(ctx)
+            await ctx._saving
+            self.ctx.convo = app.Context._load_conversations()["test"]
+        self.assertEqual(await self.back(), f"{self.BEFORE} Noted.")
+
+
+class TheNotebookCannotBeWritten(Entry):
+    """Its disk isn't there, say. An entry that ended by itself then waited in a file, for good, and nobody was told."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.kept, self.book = Path(self.tmp.name) / "unsaved-notes.md", notebook.NOTEBOOK_DIR
+        p = mock.patch.object(session_mod, "UNSAVED_NOTES", self.kept)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def gone(self):
+        if self.book.is_dir():
+            self.book.rename(self.book.with_name("elsewhere"))
+        self.book.write_text("not a folder: nothing can be written in it")
+
+    def there_again(self):
+        self.book.unlink()
+        if (there := self.book.with_name("elsewhere")).is_dir():
+            there.rename(self.book)
+
+    async def tap(self, quiet_s=1.0):
+        """Back with a new connection, to the same server. What Puck says by itself"""
+        ctx, stt = self.ctx, self.words
+        self.connect()
+        self.ctx.note_untold, self.words = getattr(ctx, "note_untold", False), stt
+        await self.tell(type="hello", body={"kind": "watch", "model": "test"})
+        await self.tell(type="listen", state="start", mode="auto")
+        await asyncio.sleep(quiet_s)
+        await self.settle()
+        return " ".join(self.spoken())
+
+    async def one_that_ended_by_itself(self, said="Plate three got twelve micrograms."):
+        await self.say("Start a lab entry.")
+        await self.say(said)
+        self.gone()
+        await self.s.close()
+        self.assertIn(said, self.kept.read_text())
+
+    async def test_it_is_said_at_the_next_tap_and_written_in_with_the_next_note(self):
+        await self.one_that_ended_by_itself()
+        self.assertEqual(await self.tap(), session_mod.UNSAVED)
+        self.assertEqual(await self.tap(), "", "once is enough")
+        await self.say("Note that plate four got none.")
+        self.assertEqual(self.spoken()[-1], "so I kept the note on the server.")
+        self.there_again()
+        await self.say("Note that plate five is lost.")
+        self.assertEqual(self.entries(), ["Plate three got twelve micrograms.", "Plate four got none",
+                                          "Plate five is lost"])
+        self.assertFalse(self.kept.exists())
+        await self.say("Note that I went home.")
+        self.assertEqual(len(self.entries()), 4, "each once")
+
+    async def test_what_they_tapped_for_goes_first(self):
+        await self.one_that_ended_by_itself()
+        await self.tap(quiet_s=0)
+        await self.say("What time is it?")
+        self.assertNotIn("notebook", " ".join(self.spoken()))
+        await asyncio.sleep(0.8)
+        self.assertEqual(" ".join(self.spoken()[-2:]), session_mod.UNSAVED)
+
+    async def test_talked_over_it_is_said_again_at_the_next_tap(self):
+        await self.one_that_ended_by_itself()
+        with mock.patch.object(Session, "speak_lines", lambda s, lines: asyncio.sleep(9)):
+            tapped = asyncio.create_task(self.tap(quiet_s=0.6))
+            await asyncio.sleep(0.5)
+            self.assertTrue(self.s.busy)
+            await self.tell(type="abort", reason="user")
+            await tapped
+        self.assertEqual(await self.tap(), session_mod.UNSAVED)
+
+    async def test_written_in_by_then_there_is_nothing_to_tell(self):
+        await self.one_that_ended_by_itself()
+        self.there_again()
+        self.assertEqual(await self.tap(), "")
+        self.assertEqual(self.entries(), ["Plate three got twelve micrograms."])
+
+    async def test_the_last_note_is_that_one(self):
+        await self.say("Note that I poured the plates.")
+        await self.one_that_ended_by_itself()
+        await self.tap(quiet_s=0)
+        await self.say("Read my last note.")
+        said = " ".join(self.spoken())
+        self.assertIn("Plate three got twelve micrograms.", said)
+        self.assertIn("It isn't in the notebook yet", said)
+        self.there_again()
+        await self.say("Read my last note.")
+        self.assertIn("Plate three got twelve micrograms.", self.spoken()[-1])
+
+    async def test_told_so_by_puck_when_they_ended_it_they_are_not_told_again(self):
+        await self.say("Start a lab entry.")
+        await self.say("Plate three got twelve micrograms.")
+        self.gone()
+        await self.say("End entry.")
+        self.assertIn("so I kept the entry on the server.", self.spoken())
+        self.assertEqual(await self.tap(), "")
+
+    async def test_the_draft_from_before_a_restart_waits_there_too(self):
+        """It stayed where the next entry's draft goes: begun, that one took its place, and it was lost."""
+        await self.say("Start a lab entry.")
+        await self.say("First.")
+        self.gone()
+        dictation.recover(session_mod.keep_note)   # (as at the next start, before the disk is there)
+        self.connect()
+        await self.say("Start a lab entry.")
+        await self.say("Second.")
+        self.there_again()
+        await self.say("End entry.")
+        self.assertEqual(self.entries(), ["First.", "Second."])
+
+    async def test_gone_on_with_it_still_says_which_one_it_belongs_to(self):
+        await self.say("Start a lab entry.")
+        await self.say("First.")
+        await self.s.close()
+        self.connect()
+        await self.say("Go on with the lab note.")
+        await self.say("Second.")
+        self.gone()
+        await self.say("End entry.")
+        self.there_again()
+        await self.say("Note that I went home.")
+        self.assertRegex(self.entries()[1], r"^\(More on \d\d:\d\d\.\) Second\.$")
+
+    def write_in(self, text):
+        self.kept.write_text(text)
+        return notebook.add_kept(self.kept)
+
+    def test_each_goes_into_its_own_day_under_its_own_time(self):
+        self.assertEqual(self.write_in("\n## 2026-12-20 14:32\n\nFirst.\n\n## 2026-12-21 09:05\n\nSecond.\n# 3\n"), [])
+        self.assertEqual([p.name for p in notebook.days()], ["2026-12-21.md", "2026-12-20.md"])
+        self.assertEqual(notebook.last_entry(), ("2026-12-21 09:05", "Second.\n\\# 3"))
+        self.assertFalse(self.kept.exists())
+        self.assertEqual(self.write_in("Seen to by hand:\n\n## 2026-12-21 09:05\n\nThird.\n"), [])
+        self.assertEqual(self.kept.read_text().strip(), "Seen to by hand:", "nothing that isn't a note is touched")
+
+    def test_the_power_goes_in_between_and_it_is_still_there_once(self):
+        both = "\n## 2026-12-20 14:32\n\nFed the cells.\n\n## 2026-12-20 17:00\n\nFed the cells.\n"
+        self.write_in(both)
+        self.assertEqual(self.write_in(both), [])
+        self.assertEqual(self.entries(), ["Fed the cells."] * 2)
+
+    def test_one_that_cannot_go_in_holds_up_no_other(self):
+        (self.book / "2026" / "2026-12-20.md").mkdir(parents=True)
+        left = self.write_in("\n## 2026-12-20 14:32\n\nFirst.\n\n## 2026-12-21 09:05\n\nSecond.\n")
+        self.assertEqual(left, [("2026-12-20 14:32", "First.")])
+        self.assertEqual(self.kept.read_text(), "\n## 2026-12-20 14:32\n\nFirst.\n")
+        self.assertIn("Second.", (self.book / "2026" / "2026-12-21.md").read_text())
 
 
 class Phrases(unittest.TestCase):

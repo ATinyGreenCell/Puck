@@ -1,5 +1,6 @@
 package net.puck.watch
 
+import android.app.Notification
 import fakes.FakeContext
 import fakes.World
 import kotlinx.coroutines.Dispatchers
@@ -7,6 +8,14 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import net.puck.watch.PuckClient.Phase
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -163,6 +172,22 @@ class AlertsTest {
             World.mics.isEmpty() && server.frames == 0)
     }
 
+    // All of it had come ("tts stop"), and its last words were still sounding: the microphone was to come on after them, and did.
+    @Test fun `a tap in the alert's last words is quiet too`() {
+        stopsWhenTapped()
+        puck.alerted(listOf(7))
+        waitFor("told to the server") { carrying(7).isNotEmpty() }
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa needs you."}""")
+        server.voice(8); waitFor("its voice") { World.tracks.isNotEmpty() }
+        server.say("""{"type":"tts","state":"stop"}"""); Thread.sleep(200)
+        assertEquals("(half a second of it still to be heard)", Phase.Speaking, puck.phase.value)
+        puck.tap()   // enough
+        waitFor("idle after it") { puck.phase.value == Phase.Idle }
+        Thread.sleep(800)
+        assertTrue("the microphone on after a tap in its last words: ${World.mics.size} microphone(s), ${server.frames} frames",
+            World.mics.isEmpty() && server.frames == 0)
+    }
+
     @Test fun `a tap before Puck said a word of the alert is quiet too`() {
         puck.alerted(listOf(7))
         waitFor("told to the server") { carrying(7).isNotEmpty() }
@@ -289,8 +314,147 @@ class AlertsTest {
         Thread.sleep(200)
         assertTrue("put away before Puck said a word of it", PrinterAlert.NOTIFICATION in World.notes)
         server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa needs you."}""")
-        waitFor("gone once Puck says it") { PrinterAlert.NOTIFICATION !in World.notes }
+        server.voice(5); waitFor("saying it") { World.tracks.isNotEmpty() }
+        assertTrue("put away in the middle of it", PrinterAlert.NOTIFICATION in World.notes)
+        server.say("""{"type":"tts","state":"stop"}""")
+        waitFor("gone once Puck has said it") { PrinterAlert.NOTIFICATION !in World.notes }
         assertEquals(emptyList<Int>(), PrinterAlert.waiting(c).map { it.id })
+    }
+
+    // It went as Puck's answer began. Broken off then, for whatever reason, it left a buzz, and nothing that said which printer;
+    // and the server doesn't give it to this watch again.
+    @Test fun `an alert broken off - its notification stays, without a second buzz, and opened again it is said`() {
+        val breaks = listOf<Pair<String, () -> Unit>>(
+            "the server restarts" to { server.ws!!.close(1001, "restarting") },
+            "the crown" to { puck.hush("left", finish = true, byHand = true) },
+            "covered, or behind the watch face" to { puck.hush("out of sight", finish = true) })
+        for ((n, how) in breaks.withIndex()) for (words in listOf(true, false)) {
+            val id = 10 + 2 * n + if (words) 1 else 0
+            val what = "${how.first}, ${if (words) "in the middle of it" else "before a word of it"}"
+            PrinterAlert.raise(c, listOf(ServerCheck.Note(id, "The Prusa needs you.")))
+            val buzzed = World.vibrations
+            puck.alerted(listOf(id))
+            waitFor("told to the server") { carrying(id).isNotEmpty() }
+            server.say("""{"type":"tts","state":"start"}""")
+            if (words) { server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa"}"""); server.voice(5) }
+            waitFor("begun") { puck.phase.value == Phase.Speaking && (!words || World.tracks.isNotEmpty()) }
+            how.second()
+            waitFor("over: $what") { puck.phase.value == Phase.Error || puck.phase.value == Phase.Idle }
+            assertTrue("nothing left of it: $what", PrinterAlert.NOTIFICATION in World.notes)
+            assertEquals(what, listOf(id), PrinterAlert.waiting(c).map { it.id })
+            assertEquals("a second buzz: $what", buzzed, World.vibrations)
+            if (n > 0) Thread.sleep(3_100)   // (left: the moment in which its second delivery would come, see below)
+            puck.alerted(listOf(id))   // the notification, tapped
+            waitFor("asked for again: $what") { carrying(id).size == 2 }
+            saysIt()
+            waitFor("said, and gone: $what") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
+            puck.hush("left", finish = true, byHand = true); Thread.sleep(400)
+        }
+    }
+
+    @Test fun `an alert tapped quiet in the middle of it is done with - its notification goes`() {
+        stopsWhenTapped()
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(7, "The Prusa needs you.")))
+        puck.alerted(listOf(7))
+        waitFor("told to the server") { carrying(7).isNotEmpty() }
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa needs you."}""")
+        server.voice(30); waitFor("saying it") { World.tracks.isNotEmpty() }
+        Thread.sleep(1_100)
+        puck.tap()   // enough
+        waitFor("its notification gone") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
+    }
+
+    // The finger was on its way for what Puck was saying as the alert cut in: a buzz, "The Pr", and nothing said which printer.
+    @Test fun `a tap just as the alert begins leaves its notification, and opened again it is said`() {
+        stopsWhenTapped()
+        for ((id, words) in listOf(7 to false, 8 to true)) {
+            PrinterAlert.raise(c, listOf(ServerCheck.Note(id, "The Prusa needs you.")))
+            val buzzed = World.vibrations
+            startTalking()
+            puck.alerted(listOf(id))   // (into the conversation that is open)
+            waitFor("told to the server") { carrying(id).isNotEmpty() }
+            server.say("""{"type":"tts","state":"start"}""")
+            if (words) server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa needs you."}""")
+            waitFor("begun") { puck.phase.value == Phase.Speaking && (!words || puck.said.value.isNotEmpty()) }
+            puck.tap()
+            Thread.sleep(500)   // (the server has stopped it: "tts stop")
+            assertEquals("words $words", listOf(id), PrinterAlert.waiting(c).map { it.id })
+            assertTrue("nothing left of it (words $words)", PrinterAlert.NOTIFICATION in World.notes)
+            assertEquals(buzzed, World.vibrations)
+            Thread.sleep(2_700)
+            puck.alerted(listOf(id))   // the notification, tapped
+            waitFor("asked for again") { carrying(id).size == 2 }
+            saysIt()
+            waitFor("said, and gone") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
+            puck.hush("left", finish = true, byHand = true); Thread.sleep(400)
+        }
+    }
+
+    // Quiet stays quiet (the decision, 2026-12-21): the full-screen notification and PrinterAlert's own start of the screen.
+    @Test fun `left right after an alert came, its second delivery doesn't start it again`() {
+        puck.alerted(listOf(7))
+        waitFor("told to the server") { carrying(7).isNotEmpty() }
+        puck.hush("left", finish = true, byHand = true)
+        Thread.sleep(500)
+        puck.alerted(listOf(7))
+        Thread.sleep(500)
+        assertEquals(Phase.Idle, puck.phase.value)
+        assertEquals(1, carrying(7).size)
+    }
+
+    @Test fun `an answer to them dropped as an alert comes - its notification goes once the alert is said`() {
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(7, "The Prusa needs you.")))
+        startTalking()
+        puck.alerted(listOf(7))   // (into the conversation that is open)
+        waitFor("told to the server") { carrying(7).isNotEmpty() }
+        // An answer to what they had said was on its way already: begun, and dropped for the alert (session.alert).
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"stop"}""")
+        Thread.sleep(300)
+        assertTrue("gone before Puck said a word of it", PrinterAlert.NOTIFICATION in World.notes)
+        saysIt()
+        waitFor("gone once Puck has said it") { PrinterAlert.NOTIFICATION !in World.notes }
+    }
+
+    // The server says an alert at once, over whatever it is saying: another alert, too, which then was never said to its end.
+    @Test fun `an alert that comes while another is being said - both are said, and only then done with`() {
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(1, "The Prusa paused the box at 83 percent.")))
+        puck.alerted(PrinterAlert.waiting(c).map { it.id })
+        waitFor("told to the server") { carrying(1).isNotEmpty() }
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa"}""")
+        waitFor("saying it") { puck.phase.value == Phase.Speaking && puck.said.value.isNotEmpty() }
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(2, "The Elegoo finished its print.")))
+        puck.alerted(PrinterAlert.waiting(c).map { it.id })
+        waitFor("told to the server") { carrying(2).isNotEmpty() }
+        assertEquals("the first gives way to it, and is asked for again with it", 2, carrying(1).size)
+        server.say("""{"type":"tts","state":"stop"}"""); Thread.sleep(300)   // (it gives way)
+        assertEquals("cut off, and taken for said", listOf(1, 2), PrinterAlert.waiting(c).map { it.id })
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"The Prusa paused the box at 83 percent."}""")
+        server.say("""{"type":"tts","state":"sentence_start","text":"The Elegoo finished its print."}"""); server.say("""{"type":"tts","state":"stop"}""")
+        waitFor("both said, both done with") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
+    }
+
+    // Two printers that can't be reached any more, found so one look apart: the watch has opened for the first, and the server
+    // tells the second by itself, into that conversation. It stops the one and begins the other in one breath (session.alert).
+    @Test fun `an alert cut off by one that the server tells by itself stays in the list, and opened again it is said`() {
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(1, "I can't reach the Prusa any more.")))
+        val buzzed = World.vibrations
+        puck.alerted(listOf(1))
+        waitFor("told to the server") { carrying(1).isNotEmpty() }
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"I can't reach the Prusa any more."}""")
+        waitFor("saying it") { puck.said.value.isNotEmpty() }
+        server.say("""{"type":"tts","state":"stop"}"""); server.say("""{"type":"tts","state":"start"}""")
+        server.say("""{"type":"tts","state":"sentence_start","text":"I can't reach the Elegoo any more."}""")
+        waitFor("saying the second") { "Elegoo" in puck.said.value }
+        server.say("""{"type":"tts","state":"stop"}""")
+        Thread.sleep(1_500)
+        assertEquals("cut off, and taken for said", listOf(1), PrinterAlert.waiting(c).map { it.id })
+        assertTrue("nothing left of it", PrinterAlert.NOTIFICATION in World.notes)
+        assertEquals(buzzed, World.vibrations)
+        Thread.sleep(1_700)
+        puck.alerted(listOf(1))   // the notification, tapped
+        waitFor("asked for again") { carrying(1).size == 2 }
+        saysIt()
+        waitFor("said, and gone") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
     }
 
     /** The notification tapped in the watch's list, as Android does it: one that cancels itself on a tap is taken away
@@ -334,7 +498,7 @@ class AlertsTest {
         assertEquals(listOf(id), idsUp())
         puck.alerted(PrinterAlert.waiting(c).map { it.id })
         waitFor("told to the server") { carrying(id).isNotEmpty() }
-        server.say("""{"type":"tts","state":"start"}""")
+        saysIt()
         waitFor("said, and its notification gone") { PrinterAlert.waiting(c).isEmpty() && PrinterAlert.NOTIFICATION !in World.notes }
     }
 
@@ -348,9 +512,191 @@ class AlertsTest {
         assertEquals(listOf(2), idsUp())
     }
 
+    // ---- given until this watch names it, and kept for as long as it is so (PrinterAlert.given; the server's machines/alerts.py) ----
+
+    /** The server's half, over https as from away. [old]: as 1.28.1 has it, which gives each alert once and says nothing of
+     *  whether it is still so (as the new one does for an app that names none). */
+    private inner class Box(private val old: Boolean = false) : AutoCloseable {
+        val alerts = CopyOnWriteArrayList<Int>()               // what is so now
+        val named = CopyOnWriteArrayList<List<Int>?>()         // by each check: what the watch has had
+        private val had = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+        @Volatile var loses = false                            // its next answer never arrives
+        private val ca = HeldCertificate.Builder().certificateAuthority(0).build()
+        private val cert = HeldCertificate.Builder().signedBy(ca).addSubjectAlternativeName("localhost").build()
+        private val http = MockWebServer()
+        init {
+            http.useHttps(HandshakeCertificates.Builder().heldCertificate(cert, ca.certificate).build().sslSocketFactory(), false)
+            http.protocols = listOf(okhttp3.Protocol.HTTP_1_1)
+            http.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(answer(JSONObject(request.body.readUtf8()))).apply {
+                    if (loses) { loses = false; socketPolicy = SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY }
+                }
+            }
+            http.start()
+            val trusting = HandshakeCertificates.Builder().addTrustedCertificate(ca.certificate).build()
+            PuckClient::class.java.getDeclaredField("http").apply { isAccessible = true }.let {
+                it.set(puck, (it.get(puck) as okhttp3.OkHttpClient).newBuilder().sslSocketFactory(trusting.sslSocketFactory(), trusting.trustManager).build())
+            }
+            Setup.set(c.getSharedPreferences("puck", 0), home = null, away = "https://localhost:${http.port}")
+            runBlocking { puck.askToPair() }   // (paired with it, by its certificate)
+        }
+        private fun answer(asked: JSONObject): String {
+            val a = JSONObject().put("websocket", JSONObject().put("url", "wss://localhost:${http.port}/xiaozhi/v1/").put("token", "t"))
+            if (!asked.optBoolean("alerts")) return a.toString()
+            val names = asked.optJSONArray("alerts_had")?.let { l -> List(l.length()) { l.getInt(it) } }
+            named += names
+            had += names.orEmpty()
+            val gives = alerts.filter { it !in had }
+            if (old || names == null) had += gives else a.put("alerts_still", JSONArray(alerts.filter { it in names }))
+            return a.put("alerts", JSONArray(gives.map { JSONObject().put("id", it).put("text", "Alert $it.") })).put("alerts_every", 20).toString()
+        }
+        override fun close() = http.shutdown()
+    }
+
+    /** A background check, and what the service does with its answer; false if none came. */
+    private fun check(): Boolean = runCatching { runBlocking { puck.alerts() } }.onSuccess { (fresh, _) -> PrinterAlert.raise(c, fresh) }.isSuccess
+    private fun isUp() = PrinterAlert.NOTIFICATION in World.notes
+    private val none = emptyList<Int>()
+
+    // The server gave an alert once, and took it for had: with the answer lost on the way (the phone's link, or the wait over),
+    // nobody ever heard of it.
+    @Test fun `an alert whose answer was lost comes with the next one, buzzes once, and is named from then on`() {
+        Box().use { box ->
+            assertTrue(check())
+            box.alerts += 7; box.loses = true
+            assertFalse("(this answer never came)", check())
+            assertFalse(isUp())
+            assertTrue(check())
+            assertEquals("named before the watch had it", listOf<List<Int>?>(none, none, none), box.named.toList())
+            assertEquals(listOf(7), idsUp())
+            repeat(3) { check(); assertEquals(listOf(7), box.named.last()) }
+            assertEquals("buzzed every 20 seconds", 1, World.vibrations)
+            assertEquals(listOf(7), idsUp())
+        }
+    }
+
+    @Test fun `an alert given again, though named - swiped away, or with the app killed and started in between - is nothing new`() {
+        fun givenAgain() = PrinterAlert.given(c, none, listOf(ServerCheck.Note(7, "The Prusa needs you.", kept = true)), emptyList()).map { it.id }
+        Box().use { box ->
+            box.alerts += 7; check()
+            assertEquals("(the two crossed on the way)", none, givenAgain())
+            swiped(PrinterAlert.NOTIFICATION)
+            check(); assertEquals(none, givenAgain())
+            puck.close(); puck = here(c)   // killed, and started: only what was written down is left
+            assertEquals(none, givenAgain())
+            PrinterAlert.again(c)
+            assertFalse("swiped away, and back", isUp())
+            assertEquals(1, World.vibrations)
+        }
+    }
+
+    // The app killed between its answer and the buzz: told that the watch has it, the server never gives it again.
+    @Test fun `an alert that was only written down is shown when the service starts again, and one that can't be shown buzzes once`() {
+        Box().use { box ->
+            box.alerts += 7
+            runBlocking { puck.alerts() }   // (and no further)
+            PrinterAlert.again(c)
+            assertEquals(listOf(7), idsUp())
+            check(); assertEquals(listOf(7), idsUp()); assertEquals(0, World.vibrations)
+            World.notifyRefused = true   // (the permission to post notifications taken back)
+            box.alerts += 8
+            repeat(3) { check() }
+            assertEquals(1, World.vibrations)
+        }
+    }
+
+    @Test fun `an alert that is over - its notification goes without a sound, and the others stay`() {
+        Box().use { box ->
+            box.alerts += listOf(1, 2); check(); check()
+            assertEquals(listOf(1, 2), idsUp())
+            box.alerts -= 1; check()   // somebody was at the printer
+            assertEquals(listOf(2), idsUp())
+            assertNull("up over the screen again", World.shown[PrinterAlert.NOTIFICATION]!!.fullScreenIntent)
+            box.alerts += 3; box.alerts -= 2; check()   // one over as another comes
+            assertEquals(listOf(3), idsUp())
+            check(); box.alerts.clear(); check()
+            assertFalse(isUp()); assertEquals(none, PrinterAlert.waiting(c).map { it.id })
+            assertEquals("a buzz for what is over", 2, World.vibrations)
+        }
+    }
+
+    @Test fun `an alert that is still so stays, for an hour past the server's last word on it - also one made hours ago`() {
+        val min = 60_000L; val t = System.currentTimeMillis()
+        fun ids(m: Long) = PrinterAlert.waiting(c, t + m * min).map { it.id }
+        fun still(m: Long) = PrinterAlert.given(c, listOf(7), emptyList(), listOf(7), t + m * min)
+        // Three hours old: the watch was out of reach, and the printer waits still.
+        PrinterAlert.raise(c, PrinterAlert.given(c, none, listOf(ServerCheck.Note(7, "The Prusa needs you.", atS = t / 1000 - 3 * 3600, kept = true)), emptyList(), t), t)
+        assertEquals(1, World.vibrations)
+        val first = World.shown[PrinterAlert.NOTIFICATION]!!
+        assertEquals("(when it was)", t - 180 * min.toDouble(), first.`when`.toDouble(), 1_000.0)
+        assertEquals(60 * min.toDouble(), first.timeoutAfter.toDouble(), 1_000.0)
+        for (m in 1L..25L) still(m)
+        assertTrue("posted anew at every check", first === World.shown[PrinterAlert.NOTIFICATION])
+        assertEquals("no network since", listOf(7), ids(50))
+        still(50)
+        val again = World.shown[PrinterAlert.NOTIFICATION]!!
+        assertEquals("not its hour again", 60 * min.toDouble(), again.timeoutAfter.toDouble(), 1_000.0)
+        assertTrue("with a sound", again.fullScreenIntent == null && again.groupAlert == Notification.GROUP_ALERT_SUMMARY && again.group != null)
+        assertEquals(listOf(7), ids(109)); assertEquals("no word of it for more than an hour", none, ids(111))
+        assertEquals(1, World.vibrations)
+    }
+
+    @Test fun `with a server that doesn't say what is still so - given once, and gone after ten minutes, as before`() {
+        Box(old = true).use { box ->
+            box.alerts += 7; check()
+            assertEquals(10 * 60_000.0, World.shown[PrinterAlert.NOTIFICATION]!!.timeoutAfter.toDouble(), 1_500.0)
+            box.alerts.clear()
+            repeat(3) { check(); assertEquals("(it said nothing of it)", listOf(7), idsUp()) }
+            assertEquals(1, World.vibrations)
+            assertEquals(none, PrinterAlert.waiting(c, System.currentTimeMillis() + 11 * 60_000L).map { it.id })
+        }
+    }
+
+    // Android takes every notification with a restart, and an update takes the app's own.
+    @Test fun `after a restart of the watch, what waits is in the list again, without a sound`() {
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(7, "The Prusa needs you.", kept = true)))
+        World.notes.clear(); World.shown.clear()
+        PrinterAlert.again(c)
+        val n = World.shown[PrinterAlert.NOTIFICATION]
+        assertEquals("gone, and the server has been told that this watch has it", listOf(7), idsUp())
+        assertTrue(n!!.fullScreenIntent == null && n.groupAlert == Notification.GROUP_ALERT_SUMMARY && n.group != null)
+        assertEquals(1, World.vibrations)
+    }
+
+    @Test fun `one that waits from before an update of the app is named too, and doesn't buzz again`() {
+        val now = System.currentTimeMillis()   // as 1.7.5 wrote it down
+        c.getSharedPreferences("printer_alerts", 0).edit().putString("waiting", """[{"id":7,"text":"The Prusa needs you.","at":$now}]""").commit()
+        assertEquals(listOf(7), PrinterAlert.waiting(c).map { it.id })
+        Box().use { box ->
+            box.alerts += 7; check()
+            assertEquals(listOf<List<Int>?>(listOf(7)), box.named.toList())
+            assertEquals(0, World.vibrations)
+        }
+    }
+
+    @Test fun `paired with another server, its alerts are new, whatever their numbers`() {
+        Box().use { box -> box.alerts += 7; check(); check(); PrinterAlert.said(c, listOf(7)) }
+        Box().use { other ->
+            other.alerts += 7; check()
+            assertEquals(listOf<List<Int>?>(none), other.named.toList())
+            assertEquals(2, World.vibrations)
+        }
+    }
+
+    @Test fun `the last thirty are named, oldest first`() {
+        Box().use { box ->
+            for (id in 1..35) { box.alerts += id; if (id % 5 == 0) check() }
+            check()
+            assertEquals((6..35).toList(), box.named.last())
+        }
+    }
+
     // ---- the pace while a print is on, in doze too (PrinterWake, PrinterCheck) ----
 
     private val printerAlarm = "broadcast:PrinterCheck:401"
+    /** One that Android may run late, by up to three quarters of its time, and that comes within [inS] seconds even so. */
+    private fun slowAlarm(inS: Int = 900) = printerAlarm in World.late &&
+        World.alarms[printerAlarm].let { it != null && 1.75 * (it - android.os.SystemClock.elapsedRealtime()) in (inS - 20) * 1000.0..inS * 1000.0 }
 
     @Test fun `while a print is on the next check is an alarm that wakes the watch, which sleeps again after it`() = runBlocking {
         var pace = 20   // seconds: a print is on (the server's machines/alerts.py)
@@ -369,7 +715,7 @@ class AlertsTest {
             pace = 300   // the print is over
             PrinterCheck().onReceive(c, android.content.Intent())
             kotlinx.coroutines.withTimeout(2_000) { checks.receive() }
-            waitFor("no alarm once the print is over", 2_000) { World.alarms[printerAlarm] == null }
+            waitFor("only the slow alarm once the print is over", 2_000) { slowAlarm() }
             assertEquals(0, World.wakeLocks.get())
         } finally {
             watching.cancelAndJoin()
@@ -402,13 +748,45 @@ class AlertsTest {
             answer = { emptyList<ServerCheck.Note>() to 300 }   // answered: the print is over
             PrinterCheck().onReceive(c, android.content.Intent())
             kotlinx.coroutines.withTimeout(2_000) { checks.receive() }
-            waitFor("no alarm once the print is over", 2_000) { World.alarms[printerAlarm] == null }
+            waitFor("only the slow alarm once the print is over", 2_000) { slowAlarm() }
         } finally {
             watching.cancelAndJoin()
         }
     }
 
-    @Test fun `a check that couldn't be made with no print on - no alarm, as before`() = runBlocking {
+    // A print started at the printer tells the watch nothing, and the 5 minutes are a coroutine's wait, which stands still while
+    // the watch sleeps: one that failed in its first hour was told whenever something else woke the watch.
+    @Test fun `with no print on, or the alerts off, a sleeping watch still looks now and then - never by an exact alarm`() = runBlocking {
+        var pace = 0
+        var given = emptyList<ServerCheck.Note>()
+        val checks = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val raised = CopyOnWriteArrayList<ServerCheck.Note>()
+        val watching = launch(Dispatchers.Default) {
+            PuckService.watch({ checks.trySend(Unit); given to pace }, { raised += it }, PrinterWake(c))
+        }
+        suspend fun check(every: Int) {   // the alarm goes off, and the check is made
+            pace = every
+            PrinterCheck().onReceive(c, android.content.Intent())
+            kotlinx.coroutines.withTimeout(2_000) { checks.receive() }
+            waitFor("the watch let sleep again after the check", 2_000) { World.wakeLocks.get() == 0 }
+        }
+        try {
+            check(300); assertTrue("nothing prints: ${World.alarms[printerAlarm]}, late ${World.late}", slowAlarm())
+            check(0); assertTrue("the alerts off (they may come on again): ${World.alarms[printerAlarm]}, late ${World.late}", slowAlarm(1800))
+            given = listOf(ServerCheck.Note(7, "The Prusa needs you."))   // started at the printer, and failed
+            for (s in listOf(20, 60)) {
+                check(s)
+                assertTrue("a print is on: to the second", printerAlarm !in World.late)
+                assertEquals(android.os.SystemClock.elapsedRealtime() + s * 1000.0, World.alarms[printerAlarm]!!.toDouble(), 1_000.0)
+            }
+            assertEquals(listOf(7, 7), raised.map { it.id })
+        } finally {
+            watching.cancelAndJoin()
+        }
+        assertNull("an alarm left behind by a Puck that was stopped", World.alarms[printerAlarm])
+    }
+
+    @Test fun `a check that couldn't be made with no print on - only the slow alarm`() = runBlocking {
         val checks = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         val watching = launch(Dispatchers.Default) {
             PuckService.watch({ checks.trySend(Unit); throw java.io.IOException("connection refused") }, {}, PrinterWake(c))
@@ -417,14 +795,14 @@ class AlertsTest {
             PrinterCheck().onReceive(c, android.content.Intent())
             kotlinx.coroutines.withTimeout(2_000) { checks.receive() }
             waitFor("the watch let sleep again after the check", 2_000) { World.wakeLocks.get() == 0 }
-            assertNull("an alarm every two minutes for a print nobody said was on", World.alarms[printerAlarm])
+            assertTrue("an alarm every two minutes for a print nobody said was on", slowAlarm())
         } finally {
             watching.cancelAndJoin()
         }
     }
 
     // Not for ever (the decision, 2026-12-21): with no network for the night, an alarm every two minutes for nothing.
-    @Test fun `after five checks in a row that couldn't be made, no alarm until one is answered again`() = runBlocking {
+    @Test fun `after five checks in a row that couldn't be made, only the slow alarm until one is answered again`() = runBlocking {
         var answer: () -> Pair<List<ServerCheck.Note>, Int> = { emptyList<ServerCheck.Note>() to 20 }   // a print is on
         val checks = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         val watching = launch(Dispatchers.Default) {
@@ -439,14 +817,14 @@ class AlertsTest {
             check()
             assertTrue(World.alarms[printerAlarm] != null)
             answer = { throw java.io.IOException("no network") }
-            for (n in 1..4) { check(); assertTrue("no alarm after failed check $n", World.alarms[printerAlarm] != null) }
+            for (n in 1..4) { check(); assertTrue("no alarm after failed check $n", World.alarms[printerAlarm] != null && printerAlarm !in World.late) }
             check()   // the fifth in a row
-            assertNull("an alarm every two minutes, for as long as nothing answers", World.alarms[printerAlarm])
+            assertTrue("an alarm every two minutes, for as long as nothing answers", slowAlarm())
             check()
-            assertNull(World.alarms[printerAlarm])
+            assertTrue(slowAlarm())
             answer = { emptyList<ServerCheck.Note>() to 20 }   // answered again: the print still on
             check()
-            assertTrue("no alarm once a check is answered again", World.alarms[printerAlarm] != null)
+            assertTrue("no alarm once a check is answered again", World.alarms[printerAlarm] != null && printerAlarm !in World.late)
         } finally {
             watching.cancelAndJoin()
         }
@@ -507,13 +885,14 @@ class AlertsTest {
         waitFor("the conversation over") { puck.phase.value == Phase.Idle }
         Thread.sleep(400)
         startTalking()   // a question of their own, within the 15 s
-        server.say("""{"type":"tts","state":"start"}""")   // its answer
-        waitFor("answering") { puck.phase.value == Phase.Speaking }
-        Thread.sleep(200)
+        server.say("""{"type":"tts","state":"start"}"""); server.say("""{"type":"tts","state":"sentence_start","text":"It is ten past nine."}""")   // its answer
+        waitFor("answering") { puck.phase.value == Phase.Speaking && puck.said.value.isNotEmpty() }
+        server.say("""{"type":"tts","state":"stop"}""")
+        Thread.sleep(400)
         assertEquals("taken for said by the answer to another question", listOf(7), PrinterAlert.waiting(c).map { it.id })
     }
 
-    @Test fun `two alerts sent before Puck began the first are both taken for said when it begins`() {
+    @Test fun `two alerts sent before Puck began the first are both taken for said once it has said them`() {
         PrinterAlert.raise(c, listOf(ServerCheck.Note(1, "The Prusa paused the box at 40 percent.")))
         puck.alerted(PrinterAlert.waiting(c).map { it.id })   // as the screen does: every alert waiting
         waitFor("told to the server") { carrying(1).isNotEmpty() }
@@ -521,7 +900,8 @@ class AlertsTest {
         PrinterAlert.raise(c, listOf(ServerCheck.Note(2, "The Elegoo finished its print.")))
         puck.alerted(PrinterAlert.waiting(c).map { it.id })   // [1, 2]: 1 is on its way already
         waitFor("the second told to the server") { carrying(2).isNotEmpty() }
-        server.say("""{"type":"tts","state":"start"}""")   // Puck begins (the second in the first one's place: session.alert)
+        saysIt()   // (the second in the first one's place: session.alert. So the first was asked for again with it)
+        assertEquals(2, carrying(1).size)
         waitFor("both taken for said (the first was kept waiting: the second had taken its place)") { PrinterAlert.waiting(c).isEmpty() }
     }
 

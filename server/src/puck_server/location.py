@@ -3,7 +3,8 @@ place the model is told it's in, so "the weather here" searches the right town.
 
 Away from home the server sees the puck's public address (what Tailscale Funnel forwards); at
 home it is this machine's own, looked up without naming one. One HTTPS lookup per address, kept
-12 hours (a failure 10 minutes), at ipwho.is, or ipapi.co if that fails. That sends the address
+12 hours (a failure 10 minutes; this machine's own no longer than it stays on the same network),
+at ipwho.is, or ipapi.co if that fails. That sends the address
 to the service and nothing else; PUCK_LOOKUPS=off turns it off with every other lookup. A place
 from an address is approximate: where the network is registered, sometimes the provider's hub.
 """
@@ -106,6 +107,13 @@ class Locator:
         self._pending: dict[str, asyncio.Future] = {}
         self._http: aiohttp.ClientSession | None = None
 
+    def moved(self) -> None:
+        """This machine is on another network now (announce.Keeper): its own place is to be looked up again, also when
+        an answer is on its way. (A laptop taken to another town gave the first one's time for twelve hours,
+        2026-12-22.)"""
+        self._cache.pop("", None)
+        self._pending.pop("", None)
+
     def known(self, ip: str | None) -> Place | None:
         """What's already known about this address, without asking anyone."""
         hit = self._cache.get(public(ip))
@@ -126,7 +134,8 @@ class Locator:
         self._pending[key] = fut
         try:
             place = await self._ask(key)
-            self._cache[key] = (time.monotonic() + (TTL_S if place else FAILED_TTL_S), place)
+            if self._pending.get(key) is fut:   # (else it moved meanwhile: this may be where it was)
+                self._cache[key] = (time.monotonic() + (TTL_S if place else FAILED_TTL_S), place)
             if len(self._cache) > 256:  # addresses come and go: keep it small
                 self._cache.pop(next(iter(self._cache)))
             fut.set_result(place)
@@ -137,7 +146,8 @@ class Locator:
                 raise
             return None
         finally:
-            self._pending.pop(key, None)
+            if self._pending.get(key) is fut:
+                del self._pending[key]
 
     async def _ask(self, ip: str) -> Place | None:
         if self._http is None or self._http.closed:

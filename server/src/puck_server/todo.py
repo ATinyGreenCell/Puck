@@ -19,14 +19,12 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from . import notebook
-from .quickparse import normalize
+from . import notebook, which
+from .quickparse import normalize, trimmed
 
 HEADER = "# To-do\n"
 _ITEM = re.compile(r"^(?P<lead>\s*[-*] \[)(?P<done>[ xX])(?P<mid>\] )(?P<text>.*?)\s*$")
 _META = re.compile(r"\s*\((?:added|done)\b[^)]*\)\s*$")
-_STOP_WORDS = {"the", "a", "an", "my", "to", "of", "for", "on", "in", "and", "some", "more", "it", "that",
-               "this", "with", "from", "off", "up", "item", "thing", "task", "one", "1"}
 _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7,
              "eighth": 8, "ninth": 9, "tenth": 10, "last": -1}
 _lock = threading.Lock()
@@ -38,7 +36,7 @@ def path() -> Path:
 
 def _lines() -> list[str]:
     p = path()
-    return p.read_text(encoding="utf-8-sig", errors="replace").splitlines() if p.exists() else []
+    return p.read_text(encoding="utf-8-sig", errors=notebook.AS_SAVED).splitlines() if p.exists() else []
 
 
 def _write(lines: list[str]) -> None:
@@ -73,7 +71,7 @@ def _open_items(lines: list[str]) -> list[tuple[int, str]]:
 
 def clean(text: str) -> str:
     """What was said, as a list item: no trailing punctuation, first letter capital."""
-    text = re.sub(r"\s+", " ", text).strip(" .,;:!?-\"'")
+    text = trimmed(re.sub(r"\s+", " ", text), " .,;:!?-\"'")
     return text[:1].upper() + text[1:]
 
 
@@ -108,13 +106,12 @@ def add(text: str, when: datetime | None = None) -> int:
         return len(_open_items(lines))
 
 
-def _words(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _STOP_WORDS}
-
-
 def find(query: str) -> tuple[str, list[str]]:
-    """Which open item `query` means: ("one", [item]), ("several", items), or ("none", [])."""
+    """Which open item `query` means: ("one", [item]), ("several", items), ("near", items) for what has only some of the
+    words in it and may be asked about, or ("none", [])."""
     items = open_items()
+    if query in items:   # (word for word, as read out: also one that is called "2 plates")
+        return "one", [query]
     q = normalize(query).lower().strip(" .,!?")
     n = None
     m = re.fullmatch(r"(?:the\s+)?(?:number\s+|item\s+|#\s*)?(?P<n>\d+)(?:st|nd|rd|th)?(?:\s+(?:one|1))?", q)
@@ -126,24 +123,10 @@ def find(query: str) -> tuple[str, list[str]]:
         if n == -1:
             n = len(items)
         return ("one", [items[n - 1]]) if 1 <= n <= len(items) else ("none", [])
-    want = _words(query)
-    if not want:
-        return "none", []
-    scored = []
-    for item in items:
-        have = _words(item)
-        overlap = len(want & have)
-        if overlap:
-            scored.append((overlap / len(want), overlap / max(len(have), 1), item))
-    if not scored:
-        return "none", []
-    scored.sort(reverse=True)
-    best = [s for s in scored if s[:2] == scored[0][:2]]
-    if scored[0][0] < 0.5:
-        return "none", []
-    if len(best) > 1:
-        return "several", [s[2] for s in best]
-    return "one", [scored[0][2]]
+    if fit := which.fitting(query, items):
+        return ("one" if len(fit) == 1 else "several"), fit
+    near = which.nearest(query, items)
+    return ("near" if near else "none"), near
 
 
 def complete(item: str, when: datetime | None = None) -> bool:

@@ -26,21 +26,24 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 
 /**
- * The printer alerts' check, woken by an alarm while a print is on (PuckService.watch): an exact one that Android lets
+ * The printer alerts' check, woken by an alarm (PuckService.watch). While a print is on, by an exact one that Android lets
  * through in doze ("allow while idle"; deep in doze it spaces them out, at most one every few minutes, and that is
- * accepted). No wake lock is held between checks: only from the alarm (PrinterCheck) until its check is done.
+ * accepted). Otherwise by a slow one that Android may run late, with others: it is set all night long. No wake lock is held
+ * between checks: only from the alarm (PrinterCheck) until its check is done.
  */
 class PrinterWake(private val context: Context) {
     private val alarms get() = context.getSystemService(android.app.AlarmManager::class.java)
     private fun pending() = PendingIntent.getBroadcast(context, CODE, Intent(context, PrinterCheck::class.java),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-    /** The next check in [inMs], by the clock that runs in sleep too (each call takes the last one's place). */
-    fun at(inMs: Long) {
-        val at = android.os.SystemClock.elapsedRealtime() + inMs
+    /** The next check in [inMs], by the clock that runs in sleep too (each call takes the last one's place). If not [exact], by
+     *  then at the latest, when it suits the watch: Android puts such an alarm off for up to three quarters of the time it was
+     *  set for (AlarmManagerService, maxTriggerTime), and with nothing else to wake up for it does. So it is set for sooner. */
+    fun at(inMs: Long, exact: Boolean) {
+        val at = android.os.SystemClock.elapsedRealtime() + if (exact) inMs else inMs * 4 / 7
         runCatching {
             val am = alarms
-            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+            if (exact && (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())) {
                 am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending())
             } else {
                 am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending())   // late beats never
@@ -69,7 +72,8 @@ class PrinterCheck : android.content.BroadcastReceiver() {
  * Puck stays on the watch until it is stopped: an "ongoing activity" (Puck's icon on the watch
  * face, one tap back) held by this foreground service, which does next to nothing while idle (no mic,
  * no Wi-Fi until a tap): only the printer alerts' check (watchPrinters), over whatever network is up,
- * every 20 s while a print is on and every 5 minutes otherwise, as the server says.
+ * every 20 s while a print is on and every 5 minutes otherwise, as the server says (while the watch sleeps, about every
+ * quarter of an hour).
  * Stop: the notification's Stop, or a long press on Puck's screen.
  */
 class PuckService : Service() {
@@ -108,6 +112,7 @@ class PuckService : Service() {
         note = builder.build().also { foreground(it, microphone = false) }
         running = true
         if (watching?.isActive != true) watching = scope.launch {
+            PrinterAlert.again(applicationContext)
             watchPrinters(PuckClient(applicationContext), { PrinterAlert.raise(applicationContext, it) }, PrinterWake(applicationContext))
         }
         return START_STICKY
@@ -153,8 +158,8 @@ class PuckService : Service() {
         /** The printer alerts' check (PrinterAlert), for as long as the service runs: asked of the server's way from away
          *  through [client] (PuckClient.alerts), as often as it says -- every 20 s while a print is on, every 5 minutes
          *  otherwise; with alerts off there, every half hour, in case they come on. What it says is [raise]d. [wake]:
-         *  the alarm that keeps the pace while a print is on, in doze too. [secondMs]: how long a second is (less in a
-         *  test). */
+         *  the alarm that keeps the pace while a print is on, in doze too, and a slow one otherwise. [secondMs]: how long a
+         *  second is (less in a test). */
         internal suspend fun watchPrinters(client: PuckClient, raise: (List<ServerCheck.Note>) -> Unit, wake: PrinterWake? = null,
                                            secondMs: Long = 1000L) {
             try {
@@ -209,11 +214,15 @@ class PuckService : Service() {
                         // answering in time, no network) says nothing of the print: one that was on is still taken to
                         // be, and the next check, in two minutes, comes by an alarm too. Cancelled at the first failure,
                         // the pace in doze was gone for the rest of the print (second review, 2026-12-21). But not for
-                        // ever: after MOST_FAILED in a row (no network for the night, say) only the coroutine's wait,
-                        // until a check is answered again (the decision, 2026-12-21).
+                        // ever: after MOST_FAILED in a row (no network for the night, say) only the slow one, until a
+                        // check is answered again (the decision, 2026-12-21; the slow one with it, 2026-12-22).
                         failed = if (every < 0) failed + 1 else 0
                         armed = wake != null && (every in 1..PRINTING_S || every < 0 && armed && failed < MOST_FAILED)
-                        if (armed) wake?.at(waitS * secondMs) else wake?.off()
+                        // With no print on, or the alerts off, a slow one: with none at all, a print started at the
+                        // printer, which tells the watch nothing, or alerts switched on again, waited for whatever woke
+                        // the watch next (2026-12-22). Never an exact one: it is there round the clock, and late does no
+                        // harm (the server keeps an alert for as long as it is so).
+                        if (armed) wake?.at(waitS * secondMs, exact = true) else wake?.at(maxOf(waitS, SLOW_S) * secondMs, exact = false)
                         if (notes.isNotEmpty()) raise(notes)
                     } finally {
                         letGo?.invoke()   // (the watch may sleep again)
@@ -231,14 +240,17 @@ class PuckService : Service() {
         private val SOON = Any()
         /** The server's pace, in seconds, at or under which a print is on (machines/alerts.py: 20 then, 300 otherwise). */
         const val PRINTING_S = 60
-        /** Checks in a row that couldn't be made, after which the alarm is no longer set (until one is answered). */
+        /** Checks in a row that couldn't be made, after which only the slow alarm is set (until one is answered). */
         const val MOST_FAILED = 5
+        /** The slow alarm's pace, in seconds, but for the server's own when that is slower still (alerts off). */
+        const val SLOW_S = 900
 
         /** A conversation ended: the printer alerts' check comes soon, not at its next turn. */
         fun askSoon() { soon.trySend(Unit) }
 
         /** While a question is being asked the service says it uses the microphone: without it Android hands an
-         *  app silence as soon as the screen is off, and a lowered wrist is in the middle of many questions. */
+         *  app silence as soon as the screen is off, and a lowered wrist is in the middle of many questions. And
+         *  until its answer is over: the turn may be theirs again after it (PuckClient.stopMic). */
         fun microphone(context: Context, on: Boolean) {
             if (!running) return
             runCatching { context.startService(Intent(context, PuckService::class.java).setAction(if (on) ACTION_MIC_ON else ACTION_MIC_OFF)) }
@@ -249,12 +261,17 @@ class PuckService : Service() {
         fun start(context: Context) {
             on(context, true)
             context.startForegroundService(Intent(context, PuckService::class.java))
+            // On its way: what is asked of it from now on (microphone) reaches it after this. Said only once it was up, the
+            // question that opened Puck, from the tile, had no microphone with the wrist lowered: it begins in the same
+            // moment, before Android has started the service (2026-12-22).
+            running = true
         }
 
         /** Puck off: the service, its icon on the watch face, and the screen. Until it is opened again, also across a
          *  restart. */
         fun stopEverything(context: Context) {
             on(context, false)
+            running = false   // (first: the screen, closing, could start it again to say the microphone is off)
             context.stopService(Intent(context, PuckService::class.java))
             context.sendBroadcast(Intent(ACTION_FINISH).setPackage(context.packageName))
         }

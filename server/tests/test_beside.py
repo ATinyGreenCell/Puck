@@ -171,5 +171,101 @@ class HowItReads(unittest.TestCase):
         self.assertFalse(beside.moved_a_number("Your notes say the long column was 1500 psi.", two_days))
 
 
+class NotesAsTheyAreWritten(unittest.TestCase):
+    """Bench notes, what may be said of each, and what would be a mix-up. Until 2026-12-22 the second reading behind an
+    "and" stood with its own word alone: "The selection plates have 300 mg/L timentin." was held back, with "100 mg/L
+    kanamycin and 300 mg/L timentin" in the note (a rehearsal with the real model). And two samples told apart by a
+    number were one to it: "QR17 was 95 ng/µL" went by, where the 95 was QR18's."""
+
+    RIGHT = {
+        "Moved the explants to selection with 100 mg/L kanamycin and 300 mg/L timentin.": (
+            "Your notes say the selection plates have 300 mg/L timentin.",
+            "The selection has 300 milligrams per liter of timentin.",
+            "The selection plates have 100 mg/L kanamycin and 300 mg/L timentin."),
+        "Poured selection medium with 100 mg/L kanamycin, 300 mg/L timentin and 2 mg/L BAP.": (
+            "The selection medium has 2 mg/L BAP.", "The selection medium has 300 mg/L timentin."),
+        "Loaded 5 µL ladder and 10 µL sample on the gel.": (
+            "You loaded 10 µL of sample.", "You loaded 5 µL of ladder."),
+        "Digested 2 µg of pUC19 with 1 µL EcoRI and 1.5 µL HindIII.": ("You digested it with 1.5 µL of HindIII.",),
+        "Weighed 5 g NaCl. 3 g KCl. 1 g MgCl2.": ("You weighed 3 g of KCl.", "You weighed 1 g of MgCl2."),
+        "Diluted the primers to 10 µM and the probe to 5 µM.": ("You diluted the probe to 5 µM.",),
+        "Added 2 µL DNA to the tube, then 18 µL water and 5 µL dye.": (
+            "You added 18 µL of water to the DNA.", "You added 5 µL of dye."),
+        "Set up the ligation with 3 µL insert, 1 µL vector and 13 µL water.": (
+            "You used 13 µL of water in the ligation.", "The ligation had 1 µL of vector."),
+        "QR17 was 212 ng/µL and QR18 was 95 ng/µL.": ("QR17 was 212 ng/µL.", "Your QR18 prep was at 95 ng/µL."),
+        "Plate 3 got 5 mL and plate 4 got 10 mL.": ("Plate 3 got 5 mL.", "Plate 4 got 10 mL."),
+        "Infiltrated benthamiana with GV3101 at OD 0.5 and EHA105 at OD 0.8.": (
+            "You infiltrated benthamiana with EHA105 at OD 0.8.", "The benthamiana got GV3101 at an OD of 0.5."),
+        "Resuspended QR17 to OD600 0.4 and p19 to OD600 0.1, then mixed 5 mL of each.": (
+            "QR17 was at an OD of 0.4.", "You resuspended p19 to an OD600 of 0.1.", "You mixed 5 mL of each."),
+    }
+    MIXED_UP = {
+        "Moved the explants to selection with 100 mg/L kanamycin and 300 mg/L timentin.": (
+            "The selection plates have 300 mg/L kanamycin.", "The timentin is at 100 mg/L."),
+        "Poured selection medium with 100 mg/L kanamycin, 300 mg/L timentin and 2 mg/L BAP.": (
+            "The selection medium has 2 mg/L kanamycin.", "The BAP is at 300 mg/L."),
+        "Loaded 5 µL ladder and 10 µL sample on the gel.": (
+            "You loaded 10 µL of ladder.", "You loaded 5 µL of sample."),
+        "Mixed 5 mL of 1 M Tris with 45 mL water.": ("You used 45 mL of Tris.",),
+        "Set up the ligation with 3 µL insert, 1 µL vector and 13 µL water.": (
+            "The ligation had 3 µL of vector.", "You used 13 µL of insert."),
+        "QR17 was 212 ng/µL and QR18 was 95 ng/µL.": ("QR17 was 95 ng/µL.", "QR18 came in at 212 ng/µL."),
+        "QR seventeen was 212 ng/µL and QR eighteen was 95 ng/µL.": ("QR17 was 95 ng/µL.",),
+        "Plate 3 got 5 mL and plate 4 got 10 mL.": ("Plate 3 got 10 mL.", "You gave 5 mL to plate 4."),
+        "Infiltrated benthamiana with GV3101 at OD 0.5 and EHA105 at OD 0.8.": (
+            "GV3101 was at OD 0.8.", "You infiltrated EHA105 at OD 0.5."),
+        "Resuspended QR17 to OD600 0.4 and p19 to OD600 0.1, then mixed 5 mL of each.": (
+            "QR17 was at an OD of 0.1.", "You resuspended p19 to OD 0.4."),
+        "The first prep gave 212 ng/µL and the second gave 95 ng/µL.": ("The second gave 212 ng/µL.",),
+        # what comes before a reading with nothing behind it is its own word, not the row's
+        "Moved 3 plates to kan 100 mg/L and 4 plates to hyg 25 mg/L.": ("The kan plates have 25 mg/L.",),
+        # and what has a verb or a place of its own is no second item
+        "The old ladder took 5 µL and 10 µL went to the new one.": ("The old ladder took 10 µL.",),
+        "Gave the old plate 5 µL IPTG and 10 µL IPTG to the new one.": ("The old plate got 10 µL.",),
+        "Sterilized the seeds in 20 mL and rinsed them in 50 mL water.": ("You sterilized them in 50 mL.",),
+    }
+
+    def test_what_a_note_says_may_be_said(self):
+        for note, right in self.RIGHT.items():
+            for said in right:
+                with self.subTest(said, note=note):
+                    self.assertEqual(beside.moved_a_number(said, note), "")
+
+    def test_and_a_mix_up_may_not(self):
+        for note, wrong in self.MIXED_UP.items():
+            for said in wrong:
+                with self.subTest(said, note=note):
+                    self.assertNotEqual(beside.moved_a_number(said, note), "")
+
+
+class ReadingsOfAnotherKind(unittest.TestCase):
+    """An amount says nothing against an OD of the same plant. "How much timentin is in the selection plates?" was answered
+    "I've left the numbers out": the notes had the tomato at OD 0.4, and the model's sentence had the tomato in it."""
+
+    TWO_DAYS = ("the notebook, 2026-12-02\n## 10:05\n\nStarted the tomato cotyledon transformation with EHA105 carrying "
+                "QR17. OD at 0.4, 20 minutes.\n\n## 16:40\n\nMoved the explants to selection with 100 mg/L kanamycin and "
+                "300 mg/L timentin.\n\nthe notebook, 2026-12-21\n## 15:20\n\nInfiltrated four benthamiana with GV3101 "
+                "QR17 at OD 0.5, two leaves each.")
+
+    def test_a_number_with_its_own_word_is_said(self):
+        for said in ("Your notes say the tomato selection plates have 300 milligrams per liter of timentin.",
+                     "For the tomato you used 100 mg/L kanamycin.", "The tomato selection has 300 mg/L.",
+                     "You used timentin at 300 mg/L for the tomato transformation with EHA105."):
+            with self.subTest(said):
+                self.assertEqual(beside.moved_a_number(said, self.TWO_DAYS), "")
+
+    def test_on_the_wrong_thing_it_is_not(self):
+        for said in ("You infiltrated benthamiana at OD 0.4.", "The tomato was at OD 0.5.",
+                     "The selection plates have 300 mg/L kanamycin.", "The benthamiana got 300 mg/L."):
+            with self.subTest(said):
+                self.assertNotEqual(beside.moved_a_number(said, self.TWO_DAYS), "")
+
+    def test_a_volume_to_make_is_of_whatever_they_were_at(self):
+        """"And for a liter?" has no word beside it, and the Tris had stood at 50 mM."""
+        asked = "How do I make 500 milliliters of 50 millimolar Tris?\nAnd for a liter?"
+        self.assertEqual(beside.moved_a_number("For a liter of 50 millimolar Tris, weigh out 6.06 grams.", asked), "")
+
+
 if __name__ == "__main__":
     unittest.main()

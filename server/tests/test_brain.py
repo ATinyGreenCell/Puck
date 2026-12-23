@@ -8,7 +8,7 @@ import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from puck_server import tiiny_brain
+from puck_server import quickparse, tiiny_brain
 from puck_server.brain import Conversation
 from puck_server.tiiny_brain import MORE, TiinyBrain, check_extraction
 
@@ -187,7 +187,7 @@ class Brain(unittest.IsolatedAsyncioTestCase):
         said = await self.ask("How much unobtainium chloride do I weigh for 100 milliliters of 1 molar?")
         self.assertEqual(said, ["What's the molecular weight? It's on the bottle."])
         said = await self.ask("The molecular weight is 120.")  # read together with the question
-        self.assertEqual(said, ["Weigh out 12 grams."])
+        self.assertEqual(said, ["Weigh out 12 grams, using 120 grams per mole."])
 
     async def test_which_hydrate_is_asked_then_calculated(self):
         said = await self.ask("How much magnesium chloride do I weigh for 100 milliliters of 1 molar?")
@@ -204,16 +204,16 @@ class Brain(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreadable_molarity_is_asked_for_then_calculated(self):
         said = await self.ask("What's the molarity of 6 grams of unobtainium per liter?")
-        self.assertEqual(said, [tiiny_brain.MOLARITY_ASK])
+        self.assertEqual(said, [quickparse.WEIGHT_ASK])      # (the mass and the volume were said)
         self.assertEqual(self.bridge.requests, [], "the model is never asked to do the maths")
         said = await self.ask("Its molecular weight is 250.")
-        self.assertEqual(said, ["That's 24 millimolar."])
+        self.assertEqual(said, ["That's 24 millimolar, using 250 grams per mole."])
 
     async def test_checked_extraction_is_calculated(self):
         self.bridge.extract = {"applies": True, "molecular_weight": 58.44, "concentration": 1,
                                "concentration_unit": "M", "volume": 500, "volume_unit": "mL"}
         said = await self.ask("Weigh what for 1 molar in 500 milliliters, molecular weight 58.44 and 2 more?")
-        self.assertEqual(said, ["Weigh out 29.2 grams."])
+        self.assertEqual(said, ["For 500 milliliters: weigh out 29.2 grams."])   # (the 2 went into nothing: say so)
 
     async def test_extraction_failure_is_not_answered_by_free_chat(self):
         self.bridge.extract = "null"
@@ -233,7 +233,7 @@ class CheckExtraction(unittest.TestCase):
         args = {"molecular_weight": 58.44, "concentration": 5, "concentration_unit": "mM",
                 "volume": 100, "volume_unit": "mL"}
         self.assertEqual(check_extraction(args, "5 millimoles in 100 mL, molecular weight 58.44"),
-                         "Which units was that in?")
+                         "Which units was the 5 in?")
 
     def test_kilobases_and_defaults(self):
         args = {"vector_ng": 50, "vector_bp": 3000, "insert_bp": 1000, "ratio": 3}

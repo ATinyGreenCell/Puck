@@ -17,7 +17,7 @@ check's reply, on either listener: only that puck can open them, so no password 
 the clear, and a fake server on someone else's network can't hand it networks or a new way home."""
 
 import base64
-import collections
+import bisect
 import hashlib
 import hmac
 import ipaddress
@@ -29,6 +29,8 @@ import secrets
 import subprocess
 import threading
 import time
+from array import array
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -39,7 +41,21 @@ log = logging.getLogger("puck.away")
 
 KEY = re.compile(r"[0-9a-f]{64}")
 NONCE = re.compile(r"[0-9a-f]{32}")
-PROOFS_KEPT = 256   # nonces remembered per paired body, against a proof played back (proof_ok)
+# A watch's voice token at home is made for one config check (token_for_check). It opens the voice channel for this long
+# after it: the watch does so at once, and by its own time limits within 20 s of asking, however slow the link. One
+# question asks at the address set up, at the one last found and at each one announced, side by side: this many tokens
+# may be out for one device, and past that the oldest goes.
+CHECK_TOKEN_S = 120
+CHECK_TOKENS_KEPT = 8
+# What a paired body has shown of itself, written beside its key and true until it is paired again (Away.show):
+#   proves         it can prove its key at home: what a check without a proof says of it isn't kept any more
+#   token_a_check  it asks before it opens a voice channel, every time (a watch): it gets a token for each check
+#   sealed         it can work that token out itself: it is never sent one again (sealed_token)
+SHOWN = ("proves", "token_a_check", "sealed")
+# A watch says that it can by beginning its X-Puck-Nonce with these digits, and 20 random ones after them. Its proof is
+# made over that number, so nobody on the way can take the wish out of it; and a server that doesn't know the wish takes
+# it for a number like any other. (An older app's begins so by chance once in 2**48.)
+SEALED_NONCE = "5ea1ed5ea1ed"
 TOKEN = re.compile(r"[0-9a-f]{32}")
 EXPIRES = re.compile(r"[0-9]{1,12}")
 MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
@@ -142,6 +158,43 @@ def _read_json(path: Path, default):
         return default
 
 
+class UsedOnce:
+    """The numbers (X-Puck-Nonce) proofs of a key came with, each taken once and never again: a line each in the file,
+    and 8 bytes each in memory (a puck on its charger asks every two minutes: a quarter of a million a year). They were
+    kept in memory alone, 256 a device, so a proof overheard on the home Wi-Fi was good again after 256 more, or once
+    Puck had restarted (2026-12-22)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._unwritten: list[int] = []
+        try:
+            text = path.read_text(encoding="ascii", errors="replace")
+        except FileNotFoundError:
+            text = ""
+        except OSError as e:
+            log.error("can't read %s (%s): a proof used before this start could be played back", path.name, e)
+            text = ""
+        self._used = array("Q", sorted(int(x, 16) for x in text.split() if re.fullmatch(r"[0-9a-f]{16}", x)))
+
+    def first_time(self, nonce: str) -> bool:
+        number = int(nonce[-16:], 16)   # (half of it tells them apart: one in 2**64 is taken for another)
+        at = bisect.bisect_left(self._used, number)
+        if at < len(self._used) and self._used[at] == number:
+            return False
+        self._used.insert(at, number)
+        self._unwritten.append(number)
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with open(fd, "w", encoding="ascii") as f:   # (a new line first: one cut short spoils no other)
+                f.write("".join(f"\n{n:016x}" for n in self._unwritten))
+            self._unwritten.clear()
+        except OSError as e:
+            if len(self._unwritten) == 1:   # (said once, until it works again: they are all written then)
+                log.warning("couldn't write to %s (%s): a proof used now could be played back after a restart",
+                            self.path.name, e)
+        return True
+
+
 def _secret(path: Path) -> bytes:
     try:
         text = path.read_text().strip()
@@ -176,6 +229,26 @@ def tailscale_name() -> str | None:
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
     return name if _HOSTNAME.fullmatch(name) and name.endswith(".ts.net") else None
+
+
+def _targets(config) -> Iterator[str]:
+    """Where a serve configuration leads, however deep in it that is said ("Proxy": "http://127.0.0.1:8443"): every
+    string but the keys, which are what it is asked at."""
+    if isinstance(config, str):
+        yield config
+    for value in config.values() if isinstance(config, dict) else config if isinstance(config, list) else ():
+        yield from _targets(value)
+
+
+def tailscale_leads_to(port: int) -> bool | None:
+    """Whether Tailscale leads anybody to this port of this machine: the internet (Funnel), or only one's own devices
+    (Serve). None when it can't say."""
+    try:
+        out = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, timeout=5,
+                             check=True).stdout
+        return any(re.search(rf"(?:^|:){port}(?:/|$)", to) for to in _targets(json.loads(out)))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def wifi_ssid() -> str | None:
@@ -222,11 +295,15 @@ class Away:
         self.configured_host = host
         self._detect = detect
         self._detected: str | None = None
+        self.port = 0                         # its listener's (app.start_away_listener)
+        self._led_to: bool | None = None      # whether Tailscale leads anybody to it (None: it can't say)
+        self.came_in = False                  # whether somebody came to it through a proxy, whichever that was
         self.secret = _secret(data_dir / "away_secret")
         self.keys_file = data_dir / "puck_keys.json"
         self.wifi_file = data_dir / "wifi.json"
         self.home_file = data_dir / "home_wifi.json"
         self.keys: dict[str, dict] = self._load_keys()
+        self._still_in_file: set[str] = set()   # unpaired, but the file couldn't be written: a restart would undo it
         self.pending: dict[str, list[dict]] = {}
         self.contested: dict[str, float] = {}  # device -> when a key for it was turned away
         self._warned: dict[str, tuple[float, int]] = {}  # kind -> (last logged, how many not)
@@ -234,7 +311,9 @@ class Away:
         self._home_wifi: str | None = home.get("ssid") if isinstance(home, dict) else None
         self._wifi_cache: tuple[tuple, dict] | None = None
         self._thread: threading.Thread | None = None
-        self._proofs: dict[str, collections.OrderedDict] = {}   # device -> the nonces its proofs came with (proof_ok)
+        self._proofs = UsedOnce(data_dir / "proofs_used")   # the nonces proofs came with (proof_ok)
+        # device -> the voice tokens out for its config checks at home: the address each was given to, and until when
+        self._check_tokens: dict[str, dict[str, tuple[str, float]]] = {}
 
     # -- this machine
 
@@ -245,7 +324,7 @@ class Away:
             return
 
         def loop() -> None:
-            next_name = next_home = 0.0
+            next_name = next_home = next_led = 0.0
             while True:
                 now = time.monotonic()
                 if not self.configured_host and now >= next_name:
@@ -254,6 +333,11 @@ class Away:
                         log.info("away from home, the puck reaches this server at https://%s/", name)
                     self._detected = name or self._detected
                     next_name = now + (DETECT_EVERY_S if name else DETECT_RETRY_S)
+                if self._detected and now >= next_led:
+                    led, self._led_to = self._led_to, tailscale_leads_to(self.port)
+                    if led and self._led_to is False:
+                        self.came_in = False   # (by the way in that has just been shut)
+                    next_led = now + DETECT_RETRY_S
                 if now >= next_home:
                     ssid = wifi_ssid()
                     if ssid and ssid != self._home_wifi:
@@ -276,6 +360,12 @@ class Away:
     def host(self) -> str | None:
         return self.configured_host or self._detected
 
+    def reached(self) -> bool:
+        """Whether anybody can come in from outside, for all this machine knows: it was told the way in, somebody came by
+        one, or Tailscale leads here. (The listener is up on every install, and a tailnet name says nothing either: the
+        dashboard is served by it where Puck itself stays at home.)"""
+        return bool(self.configured_host or self.came_in or self._detected and self._led_to is not False)
+
     def ota_url(self) -> str:
         host = self.host()
         return f"https://{host}/xiaozhi/ota/" if host else ""
@@ -295,11 +385,28 @@ class Away:
         keys = {}
         for device, info in (raw.items() if isinstance(raw, dict) else ()):
             if MAC.fullmatch(str(device)) and isinstance(info, dict) and KEY.fullmatch(str(info.get("key"))):
-                keys[device] = {"key": info["key"], "paired": str(info.get("paired", ""))}
+                keys[device] = {"key": info["key"], "paired": str(info.get("paired", "")),
+                                **{what: True for what in SHOWN if info.get(what) is True}}
         return keys
 
     def _save_keys(self) -> None:
         _write_private(self.keys_file, json.dumps(self.keys, indent=2) + "\n")
+        self._still_in_file.clear()
+
+    def shown(self, device: str, what: str) -> bool:
+        return (self.keys.get(device) or {}).get(what) is True
+
+    def show(self, device: str, *what: str) -> None:
+        """A paired body has shown this of itself (SHOWN), in a config check that proved its key. From then on it is
+        held to it, after a restart too: what is less safe is no longer taken for it, whoever asks."""
+        if device not in self.keys or all(self.shown(device, w) for w in what):
+            return
+        self.keys[device].update({w: True for w in what})
+        try:
+            self._save_keys()
+        except OSError as e:
+            log.warning("couldn't write down what %s has shown (%s, %s): it holds until a restart", device,
+                        ", ".join(what), e)
 
     def key_for(self, device: str) -> str | None:
         info = self.keys.get(device)
@@ -373,7 +480,7 @@ class Away:
     def approve(self, code: str, device: str = "", replace: bool = False) -> str:
         """Pair the pending key with this code (and device, if given). Returns the device paired.
         A puck that is paired already keeps its key unless replace=True. Raises ValueError saying
-        why not."""
+        why not, and OSError when it can't be written down: then nothing has changed."""
         code = code.strip().upper().replace(" ", "").replace("-", "")
         if not CODE.fullmatch(code):
             raise ValueError("the code is the 6 characters the puck shows, e.g. 4F2A91")
@@ -394,8 +501,14 @@ class Away:
             raise ValueError(f"more than one key has asked to pair as {device} in the last day, so "
                              "someone else may be trying to pair as your puck. Run puck-net unpair "
                              f"{device}, wait for the puck to ask again, and compare its code.")
+        before = dict(self.keys)
         self.keys[device] = {"key": entry["key"], "paired": time.strftime("%Y-%m-%d %H:%M:%S")}
-        self._save_keys()
+        try:
+            self._save_keys()
+        except OSError:
+            self.keys = before   # (or a restart would undo it, and take the key it replaced again)
+            raise
+        self._check_tokens.pop(device, None)
         self.pending.pop(device, None)
         log.info("paired %s (code %s)", device, code)
         return device
@@ -408,10 +521,14 @@ class Away:
         return n
 
     def unpair(self, device: str) -> bool:
+        """Its key opens nothing from here on, whatever becomes of the file. Raises OSError when that couldn't be
+        written: a restart would pair it again, so it is there to be unpaired until it is."""
         self.pending.pop(device, None)
         self.contested.pop(device, None)
-        if self.keys.pop(device, None) is None:
+        self._check_tokens.pop(device, None)
+        if self.keys.pop(device, None) is None and device not in self._still_in_file:
             return False
+        self._still_in_file.add(device)
         self._save_keys()
         log.info("unpaired %s: it can't come in from away until it is paired again", device)
         return True
@@ -433,13 +550,55 @@ class Away:
         """A paired body's voice token at home. Its own, like voice_token, and void the same way, but not that
         one: the reply that hands it over travels the LAN in plain HTTP, and what is overheard there must
         not also open the way in through Funnel. `proved=False`: the one a config check without a proof of the key
-        gets (an older watch app's, at home): it opens the channel, but nothing only the key may do (fixes/)."""
+        gets (an older watch app's, at home): it opens the channel, but nothing only the key may do (fixes/).
+
+        Both stay the same for as long as the pairing lasts. The bench puck needs that: it keeps the one it got as it
+        started. A watch that proves its key gets token_for_check instead."""
         key = self.key_for(device)
         return self._mac("lan voice" if proved else "lan voice unproven", device, key) if key else ""
 
     def lan_token_ok(self, device: str, token: str, proved: bool = True) -> bool:
+        if proved and self.shown(device, "token_a_check"):
+            return False
         expected = self.lan_token(device, proved)
         return bool(expected) and TOKEN.fullmatch(token) is not None and hmac.compare_digest(expected, token)
+
+    def token_for_check(self, device: str, address: str) -> str:
+        """A paired watch's voice token at home, for the config check being answered and no other. The lasting one goes
+        over the Wi-Fi in plain HTTP twice a conversation, and whoever overheard one conversation was that watch from
+        then on: at home, off it and after a restart (2026-12-22). This one is random, and opens the channel for
+        CHECK_TOKEN_S, from the address that asked, until a channel it opened has said hello (spend). Until then it
+        may do so again: when a connection breaks as it opens, the watch's HTTP client sends the same request twice."""
+        token = secrets.token_hex(16)
+        self._give_out(device, token, address)
+        return token
+
+    def sealed_token(self, device: str, address: str, nonce: str) -> str:
+        """The same for a watch that works its token out itself (SEALED_NONCE): it is sent only a salt, returned here,
+        and its token is the hex of HMAC-SHA256(key, "voice:<nonce>\\n<Device-Id>\\n<salt>"). A proof is as good from
+        whoever passes it on, and on a strange Wi-Fi the watch sends its own to whatever has the address it was set up
+        with: a stand-in there handed it to the real Puck, and got the watch's token (2026-12-22)."""
+        salt = secrets.token_hex(16)
+        token = hmac.new(bytes.fromhex(self.keys[device]["key"]), f"voice:{nonce}\n{device}\n{salt}".encode(),
+                         hashlib.sha256).hexdigest()
+        self._give_out(device, token, address)
+        return salt
+
+    def _give_out(self, device: str, token: str, address: str) -> None:
+        now = time.monotonic()
+        out = {t: w for t, w in self._check_tokens.get(device, {}).items() if now < w[1]}
+        while len(out) >= CHECK_TOKENS_KEPT:
+            del out[next(iter(out))]
+        out[token] = (address, now + CHECK_TOKEN_S)
+        self._check_tokens[device] = out
+
+    def check_token_ok(self, device: str, token: str, address: str) -> bool:
+        return any(same(token, t) and address == to and time.monotonic() < until
+                   for t, (to, until) in self._check_tokens.get(device, {}).items())
+
+    def spend(self, device: str, token: str) -> None:
+        """A channel opened with this token has said hello: it opens no other."""
+        self._check_tokens.get(device, {}).pop(token, None)
 
     def sign(self, path: str, device: str, now: float | None = None) -> str:
         expires = str(int((time.time() if now is None else now) + DOWNLOAD_TTL_S))
@@ -557,22 +716,14 @@ class Away:
     def proof_ok(self, device: str, nonce: str, proof: str) -> bool:
         """A paired body proving, in a config check on a LAN, that it holds its key (X-Puck-Proof): the hex of
         HMAC-SHA256(key, "proof:<nonce>\\n<Device-Id>"), with the nonce it sent beside it (X-Puck-Nonce, 32 hex digits).
-        A nonce it has used before is refused, so a proof overheard on one network can't be played back on another (as
-        long as the server runs: the ones it remembers go with a restart)."""
+        A nonce that was used before is refused, so a proof overheard once can't be played back, on this network or
+        another, before a restart or after it (UsedOnce)."""
         key = self.key_for(device)
         if key is None or not NONCE.fullmatch(nonce or "") or not isinstance(proof, str):
             return False
         expected = hmac.new(bytes.fromhex(key), b"proof:" + nonce.encode() + b"\n" + device.encode("utf-8", "surrogateescape"),
                             hashlib.sha256).hexdigest()
-        if not same(proof.strip().lower(), expected):
-            return False
-        used = self._proofs.setdefault(device, collections.OrderedDict())
-        if nonce in used:
-            return False
-        used[nonce] = True
-        while len(used) > PROOFS_KEPT:
-            used.popitem(last=False)
-        return True
+        return same(proof.strip().lower(), expected) and self._proofs.first_time(nonce)
 
     def reply(self, device: str, reported) -> dict:
         """The "puck_net" part of a config check's reply: whether this puck is paired, and when what

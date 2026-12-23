@@ -33,7 +33,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 
-from . import trace
+from . import pdftext, trace
 
 log = logging.getLogger(__name__)
 
@@ -78,8 +78,7 @@ MAX_PDF_BYTES = 60 * 1024 * 1024
 # The words of the paper, written beside it so that a question can find them. A paper that is only a
 # link is a paper nobody here can read: on 2026-12-17 Puck was answering a question about a method out
 # of 600 characters of a search result while the paper's methods section sat unopened.
-READABLE = "pdftotext"        # poppler-utils
-READ_TIMEOUT_S = 60.0
+READ_TIMEOUT_S = 60.0         # by pdftotext, from poppler (pdftext.program)
 MAX_PAPER_CHARS = 400_000     # about 150 pages of text; the search reads what it needs of it
 MAX_ANSWER_BYTES = 4 * 1024 * 1024
 MAX_QUERY_CHARS = 300
@@ -103,7 +102,10 @@ ALSO_CALLED = {
 _LEADING = re.compile(r"^(?:on|about|for|regarding|re|covering|concerning|of|to do with|related to|"
                       r"that covers|which covers|dealing with)\b[\s,:-]*", re.I)
 _STOPWORDS = frozenset("a an the of in on for and or with to from by at is are was were be been "
-                       "this that these those paper papers article study".split())
+                       "this that these those paper papers article study "
+                       "as it its we us he do does if so no not up et al".split())
+_A_YEAR = re.compile(r"(?<!\d)(?:1[89]|20)\d\d(?!\d)")
+SURE = 0.5   # relevance: no more of what they asked for than this, and Puck says "the closest I found"
 
 
 def search_words(asked: str) -> str:
@@ -118,17 +120,27 @@ def search_words(asked: str) -> str:
 
 
 def _keywords(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in _STOPWORDS}
+    """(Words of two letters as well, Li and Wu write papers; and without accents, Müller is Muller in a catalogue.)"""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+    return {w for w in re.findall(r"[a-z]{2,}", plain) if w not in _STOPWORDS}
 
 
 def relevance(paper: Paper, asked: str) -> float:
-    """How much of what they asked for is in the title: a paper that shares none of their words
-    is the wrong paper, however free it is."""
-    wanted = _keywords(asked)
-    if not wanted:
-        return 0.0
-    title = _keywords(paper.title)
-    return len(wanted & title) / len(wanted)
+    """How much of what they asked for the paper has: in its title, or in who wrote it and when. A paper that
+    shares none of their words is the wrong paper, however free it is. Only the title counted at first: "the Mullis
+    1987 paper" was a guideline on falls in hospitals, and the paper on Arabidopsis thaliana lost to a painted thale cress, a
+    name search_words had put in itself (an audit, 2026-12-22)."""
+    title, left = _keywords(paper.title), asked.lower()
+    wanted, had = 0, 0.0
+    for common, proper in ALSO_CALLED.items():
+        if common in left or proper.lower() in left:   # one thing, by either of its names
+            left = left.replace(common, " ").replace(proper.lower(), " ")
+            wanted += 1
+            had += max(len(names & title) / len(names) for names in (_keywords(common), _keywords(proper)))
+    words, years = _keywords(left), set(_A_YEAR.findall(left))
+    wanted += len(words) + len(years)
+    had += len(words & (title | _keywords(" ".join(paper.authors)))) + (str(paper.year) in years)
+    return had / wanted if wanted else 0.0
 
 
 class PaperTrouble(RuntimeError):
@@ -147,6 +159,7 @@ class Paper:
     open_access: bool = False
     source: str = ""          # which catalogue said so
     saved: Path | None = None  # the copy on disk, once it is fetched
+    unread: str = ""          # why its words couldn't be read out of that copy, as Puck says it
 
     @property
     def first_author(self) -> str:
@@ -172,23 +185,10 @@ def _clean(value: object, limit: int = 300) -> str:
     """A string from a web service, fit to speak, write in a file and put in a log line."""
     if not isinstance(value, str):
         return ""
-    text = unicodedata.normalize("NFC", value)
+    text = re.sub(r"\ue00b\ue008([-−–]?\d{1,3})\ue009", r"^\1", unicodedata.normalize("NFC", value))   # (as in lookup.py)
     text = "".join(c for c in text if c.isprintable() or c == " ")
+    text = re.sub(r"<sup>\s?([-−–]?\d{1,3})\s?</sup>", r"^\1", text, flags=re.I)   # "10^6 cells", not 106
     return re.sub(r"\s+", " ", _TAG.sub("", text)).strip()[:limit]
-
-
-_LINE_BREAK_HYPHEN = re.compile(r"(\w)-\n(\w)")
-_HARD_WRAP = re.compile(r"(?<=[^.!?:;\n])\n(?=[a-z(])")
-_BLANK_RUN = re.compile(r"\n{3,}")
-
-
-def _tidy(text: str) -> str:
-    """What pdftotext gives, made readable: words broken across a line joined, a paragraph put back on
-    one line, page furniture thinned. The figures and the references stay: a question may be about them."""
-    text = text.replace("\f", "\n\n").replace("\u00ad", "")
-    text = _LINE_BREAK_HYPHEN.sub(r"\1\2", text)
-    text = _HARD_WRAP.sub(" ", text)
-    return _BLANK_RUN.sub("\n\n", text).strip()
 
 
 def _doi(value: object) -> str:
@@ -312,7 +312,9 @@ class Papers:
             title = _clean(work.get("title"))
             if not title:
                 continue
-            authors = [_clean(a.get("fullName"), 80) for a in (work.get("authorList") or {}).get("author", [])[:12]
+            # ("Mullis KB" there: the family name last, as OpenAlex has it, or Puck says "KB et al., 1987")
+            authors = [re.sub(r"^(.+) ([A-Z]{1,3})$", r"\2 \1", _clean(a.get("fullName"), 80))
+                       for a in (work.get("authorList") or {}).get("author", [])[:12]
                        if isinstance(a, dict) and _clean(a.get("fullName"), 80)]
             doi = _doi(work.get("doi"))
             pmcid = _clean(work.get("pmcid"), 20)
@@ -360,8 +362,8 @@ class Papers:
             results += found
             log.info("%s: %d papers for %r (%d with a free copy)", name, len(found), query[:80],
                      sum(1 for p in found if p.pdf_url))
-            if any(p.pdf_url for p in found):
-                break   # a free copy already: no need to ask the next one
+            if any(p.pdf_url and relevance(p, asked) > SURE for p in found):
+                break   # a free copy of it already: no need to ask the next one
         if not answered:
             raise PaperTrouble("no paper catalogue answered")
         return merge(results, asked)
@@ -386,6 +388,7 @@ class Papers:
         path = self.folder / f"{slug(paper)}.pdf"
         if path.exists() and path.stat().st_size > 0:
             paper.saved = path
+            await self.read_out(paper)   # (it may have come while nothing here could read it)
             return path
         part = path.with_suffix(".part")
         try:
@@ -472,32 +475,24 @@ class Papers:
         out = pdf.with_suffix(".md")
         if out.exists() and out.stat().st_size > 0:
             return out
-        try:
-            done = await asyncio.create_subprocess_exec(
-                READABLE, "-q", "-enc", "UTF-8", str(pdf), "-",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                raw, _ = await asyncio.wait_for(done.communicate(), READ_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                done.kill()
-                log.warning("%s: %s took longer than %.0f s", paper.cite(), READABLE, READ_TIMEOUT_S)
-                return None
-        except (OSError, ValueError) as e:
-            log.warning("couldn't run %s: %s", READABLE, e)
+        paper.unread = CANT_READ_PDFS if pdftext.missing() else CANT_READ_IT
+        words = await _text_of(pdf)
+        if words is None:
             return None
-        words = _tidy(raw.decode("utf-8", "replace"))[:MAX_PAPER_CHARS]
-        if len(words) < 400:     # a scan, or a PDF that is all figures
+        if len(words) < A_TEXT:     # a scan, or a PDF that is all figures
             log.info("%s: no text to read in that PDF (%d characters)", paper.cite(), len(words))
+            paper.unread = NO_TEXT_IN_IT
             return None
         head = f"# {paper.title}\n\n{paper.cite()}\n"
         if paper.doi:
             head += f"DOI: {paper.doi}\n"
-        head += f"Read out of {pdf.name} on {date.today()}.\n\n"
+        head += pdftext.head(pdf.name, date.today()) + "\n\n"
         try:
             out.write_text(head + words, encoding="utf-8")
         except OSError as e:
             log.warning("%s: couldn't write the text: %s", paper.cite(), e)
             return None
+        paper.unread = ""
         log.info("%s: %d characters of it are now searchable (%s)", paper.cite(), len(words), out.name)
         return out
 
@@ -530,9 +525,127 @@ class Papers:
             return None
 
 
+# A paper that is saved but can't be read is said to be: on the Tiiny box, which had no pdftotext, Puck went on saving
+# papers for three days and answered questions about them from anything else (found 2026-12-22).
+CANT_READ_PDFS = "But I can't read PDFs here, so I can't answer questions about it."
+NO_TEXT_IN_IT = "But that PDF has no text in it, only pictures of its pages, so I can't answer questions about it."
+CANT_READ_IT = "But I couldn't read that PDF, so I can't answer questions about it."
+A_TEXT = 400                  # characters: less than this is a scan, or a PDF that is all figures
+
+
+def can_read() -> bool:
+    """Whether PDFs can be read here. Said in the log if not: asked once, at the start (app.py)."""
+    if pdftext.missing():
+        log.warning("%s isn't here: the papers Puck fetches are saved, but they can't be read, and no question can be "
+                    "answered from them (apt install poppler-utils, or say where it is with PUCK_PDFTOTEXT)",
+                    pdftext.program())
+        return False
+    return True
+
+
+async def _text_of(pdf: Path) -> str | None:
+    """The words of a PDF as they are printed (pdftext.py), or None when it couldn't be read."""
+    try:
+        done = await asyncio.create_subprocess_exec(*pdftext.command(str(pdf)), stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL)
+        try:
+            raw, _ = await asyncio.wait_for(done.communicate(), READ_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            done.kill()
+            log.warning("%s: pdftotext took longer than %.0f s", pdf.name, READ_TIMEOUT_S)
+            return None
+    except (OSError, ValueError) as e:
+        log.warning("couldn't run pdftotext: %s", e)
+        return None
+    words = await asyncio.to_thread(pdftext.words, raw.decode("utf-8", "replace"))
+    return words if len(words) <= MAX_PAPER_CHARS else words[:MAX_PAPER_CHARS].rpartition("\n")[0]
+
+
+def _head_from_the_list(folder: Path, pdf: Path) -> str:
+    """The head of a paper's text (Papers.read_out) as the reading list has it, or its file's name for one put there
+    by hand."""
+    try:
+        text = (folder / "reading-list.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    entry = next((e for e in re.split(r"(?m)^## ", text)[1:] if f"\n- PDF: `{pdf.name}`" in e), "")
+    title, _, rest = entry.partition("\n")
+    cite = re.search(r"(?m)^- (?!DOI:|Link:|PDF:)(.+?)(?:, \*.*\*)?$", rest)
+    doi = re.search(r"(?m)^- DOI: \[([^\]\n]+)\]", rest)
+    return f"# {title.strip() or pdf.stem.replace('-', ' ')}\n\n" + (f"{cite[1]}\n" if cite else "") + \
+        (f"DOI: {doi[1]}\n" if doi else "")
+
+
+async def read_again(folder: Path) -> int:
+    """The papers here that have no text yet (they came while there was no pdftotext, or were put there by hand), and
+    once more those read before 2026-12-22, whose copies had lost the powers and some of the ranges (pdftext.py).
+    Again only a copy that is still word for word what Puck wrote. One with words of yours in it stays as it is, and so
+    does one whose PDF is gone; the numbers in it that may be wrong aren't shown (own.paper_pages)."""
+    def long_words(text: str) -> list[str]:
+        return re.findall(r"[^\W\d_]{4,}", text)   # what the two ways of reading have in common
+
+    async def keep(copy: Path, text: str) -> None:
+        new = copy.with_name(f".{copy.name}.tmp")
+        await asyncio.to_thread(new.write_text, text, encoding="utf-8")
+        new.replace(copy)
+
+    unread, from_before = [], []
+    for pdf in sorted(folder.glob("*.pdf")):
+        copy = pdf.with_suffix(".md")
+        try:
+            if not copy.exists() or not copy.stat().st_size:
+                unread.append(pdf)
+            elif pdftext.from_before(await asyncio.to_thread(copy.read_text, encoding="utf-8", errors="replace")):
+                from_before.append(copy)
+        except OSError as e:
+            log.warning("couldn't look at %s: %s", copy.name, e)
+    if (unread or from_before) and pdftext.missing():
+        log.info("%d papers here can't be read without pdftotext: tried again at the next start",
+                 len(unread) + len(from_before))
+        return 0
+    n = 0
+    for pdf in unread:
+        try:
+            words = await _text_of(pdf)
+            if words is not None and len(words) >= A_TEXT:
+                await keep(pdf.with_suffix(".md"), _head_from_the_list(folder, pdf)
+                           + f"{pdftext.head(pdf.name, date.today())}\n\n{words}")
+                n += 1
+            elif words is not None:
+                log.info("%s: no text to read in that PDF", pdf.name)
+        except OSError as e:
+            log.warning("couldn't read %s: %s", pdf.name, e)
+        await asyncio.sleep(0.5)   # nobody waits for this
+    for copy in from_before:
+        pdf = copy.with_suffix(".pdf")
+        try:
+            old = await asyncio.to_thread(copy.read_text, encoding="utf-8", errors="replace")
+            m = re.search(r"(?m)^Read out of .*$", old)
+            words = await _text_of(pdf)
+            if words is None:
+                log.info("couldn't read %s again: tried again at the next start", pdf.name)
+                continue
+            kept = old[m.end():].strip()
+            before, now = long_words(kept), long_words(words)
+            if abs(len(kept) - MAX_PAPER_CHARS) < 9:   # cut off there: the two end at different words
+                same = min(len(before), len(now)) - 9
+                before, now = before[:same], now[:same]
+            if not now or before != now:
+                log.info("%s isn't as Puck wrote it: left as it is", copy.name)
+                continue
+            await keep(copy, f"{old[:m.start()]}{pdftext.head(pdf.name, date.today())}\n\n{words}")
+            n += 1
+        except OSError as e:
+            log.warning("couldn't read %s again: %s", copy.name, e)
+        await asyncio.sleep(0.5)
+    if n:
+        log.info("%d papers read from their PDFs, with their powers and ranges", n)
+    return n
+
+
 def merge(papers: list[Paper], asked: str = "") -> list[Paper]:
     """One entry per paper (the catalogues overlap), the closest match to what was asked first,
-    then the ones with a free copy, then the newest."""
+    then the ones with a free copy, then the newest. Where none is close, as the catalogue has them."""
     best: dict[str, Paper] = {}
     for paper in papers:
         key = paper.doi.lower() or paper.title.lower()[:120]
@@ -548,17 +661,25 @@ def merge(papers: list[Paper], asked: str = "") -> list[Paper]:
     out = list(best.values())
     # Relevance in steps, not as a fine number: among papers that match what was asked about as
     # well as each other, the free and newer one is the better answer.
-    out.sort(key=lambda p: (-round(relevance(p, asked) * 4), not p.pdf_url, not p.open_access,
-                            -(p.year or 0)))
-    return out
+    named = _keywords(asked)
+
+    def order(place: int) -> tuple:
+        p = out[place]
+        close = round(relevance(p, asked) * 4)
+        by = -close, not named & _keywords(p.first_author)   # ("the Mullis paper": one that begins with Mullis)
+        return by + ((not p.pdf_url, not p.open_access, -(p.year or 0)) if close >= 3 else (place,))
+    return [out[place] for place in sorted(range(len(out)), key=order)]
 
 
-def say_found(paper: Paper, sent: str, more: int = 0) -> str:
+ANOTHER_ONE = "say another one to hear it."
+
+
+def say_found(paper: Paper, sent: str, more: int = 0, sure: bool = True) -> str:
     """What Puck says out loud about what it found and did. `sent` is a whole clause about where
     it went ("it's on your screen", "it's in your papers folder"), so it reads either way."""
-    said = f"{paper.cite()}: {paper.title}."
+    said = f"{'' if sure else 'The closest I found is '}{paper.cite()}: {paper.title}."
     if paper.saved:
-        said += f" There's a free copy, and {sent}."
+        said += f" There's a free copy, and {sent}." + (f" {paper.unread}" if paper.unread else "")
     elif paper.pdf_url:
         said += f" There's a free copy: {sent}."
     elif paper.open_access:
@@ -566,5 +687,5 @@ def say_found(paper: Paper, sent: str, more: int = 0) -> str:
     else:
         said += f" It's paywalled, so there's no PDF, but {sent}."
     if more:
-        said += f" I found {more} other{'s' if more > 1 else ''} too; say another one to hear it."
+        said += f" I found {more} other{'s' if more > 1 else ''} too; {ANOTHER_ONE}"
     return said

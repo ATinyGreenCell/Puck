@@ -43,6 +43,17 @@ def _read(path: str) -> str:
         return ""
 
 
+def in_full(at):
+    """A time as Puck's files have it ("2026-12-22T09:00:00", by this machine's own clock), with its offset from UTC: a
+    page opened in another time zone took it for its own, and was hours out in what was and what will be (2026-12-22).
+    What has an offset, and what is no time (a date, nothing yet), stays as it is."""
+    try:
+        t = datetime.fromisoformat(at)
+    except (TypeError, ValueError):
+        return at
+    return at if t.tzinfo or len(at) <= len("2026-12-22") else t.astimezone().isoformat()
+
+
 def system() -> dict:
     """Load, memory, how long the machine has been up, how warm it is, and how much memory Puck itself holds."""
     meminfo = {m[1]: int(m[2]) * 1024 for m in re.finditer(r"(?m)^(\w+):\s+(\d+) kB", _read("/proc/meminfo"))}
@@ -117,7 +128,7 @@ def sizes(data: Path, notebook: Path, fresh: bool = False) -> dict:
         parts.sort(key=lambda p: -p["bytes"])
         nb, nb_files = _size(notebook)
         return {"data": parts, "data_bytes": sum(p["bytes"] for p in parts), "notebook_bytes": nb,
-                "notebook_files": nb_files, "at": datetime.now().isoformat(timespec="seconds")}
+                "notebook_files": nb_files, "at": datetime.now().astimezone().isoformat(timespec="seconds")}
     return _remembered(f"sizes:{data}:{notebook}", make, fresh)
 
 
@@ -135,7 +146,7 @@ def _when(value: str) -> str | None:
     value = (value or "").strip()
     if value.startswith("@"):
         try:
-            return datetime.fromtimestamp(int(value[1:])).isoformat(timespec="seconds")
+            return datetime.fromtimestamp(int(value[1:])).astimezone().isoformat(timespec="seconds")
         except (ValueError, OverflowError, OSError):
             return None
     return value if value and value not in ("n/a", "0") else None

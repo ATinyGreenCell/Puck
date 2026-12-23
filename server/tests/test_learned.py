@@ -17,9 +17,11 @@ LEARNED = [
 
 class Learned(unittest.TestCase):
     def test_each_sentence_a_fix_taught_is_understood(self):
-        for said, kind in LEARNED:
+        for said, kind, *like in LEARNED:
             with self.subTest(said=said):
                 self.assertEqual(getattr(commands.parse(said), "kind", None), kind)
+                if like:   # (what Puck offered for it, and they said yes to: that very command, the light off, not on)
+                    self.assertEqual(commands.parse(said), commands.parse(like[0]))
 
 
 if __name__ == "__main__":

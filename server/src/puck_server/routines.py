@@ -99,7 +99,7 @@ def _locked():
 def _lines() -> list[str]:
     p = path()
     try:
-        return p.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        return p.read_text(encoding="utf-8-sig", errors=notebook.AS_SAVED).splitlines()
     except OSError:
         return []
 
@@ -322,7 +322,7 @@ def _one(words: str) -> commands.Command | None:
         return None   # (a teaching inside a step is never a step: "...and when I say plates, set..." was one)
     token = _INSIDE.set(True)
     try:
-        cmd = commands.parse(words)
+        cmd = commands.parse_one(words)   # (where one step ends and the next begins is looked for here: steps_of)
     finally:
         _INSIDE.reset(token)
     return cmd if cmd is not None and cmd.then is None else None
@@ -460,8 +460,10 @@ _MEANS_SOMETHING = re.compile(
     r"good night|puck|what|why|how|really|and|so|then|help)")
 
 
-def trigger_trouble(shown: str) -> str:
-    """Why these words -- as said -- can't run a routine, as Puck says it; '' when they can."""
+def trigger_trouble(shown: str, new: bool = False) -> str:
+    """Why these words -- as said -- can't run a routine, as Puck says it; '' when they can. new: it is being taught
+    now, and may not start with an answer to something Puck offers either ("all clear", "print it"). One taught before
+    those were answers (2026-12-22) goes on running: they are only one while Puck waits for one."""
     lower = shown.lower()
     if not lower or not re.search(r"[a-z]", lower):
         return "I didn't catch the words that should start it."
@@ -482,6 +484,8 @@ def trigger_trouble(shown: str) -> str:
               lambda t: commands.parse_lone_duration(t) is not None, lambda t: commands.parse_training(t) is not None,
               lambda t: commands.answer_to_go_on(t) is not None, lambda t: commands.parse_hearing_apply(t) is not None,
               lambda t: commands.parse_protocol_step(t, offered_timer=True, after_step=True) is not None)
+    if new:
+        checks += (commands.answers_some_offer,)
     means = _MEANS_SOMETHING.fullmatch(heard) is not None
     for check in checks:
         if means:
@@ -510,7 +514,7 @@ def teach_one(words: str, steps: list[str], registry=None, today: date | None = 
     """(what Puck says, the routine kept or None)."""
     from . import skills
     shown = _said_as(words)
-    if why := trigger_trouble(shown):
+    if why := trigger_trouble(shown, new=True):
         return why, None
     trigger = key(shown)
     steps = [" ".join(s.split()) for s in steps if s.strip()]

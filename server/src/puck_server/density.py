@@ -14,7 +14,7 @@ volume" means: the ethanol in it, measured as pure liquid at 20 °C, against the
 import logging
 import re
 
-from . import quickparse
+from . import labcalc, quickparse
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +76,8 @@ _DISSOLVING = re.compile(r"\b(?:dissolv\w+|dilut\w+|add\w*|mix\w*|made? up to|to
 _ASKS = re.compile(r"\bhow (?:much|strong|pure)\b|\bwhat (?:percent|percentage|strength|concentration|proof)\b|"
                    r"\bhow many percent\b|\bpercent (?:is|are) (?:it|that|this)\b|\bwhat'?s the (?:strength|percentage)\b", re.I)
 _ASKS_WEIGHT = re.compile(r"\bwhat (?:should|would|does|do)\b[^?.!]{0,40}\b(?:weigh|weight|density)\b|"
-                          r"\b(?:density|weight) (?:of|for)\b|\bhow (?:much|heavy) (?:should|would|does)\b", re.I)
+                          r"\b(?:density|weight) (?:of|for)\b|\bhow (?:much|heavy) (?:should|would|does)\b|"
+                          r"\bhow heavy is\b", re.I)
 _PURE = re.compile(r"\b(?:pure|absolute|anhydrous|200 proof)\b", re.I)
 _PROOF = re.compile(r"\bproof\b", re.I)
 _BY_VOLUME = re.compile(r"\bby volume\b|\bv\s*/\s*v\b|\bvolume percent\b|\babv\b", re.I)
@@ -216,6 +217,11 @@ def _what_it_weighs(said: str, percents: list[float]) -> str | None:
     """The other way round: what a given strength weighs, and what a given volume of it weighs."""
     volumes = [_millilitres(m["v"], m["vu"]) for m in re.finditer(_VOL, said, re.I)]
     volumes = [v for v in volumes if v]
+
+    def that_much(density: float) -> str:   # (0.8 for a milliliter checks no pipette)
+        return "." if len(volumes) != 1 else f", so {labcalc._volume_phrase(volumes[0], 'mL')} weighs " \
+                                             f"{labcalc.fmt(density * volumes[0])} grams."
+
     if len(percents) == 1:
         by_weight = percents[0]
         if _BY_VOLUME.search(said):
@@ -226,14 +232,10 @@ def _what_it_weighs(said: str, percents: list[float]) -> str | None:
         if density is None:
             return None
         how = "by volume" if _BY_VOLUME.search(said) else "by weight"
-        if len(volumes) == 1:
-            return (f"{_said(percents[0])} percent ethanol {how} weighs {density:.3f} grams per milliliter "
-                    f"at {AT_C} degrees Celsius, so {_said(volumes[0])} milliliters weighs "
-                    f"{density * volumes[0]:.1f} grams.")
         return (f"{_said(percents[0])} percent ethanol {how} weighs {density:.3f} grams per milliliter "
-                f"at {AT_C} degrees Celsius.")
+                f"at {AT_C} degrees Celsius{that_much(density)}")
     if not percents and _PURE.search(said):
-        return f"Pure ethanol is {PURE:.3f} grams per milliliter at {AT_C} degrees Celsius."
+        return f"Pure ethanol is {PURE:.3f} grams per milliliter at {AT_C} degrees Celsius{that_much(PURE)}"
     return None
 
 

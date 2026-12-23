@@ -6,9 +6,11 @@ doesn't when it should) is a failure. Every phrase here was found to misbehave b
 
 import asyncio
 import json
+import time
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from puck_server import commands, notebook, session as session_mod, training
 from puck_server.commands import Command, parse, parse_duration_answer, parse_followup
@@ -254,6 +256,86 @@ class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
         ctx.stt.transcribe = lambda audio: "For thirty seconds."
         await self.say(s)
         self.assertNotIn("self.timer.set", [c[0] for c in self.ws.calls])
+
+    async def on_the_watch(self, said, before=None):
+        """The first thing said after a tap on the watch, which has no wake word."""
+        ctx = Recorder(text=said)
+        s = self.start(ctx)
+        await s.handle_text(json.dumps({"type": "hello", "version": 1, "transport": "websocket",
+                                        "body": {"kind": "watch", "model": "Pixel Watch 4"}}))
+        if before:   # (said a moment ago, over an earlier connection)
+            s.conversation.messages += [{"role": "user", "content": "Is it done?"}, {"role": "assistant", "content": before}]
+            s.conversation.spoke_at, s.conversation.last_said = time.monotonic(), before
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
+        await self.say(s)
+        return ctx, s
+
+    async def test_twenty_minutes_for_the_gel_on_the_watch(self):
+        """The README's first example went to the model there (2026-12-22): only the puck's wake word came before it."""
+        ctx, s = await self.on_the_watch("Twenty minutes for the gel.")
+        self.assertEqual([c for c in self.ws.calls if c[0] == "self.timer.set"],
+                         [("self.timer.set", {"seconds": 1200, "label": "gel"})])
+        self.assertEqual(ctx.asked, [])
+        ctx.stt.transcribe = lambda audio: "Ten minutes for the plates."   # (later on: an answer, or bench talk)
+        await self.say(s)
+        self.assertEqual(len([c for c in self.ws.calls if c[0] == "self.timer.set"]), 1)
+
+    async def test_a_time_that_answers_puck_s_question_is_no_timer(self):
+        ctx, _ = await self.on_the_watch("Five minutes.", before="How long did you boil it?")
+        self.assertEqual([c for c in self.ws.calls if c[0] == "self.timer.set"], [])
+        self.assertEqual(ctx.asked, ["Five minutes."])
+
+    def ear(self, words):
+        """The recognizer as it is: these words are among those it drops as noise, unless asked for everything."""
+        from puck_server.speech import _filtered
+        return lambda audio, keep_all=False: _filtered(words, keep_all)
+
+    async def test_a_lone_bye_ends_the_conversation(self):
+        """It never did (2026-12-22): "bye" is among the words recognizers hear in noise, and was dropped as that."""
+        ctx = Recorder(text="Set a timer for five minutes.")
+        s = self.start(ctx)
+        await self.say(s)
+        ctx.stt.transcribe = self.ear("Bye.")
+        await self.say(s)
+        self.assertTrue(self.ws.closed)
+        self.assertEqual(ctx.asked, [])
+
+    async def test_but_an_okay_or_a_thank_you_to_nothing_is_still_noise(self):
+        for words in ("Okay.", "Thank you.", "You.", "So."):
+            with self.subTest(words):
+                ctx = Recorder(text="Set a timer for five minutes.")
+                s = self.start(ctx, PuckWS())
+                await self.say(s)
+                said = len(self.said())
+                ctx.stt.transcribe = self.ear(words)
+                await self.say(s)
+                self.assertFalse(self.ws.closed)
+                self.assertEqual((ctx.asked, len(self.said())), ([], said))
+
+    async def test_okay_to_going_on_with_an_entry_is_a_yes(self):
+        ctx = Recorder(text="Okay.")
+        ctx.stt.transcribe = self.ear("Okay.")
+        s = self.start(ctx)
+        s._go_on_offer = time.monotonic()
+        with mock.patch.object(s, "command_for", wraps=s.command_for) as understood:
+            await self.say(s)
+        self.assertEqual([s_.args[0] for s_ in understood.mock_calls], ["Okay."])
+        self.assertEqual(commands.answer_to_go_on("Okay.").kind, "note_go_on")
+        self.assertTrue(self.said(), "taken as an answer, not as noise")
+        self.assertEqual(ctx.asked, [])
+
+    async def test_a_ringing_timer_is_not_silenced_by_noise(self):
+        """Its own beeps are what a recognizer hears an "okay" in."""
+        ctx, ws = await self.ring_session("Okay.")   # (as said, and heard: that does stop it)
+        self.assertEqual(ws.timers, [])
+        ws = PuckWS(timers=[{"label": "gel", "remaining": 0, "ringing": True, "snoozed": False}])
+        ctx = Recorder(text="")
+        ctx.stt.transcribe = self.ear("Okay.")       # (as the real ear gives it: dropped)
+        s = self.start(ctx, ws)
+        await s.handle_text(json.dumps({"type": "listen", "state": "detect", "text": "timer"}))
+        await self.settle(s)
+        await self.say(s)
+        self.assertEqual(len(ws.timers), 1)
 
     async def ring_session(self, said):
         """The puck opens a conversation by itself when a timer rings ("timer" instead of a wake word)."""

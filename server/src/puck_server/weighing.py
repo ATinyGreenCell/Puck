@@ -48,7 +48,7 @@ class _Ask(NamedTuple):
 
 def _norm(text: str) -> str:
     text = _EACH_ONE.sub(lambda m: m[0].split()[0], quickparse.sane(text))
-    return quickparse.normalize(_A_VOLUME.sub("1", text)).lower()
+    return quickparse.without_times_and_sizes(_A_VOLUME.sub("1", text)).lower()
 
 
 def _read(text: str) -> _Ask | None:
@@ -63,21 +63,44 @@ def _read(text: str) -> _Ask | None:
     t = _MOLE_SOLUTION.sub(lambda m: f"{m[1]} {m[2] or ''}molar", t)
     t = re.sub(r"molar per lit(?:er|re)\b", "molar", t)
     t, moles = _MOLES_IN.subn(lambda m: f"{m[1]} {m[2] or ''}molar", t)
-    if not _HOW_MUCH.search(t) or quickparse._unreadable(t) or quickparse._of_their_stock(t) or \
-            quickparse._HAVE_IT.search(t) or quickparse._MW.search(t) or quickparse._DILUTE.search(t):
+    if quickparse._unreadable(t) or quickparse._of_their_stock(t) or \
+            quickparse._HAVE_IT.search(t) or quickparse._MW.search(t) or quickparse._DILUTE.search(t) or \
+            quickparse.weighs_a_liquid(t) or not weights and quickparse._asks_else(t):
         return None
     qs = quickparse._quantities(t)
     concs, vols = [q for q in qs if q.family == "conc"], [q for q in qs if q.family == "vol"]
     if not concs or len(vols) > 1 or len(concs) + len(vols) != len(qs) or \
             quickparse._stray(t, [(q.start, q.end) for q in qs]):
         return None
+    # A recipe is asked for in other words, too: "how do I make 500 mL of 50 mM Tris and 150 mM NaCl" (one reagent asked
+    # for like that is quickparse's).
+    if not _HOW_MUCH.search(t) and (len(concs) < 2 or not quickparse._MAKE_CUE.search(t) or re.search(r"\bor\b", t)):
+        return None
     return _Ask(t, concs, vols[0] if vols else None, molar_masses.every(t),
                 float(weights[0][1]) if weights else None, bool(moles))
+
+
+def _added(ask: _Ask) -> tuple[molar_masses.Reagent, Qty] | None:
+    """"How much NaCl do I add to 1 liter of 50 mM Tris for 150 mM?": the NaCl, and its 150 mM. The Tris is in there
+    already, and was weighed in a second time (an audit, 2026-12-22). None for a recipe, which has both."""
+    wanted = molar_masses.lookup(quickparse._asked_for(ask.text))
+    if len(ask.concs) != 2 or ask.volume is None or wanted is None or not wanted.name:
+        return None
+    wanted = next((n.reagent for n in ask.named if n.reagent.name == wanted.name), wanted)      # with its "6H2O"
+    others = [r is not None and r.name not in ("", wanted.name)
+              for r in (molar_masses.lookup(quickparse._name(ask.text, q)) for q in ask.concs)]
+    if sum(others) != 1:
+        return None
+    there, its = ask.concs if others[0] else reversed(ask.concs)
+    (has, word), (wants, _) = (quickparse._had(ask.text, q, ask.volume) for q in (there, its))
+    return (wanted, its) if has > wants and wants < 0 and word not in quickparse._BESIDE and word != "," else None
 
 
 def _pairs(ask: _Ask, before: list[str]) -> list[tuple[molar_masses.Reagent, Qty]] | None:
     """Each reagent with its strength, or None when that isn't certain."""
     named = ask.named
+    if (added := _added(ask)) is not None:
+        return [added]
     if len(ask.concs) > 1:   # "0.2 molar mannitol and 0.1 molar sorbitol": each strength right before its own
         if len(named) != len(ask.concs):
             return None
@@ -152,7 +175,8 @@ def answer(text: str, messages: list[dict]) -> str | None:
     if ask is None:
         # "Half a liter.", to "what volume?", whoever worded that
         last = messages[-1].get("content") if messages and messages[-1].get("role") == "assistant" else None
-        if not before or not isinstance(last, str) or not re.search(r"\bvolume\b[^?]*\?\s*$", last) or len(text.split()) > 8:
+        if not before or not isinstance(last, str) or not re.search(r"\bvolume\b[^?]*\?\s*$", last) or len(text.split()) > 8 \
+                or quickparse.another_question(text):
             return None
         t = _norm(text)
         qs = quickparse._quantities(t)
@@ -171,33 +195,49 @@ def answer(text: str, messages: list[dict]) -> str | None:
     if pairs is None:
         # Something that isn't in the table: its weight is on the bottle, and quickparse.followup takes the answer.
         if not ask.named and ask.volume and len(ask.concs) == 1 and not _EACH.search(ask.text) and not _IT.search(ask.text) \
-                and not _POURED.search(ask.text) and quickparse.detect(text, mw=100.0, tools=("mass_for_solution",)):
+                and not _POURED.search(ask.text) \
+                and quickparse.detect(text, mw=100.0, tools=("mass_for_solution",), several=True):
             return MW_ASK
         return None
     if ask.volume is None:
         return VOLUME_ASK
-    if len(pairs) == 1 and pairs[0][0].mw is None:
+    if len(pairs) == 1 and pairs[0][0].mw is None and len(ask.concs) == 1:
         return None   # one reagent, form not said: quickparse asks which
     if ask.moles:
         return _either(pairs, ask.volume)
     return _say(pairs, ask.volume)
 
 
+# "How much would the first one be in 250 milliliters?": of any recipe so far, not only the last.
+_ONE_BEFORE = re.compile(r"\b(?:first|second|other|former|earlier|previous|before|(?:big|small|large|strong|weak)\w*)"
+                         r"\b")
+
+
 def worked_out(texts: list[str]) -> set[tuple[float, str]]:
     """Every amount that follows from what they said (their strengths, their volumes, the table's molar
-    masses): the model may say these, for they are this server's sums and not its own."""
+    masses): the model may say these, for they are this server's sums and not its own.
+
+    One recipe at a time: what a question leaves out ("And for 100 milliliters?") is as it was in the one before. Every
+    strength went with every volume once: after 0.2 molar in 500 milliliters and 0.1 molar in 100, the strength of the
+    one in the volume of the other was let through, half of what was needed (an audit, 2026-12-22)."""
     concs: set[tuple[float, str]] = set()
     vols: set[tuple[float, str]] = set()
     weights: set[float] = set()
+    ever: tuple[set, set, set] = (set(), set(), set())
+    out: set[tuple[float, str]] = set()
     for text in texts:
         t = _norm(text[:quickparse.LONGEST_QUESTION])
-        for q in quickparse._quantities(t):
-            if q.family in ("conc", "vol"):
-                (concs if q.family == "conc" else vols).add((q.value, q.code))
-        weights |= {n.reagent.mw for n in molar_masses.every(t) if n.reagent.mw is not None}
-    out: set[tuple[float, str]] = {(mw, "gmol") for mw in weights}
-    for (c, cu), (v, vu) in itertools.product(concs, vols):
-        moles = c * labcalc._MOLAR[cu] * v * labcalc._VOLUME[vu]
-        out.add((moles, "mol"))
-        out |= {(moles * mw, "g") for mw in weights}
+        qs = quickparse._quantities(t)
+        new = (*({(q.value, q.code) for q in qs if q.family == family} for family in ("conc", "vol")),
+               {n.reagent.mw for n in molar_masses.every(t) if n.reagent.mw is not None})
+        for every, some in zip(ever, new):
+            every |= some
+        if any(new):
+            was = ever if _ONE_BEFORE.search(t) else (concs, vols, weights)
+            concs, vols, weights = (some or others for some, others in zip(new, was))
+        out |= {(mw, "gmol") for mw in weights}
+        for (c, cu), (v, vu) in itertools.product(concs, vols):
+            moles = c * labcalc._MOLAR[cu] * v * labcalc._VOLUME[vu]
+            out.add((moles, "mol"))
+            out |= {(moles * mw, "g") for mw in weights}
     return out

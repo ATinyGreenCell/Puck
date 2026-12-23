@@ -56,7 +56,10 @@ def _copy(f: dict, which: str, fix_id: str) -> bytes | None:
     tried = []
     inline = f.get(f"{which}_b64")
     if isinstance(inline, str):
-        tried.append(base64.b64decode(inline.encode(), validate=True))
+        try:
+            tried.append(base64.b64decode(inline.encode(), validate=True))
+        except ValueError:   # (damaged: the copy beside the fix will do, and wasn't looked at -- 2026-12-22)
+            pass
     try:
         tried.append((folder() / fix_id / which / f["path"]).read_bytes())
     except OSError:

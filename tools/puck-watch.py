@@ -5,10 +5,9 @@
     puck-watch.py --minutes 29       ...then stop, with a summary
     puck-watch.py --since 17:15      replay today's logs from then, and stop
 
-It reads the server's journal, the puck's own log and the level of each recording, on the server over
-ssh (PUCK_SERVER; by default this machine, without ssh), and only reads: nothing is sent to Puck. The
-server's data folder is this repository's server/data (on another machine: the same place under its home
-folder); PUCK_DATA says otherwise.
+It reads Puck's own log (the lines tools/puck-log shows) and, where there is a desk puck, what that one says of
+itself: on this machine, or over ssh on the one ~/.config/puck/box names (BOX=user@host, BOX_SSH_PORT, BOX_DIR).
+It only reads: nothing is sent to Puck.
 
     17:44:00 "What time is it?" (-31 dB) -> time: "It's 5:44 PM." | 1.0 s
     17:44:05 "When's the next..." (-30 dB) -> looked up (Exa 0.3 s): "February 6..." | 1.9 s, answer 4.6 s
@@ -33,42 +32,60 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-SERVER = os.environ.get("PUCK_SERVER", "localhost")
-
-
-def data_folder() -> str:
-    """The server's data folder, as the shell there should see it: PUCK_DATA, or this repository's
-    server/data, under the home folder when it is there (so another machine finds it in the same place)."""
-    path = os.environ.get("PUCK_DATA", "")
-    if not path:
-        data = Path(__file__).resolve().parents[1] / "server" / "data"
-        try:
-            path = "~/" + str(data.relative_to(Path.home()))
-        except ValueError:
-            path = str(data)
-    return '"$HOME"/' + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+SERVER_DIR = Path(__file__).resolve().parents[1] / "server"
+CONFIG = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck")
 # Worth a look, not just slower than usual: the box alone takes 2-4 s for an ordinary answer.
 SLOW_S, SLOW_ANSWER_S, BOX_SLOW_S = 6.0, 12.0, 5.0
 QUIET_S = 35  # the puck logs something every 10 s, whatever it's doing
+NO_DESK_PUCK_S = 86400  # not a word from one for a day: there is none, and nothing to miss (a watch keeps no such log)
 REPEAT_S = 300  # the same problem again within this is not news
 LOOKING = ("Searching online.", "Checking your notes.", "Checking our conversations.", "Checking your notes and our conversations.")
 NOISE = re.compile(r"phonemizer|Exa couldn't search|Wake word isn't running|wakenet model not found|TinyUSB")
 
+# Both run in Puck's server folder, with its settings (run, below). Its own log is what has the words: since 1.13 the
+# system's journal doesn't get them, and this tool, which read the journal, showed nothing (2026-12-22).
 LIVE = r"""
-cd __DATA__
-echo "@start $(systemctl --user is-active puck-server 2>/dev/null || echo unknown) $(( $(date +%s) - $(stat -c %Y logs/puck.log 2>/dev/null || echo 0) ))"
-journalctl --user -u puck-server -f -n0 -o cat &
-tail -n0 -F logs/puck.log 2>/dev/null &
+if [ "${PUCK_JOURNAL:-user}" = system ]; then sys=; else sys=--user; fi
+echo "@start $(systemctl $sys is-active "${PUCK_UNIT:-puck-server}" 2>/dev/null || echo unknown) $(( $(date +%s) - $(stat -c %Y "$data/logs/puck.log" 2>/dev/null || echo 0) ))"
+.venv/bin/python -u -m puck_server.privlog --follow --since 1 &
+tail -n0 -F "$data/logs/puck.log" 2>/dev/null &
 wait
 """
-# Lines without a time of their own (systemd's) keep the one before them, so both logs sort together.
+# Lines without a time of their own (a traceback's) keep the one before them, so both logs sort together.
 REPLAY = r"""
-cd __DATA__
-{ journalctl --user -u puck-server --since "__SINCE__" --no-pager -o cat
-  tac logs/puck.log | awk '{t=substr($1,1,8)} t ~ /^[0-9:]+$/ {if (last != "" && t > last) exit; last=t} {print}' | tac
+{ .venv/bin/python -m puck_server.privlog
+  if [ "$(date -r "$data/logs/puck.log" +%F 2>/dev/null)" = "$(date +%F)" ]; then
+  tac "$data/logs/puck.log" | awk '{t=substr($1,1,8)} t ~ /^[0-9:]+$/ {if (last != "" && t > last) exit; last=t} {print}' | tac; fi
 } | awk 'substr($0,1,8) ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ {t=substr($0,1,8)} {print t "\t" NR "\t" $0}' | sort -s -t "$(printf '\t')" -k1,1 | cut -f3- | awk '$1 >= "__SINCE__"'
 """
-LIVE, REPLAY = (script.replace("__DATA__", data_folder()) for script in (LIVE, REPLAY))
+
+
+def box() -> dict:
+    """BOX, BOX_SSH_PORT and BOX_DIR: from the environment, else from ~/.config/puck/box (lines of NAME=value)."""
+    found = {k: v for k, v in os.environ.items() if k in ("BOX", "BOX_SSH_PORT", "BOX_DIR") and v}
+    try:
+        lines = (CONFIG / "box").read_text().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        name, eq, value = line.strip().partition("=")
+        if eq and name in ("BOX", "BOX_SSH_PORT", "BOX_DIR"):
+            found.setdefault(name, value.strip().strip("'\""))
+    return found
+
+
+def run(script: str) -> subprocess.Popen:
+    """The script in Puck's server folder, wherever that is, with Puck's settings and `data`, the folder of its data."""
+    there = box()
+    where = (there.get("BOX_DIR") or "/data/puck") + "/server" if there.get("BOX") else str(SERVER_DIR)
+    settings = "../puck.env" if there.get("BOX") else str(CONFIG / "puck.env")
+    script = (f"cd {shlex.quote(where)} || exit 1\nif [ -r {shlex.quote(settings)} ]; then set -a; . {shlex.quote(settings)}; set +a; fi\n"
+              'data=${PUCK_DATA_DIR:-data}; case $data in "~"/*) data=$HOME/${data#??};; esac\n' + script)
+    cmd = ["sh", "-c", script]
+    if there.get("BOX"):
+        cmd = ["ssh", "-p", there.get("BOX_SSH_PORT") or "22", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+               "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2", there["BOX"], script]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace", bufsize=1)
 
 
 def short(text: str, n: int = 110) -> str:
@@ -259,15 +276,6 @@ class Watch:
                      "crash-looping or off Wi-Fi)", problem=True)
 
 
-def ssh(script: str) -> subprocess.Popen:
-    """The script on the server: here if that is this machine, otherwise over ssh."""
-    local = SERVER in ("localhost", "127.0.0.1")
-    command = ["bash", "-c", script] if local else [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
-        "-o", "ServerAliveCountMax=2", SERVER, script]
-    return subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace", bufsize=1)
-
-
 def replay(watch: Watch, since: str) -> None:
     # "9:00" must become "09:00:00": the log is compared as text, so an unpadded hour matched nothing.
     parts = (since.split(":") + ["0", "0"])[:3]
@@ -276,7 +284,7 @@ def replay(watch: Watch, since: str) -> None:
     except ValueError:
         sys.exit(f"puck-watch: --since wants a time like 17:15, not {since!r}")
     now = 0.0
-    for raw in ssh(REPLAY.replace("__SINCE__", from_time)).stdout:
+    for raw in run(REPLAY.replace("__SINCE__", from_time)).stdout:
         if m := re.match(r"(\d\d):(\d\d):(\d\d)(\.\d+)?", raw):
             now = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + float(m[4] or 0)
         watch.line(now, raw)
@@ -285,7 +293,7 @@ def replay(watch: Watch, since: str) -> None:
 def follow(watch: Watch, until: float | None) -> None:
     lost = False
     while until is None or time.time() < until:
-        proc = ssh(LIVE)
+        proc = run(LIVE)
         sel = selectors.DefaultSelector()
         sel.register(proc.stdout, selectors.EVENT_READ)
         os.set_blocking(proc.stdout.fileno(), False)
@@ -307,9 +315,11 @@ def follow(watch: Watch, until: float | None) -> None:
                             said = raw.split()
                             state = said[1] if len(said) > 1 else "unknown"
                             age = said[2] if len(said) > 2 and said[2].isdigit() else "0"
-                            watch.last_seen = now - int(age)
+                            desk = int(age) < NO_DESK_PUCK_S
+                            watch.last_seen = now - int(age) if desk else None
                             watch.say(datetime.now().strftime("%H:%M:%S"), f"{'watching again' if lost else 'watching Puck'}: "
-                                      f"server {state}, puck last heard from {age} s ago", problem=state != "active")
+                                      f"server {state}" + (f", desk puck last heard from {age} s ago" if desk else ""),
+                                      problem=state != "active")
                             lost = False
                         else:
                             watch.line(now, raw)
@@ -318,7 +328,7 @@ def follow(watch: Watch, until: float | None) -> None:
             proc.terminate()
         if until is None or time.time() < until:
             if not lost:
-                watch.say(datetime.now().strftime("%H:%M:%S"), f"lost the connection to {SERVER}, retrying", problem=True)
+                watch.say(datetime.now().strftime("%H:%M:%S"), "lost the connection to Puck's server, retrying", problem=True)
             lost = True
             time.sleep(5)
 

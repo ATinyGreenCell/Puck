@@ -84,12 +84,13 @@ class APatternThatCouldStopTheServer(unittest.TestCase):
         """ "right now" could be read as itself or as "right" and "now": two ways each, so 2**n ways to fail on n
         of them, on the thread that carries the microphone. 22 took 0.8 s and each one more doubled it."""
         # (24 of them: three seconds as it was, so that this fails rather than hangs if it ever comes back)
-        for stuck in ("How loud am I" + " right now" * 24 + " okay then",
-                      "How loud is my voice" + " right" * 80 + " then",
-                      "No " * 200 + "how loud is my voice then",
-                      "Tell me all your recent updates" + " please" * 80 + " then"):
+        # (a "no" in front of a request and politeness behind it are no part of it since the fixes of 2026-12-22)
+        for stuck, kind in (("How loud am I" + " right now" * 24 + " okay then", None),
+                            ("How loud is my voice" + " right" * 80 + " then", None),
+                            ("No " * 200 + "how loud is my voice then", "speech_level"),
+                            ("Tell me all your recent updates" + " please" * 80 + " then", "whats_new")):
             began = time.monotonic()
-            self.assertIsNone(commands.parse(stuck))
+            self.assertEqual(getattr(commands.parse(stuck), "kind", None), kind, stuck[:40])
             self.assertLess(time.monotonic() - began, 0.5, stuck[:40])
         self.assertEqual(commands.parse("How loud am I right now?").kind, "speech_level")
         self.assertEqual(commands.parse("How loud is my voice right now currently?").kind, "speech_level")

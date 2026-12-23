@@ -42,8 +42,10 @@ class Served:
     def __init__(self, allowed: list[tuple[int, int]]) -> None:
         self.allowed = allowed
         self.open: dict[tuple[str, str], LocalUsb] = {}
+        self.lost: dict[tuple[str, str], tuple[list[tuple[int, bytes]], bool]] = {}   # (sticks.py, "open")
 
     def _drop(self, key: tuple[str, str]) -> None:
+        self.lost.pop(key, None)
         d = self.open.pop(key, None)
         if d is not None:
             d.close()
@@ -66,6 +68,9 @@ class Served:
             if d is None:
                 d = self.open[key] = LocalUsb(vid, pid, serial)
             if op == "open":
+                if lost := req.get("lost"):
+                    self.lost[key] = ([(int(ep), base64.b64decode(data, validate=True)) for ep, data in lost["write"]],
+                                      lost.get("reset") is True)
                 return {"ok": True}
             if op == "write":
                 data = base64.b64decode(str(req.get("data") or ""), validate=True)
@@ -94,7 +99,15 @@ class Served:
             return {"ok": False, "error": "refused", "why": "a request it couldn't read"}
 
     def close(self) -> None:
-        for key in list(self.open):
+        """The connection has ended. What is still open was in the middle of something, and Puck can't end it any more:
+        a NanoDrop's lamp burned on, its arm held down, until somebody measured again (a review, 2026-12-22)."""
+        for key, d in list(self.open.items()):
+            writes, reset = self.lost.get(key, ([], False))
+            for call, *args in [(d.write, ep, data) for ep, data in writes] + [(d.reset,)] * reset:
+                try:
+                    call(*args)
+                except UsbError as e:
+                    log.warning("%s was in use as the connection ended, and wouldn't be switched off: %s", key[0], e)
             self._drop(key)
 
 

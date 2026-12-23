@@ -5,9 +5,13 @@ public class World {
     public static final List<String> log = Collections.synchronizedList(new ArrayList<>());
     public static volatile long t0 = System.nanoTime();
     public static void say(String s) { String l = String.format("%6d ms  %s", (System.nanoTime() - t0) / 1_000_000, s); log.add(l); System.out.println(l); }
-    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); contexts = 0; online = true; notifyRefused = false; pending.clear(); shown.clear(); denied.clear(); started.clear(); wakeLocks.set(0); android.net.nsd.NsdManager.reset(); }
+    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); late.clear(); audioMode = 0; notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); contexts = 0; online = true; notifyRefused = false; pending.clear(); shown.clear(); denied.clear(); started.clear(); wakeLocks.set(0); android.net.nsd.NsdManager.reset(); }
+    /** AudioManager.getMode(): 0 as ever, 1 a phone rings, 2 a call, 3 a call of an app's own. */
+    public static volatile int audioMode = 0;
     // alarms: id -> when
     public static final Map<String, Long> alarms = new ConcurrentHashMap<>();
+    /** ...of those, the ones Android may run late (set without "exact"). */
+    public static final Set<String> late = ConcurrentHashMap.newKeySet();
     public static final Set<Integer> notes = ConcurrentHashMap.newKeySet();
     public static volatile boolean vibrating; public static volatile int vibrations;
     public static final List<Object> mics = new CopyOnWriteArrayList<>();      // open microphones

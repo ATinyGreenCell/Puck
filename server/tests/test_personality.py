@@ -112,6 +112,7 @@ class Answering(unittest.IsolatedAsyncioTestCase):
         self.persona.rng = random.Random(3)
         self.s = session_mod.Session.__new__(session_mod.Session)
         self.s.ctx = types.SimpleNamespace(personality=self.persona)
+        self.s.conversation, self.s._utterance = brain_mod.Conversation(), ""
 
     def tearDown(self):
         self.tmp.cleanup()

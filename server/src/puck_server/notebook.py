@@ -17,6 +17,7 @@ The dashboard (dash/) changes or takes out a whole entry (change_entry). The ver
 day itself, a factory reset deletes it with everything else, and the dashboard can put it back or delete it for good.
 """
 
+import codecs
 import hashlib
 import json
 import os
@@ -29,13 +30,31 @@ from pathlib import Path
 
 # (~ expanded, as PUCK_DATA_DIR's is: "~/notebook" in puck.env had made a folder called "~" beside the code)
 NOTEBOOK_DIR = Path(os.environ.get("PUCK_NOTEBOOK_DIR") or Path.home() / "puck" / "notebook").expanduser()
-_ENTRY = re.compile(r"(?m)^## ")
+# An entry begins a line, whichever way the file ends them: "\n", or "\r\n" in a page saved on Windows.
+_ENTRY = re.compile(r"(?<![^\r\n])## ")
+_LINE_END = re.compile(r"\r\n|\r|\n")
+_KEPT = re.compile(r"(?m)^## (\d{4}-\d\d-\d\d \d\d:\d\d)$")
 _DAY = re.compile(r"(\d{4})-\d{2}-\d{2}")
 HISTORY = ".history"
 _HISTORY_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 # One writer at a time in this process: a day rewritten because an entry was changed never loses one appended
 # meanwhile (add_entry and go_on hold it too). Everything that writes the notebook runs in the server's process.
 _lock = threading.RLock()
+
+AS_SAVED = "puck-as-saved"   # (errors=, for reading a file they write in too)
+
+
+def _old_letters(e: UnicodeError) -> tuple[str, int]:
+    """What isn't UTF-8 in such a file is in Windows' old alphabet: an editor of theirs saved it so. With
+    errors="replace" each "µ" and "°" of a to-do list was gone for good the next time Puck wrote a line into it, and the
+    "5 µL" of a protocol, or of a day of the notebook, was read out without its unit (2026-12-22). What is UTF-8 in the
+    same file, as Puck adds it, is read as that."""
+    if not isinstance(e, UnicodeDecodeError):
+        raise e
+    return e.object[e.start:e.end].decode("cp1252", "replace"), e.end
+
+
+codecs.register_error(AS_SAVED, _old_letters)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -84,23 +103,59 @@ def add_entry(text: str, when: datetime | None = None, root: Path | None = None)
     return path
 
 
-def go_on(path: Path, heading: str, text: str) -> bool:
+def go_on(path: Path, heading: str, text: str, after: str = "") -> bool:
     """More of an entry that is already there, as its next paragraph. False where it isn't the last one in that
-    file any more (then it needs an entry of its own). Raises OSError like add_entry."""
+    file any more (then it needs an entry of its own). `after`: the end of it, for a note made since may be of the
+    same minute, and what followed stood under that one (2026-12-22). Raises OSError like add_entry."""
     text = _escaped(text)
     with _lock:
         try:
-            there = path.read_text(encoding="utf-8-sig", errors="replace")
+            there = path.read_text(encoding="utf-8-sig", errors=AS_SAVED)
         except FileNotFoundError:
             return False
         entries = _ENTRY.split(there)[1:]
-        if not text or not entries or entries[-1].partition("\n")[0].strip() != heading:
+        if not text or not entries or entries[-1].partition("\n")[0].strip() != heading \
+                or not entries[-1].strip().endswith(_escaped(after)):
             return False
         with open(path, "a", encoding="utf-8") as f:
             f.write(("" if there.endswith("\n") else "\n") + f"\n{text}\n")
             f.flush()
             os.fsync(f.fileno())
     return True
+
+
+def add_kept(kept: Path) -> list[tuple[str, str]]:
+    """What the notebook couldn't take when it was said (session.UNSAVED_NOTES) goes in now, each note in its own day
+    under its own time, and out of that file. What still has to wait: [(when, text)], as last_entry() gives one."""
+    waiting: list[tuple[str, str]] = []
+    with _lock:
+        try:
+            rest, *notes = _KEPT.split(kept.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        for when, text in zip(notes[::2], notes[1::2]):
+            text = text.strip()
+            try:
+                at = datetime.strptime(when, "%Y-%m-%d %H:%M")
+                if text and not _is_there(text, at):
+                    add_entry(text, at)
+            except (OSError, ValueError):
+                waiting.append((when, text))
+        if len(waiting) < len(notes) // 2:
+            rest = rest.strip() + "".join(f"\n## {when}\n\n{text}\n" for when, text in waiting)
+            if rest:
+                _write_whole(kept, rest)
+            else:
+                kept.unlink()
+    return waiting
+
+
+def _is_there(text: str, when: datetime) -> bool:
+    """Written already, and then the power went before it was out of the file it waited in: never twice."""
+    try:
+        return (f"{when:%H:%M}", _escaped(text)) in {(e.heading, e.text) for e in read_day(day_file(when))[1]}
+    except FileNotFoundError:
+        return False
 
 
 def is_day_file(path: Path) -> bool:
@@ -114,7 +169,7 @@ def last_entry(root: Path | None = None) -> tuple[str, str] | None:
     the day files only (YYYY/YYYY-MM-DD.md): other notes kept in the folder are left alone."""
     days = [p for p in (root or NOTEBOOK_DIR).glob("*/*.md") if is_day_file(p)]
     for path in sorted(days, reverse=True):
-        entries = _ENTRY.split(path.read_text(encoding="utf-8-sig", errors="replace"))[1:]
+        entries = _ENTRY.split(path.read_text(encoding="utf-8-sig", errors=AS_SAVED))[1:]
         if entries:
             heading, _, body = entries[-1].partition("\n")
             return f"{path.stem} {heading.strip()}", body.strip()
@@ -148,7 +203,21 @@ def _read_strict(path: Path) -> str:
 
 
 def _sha(chunk: str) -> str:
-    return hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
+    """Of the entry's own words. Not of the blank lines behind it: they come with the next entry, and the day's last one,
+    which nobody had touched, counted as changed as soon as anything else was noted. Nor of how the file ends its lines:
+    no entry of a page saved on Windows could be changed at all, being read one way and written another (2026-12-22)."""
+    return hashlib.sha256(_LINE_END.sub("\n", chunk.rstrip()).encode("utf-8")).hexdigest()[:16]
+
+
+def _line_end(text: str) -> str:
+    """How this text ends its lines, for what is put into it to end them the same way."""
+    m = _LINE_END.search(text)
+    return m[0] if m else "\n"
+
+
+def _blank_line_behind(text: str) -> str:
+    end = _line_end(text)
+    return text if text.endswith(2 * end) else text.rstrip() + 2 * end
 
 
 def day_of(day: date, root: Path | None = None) -> Path:
@@ -163,7 +232,7 @@ def days(root: Path | None = None) -> list[Path]:
 
 def read_day(path: Path) -> tuple[str, list[Entry]]:
     """(its title line, its entries). FileNotFoundError when there is no such day."""
-    parts = _ENTRY.split(path.read_text(encoding="utf-8-sig", errors="replace"))
+    parts = _ENTRY.split(path.read_text(encoding="utf-8-sig", errors=AS_SAVED))
     title = next((line[2:].strip() for line in parts[0].splitlines() if line.startswith("# ")), "")
     out = []
     for i, chunk in enumerate(parts[1:]):
@@ -227,9 +296,10 @@ def change_entry(path: Path, index: int, sha: str, text: str | None, root: Path 
             if text is None:
                 del chunks[index]
             else:
-                heading = old.partition("\n")[0]
+                end, heading = _line_end(old), _LINE_END.split(old, maxsplit=1)[0]
                 trailing = old[len(old.rstrip()):]
-                chunks[index] = f"{heading}\n\n{text}" + (trailing if "\n" in trailing else "\n")
+                chunks[index] = (heading + 2 * end + text.replace("\n", end)
+                                 + (trailing if _LINE_END.search(trailing) else end))
             _write_whole(path, parts[0] + "".join(f"## {c}" for c in chunks))
     except BaseException:
         drop_history(path.stem, hid, root)   # (nothing was changed: no earlier version to keep)
@@ -271,13 +341,13 @@ def put_back(day: str, hid: str, root: Path | None = None) -> int:
     p = _history_folder(day, root) / f"{hid}.md"
     if not p.is_file():
         raise KeyError(hid)
-    first, _, rest = p.read_text(encoding="utf-8", errors="replace").partition("\n")
+    first, _, rest = p.read_bytes().decode("utf-8", errors="replace").partition("\n")   # (its lines ended as they were)
     try:
         about = json.loads(first.removeprefix("<!-- ").removesuffix(" -->"))
         index = int(about.get("index", 0))
     except (ValueError, TypeError, AttributeError):
         index = 0
-    chunk = rest.removeprefix("## ").rstrip() + "\n"
+    chunk = rest.removeprefix("## ").rstrip() + _line_end(rest)
     path = day_of(date.fromisoformat(day), root)
     with _lock:
         if path.exists():
@@ -288,13 +358,12 @@ def put_back(day: str, hid: str, root: Path | None = None) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
         chunks = parts[1:]
         index = max(0, min(index, len(chunks)))
-        if index < len(chunks) and not chunk.endswith("\n\n"):
-            chunk += "\n"
-        elif index == len(chunks) and chunks and not chunks[-1].endswith("\n\n"):
-            chunks[-1] = chunks[-1].rstrip() + "\n\n"
+        if index < len(chunks):
+            chunk = _blank_line_behind(chunk)
+        elif chunks:
+            chunks[-1] = _blank_line_behind(chunks[-1])
         chunks.insert(index, chunk)
-        head = parts[0] if parts[0].endswith("\n\n") or not chunks else parts[0].rstrip("\n") + "\n\n"
-        _write_whole(path, head + "".join(f"## {c}" for c in chunks))
+        _write_whole(path, _blank_line_behind(parts[0]) + "".join(f"## {c}" for c in chunks))
     return index
 
 
@@ -321,19 +390,27 @@ def drop_history(day: str, hid: str | None = None, root: Path | None = None) -> 
 
 
 def search(words: str, root: Path | None = None, most: int = 100) -> list[dict]:
-    """Entries with these words in them (case aside), newest day first: {day, index, heading, text}."""
-    want = words.strip().lower()
-    out: list[dict] = []
-    if not want:
-        return out
+    """Entries with all of these words in them, wherever they are (case and line breaks aside): those that have them as
+    they were typed, side by side, first. Newest day first in each: {day, index, heading, text}."""
+    typed = " ".join(words.lower().split())
+    together: list[dict] = []
+    apart: list[dict] = []
+    if not typed:
+        return together
     for path in days(root):
         try:
             _, found = read_day(path)
         except OSError:
             continue
         for e in found:
-            if want in e.text.lower() or want in e.heading.lower():
-                out.append({"day": path.stem, "index": e.index, "heading": e.heading, "text": e.text})
-                if len(out) >= most:
-                    return out
-    return out
+            has = " ".join(f"{e.heading} {e.text}".lower().split())
+            if typed in has:
+                into = together
+            elif all(word in has for word in typed.split()):
+                into = apart
+            else:
+                continue
+            into.append({"day": path.stem, "index": e.index, "heading": e.heading, "text": e.text})
+            if len(together) >= most:
+                return together
+    return (together + apart)[:most]

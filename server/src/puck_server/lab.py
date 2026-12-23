@@ -45,7 +45,7 @@ def read() -> str:
     if _cached is not None and _cached[0] == key:
         return _cached[1]
     try:
-        text = path().read_text(encoding="utf-8", errors="replace")
+        text = path().read_text(encoding="utf-8", errors=notebook.AS_SAVED)
     except OSError as e:  # unreadable: Puck still answers, just without the bench in view
         log.warning("couldn't read %s: %s", path(), e)
         _cached = None

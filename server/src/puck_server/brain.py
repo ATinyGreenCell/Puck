@@ -1,8 +1,10 @@
 """Claude as the puck's brain: streams a spoken reply sentence by sentence."""
 
+import copy
 import logging
 import re
 import time
+import weakref
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -13,6 +15,7 @@ from . import lab
 from .config import Settings
 from .lookup import SEARCH, keywords
 from .personality import DEFAULT_MANNER
+from .text import numbers_an_item
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +41,7 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])[\"')\]]*\s+|\n+")
 # The box reads about 1 ms per token, so only the last exchanges always go along (read ahead, while nobody
 # waits: TiinyBrain.warm); what's older comes back when a question needs it (Conversation.earlier).
 _MAX_HISTORY_MESSAGES = 12
+UNASKED_FOR_S = 300.0   # an alert, or whatever Puck said by itself, goes with a question asked this soon after it
 # What is brought back stands right before the question, so it is read while they wait: 3000 characters is
 # about 0.8 s. A longer conversation is given with its middle left out.
 _EARLIER_CHARS = 3000
@@ -62,7 +66,8 @@ _ABBREVIATIONS = {"approx", "ca", "vs", "e.g", "i.e", "eg", "ie", "etc", "dr", "
                   "mr", "mrs", "ms", "prof", "sp", "spp", "var", "cf", "al", "min", "max", "approx",
                   "cv", "vol", "inc", "ltd", "ssp", "subsp", "pv", "p", "pp", "ed", "eds", "conc", "temp",
                   "jan", "feb", "aug", "sept", "oct", "nov", "dec", "u.s", "u.k"}
-_LIST_NUMBER = re.compile(r"^(?:\d{1,2}|[a-z])[.)]$", re.I)  # "1." "2)" "a." left alone by a list
+# "1." "2)" "a." left alone by a list. (Not "B.": that is the answer to "A or B?")
+_LIST_NUMBER = re.compile(r"^(?:(\d{1,2})|[a-z])[.)]$")
 
 
 def _is_false_end(buf: str, m: re.Match) -> bool:
@@ -72,6 +77,8 @@ def _is_false_end(buf: str, m: re.Match) -> bool:
     word = re.search(r"([\w.]+)\.$", buf[: m.start()])
     if word is None:
         return False
+    if len(buf[: m.start()].strip()) == 2 and word.group(1).isupper():
+        return True    # "B. It has more GC.", "J. Smith found it": the letter belongs to what comes after it
     w = word.group(1).lower()
     nxt = buf[m.end(): m.end() + 1]
     if w in _ABBREVIATIONS or (w in ("a.m", "p.m") and not nxt.isupper()):  # "at 10 a.m. on Friday"
@@ -80,8 +87,10 @@ def _is_false_end(buf: str, m: re.Match) -> bool:
     return len(word.group(1)) == 1 and word.group(1).isupper() and nxt.islower()
 
 
-def pop_sentences(buf: str) -> tuple[list[str], str]:
-    """Split finished sentences off the front of a streaming buffer; return (sentences, rest)."""
+def pop_sentences(buf: str, counted: list[int] | None = None) -> tuple[list[str], str]:
+    """Split finished sentences off the front of a streaming buffer; return (sentences, rest). `counted` goes along
+    from call to call while an answer comes in (text.numbers_an_item)."""
+    counted = [] if counted is None else counted
     out = []
     pos = 0
     while (m := _SENTENCE_END.search(buf, pos)) is not None:
@@ -89,7 +98,10 @@ def pop_sentences(buf: str) -> tuple[list[str], str]:
             pos = m.end()
             continue
         sentence, buf, pos = buf[: m.start()].strip(), buf[m.end():], 0
-        if sentence and not _LIST_NUMBER.match(sentence):
+        if sentence.endswith(": 1."):
+            counted.append(1)    # "Do this: 1. Thaw the cells. 2. Add the DNA.": it has begun
+        number = _LIST_NUMBER.match(sentence)
+        if sentence and not (number and (number[1] is None or numbers_an_item(int(number[1]), counted))):
             out.append(sentence)
     return out, buf
 
@@ -102,6 +114,13 @@ MIN_CLAUSE_WORDS = 4
 # "Make it up at 200," | "maybe 250 grams per liter": said without its unit, and before it could be checked
 _ENDS_IN_A_NUMBER = re.compile(r"(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|"
                                r"sixty|seventy|eighty|ninety|hundred|thousand|half|point|about|around|between|to))\W*$", re.I)
+
+
+# "Add 50 milligrams of kanamycin" | "in one liter of LB": what is said is checked piece by piece, and neither of these
+# is a strength, so one out of the model's memory went out unchecked (an audit, 2026-12-22). Such a sentence is said
+# whole.
+_AN_AMOUNT = re.compile(r"(?<![^\W\d_])(?:(?:kilo|milli|micro|nano|pico)?(?:grams?|moles?|lit(?:er|re)s?)|"
+                        r"[kmunpµμ]?g|[munpµμ]?mol|[munµμ]?l|units?)\b", re.I)
 
 
 def split_first_clause(sentence: str) -> list[str]:
@@ -143,18 +162,20 @@ def _in_a_sum(buf: str, at: int) -> bool:
     return start >= 0 and "]" not in buf[start:at] and at - start <= 204   # (sums.MOST: past that it is no sum)
 
 
-def pop_speech_chunks(buf: str, first: bool) -> tuple[list[str], str]:
+def pop_speech_chunks(buf: str, first: bool, counted: list[int] | None = None) -> tuple[list[str], str]:
     """Like pop_sentences, but the reply's first chunk may end at a clause break (', ', '; ', ' — ')
     once it has MIN_CLAUSE_WORDS words, so the voice can start before the first sentence is done.
     In a long one without any, at a soft break ("... gene delivery works, | by opening..."):
-    waiting for all of it took 5-7 s. The comma is for the voice, which then doesn't fall."""
-    out, buf = pop_sentences(buf)
+    waiting for all of it took 5-7 s. The comma is for the voice, which then doesn't fall. Never after an amount
+    (_AN_AMOUNT)."""
+    out, buf = pop_sentences(buf, counted)
     if first and not out:
         for m in _CLAUSE_END.finditer(buf):
             head = buf[: m.start()].strip()
-            if len(head.split()) >= MIN_CLAUSE_WORDS and not _ENDS_IN_A_NUMBER.search(head) and not _in_a_sum(buf, m.start()):
+            if len(head.split()) >= MIN_CLAUSE_WORDS and not _ENDS_IN_A_NUMBER.search(head) \
+                    and not _in_a_sum(buf, m.start()) and not _AN_AMOUNT.search(head):
                 return [head], buf[m.end() :]
-        if (at := _soft_break(buf)) is not None:
+        if (at := _soft_break(buf)) is not None and not _AN_AMOUNT.search(buf[:at]):
             return [buf[:at].strip() + ","], buf[at:].lstrip()
     return out, buf
 
@@ -202,6 +223,76 @@ def text_of(content) -> str:
 WEB_PAGES = "Web search results for "   # how a web lookup's pages begin (tiiny_brain.FOUND); notes don't
 
 
+def _stems(words: set[str]) -> set[str]:
+    """"orchids" and "orchid" are one word, and so are "transforming" and "transformation"."""
+    return {w if any(c.isdigit() for c in w) else (w[:-2] + "y" if w.endswith("ie") else w)[:7] for w in words}
+
+
+def _flat(text: str) -> list[str]:
+    """Its words as nothing but letters and digits: "pXy-LucZ3" and "pXyLucZ3" are one name."""
+    return re.sub(r"[^a-z0-9\s]+", "", text.lower()).split()
+
+
+def _pairs(flat: list[str]) -> set[str]:
+    return {a + b for a, b in zip(flat, flat[1:])}
+
+
+def without_theirs(query: str, theirs: str, said: str) -> str:
+    """`query` without the words Puck has only from `theirs` (their notes, the bench file, ...), however they are
+    spelled: compared as they stand, "orchids", "AB-1234" and "pXyLucZ3" went to the search engine out of a bench
+    file that says orchid, AB1234 and pXy-LucZ3 (an audit, 2026-12-22). What they `said` themselves in this
+    conversation may go."""
+    flat, known = _flat(theirs), _flat(said)
+    known_stems, known = _stems(keywords(said)), {*known, *_pairs(known)}
+    private = _stems(keywords(theirs)) - known_stems
+    names = set(flat) - known
+    either = (names | _pairs(flat)) - known   # "AB 1234", as it may stand in the notes
+    codes = [n for n in names if len(n) > 3 and any(c.isdigit() for c in n)]
+
+    def is_theirs(word: str) -> bool:
+        one, stems = "".join(_flat(word)), _stems(keywords(word))
+        digits = any(c.isdigit() for c in one)
+        if one in known or (stems <= known_stems and not (digits and re.search("[a-z]", one))):
+            return False
+        return bool(stems & private) or one in either or \
+            (digits and len(one) > 3 and any(one in c or c in one for c in codes))
+
+    words = query.split()
+    out = {i for i, word in enumerate(words) if is_theirs(word)}
+    for i, pair in enumerate("".join(_flat(a + b)) for a, b in zip(words, words[1:])):
+        if pair in names:
+            out |= {i, i + 1}
+        elif pair in either and out & {i, i + 1}:   # the "LM" of "AB 1234" goes with it, being too short to tell
+            out |= {j for j in (i, i + 1) if not keywords(words[j])}
+    return " ".join(w for i, w in enumerate(words) if i not in out) if out else query
+
+
+class _AsOf(list):
+    """The messages of a conversation as of one question, the last of them (Conversation.asked). What is said to it goes
+    into the conversation too, and takes the question along to the end of that: the two stay together, and what was
+    said last stands last. What is taken out here is taken out there."""
+
+    def __init__(self, convo: "Conversation", question: dict) -> None:
+        before = convo.settled()
+        super().__init__([*before, question])
+        self.convo, self.question, self._from = convo, question, len(before)
+
+    def append(self, message: dict) -> None:
+        super().append(message)
+        whole, exchange = self.convo.messages, self[self._from:]
+        if any(m is self.question for m in whole):   # (else it was taken back meanwhile, or all of it cleared)
+            moved = {id(m) for m in exchange}
+            whole[:] = [*(m for m in whole if id(m) not in moved), *exchange]
+
+    def pop(self, index: int = -1) -> dict:
+        message = super().pop(index)
+        self.convo.take_out(message)
+        return message
+
+    def is_open(self) -> bool:
+        return bool(self) and self[-1] is self.question
+
+
 class Conversation:
     """Everything said to Puck and by it in the last day (CONVERSATION_TTL_S), word for word. Kept
     across reconnects and server restarts."""
@@ -210,13 +301,45 @@ class Conversation:
         self.messages: list[dict] = messages if messages is not None else []
         self._touched = time.monotonic() - idle_s
         self.spoke_at = float("-inf")   # when Puck last said something in it out loud (time.monotonic)
+        self.last_said = ""             # ...and what: its question is open until they answer (Session._just_asked)
+        # What Puck said last without being asked (an alert, "Shall we pick up where we left off?"), until something
+        # is answered: in no exchange, but what "what was that?" is about (Session._speak_up). And its question before
+        # it deletes something they said for good.
+        self.unasked = ""
+        self.other_papers: tuple[str, list] = ("", [])   # what was asked for, and the papers left for "another one"
         # The first two are part of how every prompt begins, so they hold only what stays the same from one
         # question to the next: a word changed up there and the box reads it all again. Kept on disk with the
         # messages (app.PROMPT_LINES), so the first prompt after a restart begins as the last one did.
         self.where = ""  # where the puck is, a line for the model (location.py)
         self.body = ""   # which body Puck speaks through now (bodies.prompt_line)
         self.wearer = ""   # how they seem just now (bodies.describe_state): goes in front of the question
-        self._wants_longer = False   # they asked for the rest of an answer: see wants_longer
+        self._asked_for_more: dict | None = None   # the message in which they did: see wants_longer
+        self._answering: weakref.WeakSet[Conversation] = weakref.WeakSet()   # see asked: each goes when its answer ends
+
+    def asked(self, question: dict) -> "Conversation":
+        """`question` joins the conversation. Returned is the conversation as its answer is to see it: up to that
+        question, whatever is asked meanwhile, and without the ones that are being answered elsewhere.
+
+        The watch and the puck share one conversation, and every prompt ended with what had been said last in it. With
+        a look-up going on at the watch, "When do I prune the tomatoes?" at the bench had the watch say "Prune them in
+        March." to a question about ligase, and each question was kept beside the other's answer (audit, 2026-12-22)."""
+        mine = copy.copy(self)
+        mine.messages = _AsOf(self, question)
+        self.messages.append(question)
+        self._answering.add(mine)
+        return mine
+
+    def settled(self) -> list[dict]:
+        """What was said, without the questions that are being answered right now. (For the answer to one of them: all
+        that it is to see, its own question last.)"""
+        if isinstance(self.messages, _AsOf):
+            return self.messages
+        waiting = {id(c.messages.question) for c in self._answering if c.messages.is_open()}
+        return [m for m in self.messages if id(m) not in waiting] if waiting else self.messages
+
+    def take_out(self, message: dict) -> None:
+        """This very message, not one that reads the same."""
+        self.messages[:] = [m for m in self.messages if m is not message]
 
     def idle_seconds(self) -> float:
         return time.monotonic() - self._touched
@@ -252,10 +375,8 @@ class Conversation:
         """When each message was said, for the ones that don't have it yet: they are appended in a dozen
         places, so this runs after a turn and before the next question."""
         at = time.time() - self.idle_seconds()
-        for m in reversed(self.messages):
-            if "at" in m:
-                break
-            m["at"] = at
+        for m in self.messages:   # all of them: what is new needn't stand last (asked, ask._splice)
+            m.setdefault("at", at)
 
     def forget_old(self) -> None:
         """Let go of what was said more than a day ago."""
@@ -269,8 +390,9 @@ class Conversation:
 
     def _older_exchanges(self) -> list[list[dict]]:
         """What came before the window, exchange by exchange, as plain text."""
+        said = self.settled()
         older = [{"role": m["role"], "content": text_of(m["content"]), "at": m.get("at")}
-                 for m in self.messages[: len(self.messages) - len(self._recent())]]
+                 for m in said[: len(said) - len(self._recent())]]
         exchanges: list[list[dict]] = []
         for m in older:
             if m["role"] == "user" or not exchanges:
@@ -330,13 +452,14 @@ class Conversation:
         """Whether this is one of the first questions since a long quiet: "and for the other one?"
         may still be about what was said before it."""
         recent = self._recent()
-        return len(recent) < min(len(self.messages), _MAX_HISTORY_MESSAGES) and \
+        return len(recent) < min(len(self.settled()), _MAX_HISTORY_MESSAGES) and \
             sum(m["role"] == "user" for m in recent) <= _JUST_BEFORE
 
     def _recent(self, ahead: bool = False) -> list[dict]:
         """ahead: as if the next question had just been asked (an empty one stands for it at the end)."""
         now = time.time()   # one without a time was said just now
-        msgs = [*self.messages[-_MAX_HISTORY_MESSAGES:], *([{"role": "user", "content": "", "at": now}] if ahead else [])]
+        msgs = [*self.settled()[-_MAX_HISTORY_MESSAGES:],
+                *([{"role": "user", "content": "", "at": now}] if ahead else [])]
         msgs = msgs[-_MAX_HISTORY_MESSAGES:]
         for i in range(len(msgs) - 1, 0, -1):
             if msgs[i].get("at", now) - msgs[i - 1].get("at", now) > TOPIC_GAP_S:
@@ -366,12 +489,15 @@ class Conversation:
     def wants_longer(self) -> bool:
         """They have asked for the rest of an answer in this conversation, so later answers get the longer cap
         (tiiny_brain). Cleared whenever what was said is cleared: "fresh start", "clear your memory", a day of
-        quiet. (It used to outlive all of those, because those empty `messages` and keep the object.)"""
-        return self._wants_longer and bool(self.messages)
+        quiet. (It used to outlive all of those, because those empty `messages` and keep the object. It is over with
+        the message that asked for it: until 2026-12-22 it was back with the first question after a fresh start.)"""
+        return any(m is self._asked_for_more for m in self.messages)
 
     @wants_longer.setter
     def wants_longer(self, value: bool) -> None:
-        self._wants_longer = bool(value)
+        self._asked_for_more = self.messages[-1] if value and self.messages else None
+        if isinstance(self.messages, _AsOf):   # (found out while answering: it is for the answers after this one too)
+            self.messages.convo._asked_for_more = self._asked_for_more
 
     def their_words(self) -> str:
         """Everything the scientist themselves has *said* in this conversation, and nothing else: the
@@ -443,12 +569,20 @@ class Conversation:
         of grounded(), which is asked only while a page is in view: "how dry is that ethanol supposed to be?"
         after an entry still sent the entry's supplier, lot and sample name to the search engine (audit,
         2026-12-19). Every search Puck words passes through here (tiiny_brain._for_the_web)."""
-        private: set[str] = keywords(self.records())
+        private = [self.records()]
         for asked, answer in zip(self.messages, self.messages[1:]):
             if asked.get("own"):
-                private |= keywords(f"{asked.get('found') or ''} {text_of(answer['content'])}")
-        private -= keywords(self.their_words()) | self.told_from_the_web()
-        return " ".join(w for w in query.split() if not keywords(w) & private) if private else query
+                private += [asked.get("found") or "", text_of(answer["content"])]
+            elif words := asked.get("from_theirs"):   # (after a restart only that there were some is known)
+                private.append(words if isinstance(words, str) else text_of(answer["content"]))
+        return without_theirs(query, "\n".join(private), " ".join([self.their_words(), *self.told_from_the_web()]))
+
+    def their_pages(self) -> str:
+        """The pages out of their own notes and files that the model is being shown again with this question."""
+        msgs = self._recent()
+        latest = max((i for i, m in enumerate(msgs) if m.get("found")), default=-1)
+        return str(msgs[latest]["found"]) if 0 <= latest < len(msgs) - 1 and latest >= len(msgs) - _FOUND_FOR_MESSAGES \
+            and msgs[latest].get("own") else ""
 
     def lately(self) -> list[dict]:
         """The exchanges before the question being answered, as record.py keeps them."""
@@ -466,21 +600,42 @@ class Conversation:
     def forget_old_pages(self) -> None:
         """Drop the page text of lookups the model is no longer shown (most of what a day weighs);
         the search itself stays, so it still knows that answer came from one."""
-        for m in self.messages[:-_FOUND_FOR_MESSAGES]:
+        for m in self.settled()[:-_FOUND_FOR_MESSAGES]:   # (one that is being answered needs its pages yet)
             m.pop("found", None)
+
+    def _exchange(self, question: str, since: int) -> slice | None:
+        """Where the question with these words stands, with what was answered to it. since: how much had been said
+        (settled) before it was asked."""
+        for i in range(len(self.messages) - 1, since - 1, -1):
+            if self.messages[i]["role"] == "user" and self.messages[i]["content"] == question:
+                end = i + 1
+                while end < len(self.messages) and self.messages[end]["role"] != "user":
+                    end += 1
+                return slice(i, end)
+        return None
 
     def take_back(self, question: str, since: int = 0) -> None:
         """A question that wasn't one after all (they talked on), and what was answered to it. Only that:
         the conversation is everybody's, and a connection that had died half a minute before took
         everything said since on the next one with it."""
-        for i in range(len(self.messages) - 1, -1, -1):
-            m = self.messages[i]
-            if m["role"] == "user" and m["content"] == question and i >= since:
-                end = i + 1
-                while end < len(self.messages) and self.messages[end]["role"] != "user":
-                    end += 1
-                del self.messages[i:end]
-                return
+        if (at := self._exchange(question, since)) is not None:
+            del self.messages[at]
+
+    def was_told(self, question: str, answer: str, since: int = 0) -> None:
+        """What they really heard, in place of what the model wrote. The question keeps its marks (whose words are in
+        the answer: `own`), and what was said at another body meanwhile stays."""
+        asked, told = {"role": "user", "content": question}, {"role": "assistant", "content": answer}
+        if (at := self._exchange(question, since)) is not None:
+            asked = self.messages[at.start]
+            del self.messages[at]
+        self.messages += [asked, told]
+        for c in self._answering:   # (stopped a moment ago, and about to put in what the model wrote)
+            if c.messages.question is asked and c.messages.is_open():
+                list.append(c.messages, told)
+
+    def just_told(self) -> str:
+        """What Puck said last without being asked, a few minutes ago at most: "what should I do about it?" """
+        return self.unasked if time.monotonic() - self.spoke_at < UNASKED_FOR_S else ""
 
     def touch(self) -> None:
         self._touched = time.monotonic()
@@ -519,8 +674,8 @@ class Brain:
             yield "My Claude brain isn't signed in yet, so that's all I can do for now."
             return
 
-        convo.messages.append({"role": "user", "content": user_text})
-        buf = ""
+        convo = convo.asked({"role": "user", "content": user_text})
+        buf, counted = "", []
         t0 = time.monotonic()
         first = True
         try:
@@ -539,7 +694,7 @@ class Brain:
                     if first:
                         log.info("Claude first text after %.2fs", time.monotonic() - t0)
                         first = False
-                    sentences, buf = pop_sentences(buf + text)
+                    sentences, buf = pop_sentences(buf + text, counted)
                     for sentence in sentences:
                         yield sentence
                 final = await stream.get_final_message()

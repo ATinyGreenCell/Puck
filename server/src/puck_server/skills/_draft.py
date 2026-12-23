@@ -25,11 +25,13 @@ folder with a heading that says where it came from, and does nothing there: like
 let alone run, until you approve it (tools/puck skills show NAME, then PUCK_TTY=1 tools/puck skills approve NAME).
 What came of each wish is written under it in wishes.md.
 
-**Nothing a model wrote runs before you have read it.** That is the whole of the safety here, and why every check is
-made on the text alone. The checks keep a draft to what plain computation needs and close every way out two reviews
-found; they are not a sandbox -- Python has too many doors for a check of its text to promise none is left --, so your
-reading is what approves it. The wish itself is shown to the model as words to go by, never as instructions,
-and `show` prints it whole above the draft: a wish anyone in earshot made is read by you before anything comes of it.
+**Nothing a model wrote runs before you have said yes to it, and unread it runs shut in.** Approved with the tool, after
+reading it, a draft runs as any skill of yours does. Turned on with a yes said aloud, which nobody has read, it runs in
+a process that can open no file, reach no network and start or signal no program (_confine.py): the kernel holds it to
+that, whatever is in it. The checks here are made on the text alone. They keep a draft to what plain computation needs,
+so that it works there and is short to read, and close every way out the reviews found, but they are not what holds it:
+Python has too many doors for a check of its text to promise none is left. The wish itself is shown to the model as
+words to go by, never as instructions, and `show` prints it whole above the draft.
 
 When: at night, only once nobody has talked to Puck for ten minutes (memory._wait_for_quiet), at most MOST_A_NIGHT
 wishes, and no question to the model started after STOP_BY: the box answers one question at a time, and the
@@ -59,8 +61,10 @@ from http.client import HTTPException
 from pathlib import Path
 
 from .. import commands, wishes
-from . import (DOABLE, NAME, Registry, Skill, approved_file, plain, patterns_finish, read_approved, read_file,
-               readable, runaway, yours_dir)
+from . import (DOABLE, NAME, ORDINARY, Registry, Skill, approvals_locked, approved_file, drafted_file, file_hash,
+               finishing, plain, patterns_finish, read_approved, read_file, readable, runaway, write_approved,
+               yours_dir)
+from ._confine import ALLOWED   # (the modules a draft may import: those that are there once it is shut in)
 
 log = logging.getLogger(__name__)
 
@@ -70,14 +74,13 @@ STOP_BY = (4, 40)         # no question to the model is started after this (the 
 ASK_TIMEOUT_S = 600
 MOST_TOKENS = 6000        # thinking and the file together
 LONGEST_DRAFT = 20_000    # characters of a drafted file
-ALLOWED = frozenset({"__future__", "re", "math", "cmath", "statistics", "random", "datetime", "time", "json", "string",
-                     "itertools", "functools", "fractions", "decimal", "collections", "calendar", "zoneinfo",
-                     "textwrap", "dataclasses", "enum", "bisect", "heapq", "operator", "unicodedata"})
 # What reads attributes by name, or searches the disk where it is told to: a way around every other check here.
 # (typing isn't allowed at all: get_type_hints runs a string as code.)
 UNSAFE = {"operator": {"attrgetter", "methodcaller"}, "string": {"Formatter"}, "zoneinfo": {"reset_tzpath"},
           # (update_wrapper copies attributes by name: the second review; singledispatch runs annotations as code)
-          "functools": {"update_wrapper", "wraps", "singledispatch", "singledispatchmethod"}}
+          "functools": {"update_wrapper", "wraps", "singledispatch", "singledispatchmethod"},
+          # (make_dataclass runs its fields' names as code, and global_enum writes names into any module: 2026-12-22)
+          "dataclasses": {"make_dataclass"}, "enum": {"global_enum"}}
 FORBIDDEN = frozenset({"open", "exec", "eval", "compile", "globals", "locals", "vars", "getattr", "setattr", "delattr",
                        "input", "breakpoint", "exit", "quit", "help", "memoryview", "classmethod", "staticmethod",
                        "super", "type", "object", "license", "credits", "copyright"})
@@ -97,8 +100,10 @@ def safe_names(module: str) -> frozenset[str]:
     imported itself (json.codecs, typing.sys...), nor what UNSAFE lists. (These are the standard library's own
     modules, imported here to be looked at: a draft's code never is.)"""
     mod = importlib.import_module(module)
+    # (by what they are, not by name: one module has another's under a name of its own, as calendar has global_enum)
+    unsafe = [getattr(importlib.import_module(m), n) for m, names in UNSAFE.items() for n in names]
     return frozenset(n for n in dir(mod) if not n.startswith("_") and not isinstance(getattr(mod, n), types.ModuleType)
-                     ) - UNSAFE.get(module, set())
+                     and not any(getattr(mod, n) is u for u in unsafe))
 
 
 def _importable(name: str) -> bool:
@@ -170,7 +175,7 @@ How a skill is made:
   * every character but letters, digits, ' : . and - turned into a space ("a 1/10 dilution" is "a 1 10 dilution",
     "37 °C" is "37 c", "2 + 2" is "2 2").
   Name the parts the code needs: (?P<od>\\d+(?:\\.\\d+)?). Never put a repeat inside a repeat: "(?:\\w+ )+" is
-  fine, "(?:\\d+ ?)+" is not.
+  fine, "(?:\\d+ ?)+" is not. And never one that takes any question, like "what is (.+)" or "how do i (.+)".
 - examples: 2 to 5 ways a person would say it, each matched by a pattern. Never something Puck already does by
   itself: timers, notes, the to-do list, the time, the date, the weather, lookups.
 - run(ask): ask.slots is a dict of the named parts that matched; ask.text is the sentence as said. Return one short
@@ -245,10 +250,16 @@ def _bound(tree: ast.AST, name: str) -> int:
     return n
 
 
-def _reach(tree: ast.AST) -> tuple[list[str], bool, bool, dict[str, str]]:
-    """(what it reaches for that it may not, whether it has Puck do things, whether it asks the model, its modules)."""
+def _reach(tree: ast.AST) -> tuple[list[str], bool, bool]:
+    """(what it reaches for that it may not, whether it has Puck do things, whether it asks the model)."""
     problems: list[str] = []
-    modules: dict[str, str] = {}   # the name it is known by in the file -> the module
+    modules: dict[str, set[str]] = {}   # the name it is known by in the file -> the module (or modules) it is
+    # All of them before anything is judged: the walk below goes level by level, and an import written deeper than its
+    # use was met after it -- so `enum.sys` passed as no module's, and with it any program (2026-12-22)
+    for node in ast.walk(tree):
+        for alias in node.names if isinstance(node, ast.Import) else ():
+            if alias.name in ALLOWED:
+                modules.setdefault(alias.asname or alias.name, set()).add(alias.name)
     uses_do = uses_think = False
     used_as_value: set[int] = set()   # (a module's name is only ever the `x` of `x.name`: never passed on, as
     for node in ast.walk(tree):       # `m = calendar; m.sys` and `[json][0].codecs` went past: the second review)
@@ -259,8 +270,6 @@ def _reach(tree: ast.AST) -> tuple[list[str], bool, bool, dict[str, str]]:
             for alias in node.names:
                 if alias.name not in ALLOWED or alias.name == "__future__":
                     problems.append(f"line {node.lineno}: it imports {alias.name}, which isn't one of the modules allowed")
-                else:
-                    modules[alias.asname or alias.name] = alias.name
         elif isinstance(node, ast.ImportFrom):
             if node.level or node.module is None:
                 problems.append(f"line {node.lineno}: a relative import")
@@ -297,9 +306,9 @@ def _reach(tree: ast.AST) -> tuple[list[str], bool, bool, dict[str, str]]:
             elif node.attr in INTROSPECTION:
                 problems.append(f"line {node.lineno}: it reaches for {node.attr}, which reaches past Python's rules")
             elif isinstance(node.value, ast.Name) and node.value.id in modules \
-                    and node.attr not in safe_names(modules[node.value.id]):
-                problems.append(f"line {node.lineno}: {modules[node.value.id]}.{node.attr} isn't one of the things a "
-                                "skill may use")
+                    and any(node.attr not in safe_names(m) for m in modules[node.value.id]):
+                problems.append(f"line {node.lineno}: {' or '.join(sorted(modules[node.value.id]))}.{node.attr} isn't "
+                                "one of the things a skill may use")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _DUNDER.search(node.value):
             problems.append(f"line {node.lineno}: it names {_DUNDER.search(node.value).group(0)}, which is private")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("do", "think"):
@@ -309,11 +318,11 @@ def _reach(tree: ast.AST) -> tuple[list[str], bool, bool, dict[str, str]]:
             uses_do = True
             first = node.args[0] if node.args else None
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                cmd = commands.parse(first.value)
+                cmd = commands.parse_one(first.value)
                 if cmd is None or cmd.kind not in DOABLE or cmd.then is not None:
                     problems.append(f"line {node.lineno}: Puck can't do {first.value!r} for a skill: only timers, a "
                                     "note, the to-do list, the flashlight, the screen and the volume, one at a time")
-    return problems, uses_do, uses_think, modules
+    return problems, uses_do, uses_think
 
 
 def literal_skill(tree: ast.Module) -> tuple[dict, list[str], set[str]]:
@@ -376,7 +385,7 @@ def _check(source: str, others: list[Skill], taken: set[str]) -> Checked:
         tree = ast.parse(text)
     except SyntaxError as e:
         return Checked([f"it isn't Python: {e.msg} at line {e.lineno}"])
-    problems, uses_do, uses_think, _ = _reach(tree)
+    problems, uses_do, uses_think = _reach(tree)
     if problems:
         return Checked(problems[:8])
     parts, problems, _ = literal_skill(tree)
@@ -417,14 +426,17 @@ def _check(source: str, others: list[Skill], taken: set[str]) -> Checked:
         return Checked(problems[:8])
     # (tried in a process of its own first, as the registry does: matched here, one pattern of the model's took
     # this job 257 s, which a longer one would have made for ever: the review)
-    if not patterns_finish(skill, [e for s in others for e in s.examples]):
+    if not patterns_finish(skill, [e for s in others for e in s.examples] + [plain(s) for s in ORDINARY]):
         return Checked(["a pattern is too slow on long sentences: make it simpler"])
     for example in skill.examples:
         if isinstance(example, str) and example.strip() and skill.matches(example) is None:
             problems.append(f"its example {example!r} is heard as {plain(example)!r}, which none of its patterns "
                             "matches whole")
     problems += [p for p in skill.problems() if "don't match its example" not in p]
-    problems += Registry._clashes(skill, others)
+    problems += Registry._clashes(skill, finishing(others, list(skill.examples)))
+    if taken_too := [s for s in ORDINARY if skill.matches(s) is not None]:
+        problems.append(f"its patterns match everyday talk as well, like {taken_too[0]!r}: they may match only what "
+                        "this skill is for")
     return Checked(problems[:8], None if problems else skill)
 
 
@@ -434,13 +446,14 @@ def waiting_drafts(folder: Path) -> list[Skill]:
     approved = read_approved()
     out = []
     for path in sorted(folder.glob("*.py")) if folder.is_dir() else []:
-        if path.stem in approved:
-            continue
         try:
-            skill = as_draft(read_file(path), path.stem)
+            source = read_file(path)
         except (OSError, ValueError):   # (one unreadable draft keeps only itself out of the comparison)
             continue
-        if skill is not None:
+        # (the approval of this very file: with one left over from another of its name, a draft neither ran nor waited)
+        if approved.get(path.stem, {}).get("sha256") == file_hash(source):
+            continue
+        if (skill := as_draft(source, path.stem)) is not None:
             out.append(skill)
     return out
 
@@ -452,7 +465,16 @@ def recheck(source: bytes, name: str, others: list[Skill]) -> list[str]:
     text, why = readable(source)
     if text is None:
         return [why]
-    body = re.sub(r"\A(?:#[^\n]*\n)+\n?", "", text)   # (its heading: what Puck wrote above the model's file)
+    # The heading is what Puck wrote above the model's file, and exactly that: taken for "every line that starts with
+    # #", it took one of somebody else's along, unjudged, that held a line of code (2026-12-22)
+    drafted = _DRAFTED.match(text)
+    try:
+        above = heading(name, date.fromisoformat(drafted["on"])) if drafted is not None else ""
+    except ValueError:   # (there is no such day)
+        above = ""
+    if not above or not text.startswith(above):
+        return ["what stands above it isn't what I write above a draft"]
+    body = text[len(above):]
     # The names taken as the night took them: every loaded skill's, and Puck's own whether they loaded or not. With
     # none, a draft renamed -- file and SKILL -- to one of Puck's own passed the yes (the second review, 2026-12-21).
     own = {p.stem for p in Path(__file__).parent.glob("*.py") if not p.name.startswith(("_", "."))}
@@ -572,7 +594,7 @@ def heading(name: str, today: date) -> str:
             f"# Or say no: tools/puck skills decline {name}\n\n")
 
 
-_DRAFTED = re.compile(r"\A# Drafted by Puck on \d{4}-\d\d-\d\d from your wish list\.\n")
+_DRAFTED = re.compile(r"\A# Drafted by Puck on (?P<on>\d{4}-\d\d-\d\d) from your wish list\.\n")
 
 
 def is_draft(source: str) -> bool:
@@ -594,10 +616,33 @@ def save(name: str, source: str, folder: Path) -> Path:
     return path
 
 
+def note_drafted(name: str, source: bytes) -> None:
+    """Write down that the night drafted this, and what it was: a yes said aloud turns on just that (as_drafted)."""
+    path = drafted_file()
+    with approvals_locked(path):
+        known = {n: e for n, e in read_approved(path).items() if (yours_dir() / f"{n}.py").exists()}
+        known[name] = {"sha256": file_hash(source), "at": datetime.now().isoformat(timespec="seconds")}
+        write_approved(known, path)
+
+
+def forget_drafted(name: str, path: Path | None = None) -> None:
+    path = path or drafted_file()
+    if name in read_approved(path):
+        with approvals_locked(path):
+            write_approved({n: e for n, e in read_approved(path).items() if n != name}, path)
+
+
+def as_drafted(name: str, source: bytes) -> bool:
+    """Did the night draft this file, and is it still what it drafted? Anybody can write Puck's heading above a file of
+    their own; what a yes is said to is what Puck itself wrote (2026-12-22)."""
+    return read_approved(drafted_file()).get(name, {}).get("sha256") == file_hash(source)
+
+
 def _taken(folder: Path, reg: Registry) -> set[str]:
-    """Names a draft may not have: every skill's, every file's in the folder, and every name a draft has ever had
-    -- one declined and drafted again under the same name was taken for the old wish's (the second review)."""
-    names = {s.name for s in reg.all()}
+    """Names a draft may not have: every skill's, every file's in the folder, every one you ever approved a file by, and
+    every name a draft has ever had -- one declined and drafted again under the same name was taken for the old wish's
+    (the second review)."""
+    names = {s.name for s in reg.all()} | set(read_approved())
     if folder.is_dir():
         names |= {p.stem for p in folder.glob("*.py")}
     for wish in wishes.read():
@@ -679,6 +724,7 @@ def run(only: int | None = None, keep: bool = True, wait: bool = True, think: bo
                     continue
                 try:
                     save(outcome.said, whole, folder)
+                    note_drafted(outcome.said, whole.encode())
                 except OSError as e:
                     log.error("couldn't write the draft %s: %s", outcome.said, e)
                     wishes.note(wish.key, "Tried", "its draft couldn't be written", today)

@@ -21,22 +21,73 @@ import android.util.Log
  * opened for it, so "pause the Prusa" can be the answer. With Puck's screen up already it goes straight there, and
  * with a conversation open, into that one (PuckClient.alerted).
  *
+ * The server gives one until this watch names it among those it has had ([had]), and then never again: from there on only
+ * the watch can still show it. So it waits here until it was said, swiped away, or is over ([given]).
+ *
  * Asked for on 2026-12-21: an alert that interrupts whatever Puck is doing and says the warning out loud.
  */
 object PrinterAlert {
     private const val TAG = "PrinterAlert"
     private const val CHANNEL = "printer_alerts"
     const val NOTIFICATION = 400
-    /** How long an alert is worth saying: the server forgets one 10 minutes after making it (machines/alerts.py,
-     *  KEEP_S), and its notification goes then too. */
+    /** How long an alert waits here after the server's last word that it is still so ([given]): so long with no network. */
+    const val STILL_MS = 60 * 60_000L
+    /** ...and one from a server that says nothing of that (1.28.1 and before): it forgets an alert 10 minutes after making it
+     *  (machines/alerts.py, KEEP_S), and its notification goes then too. */
     const val KEEP_MS = 10 * 60_000L
+    private const val MOST_HAD = 30
     private const val WAITING = "printer_alerts"   // (preferences: what waits outlives the app being stopped)
     /** The alerts a notification showed, in what Android sends when it is swiped away (PrinterAlertDismissed). */
     const val SHOWN = "shown"
     private val LOCK = Any()
 
-    /** An alert raised and not yet said. [atMs]: when the server made it, by this watch's clock. */
-    data class Waiting(val id: Int, val text: String, val atMs: Long)
+    /** An alert raised and not yet said. [atMs]: when the server made it; [untilMs]: when it goes unsaid, by this watch's
+     *  clock. */
+    data class Waiting(val id: Int, val text: String, val atMs: Long, val untilMs: Long)
+
+    /** The last alerts this watch was given (their ids), oldest first, whatever became of them: shown, said, swiped away,
+     *  over. Each background check names them. (None written down yet: the ones that wait here, from 1.7.5 or before.) */
+    fun had(context: Context, nowMs: Long = System.currentTimeMillis()): List<Int> {
+        val kept = prefs(context).getString("had", null) ?: return waiting(context, nowMs).map { it.id }
+        return runCatching { org.json.JSONArray(kept).let { a -> List(a.length()) { a.getInt(it) } } }.getOrDefault(emptyList())
+    }
+
+    /** Paired anew, maybe with another server: its alerts are its own, whatever their numbers. */
+    fun forgetHad(context: Context) { synchronized(LOCK) { prefs(context).edit().remove("had").commit() } }
+
+    /**
+     * The answer to a background check that named the alerts in [named] ([had]). Returns the ones that are new here, to be
+     * [raise]d. They are written down before anything buzzes: an alert is given again until it is named, and one that couldn't
+     * be shown, or took the app down, would have buzzed every 20 seconds.
+     *
+     * [still]: those of the named that are still so; null from a server that doesn't say (KEEP_MS). One that waits here and
+     * isn't among them is over: its notification goes, without a sound. The others get their hour again (STILL_MS), once half
+     * of it is gone: their notification has to be posted anew for that.
+     */
+    fun given(context: Context, named: List<Int>, notes: List<ServerCheck.Note>, still: List<Int>?,
+              nowMs: Long = System.currentTimeMillis()): List<ServerCheck.Note> {
+        val app = context.applicationContext
+        val (fresh, before, left) = synchronized(LOCK) {
+            val had = had(app, nowMs)
+            val fresh = notes.distinctBy { it.id }.filter { it.id !in had }
+            val before = waiting(app, nowMs)
+            val so = still?.let { it + notes.map { n -> n.id } }
+            val left = if (so == null) before else before.filter { it.id in so || it.id !in named }
+                .map { if (it.id in so && it.untilMs - nowMs < STILL_MS / 2) it.copy(untilMs = nowMs + STILL_MS) else it }
+            if (fresh.isNotEmpty() || left != before) keep(app, left + fresh.map { it.asWaiting(nowMs) }, (had + fresh.map { it.id }).takeLast(MOST_HAD))
+            Triple(fresh, before, left)
+        }
+        if (fresh.isEmpty() && left != before) quietly(app, left, nowMs)   // (else they come up with the fresh ones: raise)
+        return fresh
+    }
+
+    /** The service has started: after a restart of the watch, or an update of Puck, Android has taken the notification of
+     *  what waits here with all the others, and nothing else says that it does. */
+    fun again(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        val app = context.applicationContext
+        val all = synchronized(LOCK) { waiting(app, nowMs) }
+        if (all.isNotEmpty()) quietly(app, all, nowMs)
+    }
 
     /** Never throws: it runs in the service's background check, where anything thrown took the whole app down (a
      *  notification the system refuses, a vibrator that isn't there: review, 2026-12-21). What goes wrong is logged.
@@ -49,7 +100,7 @@ object PrinterAlert {
         try {
             val app = context.applicationContext
             val all = synchronized(LOCK) {
-                val got = notes.map { Waiting(it.id, it.text, madeAt(it.atS, nowMs)) }
+                val got = notes.map { it.asWaiting(nowMs) }
                 (waiting(app, nowMs).filter { w -> got.none { it.id == w.id } } + got).also { keep(app, it) }
             }
             if (!Timers(app).ringing()) buzz(app)   // (a timer ringing has the motor already: it keeps it)
@@ -62,20 +113,25 @@ object PrinterAlert {
         }
     }
 
-    /** The alerts waiting to be said, oldest first: none said already, and none the server has forgotten. */
+    /** The alerts waiting to be said, oldest first: none said already, and none whose time is up. */
     fun waiting(context: Context, nowMs: Long = System.currentTimeMillis()): List<Waiting> {
         val kept = runCatching { org.json.JSONArray(prefs(context).getString("waiting", "[]")) }.getOrDefault(org.json.JSONArray())
         return (0 until kept.length()).mapNotNull { i ->
-            kept.optJSONObject(i)?.let { Waiting(it.optInt("id"), it.optString("text"), it.optLong("at")) }
-        }.filter { it.id > 0 && nowMs - it.atMs < KEEP_MS }
+            kept.optJSONObject(i)?.let { Waiting(it.optInt("id"), it.optString("text"), it.optLong("at"), it.optLong("until", it.optLong("at") + KEEP_MS)) }
+        }.filter { it.id > 0 && nowMs < it.untilMs }
     }
 
-    /** Puck has begun saying [ids]: they wait no more. The notification goes with the last of them, or shows the rest,
-     *  without a sound (they are the server's to say: an id it doesn't know, it doesn't say). Never throws. */
+    /** Puck has said [ids]: they wait no more. The notification goes with the last of them, or shows the rest, without a
+     *  sound (they are the server's to say: an id it doesn't know, it doesn't say). Never throws. */
     fun said(context: Context, ids: Collection<Int>, nowMs: Long = System.currentTimeMillis()) {
+        val app = context.applicationContext
+        val left = synchronized(LOCK) { waiting(app, nowMs).filter { it.id !in ids }.also { keep(app, it) } }
+        quietly(app, left, nowMs)
+    }
+
+    /** Its notification shows [left] now, or goes with the last of them; no sound either way. Never throws. */
+    private fun quietly(app: Context, left: List<Waiting>, nowMs: Long) {
         try {
-            val app = context.applicationContext
-            val left = synchronized(LOCK) { waiting(app, nowMs).filter { it.id !in ids }.also { keep(app, it) } }
             if (left.isEmpty()) app.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
             else show(app, left, nowMs, new = false)
         } catch (e: Exception) {
@@ -94,20 +150,26 @@ object PrinterAlert {
         }
     }
 
-    /** When an alert was made, by this watch's clock: the server's time for it, if that is a time it could be (the two
-     *  clocks a minute apart at most); else now, when the watch had it. */
-    private fun madeAt(atS: Long, nowMs: Long): Long = (atS * 1000).takeIf { it in nowMs - KEEP_MS..nowMs + 60_000 } ?: nowMs
+    /** As it waits here from now on. When it was made, by this watch's clock: the server's time for it, if that is a time it
+     *  could be (the two clocks a minute apart at most); else now, when the watch had it. It can be hours ago: the watch was
+     *  out of reach, and the printer waits still. */
+    private fun ServerCheck.Note.asWaiting(nowMs: Long): Waiting {
+        val at = (atS * 1000).takeIf { it in 1..nowMs + 60_000 } ?: nowMs
+        return Waiting(id, text, at, if (kept) nowMs + STILL_MS else (if (at > nowMs - KEEP_MS) at else nowMs) + KEEP_MS)
+    }
 
-    /** How long the notification stays: until the newest of [all] is as old as the server keeps an alert. */
+    /** How long the notification stays: until the last of [all] goes. */
     internal fun timeoutMs(all: List<Waiting>, nowMs: Long): Long =
-        (KEEP_MS - (nowMs - (all.maxOfOrNull { it.atMs } ?: nowMs))).coerceIn(1_000L, KEEP_MS)
+        ((all.maxOfOrNull { it.untilMs } ?: nowMs) - nowMs).coerceIn(1_000L, STILL_MS)
 
     private fun prefs(context: Context) = context.getSharedPreferences(WAITING, Context.MODE_PRIVATE)
 
-    private fun keep(context: Context, all: List<Waiting>) {
+    private fun keep(context: Context, all: List<Waiting>, had: List<Int>? = null) {
         val out = org.json.JSONArray()
-        all.forEach { out.put(org.json.JSONObject().put("id", it.id).put("text", it.text).put("at", it.atMs)) }
-        prefs(context).edit().putString("waiting", out.toString()).commit()
+        all.forEach { out.put(org.json.JSONObject().put("id", it.id).put("text", it.text).put("at", it.atMs).put("until", it.untilMs)) }
+        val edit = prefs(context).edit().putString("waiting", out.toString())
+        had?.let { edit.putString("had", org.json.JSONArray(it).toString()) }
+        edit.commit()
     }
 
     /** [new]: a new alert among them: up over the screen (a full-screen intent comes only with a notification that is
@@ -133,12 +195,13 @@ object PrinterAlert {
             // (forgotten by then anyway); not when Puck takes it away itself (said, or a new one in its place).
             setDeleteIntent(PendingIntent.getBroadcast(app, NOTIFICATION, Intent(app, PrinterAlertDismissed::class.java)
                 .putExtra(SHOWN, ids), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-            // Not taken away by a tap: it goes when Puck says them (said), or when the server forgets them. A tap on it
-            // in the list (a heads-up, with the screen on) took it away as Puck's screen opened, and an alert that then
-            // couldn't be said had nothing left to open it again by (second review, 2026-12-21).
-            // Gone when the server forgets the newest of them: said after that, Puck would say nothing.
+            // Not taken away by a tap: it goes when Puck has said them (said), or when their time is up. A tap on it in the
+            // list (a heads-up, with the screen on) took it away as Puck's screen opened, and an alert that then couldn't
+            // be said had nothing left to open it again by (second review, 2026-12-21).
             setTimeoutAfter(timeoutMs(all, nowMs))
-            if (new) setFullScreenIntent(open, true) else setOnlyAlertOnce(true)
+            setWhen(all.maxOf { it.atMs }); setShowWhen(true)   // (when it was, not when it was last posted)
+            if (new) setFullScreenIntent(open, true)
+            else { setOnlyAlertOnce(true); setGroup("quiet"); setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY) }   // (no sound even if it wasn't up any more: again)
         }.build()
         if (new) nm.cancel(NOTIFICATION)
         nm.notify(NOTIFICATION, n)

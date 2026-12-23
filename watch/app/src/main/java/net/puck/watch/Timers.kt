@@ -85,7 +85,7 @@ class Timers(private val context: Context) {
 
     fun toolList(): JSONArray = JSONArray()
         .put(JSONObject().put("name", "self.timer.set").put("description", "Start a timer on the watch."))
-        .put(JSONObject().put("name", "self.timer.cancel").put("description", "Cancel a timer by label, or all."))
+        .put(JSONObject().put("name", "self.timer.cancel").put("description", "Cancel a timer by label, by the id its set gave, or all."))
         .put(JSONObject().put("name", "self.timer.list").put("description", "The watch's timers."))
 
     /** A tool call from the server; null for a tool the watch doesn't have. */
@@ -97,7 +97,7 @@ class Timers(private val context: Context) {
             val t = Timer(newId(), label, System.currentTimeMillis() + seconds * 1000L, seconds, false)
             change { it + t }
             schedule(t)
-            JSONObject().put("timers", all().size)
+            JSONObject().put("timers", all().size).put("id", t.id)   // (for "cancel that": which one it was)
         }
         "self.timer.cancel" -> {
             // By whole words, and one: "cancel B" took "western blot" and "Bradford" along with "plate B". One
@@ -106,14 +106,19 @@ class Timers(private val context: Context) {
             val list = all()
             val fits = if (want.isEmpty()) list else list.filter { words(it.label) == want }
                 .ifEmpty { list.filter { has(words(it.label), want) || has(want, words(it.label)) } }
+            // "Cancel that", right after one was set: the server knows which, by the id "set" gave it. Two of one length
+            // have one name, and by that the first went while the one just set ran on (2026-12-22). That one or none: if
+            // it is gone already, the other of its name isn't what they meant.
+            val id = args.optInt("id")   // (0: not said, and never a timer's)
             val chosen = when {
                 args.optBoolean("all") -> list
                 fits.any { it.buzzing() } -> fits.filter { it.buzzing() }
+                id != 0 -> list.filter { it.id == id }
                 fits.size == 1 -> fits
                 want.isNotEmpty() && fits.distinctBy { words(it.label) }.size == 1 -> listOf(fits.minBy { it.endMs })   // both "5 minute"
                 else -> emptyList()
             }
-            val ambiguous = chosen.isEmpty() && fits.size > 1
+            val ambiguous = id == 0 && chosen.isEmpty() && fits.size > 1
             chosen.forEach { dismiss(it.id) }
             JSONObject().put("cancelled", json(chosen)).put("timers", json(all())).put("ambiguous", ambiguous)
         }
@@ -351,6 +356,15 @@ class AlarmActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         Alert.stop(this)
+    }
+
+    override fun onStart() { super.onStart(); up = true }
+    override fun onStop() { up = false; super.onStop() }
+
+    companion object {
+        /** On the screen now, over whatever was: Puck, maybe, in the middle of a word (MainActivity.unseen). */
+        @Volatile var up = false
+            private set
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

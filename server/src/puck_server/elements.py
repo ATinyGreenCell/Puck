@@ -11,7 +11,7 @@ Not one of them is typed from anybody's memory: both that table and PubChem's pe
 (pubchem.ncbi.nlm.nih.gov/rest/pug/periodictable/CSV, which is the NIH's) were read, and they agree on all
 84 elements that have a standard atomic weight, each to the coarser of the two precisions. Element names are
 PubChem's. tests/test_elements.py holds both sources, word for word, and fails if this table ever drifts from
-them; it also weighs 93 reagents out of molar_masses.py from their formulas and checks each against the
+them; it also weighs 95 reagents out of molar_masses.py from their formulas and checks each against the
 weight on the bottle, which is a third check, by chemistry rather than by transcription.
 
 The 34 elements with no stable isotope have no standard atomic weight at all. What is kept for them is
@@ -175,6 +175,35 @@ def weigh(formula: str) -> Formula:
     return Formula(counts, sum(BY_SYMBOL[s].weight * n for s, n in counts.items()))
 
 
+# Nobody says brackets or dots: Ca(OH)2 arrives as "CaOH2", which weighed 58.09 as it stood, and CuSO4.5H2O as
+# "CuSO45H2O", with 46 oxygen in it (2026-12-22). What comes in twos and threes in a formula, in brackets:
+_SINGLY_CHARGED = r"CH3COO|C2H3O2|H2PO4|HCO3|HSO4|NO3|ClO4"
+_LOST_BRACKETS = re.compile(rf"({_SINGLY_CHARGED}|HPO4|PO4|SO4|CO3|NH[234]|OH|(?<=Fe)CN)(\d+)")
+_LOST_DOT = re.compile(r"(?:(?<=[A-Za-z)])(?:[2-9]|\d{2,}?)|(?<=COO)|(?<=COONa)|(?<=COOK))([2-9]|1\d)H2O$")
+_WATER_APART = re.compile(r"(?<=[A-Za-z\d)]) ([1-9]|1\d) ?H2O$")     # "CH3COONa 3H2O": not three sodium
+# "NaH2PO42H2O" has one phosphate and two water, "CaH2PO42H2O" two of the one and one of the other
+_TWO_OF_THEM = re.compile(rf"^(?!(?:Li|Na|K|NH4)(?![a-z])).*(?:{_SINGLY_CHARGED})$")
+
+
+def _put_back(formula: str) -> tuple[str, list[str]]:
+    """The formula with the brackets and the dot it had lost, and what it then has: "two OH groups", "five water"
+    (nothing, when it had lost none). FormulaError when the number after a group can't be how many there are."""
+    text, groups, water = formula.replace(" ", ""), [], []
+    for salt, m in ((formula, _WATER_APART.search(formula)), (text, _LOST_DOT.search(text))):
+        if m and not _DOT.search(text) and not _TWO_OF_THEM.match(salt := salt[:m.start(1)].replace(" ", "")):
+            text, water = f"{salt}.{m[1]}H2O", [f"{_HOW_MANY.get(int(m[1]), m[1])} water"]
+
+    def bracket(m: re.Match) -> str:
+        if m.start() == 0 and m[1] == "OH":
+            return m[0]                  # water, the other way round
+        if m.start() == 0 and m[1] != "NH4" or m[2] not in ("2", "3", "4", "6"):
+            raise FormulaError(f"{m[2]} of {m[1]} in {formula!r}")      # "SO42": a charge with its sign lost
+        groups.append(f"{_HOW_MANY[int(m[2])]} {m[1]} groups")
+        return f"({m[1]}){m[2]}"
+    text = _LOST_BRACKETS.sub(bracket, text)
+    return text, groups + water
+
+
 def looks_like_formula(text: str) -> bool:
     """Whether this could be a formula at all, before trying to weigh it: "NaCl" and "(NH4)2SO4" yes,
     "PBS" no (all capitals and no digit is an abbreviation)."""
@@ -267,10 +296,13 @@ def answer(text: str) -> str | None:
         if not looks_like_formula(what):
             continue
         try:
-            weighed = weigh(what)
+            whole, has = _put_back(what)
+            weighed = weigh(whole if has else what)
         except FormulaError as e:
             log.info("not a formula (%r): %s", what[:40], e)
             continue
+        if has:
+            return f"Is that {whole}, with {_and(has)}? Then it's {weighed.mass:.2f} grams per mole."
         if len(weighed.counts) <= 4:   # said back, so a formula heard wrong is heard wrong out loud
             return f"{what}, {composition(weighed.counts)}, is {weighed.mass:.2f} grams per mole."
         return f"{what} is {weighed.mass:.2f} grams per mole."

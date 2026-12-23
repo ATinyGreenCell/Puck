@@ -63,7 +63,7 @@ NEEDS_A_BODY = {"flashlight", "screen_brightness", "screen_brightness_range", "s
                 "training_sample", "record_noise", "calibrate_room", "voiceprint_start", "voiceprint_guest_sample",
                 "note_start", "dictate", "protocol_start", "protocol_next", "protocol_back", "protocol_goto",
                 "timer_cancel", "timer_query", "timer_change", "timer_extend", "timer_multi", "timer_ask",
-                "timer_clock", "stop", "alarm_ignore", "repeat", "forget_last",
+                "timer_clock", "stop", "alarm_ignore", "repeat",
                 # a voice check with a friend (said out loud, shown on a screen), how loud the room is (a microphone),
                 # and a paper's link as a QR code on the screen (an audit, 2026-12-20)
                 "voiceprint_guest", "noise", "paper",
@@ -73,6 +73,12 @@ NEEDS_A_BODY_SAID = "That one needs your watch or the bench puck in front of you
 BUSY_WAIT_S = 20.0   # a body answering now, or another typed question: waited for this long, then "busy"
 JOIN_CAP_S = 900.0   # a body answering for longer than this (stuck): the typed exchange joins without it ending
 BUSY = "I'm in the middle of another answer. Ask me again in a moment."
+# What Puck asked a Shortcut ("Say yes, and I'll forget it.", "What should I add?") is answered by its next request, a
+# conversation of its own here: kept by the Shortcut's name, so that no other phone's yes answers it, nor one said at
+# the bench -- and the other way round. (The yes went to the model, which said "Forgotten.", 2026-12-22.) Longer than a
+# spoken one waits: Siri reads the question out and takes the answer down first.
+TYPED_ANSWER_S = 120.0
+_ASKED: dict[str, tuple[float, dict]] = {}   # name -> (when, what is open: session.OPEN_QUESTIONS)
 _JOINING: set[asyncio.Task] = set()   # typed exchanges on their way into the conversation (held: never collected)
 
 
@@ -214,6 +220,18 @@ def _say(line: str) -> str:
     return line
 
 
+def _how_long(cmd) -> str:
+    return f"{cmd.seconds // 60}-minute" if cmd.seconds % 60 == 0 else f"{cmd.seconds}-second"
+
+
+def _not_done_yet(then) -> str:
+    """What came after the timer in the same sentence, which a Shortcut can't be given: it starts one `timer`. "Set a
+    timer for 5 minutes and another for 10" started the first, and the other was dropped without a word (2026-12-22)."""
+    if then.kind in TIMER_SET and then.seconds and then.then is None:
+        return f"I can start only one at a time from here: ask me again for the {_how_long(then)} one."
+    return "That is all I did of that from here: ask me again for the rest."
+
+
 def _answering(ctx, convo) -> bool:
     """Is a body answering in this conversation now: thinking, speaking, or a reply begun during a pause?"""
     for s in list((getattr(ctx, "live_sessions", None) or {}).values()):
@@ -284,8 +302,24 @@ async def _closing(gen) -> None:
         await aclose()
 
 
+def _ask_on(s, name: str) -> None:
+    """What this Shortcut was asked last is open in this request too, from now."""
+    at, asked = _ASKED.pop(name, (0.0, {}))
+    if time.monotonic() - at < TYPED_ANSWER_S:
+        for question, value in asked.items():
+            setattr(s, question, value)
+        s._ask_from_now()
+
+
+def _keep_asked(s, name: str) -> None:
+    from .session import OPEN_QUESTIONS
+    if s._question_open():
+        _ASKED[name] = (time.monotonic(), {q: getattr(s, q) for q in (*OPEN_QUESTIONS, "_asked_again")})
+
+
 async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple | None]:
     """(what to say, what joins the conversation: None when nothing does)"""
+    from . import commands
     from . import session as session_mod
     from . import talking
     talking.touch()   # (a typed question has the box too: the night's jobs give it way, talking.py)
@@ -308,19 +342,28 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
     # (The name in quotes: a Shortcut's name may have spaces and colons in it.)
     log.info("typed by %r: %r", s.device_id, text)
     trace.add("typed", text=text, by=name)
+    _ask_on(s, name)
     try:
         cmd = s.command_for(text)
+        if not session_mod.keeps_the_offer(cmd):
+            s._close_questions()   # (answered now, or they have moved on)
         trace.add("understood", asked=text, command=cmd.kind if cmd else None, route="command" if cmd else "model")
-        if cmd is not None and cmd.kind in TIMER_SET and cmd.seconds:
+        mixed = any(c.kind not in TIMER_SET for c in commands.parts(cmd)[1:])   # "... and note that the gel started"
+        if cmd is not None and cmd.kind in TIMER_SET and cmd.seconds and not mixed:
             label = cmd.label or ""
-            what = f"A {cmd.seconds // 60}-minute timer" if cmd.seconds % 60 == 0 else f"A {cmd.seconds}-second timer"
-            line = _say(what + (f" for the {label}." if label else "."))
-            return {"say": line, "sentences": [line], "timer": {"seconds": int(cmd.seconds), "label": label}}, None
-        if cmd is not None and cmd.kind in NEEDS_A_BODY:
+            sentences = [_say(f"A {_how_long(cmd)} timer" + (f" for the {label}." if label else "."))]
+            if cmd.then is not None:
+                sentences.append(_say(_not_done_yet(cmd.then)))
+            return {"say": " ".join(sentences), "sentences": sentences,
+                    "timer": {"seconds": int(cmd.seconds), "label": label}}, None
+        if cmd is not None and cmd.kind in NEEDS_A_BODY and cmd.then is None:
             line = _say(NEEDS_A_BODY_SAID)
+            _keep_asked(s, name)
             return {"say": line, "sentences": [line]}, None
-        sentences: list[str] = []
-        lines = s._recorded(s._with_quip(cmd, s.run_command(cmd)), []) if cmd is not None else s.guarded_reply(text)
+        sentences, timers = [], []
+        several = commands.parts(cmd)
+        lines = _each(s, several, timers) if len(several) > 1 else \
+            s.carry_out(cmd, text, []) if cmd is not None else s.guarded_reply(text)
         try:
             async for line in lines:
                 sentences.append(_say(str(line)))
@@ -332,11 +375,38 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
             log.info("the Shortcut went away before its answer was ready: nothing of it joins the conversation")
             raise Gone()
         if cmd is not None:
-            s._remember_turn(text, sentences)
-        return {"say": " ".join(sentences), "sentences": sentences}, (shared, before, mine, s)
+            s.remember_command(cmd, text, sentences)
+        _keep_asked(s, name)
+        return {"say": " ".join(sentences), "sentences": sentences, **({"timer": timers[0]} if timers else {})}, \
+            (shared, before, mine, s)
     finally:
         _SESSION_LOG.info("turn (0.0s speech): typed, %s", "answered")
         t.finish()
+
+
+async def _each(s, several: list, timers: list[dict]):
+    """Several things asked for in one breath, each as if it were asked alone. `timers`: the one the phone starts."""
+    from . import commands
+    said: list[str] = []
+    for cmd in several:
+        if cmd.kind in commands.POINTS and said:   # ("What time is it? Make a note of that.")
+            cmd = commands.Command(commands.POINTS[cmd.kind], text=" ".join(said))
+        said = []
+        if cmd.kind in TIMER_SET and cmd.seconds:
+            if timers:   # (the Shortcut starts one)
+                yield _not_done_yet(cmd)
+                continue
+            timers.append({"seconds": int(cmd.seconds), "label": cmd.label or ""})
+            yield f"A timer for {commands.say_duration(cmd.seconds)}" + (f": {cmd.label}." if cmd.label else ".")
+        elif cmd.kind == "stop":
+            continue   # ("Stop. Set a timer ...": nothing rings here)
+        elif cmd.kind in NEEDS_A_BODY:
+            yield NEEDS_A_BODY_SAID
+        else:   # (a search is no matter of run_command's: "Look up what agarose melts at and write it down")
+            lines = s.run_command(cmd) if cmd.kind != "lookup" else \
+                s.guarded_reply(s._utterance, s.ctx.brain.look_up(s.conversation, s._utterance, cmd.text))
+            async for line in s._recorded(lines, said):
+                yield line
 
 
 def _splice(ctx, shared, before: list[dict], mine) -> None:

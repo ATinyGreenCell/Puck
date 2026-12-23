@@ -51,7 +51,9 @@
   let engine = T.engines[0], model = engine.models[0].id;
   let recipe = fresh(engine.presets[0].recipe);      // weights in the mix are as the sliders have them, not normalized
   let voiceName = "", voiceAbout = "";
+  let came = "", mine = "";       // the name that came with the voice this one was started from; and which of this Puck's own voices this one is
   let ready = false, loading = null, busy = false, again = false, auto = true, last = null, band = -1;
+  let saying = Promise.resolve();                      // what the model was asked to say last
   const made = new Map();                              // what the model said lately: nothing is made twice
   const given = new Map();                             // files handed over instead of downloaded: name -> Blob
 
@@ -67,6 +69,20 @@
     const total = Object.values(mix).reduce((a, b) => a + b, 0) || 1;
     return Object.fromEntries(Object.entries(mix).filter(([, w]) => w > 0).sort((a, b) => b[1] - a[1])
       .map(([id, w]) => [id, Math.round(w / total * 1000) / 1000]));
+  }
+
+  /* A name as Puck keeps it. */
+  const plain = (name) => name.trim().toLowerCase().split(/\s+/).join(" ");
+
+  /* Started from another voice, one of this Puck's own (yours) or not. A name that came with the voice before goes
+     with it: it stayed, and "Give it to Puck" then put the new voice in that one's place, for good (2026-12-22). One
+     that was typed for a voice still to be made stays. */
+  function startedFrom(name, about, yours) {
+    if (name || (came && plain(voiceName) === came)) {
+      voiceName = $("name").value = name; voiceAbout = $("about").value = about;
+    }
+    came = plain(name); mine = yours ? came : "";
+    unask();
   }
 
   // ---- what an engine is given --------------------------------------------------------------------------------
@@ -162,16 +178,27 @@
 
   function megabytes(n) { return Math.round(n / 1e6) + " MB"; }
 
-  /* The engine ready to speak with the chosen model. Once; a second caller waits for the first. */
+  /* The engine ready to speak with the chosen model. Once; a second caller waits for the first. When another is chosen
+     while one is on its way, that one is given up and the one chosen comes next: the first spoke, under the other's
+     name (2026-12-22). */
   function boot() {
     if (ready) return Promise.resolve();
     if (loading) return loading;
     cloud.mood = "loading";
     loading = (async () => {
       try {
-        const info = await engine.load(io, model, (what) => {
-          status(typeof what === "string" ? "Getting " + what + "…" : "Getting " + what.label + ": " + megabytes(what.done) + " of " + megabytes(what.of));
-        });
+        let info, on, chosen;
+        do {
+          on = engine; const which = model;
+          chosen = () => on === engine && which === model;
+          try {
+            await saying.catch(() => {});     // (an engine holds one model: what is being said is said first)
+            info = await on.load(io, which, (what) => {
+              if (!chosen()) throw new Error("another model was chosen");
+              status(typeof what === "string" ? "Getting " + what + "…" : "Getting " + what.label + ": " + megabytes(what.done) + " of " + megabytes(what.of));
+            });
+          } catch (e) { if (chosen()) throw e; }
+        } while (!chosen());
         ready = true;
         store.put("has:" + engine.id + ":" + model, new Blob(["1"]));     // the next visit gets ready without asking
         $("files").hidden = true;
@@ -213,10 +240,11 @@
   /* text in the voice `r`: the samples, and what was measured of them. */
   async function make(r, text) {
     const { ratio, want } = asked(r), key = JSON.stringify([engine.id, model, text, want]);
+    const by = engine.id + ", " + ((engine.models.find((m) => m.id === model) || {}).label || model).toLowerCase();   // (another may be chosen meanwhile)
     const began = performance.now();
     let said = made.get(key);
     if (!said) {
-      said = await engine.speak(text, want);
+      said = await (saying = engine.speak(text, want));
       made.set(key, said);
       if (made.size > 8) made.delete(made.keys().next().value);
     }
@@ -228,8 +256,7 @@
     const pitch = said.curve ? dsp.curvePitch(said.curve, said.voicedHz, ratio) : dsp.pitch(out.samples, engine.rate);
     const melody = said.curve ? Float32Array.from(said.curve, (hz) => (hz > said.voicedHz ? hz * ratio : 0)) : new Float32Array(0);
     return { samples: out.samples, seconds, melody, text, cutShort: said.cutShort, sound: soundOf(r),
-             model: engine.id + ", " + ((engine.models.find((m) => m.id === model) || {}).label || model).toLowerCase(),
-             took: (performance.now() - began) / 1000,
+             model: by, took: (performance.now() - began) / 1000,
              numbers: { pitch, wordsPerSecond: words / seconds, seconds, tilt: dsp.tilt(out.samples, engine.rate), gainDb: out.gainDb } };
   }
 
@@ -274,10 +301,10 @@
     if (busy) { if (!other) again = true; return; }
     busy = true;
     try {
-      await boot();
       let clip;
       do {
         again = false;
+        await boot();
         hush(); cloud.mood = "thinking"; status(other ? "Thinking (the plain voice)…" : "Thinking…");
         clip = await make(other || recipe, $("text").value.trim());
       } while (again && !other);
@@ -370,7 +397,8 @@
     for (const p of engine.presets || []) {
       const b = el("button", p.now ? "now" : "", p.name === "default" ? "Puck's default" : p.name.toUpperCase());
       b.title = p.about + (p.now ? " (Puck speaks with it now)" : "");
-      b.onclick = () => { adopt(Object.assign({ engine: engine.id }, p.recipe)); cloud.kick(); };
+      const yours = p.builtin === false;
+      b.onclick = () => { adopt(Object.assign({ engine: engine.id }, p.recipe, yours ? { name: p.name, about: p.about } : {}), yours); cloud.kick(); };
       presets.append(b);
     }
     const gallery = $("gallery");
@@ -466,7 +494,7 @@
   function exported() {
     const round = (key) => Number(recipe[key].toFixed(LIMITS[key][2]));
     const out = { format: "puck-voice", version: 1 };
-    const name = voiceName.trim().toLowerCase().split(/\s+/).join(" ");
+    const name = plain(voiceName);
     if (name) out.name = name;
     if (voiceAbout.trim()) out.about = voiceAbout.trim().split(/\s+/).join(" ").slice(0, 160);
     Object.assign(out, { engine: engine.id, mix: shares(recipe.mix), speed: round("speed"), pitch: round("pitch"), inflection: round("inflection"),
@@ -492,15 +520,16 @@
 
   function showJson() {
     $("json").value = JSON.stringify(exported(), null, 2);
-    const trouble = nameTrouble(voiceName.trim().toLowerCase().split(/\s+/).join(" "));
+    const trouble = nameTrouble(plain(voiceName));
     if (trouble) say(trouble, true);
     else if ($("said").classList.contains("bad")) say("");
   }
 
   function say(text, bad) { const s = $("said"); s.textContent = text; s.className = bad ? "bad" : ""; }
 
-  /* Take on a voice from its JSON (what this page saves, or a recipe out of Puck's data/voices.json). */
-  function adopt(obj) {
+  /* Take on a voice from its JSON (what this page saves, or a recipe out of Puck's data/voices.json). yours: it is one
+     of this Puck's own, and may be given back in its place. */
+  function adopt(obj, yours) {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("that isn't a voice: it should be a JSON object");
     const wanted = obj.engine || engine.id, other = T.engines.find((e) => e.id === wanted);
     if (!other) throw new Error("that voice is for the model \"" + String(wanted).slice(0, 40) + "\", which this page doesn't have");
@@ -518,15 +547,14 @@
       .map((b) => ({ f: clamp(Number(b.f), 20, 11000), g: clamp(Number(b.g), -12, 12), w: clamp(isFinite(b.w) ? Number(b.w) : 1, 0.1, 4) }));
     if (other !== engine) { engine = other; model = engine.models[0].id; ready = false; made.clear(); buildEngine(); }
     recipe = fresh({ mix, speed: number("speed"), pitch: number("pitch"), inflection: number("inflection"), formant: number("formant"), highpass: number("highpass"), eq });
-    if (typeof obj.name === "string") { voiceName = obj.name; $("name").value = obj.name; }
-    if (typeof obj.about === "string") { voiceAbout = obj.about; $("about").value = obj.about; }
+    startedFrom(typeof obj.name === "string" ? obj.name : "", typeof obj.about === "string" ? obj.about : "", yours);
     band = -1;
     buildDials(); buildBlend(); tone.chosen = -1; tone.draw(); showBand();
     changed();
   }
 
   function keep() {
-    try { localStorage.setItem(SAVED, JSON.stringify({ engine: engine.id, model, recipe, name: voiceName, about: voiceAbout, text: $("text").value, auto })); } catch (e) { /* no storage here */ }
+    try { localStorage.setItem(SAVED, JSON.stringify({ engine: engine.id, model, recipe, name: voiceName, about: voiceAbout, came, mine, text: $("text").value, auto })); } catch (e) { /* no storage here */ }
   }
 
   /* Where it was left, in this browser. */
@@ -544,6 +572,7 @@
     recipe = Object.assign(fresh({}), saved.recipe);
     if (!Object.keys(recipe.mix).length) recipe = fresh(engine.presets[0].recipe);
     voiceName = String(saved.name || ""); voiceAbout = String(saved.about || "");
+    came = typeof saved.came === "string" ? saved.came : plain(voiceName); mine = String(saved.mine || "");
     if (typeof saved.text === "string" && saved.text.trim()) $("text").value = saved.text;
     auto = saved.auto !== false;
   }
@@ -599,13 +628,13 @@
     $("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); wake(); speak(); } });
     $("text").addEventListener("change", keep);
     $("name").value = voiceName; $("about").value = voiceAbout;
-    $("name").addEventListener("input", () => { voiceName = $("name").value; keep(); showJson(); });
+    $("name").addEventListener("input", () => { voiceName = $("name").value; unask(); keep(); showJson(); });
     $("about").addEventListener("input", () => { voiceAbout = $("about").value; keep(); showJson(); });
     $("model").onchange = () => { model = $("model").value; ready = false; made.clear(); keep(); boot().then(() => { if (auto && last) speak(); }).catch(() => {}); };
     $("engine").onchange = () => {
       engine = T.engines.find((e) => e.id === $("engine").value) || engine;
       model = engine.models[0].id; ready = false; made.clear(); last = null;
-      recipe = fresh(engine.presets[0].recipe); buildEngine(); keep(); showJson();
+      recipe = fresh(engine.presets[0].recipe); startedFrom("", "", false); buildEngine(); keep(); showJson();
     };
     $("copy").onclick = async () => {
       const text = $("json").value;
@@ -712,18 +741,36 @@
     } catch (e) { /* the voices are a start: without them, the engine's own */ }
   }
 
+  /* A voice of theirs would go, for good, that this one wasn't started from: the button turns amber, says so, and waits
+     for a second press. */
+  let asking = 0;
+  function ask(name) {
+    $("give").textContent = "Replace your " + name; $("give").classList.add("ask");
+    say("You have a voice called " + name + " already, and this one wasn't started from it. Press again to put it in its place, or give it another name.");
+    asking = setTimeout(() => { unask(); say(""); }, 9000);
+  }
+  function unask() {
+    if (!asking) return;
+    clearTimeout(asking); asking = 0;
+    $("give").textContent = "Give it to Puck"; $("give").classList.remove("ask");
+  }
+
   async function give() {
-    const v = exported();
+    const v = exported(), sure = asking !== 0;
+    unask();
     if (!v.name) { say("Give it a name first: Puck keeps it by its name.", true); $("name").focus(); return; }
     const trouble = nameTrouble(v.name);
     if (trouble) { say(trouble, true); $("name").focus(); return; }
     $("give").disabled = true;
     try {
       const r = await fetch(HOST.puck, { method: "POST", credentials: "same-origin",
-                                         headers: { "Content-Type": "application/json", "X-Puck": "1" }, body: JSON.stringify(v) });
+                                         headers: { "Content-Type": "application/json", "X-Puck": "1" },
+                                         body: JSON.stringify(Object.assign({ replaces: sure ? v.name : mine }, v)) });
       const out = await r.json().catch(() => ({}));
+      if (r.status === 412) { ask(v.name); return; }
       if (!r.ok) { say(out.error || "Puck didn't take it (" + r.status + ").", true); return; }
       say((out.replaced ? "Replaced your " : "Kept ") + out.kept.name + (out.current === out.kept.name ? ": Puck speaks with it now." : "."));
+      if (exported().name === v.name) { came = mine = v.name; keep(); }   // (this is that voice now)
       fromPuck();
     } catch (e) { say("Puck couldn't be reached.", true); }
     finally { $("give").disabled = false; }

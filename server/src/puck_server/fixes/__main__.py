@@ -73,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         print(why or "Taken out. Restart Puck to take that in (sudo systemctl restart puck, on the box).")
         return 1 if why else 0
     if args.verb == "try":
+        from .. import notebook, review
         from . import _night
+        notebook.NOTEBOOK_DIR = review.notebook_dir()   # (the server's notebook, where the routines are)
         case = _night.Case(args.sentence, args.kind, "", "")
         if not _night.still_open(case):
             print(f"Puck understands that as {args.kind} already.")

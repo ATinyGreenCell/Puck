@@ -15,7 +15,7 @@ import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from puck_server import bodies, brain, commands, lab, lookup, own, tiiny_brain
+from puck_server import bodies, brain, commands, lab, lookup, own, papers, tiiny_brain
 from puck_server.brain import Conversation, pop_speech_chunks
 from puck_server.config import Settings
 from puck_server.quickparse import lab_quantities, same_quantity, side_by_side, written_quantities
@@ -263,6 +263,22 @@ class Passages(unittest.TestCase):
         # "106 cells" instead of 10^6 would ruin an experiment
         self.assertEqual(best_part("Use 10<sup>6</sup> cells or 5 x10 <sup>\\-7</sup> M.", set(), 600),
                          "Use 10^6 cells or 5 x10^-7 M.")
+
+    def test_numbers_the_way_chinese_catalogues_write_them(self):
+        """"100 mg·L~(-1)" and "20~25 mg/L": what such a page said was "on none of the pages", and held back."""
+        page = best_part("Kan 100 mg·L~(-1) or 20~25 mg/L, 1×10~8 cfu, 10~(-6) mol/L, 25℃～28℃, 16 ~ 18 h.", set(), 600)
+        self.assertEqual(page, "Kan 100 mg·L^-1 or 20-25 mg/L, 1×10^8 cfu, 10^-6 mol/L, 25℃-28℃, 16-18 h.")
+        self.assertLessEqual({(100.0, "mg/L"), (20.0, "mg/L"), (25.0, "mg/L")}, written_quantities(page))
+        for left in ("pH 7 ~25 mg of it", "about ~5 mL", "x.org/~kim/5", "10~12 days"):
+            self.assertEqual(best_part(left, set(), 600), left.replace("10~12", "10-12"))
+
+    def test_and_with_signs_that_no_font_shows(self):
+        """"How strong should kanamycin be for selecting tomato?" was answered "It depends on the stage.", and no more: the
+        page's "100 mg·L" and "-1" had such signs between them, so the model's "100 mg/L" was "on none of the pages"."""
+        page = best_part("Kan 100 mg·L\ue00b\ue008-1\ue009 as screening mass\ue011concentration, 10\ue00b\ue0088\ue009 cfu", set(), 600)
+        self.assertEqual(page, "Kan 100 mg·L^-1 as screening mass concentration, 10^8 cfu")
+        self.assertIn((100.0, "mg/L"), written_quantities(page))
+        self.assertEqual(papers._clean("Plating 10\ue00b\ue0086\ue009 cells"), "Plating 10^6 cells")
 
     def test_dates_are_not_split(self):
         row = "| Feb. 6, 2027 | Annular | " + "An eclipse over many places. " * 15 + "|"
@@ -669,6 +685,18 @@ class Lookups(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("puck_server.tiiny_brain", "WARNING"):
             self.assertEqual((await self.look_up("Look up the recipe", "recipe for 50X TAE"))[1:], [NOT_SURE])
 
+    async def test_a_number_asked_for_and_left_out_is_told(self):
+        """"It depends on the stage." was all of the answer to "How strong should kanamycin be for selecting tomato?"."""
+        page = [Page("x.org", "Tomato", "Kanamycin at 80 mg/L was used for tomato rooting.")]
+        for asked, said, more in (
+                ("Look up how strong kanamycin should be for tomato", "It depends on the stage. ", [tiiny_brain.NOT_ON_THE_PAGES]),
+                ("Look up how strong kanamycin should be for tomato", "For rooting, 80 milligrams per liter. ", []),
+                ("Look up why kanamycin kills tomato", "It stops their ribosomes. ", [])):
+            with self.subTest(asked, said=said):
+                await self.start([said, "Some take 45 milligrams per liter. "], pages=page)
+                with self.assertLogs("puck_server.tiiny_brain", "WARNING"):
+                    self.assertEqual((await self.look_up(asked, "kanamycin tomato"))[1:], [said.strip(), *more])
+
     async def test_numbers_from_the_web_never_reach_the_calculators(self):
         await self.start(["242 grams of Tris, says Sigma. "], pages=[Page("sigma.com", "TAE", "242 g Tris, 2 M stock, 1 L")])
         await self.look_up("Look up the recipe for 50X TAE", "recipe for 50X TAE")
@@ -752,7 +780,7 @@ class Lookups(unittest.IsolatedAsyncioTestCase):
                      "The Bradford assay measures protein concentration. ",
                      "Plasmolysis pulls the protoplast away from the cell wall. ",
                      "Ruby is a visible red pigment from beet, so you can see it without a microscope. ",
-                     "Helium pressure is the key variable for particle velocity. "):
+                     "Column pressure is the key variable for the flow rate. "):
             with self.subTest(fine):
                 await self.start([fine])
                 self.assertEqual(await self.ask("Tell me about that."), [fine.strip()])
@@ -924,6 +952,26 @@ class Strengths(Lookups):
         said = await self.ask("What temperature do I keep Taq at?")
         self.assertEqual(said, ["Keep it at minus twenty degrees Celsius."])
         self.assertEqual(self.web.asked, [])
+
+    async def test_a_molecular_weight_is_looked_up_and_never_given_with_only_a_warning(self):
+        """"Kinetin is 205.2 grams per mole", said from memory, is what they weigh with next. It is 215.21."""
+        kinetin = [lookup.Page("PubChem", "Kinetin", "Kinetin, molecular weight 215.21 g/mol.", "2024")]
+        for memory in ("Kinetin is 205.2 grams per mole.", "It's about 205.", "Its molecular weight is 205.2."):
+            await self.start([memory], ["kinetin molecular weight"], ["It's 215.21 grams per mole, says PubChem."],
+                             pages=kinetin)
+            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"),
+                             [LOOKING, "It's 215.21 grams per mole, says PubChem."])
+            await self.start([memory], ["kinetin molecular weight"], pages=[])
+            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"),
+                             [LOOKING, tiiny_brain.NOT_FOUND])
+            await self.start([memory], lookups=False)
+            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"), [tiiny_brain.CANT_GUESS])
+
+    async def test_but_how_big_a_protein_is_is_still_answered_from_memory(self):
+        for size in ("Cas9 is about 160 kilodaltons.", "Cas9 is about 158,000 daltons."):
+            await self.start([size])
+            self.assertEqual(await self.ask("How big is Cas9?"), [size])
+            self.assertEqual(self.web.asked, [])
 
     async def test_a_percentage_is_still_answered_from_memory(self):
         await self.start(["Wipe it with seventy percent ethanol."])
@@ -1107,22 +1155,22 @@ class InConversation(test_realtime.Realtime):
                          ["Look up the next solar eclipse.", "February 6."])
 
     async def test_nothing_is_searched_for_until_they_stop_talking(self):
-        s = self.start("Look up the weather")
+        s = self.start("Look up the plant growers")
         await self.feed(s, 600, True)
         await self.feed(s, 360, False)  # a pause long enough to start transcribing, not to answer
         await self.feed(s, 600, True)
         self.assertEqual(self.ctx.brain.lookups, [])
 
     async def test_carrying_on_after_a_pause_searches_for_the_whole_question(self):
-        s = self.start("Look up the weather")
+        s = self.start("Look up the plant growers")
         await self.feed(s, 600, True)
         await self.feed(s, 720, False)     # taken for the end...
         self.assertTrue(s.busy)
-        self.ctx.stt.transcribe = lambda audio: "Look up the weather in Boston"
+        self.ctx.stt.transcribe = lambda audio: "Look up the plant growers in Boston"
         await self.feed(s, 600, True)      # ...but they go on
         await self.feed(s, 900, False)
         await self.settle(s)
-        self.assertEqual(self.ctx.brain.lookups[-1], "the weather in Boston")
+        self.assertEqual(self.ctx.brain.lookups[-1], "the plant growers in Boston")
         self.assertEqual(self.said(), [LOOKING, "February 6."], "one answer, to the whole question")
         self.assertEqual(len(self.ctx.convo.messages), 2)
 

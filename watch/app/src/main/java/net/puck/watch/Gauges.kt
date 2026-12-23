@@ -39,6 +39,7 @@ class Gauges(context: Context, private val scope: CoroutineScope) {
 
     private val sensors = context.getSystemService(SensorManager::class.java)
     private var watching: Job? = null
+    private var up: Any? = null   // which instrument is up (one of its own each time it is opened): see show()
 
     /** One reading, taken now and let go of again: the server asks for these by name when they ask a
      *  question rather than for a gauge (bodies.ASKED_FOR). Nothing goes on the screen.
@@ -94,22 +95,28 @@ class Gauges(context: Context, private val scope: CoroutineScope) {
             else -> throw IllegalArgumentException("no such instrument") }
         open(kind)
         val out = JSONObject().put("kind", args.optString("kind"))
-        if (kind == Kind.Light) withTimeoutOrNull(1500) { gauge.first { it?.value != null } }?.value?.let { out.put("lux", it) }
+        if (kind == Kind.Light) withTimeoutOrNull(1500) { gauge.first { it?.kind == kind && it.value != null } }?.value?.let { out.put("lux", it) }
         return out
     }
+
+    /** What instrument [mine] shows; nothing any more once it is put away, or another is up. The one before is cancelled, not
+     *  waited for: in the middle of working out its speed it still put that up over the new one, or took the new one off the
+     *  screen as it ended, and "how bright is it?" was answered with the shaker's 120 (2026-12-22). */
+    @Synchronized private fun show(mine: Any, g: Gauge?) { if (mine === up) gauge.value = g }
 
     @Synchronized fun open(kind: Kind) {
         watching?.cancel()
         val sensor = sensors.getDefaultSensor(when (kind) {
             Kind.Shaker -> Sensor.TYPE_ACCELEROMETER; Kind.Stir -> Sensor.TYPE_MAGNETIC_FIELD; Kind.Light -> Sensor.TYPE_LIGHT
         }) ?: throw IllegalStateException("this watch has no sensor for $kind")
+        val mine = Any().also { up = it }
         gauge.value = Gauge(kind)
         watching = scope.launch {
             val turning = if (kind == Kind.Shaker) Turning(0.4, 10.0, 0.06) else Turning(0.8, 24.0, 1.5)
             val thread = HandlerThread("gauge").apply { start() }
             val listener = object : SensorEventListener {
                 override fun onSensorChanged(e: SensorEvent) {
-                    if (kind == Kind.Light) gauge.value = Gauge(kind, e.values[0].roundToInt(), steady = true)
+                    if (kind == Kind.Light) show(mine, Gauge(kind, e.values[0].roundToInt(), steady = true))
                     else turning.feed(e.timestamp, e.values[0], e.values[1], e.values[2])
                 }
                 override fun onAccuracyChanged(s: Sensor, accuracy: Int) {}
@@ -124,21 +131,21 @@ class Gauges(context: Context, private val scope: CoroutineScope) {
                     if (kind == Kind.Light) continue
                     val now = turning.read()?.takeIf { it.steady }
                     val rpm = now?.let(::sayable)
-                    gauge.value = if (rpm != null) Gauge(kind, rpm, true, if (kind == Kind.Shaker) orbitMm(now).roundToInt() else null)
-                        else gauge.value?.copy(steady = false) ?: break
+                    show(mine, if (rpm != null) Gauge(kind, rpm, true, if (kind == Kind.Shaker) orbitMm(now).roundToInt() else null)
+                        else gauge.value?.copy(steady = false) ?: break)
                     if (rpm != null && rpm != said) { said = rpm; Log.i("PuckGauge", "$kind $rpm rpm (strength %.2f)".format(now.strength)) }
                 }
             } finally {
                 sensors.unregisterListener(listener)
                 thread.quitSafely()
             }
-            gauge.value = null   // forgotten: the screen may sleep again
+            show(mine, null)   // forgotten: the screen may sleep again
         }
     }
 
     /** True if one was up. */
     @Synchronized fun close(): Boolean {
-        watching?.cancel(); watching = null
+        watching?.cancel(); watching = null; up = null
         return (gauge.value != null).also { gauge.value = null }
     }
 

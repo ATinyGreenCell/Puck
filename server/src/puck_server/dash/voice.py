@@ -205,7 +205,8 @@ async def voices_list(request, who):
 @route("POST", "/api/v1/voices", "Keep a voice as the voice tuner saves it ({name, mix, speed, pitch, inflection, "
                                  "formant, highpass, eq, about}; its other keys are ignored) and speak as it at once, "
                                  "or {..., use: false} to only keep it. A voice of yours of the same name is "
-                                 "replaced; a built-in one can't be. As tools/puck-voice apply.", writes=True)
+                                 "replaced; a built-in one can't be. With {replaces: NAME}, or \"\" for none, only "
+                                 "that one is: 412 when it would be another. As tools/puck-voice apply.", writes=True)
 async def voices_keep(request, who):
     from .. import voices
     from . import VOICE_EVERY_S
@@ -232,6 +233,8 @@ async def voices_keep(request, who):
     existing = book.get(voice.name)
     if existing is not None and existing.builtin:
         raise Refused(409, f"{voice.name} is one of Puck's own voices: give yours another name")
+    if existing is not None and "replaces" in body and body["replaces"] != existing.name:
+        raise Refused(412, f"you have a voice called {existing.name} already, and this isn't said to replace it")
     speaks = use or book.current == voice.name
     changed, before = request.app["dash_voice_changed"], None
     if speaks:   # (each change records the greetings again, in the voice, on the NPU if it speaks there)

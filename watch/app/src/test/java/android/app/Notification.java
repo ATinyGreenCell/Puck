@@ -3,7 +3,9 @@ package android.app;
  *  builder calls (PrinterAlert): NotificationCompat's chain isn't run on this machine. */
 public class Notification {
     public CharSequence title, text, bigText; public String category; public PendingIntent contentIntent, fullScreenIntent, deleteIntent;
-    public boolean autoCancel, onlyAlertOnce; public long timeoutAfter; public int icon;
+    public boolean autoCancel, onlyAlertOnce; public long timeoutAfter, when; public int icon;
+    public String group; public int groupAlert;   // (in a group whose summary alone may sound: this one doesn't)
+    public static final int GROUP_ALERT_SUMMARY = 1;
     public static final String CATEGORY_ALARM = "alarm";
     public static class Style {}
     public static class BigTextStyle extends Style { CharSequence big; public BigTextStyle() {} public BigTextStyle bigText(CharSequence t) { big = t; return this; } }
@@ -21,6 +23,10 @@ public class Notification {
         public Builder setAutoCancel(boolean a) { n.autoCancel = a; return this; }
         public Builder setOnlyAlertOnce(boolean o) { n.onlyAlertOnce = o; return this; }
         public Builder setTimeoutAfter(long ms) { n.timeoutAfter = ms; return this; }
+        public Builder setWhen(long ms) { n.when = ms; return this; }
+        public Builder setShowWhen(boolean s) { return this; }
+        public Builder setGroup(String g) { n.group = g; return this; }
+        public Builder setGroupAlertBehavior(int b) { n.groupAlert = b; return this; }
         public Notification build() { return n; }
     }
 }

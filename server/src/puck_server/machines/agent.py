@@ -43,12 +43,13 @@ def _read(path: str) -> str:
         return ""
 
 
-def _run(args: list, timeout: float = 3.0) -> str:
+def _run(args: list, timeout: float = 3.0):
+    """What a command says; None if it couldn't be asked, or didn't answer in time."""
     try:
         done = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
-        return ""
-    return done.stdout if done.returncode == 0 else ""
+        return None
+    return done.stdout if done.returncode == 0 else None
 
 
 def status() -> dict:
@@ -88,8 +89,9 @@ def status() -> dict:
         out["temp_c"] = round(max(temps), 1)
     gpus = []
     if shutil.which("nvidia-smi"):
-        for line in _run(["nvidia-smi", "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
-                          "--format=csv,noheader,nounits"]).splitlines():
+        said = _run(["nvidia-smi", "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
+                     "--format=csv,noheader,nounits"]) or ""
+        for line in said.splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) == 5:
                 try:
@@ -103,16 +105,21 @@ def status() -> dict:
         if capacity.isdigit():
             out["battery"] = {"percent": int(capacity), "status": _read(f"{bat}/status").strip().lower()[:20]}
             break
-    failed = []
+    failed, asked = [], False
     if shutil.which("systemctl"):
         for scope in ([], ["--user"]):
-            for line in _run(["systemctl", *scope, "--failed", "--no-legend", "--plain"]).splitlines():
+            said = _run(["systemctl", *scope, "--failed", "--no-legend", "--plain"])
+            if not scope:
+                asked = said is not None
+            for line in (said or "").splitlines():
                 unit = line.split()[0] if line.split() else ""
                 # (a service, not the leftovers of one-off commands: systemd-run's run-p123-i456 units, and scopes)
                 if re.fullmatch(r"[\w@.:-]{1,80}", unit) and not unit.startswith("run-") \
                         and not unit.endswith(".scope"):
                     failed.append(unit)
     out["failed"] = failed[:10]
+    if not asked:   # (no list is not "none": a stalled disk, no systemd, and Puck said that nothing had failed)
+        out["failed_unknown"] = True
     return out
 
 

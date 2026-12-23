@@ -3,13 +3,16 @@ journal; a file rewritten by forget.py is followed, not written past; and each e
 or not at all when it is turned off."""
 
 import ast
+import asyncio
 import io
 import json
 import logging
 import os
 import tempfile
 import time
+import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -137,6 +140,28 @@ class OwnLog(unittest.TestCase):
         self.assertEqual(oct(os.stat(privlog.path(date.today(), self.folder)).st_mode & 0o777), "0o600")
         self.assertEqual(oct(os.stat(self.folder).st_mode & 0o777), "0o700")
 
+    def test_what_is_written_on_another_thread_says_whose_it_is_too(self):
+        """The recognizers' lines have words in them ("lab words from Parakeet: ..."). Written on a thread of their own they
+        belonged to no turn, so a deletion had only their words to go by (2026-12-22)."""
+        from puck_server.app import Context
+        ctx = types.SimpleNamespace(tts=None, stt_pool=ThreadPoolExecutor(1))
+        self.addCleanup(ctx.stt_pool.shutdown)
+        log = logging.getLogger("puck_server.test_threads")
+        log.addHandler(self.h)
+        self.addCleanup(log.removeHandler, self.h)
+        log.propagate, log.level = False, logging.INFO
+
+        async def hear(turn, words):
+            privlog.TURN.set(turn)
+            privlog.DEVICE.set("puck-1")
+            await Context.run_blocking(ctx, log.info, "heard %r", words)
+
+        async def two():   # (each in a task of its own, as two devices are)
+            await asyncio.gather(hear("turn-a", "Sure."), hear("turn-b", "Skip."))
+        asyncio.run(two())
+        self.assertEqual([(e["MESSAGE"].split()[-1], e.get("turn"), e.get("device")) for e in self.lines()],
+                         [("'Sure.'", "turn-a", "puck-1"), ("'Skip.'", "turn-b", "puck-1")])
+
     def test_closed_it_lets_go_of_its_file(self):
         self.h.emit(record("heard %r", "my bank PIN is 4471"))
         fd = self.h._out[1]
@@ -205,6 +230,40 @@ class OwnLog(unittest.TestCase):
         os.replace(tmp, p)
         self.h.emit(record("two"))
         self.assertEqual([g["MESSAGE"] for g in self.lines()], ["two"])
+
+    def test_following_it_goes_on_past_midnight(self):
+        """tools/puck-log -f: yesterday's file stays as it is, and was watched for ever (2026-12-22)."""
+        day, shown = [date(2026, 12, 21)], []
+
+        def write(text, mode="a"):
+            with open(privlog.path(day[0], self.folder), mode) as f:
+                f.write(json.dumps({"__REALTIME_TIMESTAMP": str(int(time.time() * 1e6)), "MESSAGE": text}) + "\n")
+
+        class Clock(date):
+            @classmethod
+            def today(cls):
+                return day[0]
+
+        def midnight():
+            write("the last one")
+            day[0] = date(2026, 12, 22)
+            write("the first one")
+
+        steps = iter((lambda: write("late in the evening"), midnight, lambda: write("in the morning"),
+                      lambda: write("after a rewrite", "w"), lambda: write("and on")))
+
+        def sleep(_):
+            try:
+                next(steps)()
+            except StopIteration:
+                raise KeyboardInterrupt from None
+
+        write("before")
+        with mock.patch.object(privlog, "LOG_DIR", self.folder), mock.patch.object(privlog, "date", Clock), \
+                mock.patch.object(privlog.time, "sleep", sleep), mock.patch("builtins.print", lambda text, **kw: shown.append(text)), \
+                self.assertRaises(KeyboardInterrupt):
+            privlog.main(["--follow"])
+        self.assertEqual(shown, ["before", "late in the evening", "the last one", "the first one", "in the morning", "and on"])
 
     def test_old_days_go(self):
         old = privlog.path(date.today() - timedelta(days=40), self.folder)

@@ -15,7 +15,7 @@ from unittest import mock
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from puck_server import cohere, lab, molar_masses, notebook, quickparse, record, review, roomnoise, speech, sums
+from puck_server import lab, labwords, molar_masses, notebook, quickparse, record, review, roomnoise, speech, sums
 from puck_server.brain import Conversation
 from puck_server.lookup import Page
 from puck_server.text import speakable
@@ -235,7 +235,7 @@ class OnlyTheLabWordsComeFromParakeet(unittest.TestCase):
     """A number beside a lab word came in with it from the weaker recognizer: "1000X kanomycin" (Cohere) beside
     "100X kanamycin" (Parakeet) became "100X", a stock read as ten times weaker than it is."""
 
-    LAB = {cohere._flat(w) for w in speech.lab_words()} - {"puck"}
+    LAB = {labwords.flat(w) for w in speech.lab_words()} - {"puck"}
 
     def test_coheres_numbers_stay(self):
         for heard, parakeet, right in (
@@ -244,10 +244,10 @@ class OnlyTheLabWordsComeFromParakeet(unittest.TestCase):
                  "How much 1000X kanamycin stock for 250 mL?"),
                 ("I need sixty spectinomicin plates", "I need sixteen spectinomycin plates", "I need sixty spectinomycin plates"),
                 ("Make 200 mL with 100 ampacillin", "Make 200 mL with 1000 ampicillin", "Make 200 mL with 100 ampicillin")):
-            self.assertEqual(cohere.with_lab_words(heard, parakeet, self.LAB), right)
+            self.assertEqual(labwords.with_lab_words(heard, parakeet, self.LAB), right)
 
     def test_the_lab_word_still_comes(self):
-        self.assertEqual(cohere.with_lab_words("Is canna mycin light sensitive?", "Is kanamycin light sensitive?", self.LAB),
+        self.assertEqual(labwords.with_lab_words("Is canna mycin light sensitive?", "Is kanamycin light sensitive?", self.LAB),
                          "Is kanamycin light sensitive?")
 
 

@@ -61,7 +61,7 @@ class Asking(unittest.TestCase):
             with self.subTest(text):
                 self.assertIsNone(commands.parse(text))
         self.assertEqual(kind("Be quiet.")[0], "stop")
-        self.assertEqual(kind("Set the volume to 10"), ("volume", 10, False), "the quietest, not the loudest")
+        self.assertEqual(kind("Set the volume to 10"), ("volume", 100, False), "out of ten: the loudest")
         self.assertEqual(kind("Volume 9"), ("volume", 90, False), "out of ten")
         for text in ("Mic 2", "Mic gain 10", "Set the mic gain to 50"):  # a mishearing, not 24 dB
             self.assertEqual(kind(text)[0], "mic_gain_range", text)
@@ -624,6 +624,32 @@ class OnThePuck(test_realtime.Realtime):
         self.assertIn("I hear you clearly.", self.said()[-1])
         self.assertEqual([n for n, _ in self.calls], ["self.audio.set_mic_gain"] if self.calls else [])
         self.assertIsNone(s._mic_check)
+
+    async def measured(self, said):
+        """The microphone is being set, and they say this. Puck's answer, and what was kept as a "Hey Puck"."""
+        s = self.puck(said, gain=270)
+        s._mic_check = MicCheck(270)
+        s._mic_check.noise_db = -60.0
+        with mock.patch.object(s, "_keep_for_training") as keep:
+            await self.feed(s, 1200, True)
+            await self.feed(s, 1500, False)
+            await self.settle(s)
+        return " ".join(self.said()), [c.args[3] for c in keep.call_args_list], s._mic_check is not None
+
+    async def test_calibrating_a_command_is_one(self):
+        """"What time is it?" was measured as if it were the sentence asked for: "I hear you clearly.", and no time."""
+        said, kept, goes_on = await self.measured("What time is it?")
+        self.assertRegex(said, r"^It's \d+:\d\d [AP]M\.$")
+        self.assertEqual((kept, goes_on), ([], True))
+
+    async def test_calibrating_whatever_was_heard_of_the_sentence_counts(self):
+        for heard, a_hey_puck in (("Hey Puck, can you hear me?", True), ("Hey Buck. Can you hear me okay?", True),
+                                  ("Can you hear me okay?", False), ("Happy, can you hear me?", False),
+                                  ("Hey Puck.", True), ("One, two, three.", False)):
+            with self.subTest(heard):
+                said, kept, goes_on = await self.measured(heard)
+                self.assertIn("I hear you clearly.", said)
+                self.assertEqual((kept, goes_on), ([heard] if a_hey_puck else [], False))
 
     async def test_background_noise_is_saved_as_it_was(self):
         """It was saved from the decoder's int16 as if it were float: crushed to -1, 0 and 1."""

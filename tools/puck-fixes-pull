@@ -10,7 +10,8 @@ fix is written again here, from what it is -- a pattern of commands.py, a wordin
 the same functions that wrote it there (puck_server.fixes: learned_line, case_line), into commands.py and
 tests/test_learned.py and nowhere else. An undone fix that was pulled before is taken back out by its marks, in any
 order. Refuses when those two files hold changes of yours, or when anything is staged: a fix's commit holds the fix and
-nothing else. (Where Puck runs from this checkout, tools/install, the fix is already in these files: it is committed.)
+nothing else. (Where Puck runs from this checkout, tools/install, its fixes are in these files already: each is
+committed, and the files stay as they are.)
 """
 
 from __future__ import annotations
@@ -27,8 +28,9 @@ sys.path.insert(0, str(REPO / "server" / "src"))
 from puck_server import commands, fixes  # noqa: E402  (the same functions that wrote the fix on the box)
 
 
-def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, check=check)
+def git(*args: str, check: bool = True, text: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, encoding="utf-8", check=check,
+                          input=text)
 
 
 def on_box(*args: str) -> subprocess.CompletedProcess:
@@ -50,6 +52,10 @@ def checked(fix: dict) -> str:
     if not fix["undo"] and (not isinstance(heard, str) or not heard or len(heard) > 400 or not isinstance(wording, str)
                             or not wording or len(wording) > 300 or "\n" in wording):
         return "not a sentence and a wording"
+    like = fix.get("like", "")   # (what an older Puck doesn't send, and most fixes don't have)
+    if not isinstance(like, str) or len(like) > 100 or (
+            like and getattr(commands.parse(like), "kind", "") != fix["meant"]):
+        return "not words Puck knows for its command"
     if not fix["undo"] and (why := fixes.wording_problem(wording) or
                             fixes.combined_problem(getattr(commands, fix["pattern"], None), wording)):
         return f"its wording: {why}"   # (checked again here: what isn't a wording mustn't reach this repository)
@@ -63,8 +69,17 @@ def written(fix: dict, source: str, test: str) -> tuple[str, str]:
     if fixes.LEARNED_MARK + fix["id"] + "\n" not in source:
         source = fixes.with_learned(source, fix["pattern"], fix["alternative"], fix["id"])
     if fixes.CASE_MARK + fix["id"] + "\n" not in test:
-        test = fixes.with_case(test, fix["heard"], fix["meant"], fix["id"])
+        test = fixes.with_case(test, fix["heard"], fix["meant"], fix["id"], fix.get("like", ""))
     return source, test
+
+
+def stage(texts: tuple[str, str]) -> None:
+    """The two files as the next commit has them, from these texts and not from the files here, which may hold later
+    fixes too."""
+    for f, text in zip(FILES, texts):
+        mode = git("ls-files", "-s", "--", f).stdout.split()[0]
+        blob = git("hash-object", "-w", "--path", f, "--stdin", text=text).stdout.strip()
+        git("update-index", "--cacheinfo", f"{mode},{blob},{f}")
 
 
 def main(argv: list[str]) -> int:
@@ -93,29 +108,33 @@ def main(argv: list[str]) -> int:
     if git("diff", "--cached", "--quiet", check=False).returncode != 0:
         print("Something is staged: commit or unstage it first, so each fix is a commit of its own.", file=sys.stderr)
         return 1
-    for fix in sent:
+    for n, fix in enumerate(sent):
         shown = [git("show", f"HEAD:{f}", check=False) for f in FILES]
         if any(r.returncode != 0 for r in shown):
             print(f"{' and '.join(FILES)} must be committed first. Stopped at {fix['id']}.", file=sys.stderr)
             return 1
-        head = [r.stdout for r in shown]
-        now = [(REPO / f).read_text(encoding="utf-8") for f in FILES]
+        head = tuple(r.stdout for r in shown)
+        now = tuple((REPO / f).read_text(encoding="utf-8") for f in FILES)
         try:
-            want = list(written(fix, *head))
-            # (exactly the last commit, or exactly it with this fix in -- where Puck runs from this checkout and wrote
-            # it there: anything else in these files is yours, and a fix's commit must neither take it nor lose it)
-            if now != head and now != want:
+            want = every = written(fix, *head)
+            for later in sent[n + 1:]:
+                every = written(later, *every)
+            # (exactly the last commit, or exactly it with this fix in, or with all that are still to be taken -- where
+            # Puck runs from this checkout and wrote them there; two of them were called changes of yours, 2026-12-22.
+            # Anything else in these files is yours, and a fix's commit must neither take it nor lose it)
+            if now not in (head, want, every):
                 print(f"{' or '.join(FILES)} holds changes of yours: commit them first. Stopped at {fix['id']}.",
                       file=sys.stderr)
                 return 1
         except ValueError as e:
             print(f"{fix['id']} can't be written into this repository's code: {e}. Stopped there.", file=sys.stderr)
             return 1
-        for f, text in zip(FILES, want):
-            (REPO / f).write_text(text, encoding="utf-8")
-        git("add", "--", *FILES)
+        if now == head:
+            for f, text in zip(FILES, want):
+                (REPO / f).write_text(text, encoding="utf-8")
+        stage(want)
         if git("diff", "--cached", "--quiet", check=False).returncode != 0:
-            git("commit", "-q", "-m", fix["message"], "--", *FILES)
+            git("commit", "-q", "-m", fix["message"])
             print(f"  committed {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
         else:
             print("  already in the repository")

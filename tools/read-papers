@@ -2,35 +2,35 @@
 # Reads every PDF in the papers folder out into Markdown beside it, so Puck's "search my notes" finds
 # what is in them: tools/read-papers [folder]   (default: papers/ in $PUCK_NOTEBOOK_DIR, else notebook/papers here)
 #
-# Puck does this itself for a paper it fetches (papers.read_out). This is for the ones already there,
-# and for papers you put in the folder yourself. Safe to run again: a paper already read is skipped.
+# Puck does this itself for a paper it fetches (papers.read_out), and at its next start for one you put in the folder
+# yourself. This is for not waiting until then. Safe to run again: a paper already read is skipped.
 set -eu
 folder="${1:-${PUCK_NOTEBOOK_DIR:-$(dirname "$0")/../notebook}/papers}"
+here=$(cd "$(dirname "$0")/.." && pwd)
 [ -d "$folder" ] || { echo "no papers folder at $folder"; exit 1; }
-command -v pdftotext >/dev/null || { echo "pdftotext isn't installed (apt install poppler-utils)"; exit 1; }
+command -v "${PUCK_PDFTOTEXT:-pdftotext}" >/dev/null || {
+    echo "${PUCK_PDFTOTEXT:-pdftotext} isn't here (apt install poppler-utils, or PUCK_PDFTOTEXT=where it is)"; exit 1; }
 
 read=0 already=0 empty=0
 shopt -s nullglob
 for pdf in "$folder"/*.pdf; do
     out="${pdf%.pdf}.md"
     if [ -s "$out" ]; then already=$((already + 1)); continue; fi
-    # -q: a broken PDF shouldn't fill the terminal. The text goes through the server's own tidier.
-    if ! timeout 60 pdftotext -q -enc UTF-8 "$pdf" - > "$out.part" 2>/dev/null; then
+    # The text goes through the server's own reading of it, which keeps a paper's powers and ranges.
+    if ! timeout 60 python3 -I "$here/server/src/puck_server/pdftext.py" "$pdf" > "$out.part" 2>/dev/null; then
         rm -f "$out.part"; echo "  couldn't read $(basename "$pdf")"; empty=$((empty + 1)); continue
     fi
     if [ "$(wc -c < "$out.part")" -lt 400 ]; then
         rm -f "$out.part"; echo "  no text in $(basename "$pdf") (a scan? the box can OCR it)"; empty=$((empty + 1)); continue
     fi
-    python3 - "$pdf" "$out.part" "$out" <<'PY'
-import re, sys, datetime, pathlib
+    python3 - "$pdf" "$out.part" "$out" "$here/server/src/puck_server" <<'PY'
+import sys, datetime, pathlib
 pdf, part, out = (pathlib.Path(a) for a in sys.argv[1:4])
-text = part.read_text(encoding="utf-8", errors="replace")[:400_000]
-text = text.replace("\f", "\n\n").replace("\u00ad", "")
-text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
-text = re.sub(r"(?<=[^.!?:;\n])\n(?=[a-z(])", " ", text)
-text = re.sub(r"\n{3,}", "\n\n", text).strip()
+sys.path.append(sys.argv[4])
+import pdftext
+text = part.read_text(encoding="utf-8")[:400_000]
 title = pdf.stem.replace("-", " ")
-out.write_text(f"# {title}\n\nRead out of {pdf.name} on {datetime.date.today()}.\n\n{text}\n", encoding="utf-8")
+out.write_text(f"# {title}\n\n{pdftext.head(pdf.name, datetime.date.today())}\n\n{text}\n", encoding="utf-8")
 part.unlink()
 PY
     echo "  read $(basename "$pdf") -> $(basename "$out") ($(wc -c < "$out") characters)"

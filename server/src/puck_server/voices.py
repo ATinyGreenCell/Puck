@@ -164,6 +164,11 @@ _NUMBER_WORDS = {str(i): w for i, w in enumerate("zero one two three four five s
 _TRAILING = {"from", "in", "like", "of", "on", "at", "please", "now", "voice"}  # what may follow a name
 
 
+def _heard(name: str) -> str:
+    """A name as it can be told apart by ear, where "gravel 2" is "gravel two", and "low-fi" "low fi" or "lowfi"."""
+    return re.sub(r"\d+", lambda m: _NUMBER_WORDS.get(m[0], m[0]), re.sub(r"[\s_-]+", "", name.lower()))
+
+
 class VoiceBook:
     """Which voice Puck uses, and the custom ones: one small JSON file, written atomically. A
     broken file is set aside (never lost) and Puck carries on with its default voice."""
@@ -248,6 +253,11 @@ class VoiceBook:
 
     def find(self, said: str) -> Voice | None:
         """What someone said a voice is called ("the TARS voice", "Michael's"): forgiving."""
+        # Its name as it is kept, first of all: "gravel 2" was made "gravel two" below, which no voice was called, so it
+        # was on the list and couldn't be chosen, by its button or by asking (2026-12-22).
+        if (v := self.get(" ".join(said.lower()[:80].split()))) is not None:
+            return v
+        heard = {_heard(n): n for n in list(self.custom)}
         s = re.sub(r"['’]s\b", "", said.lower()[:80])     # "Michael's voice" (and a bounded search)
         s = re.sub(r"[^a-z0-9 _-]", " ", s)
         s = " ".join(_NUMBER_WORDS.get(w, w) for w in s.split())  # "tars 2" is the voice "tars two"
@@ -258,7 +268,7 @@ class VoiceBook:
                 if rest and rest[0] not in _TRAILING:  # "chase from interstellar" -> "chase"; "tars two" stays
                     continue
                 part = " ".join(words[:k])
-                for candidate in (part, part.replace(" ", ""), part.replace(" ", "_")):
+                for candidate in (part, part.replace(" ", ""), part.replace(" ", "_"), heard.get(_heard(part), part)):
                     if (v := self.get(candidate)) is not None:
                         return v
         return None
@@ -280,6 +290,9 @@ class VoiceBook:
             if voice.name in PRESETS or voice.name == DEFAULT or voice.name in self.kokoro_ids or voice.name in ALIASES \
                     or any(voice.name == i.split("_", 1)[1] for i in self.kokoro_ids):
                 raise ValueError(f"{voice.name!r} is taken by a built-in voice: pick another name")
+            alike = next((n for n in self.custom if _heard(n) == _heard(voice.name)), None)
+            if alike and voice.name not in self.custom:
+                raise ValueError(f"{voice.name!r} sounds the same as {alike!r}, a voice you have: pick another name")
             if voice.name not in self.custom and len(self.custom) >= MAX_CUSTOM:
                 raise ValueError(f"at most {MAX_CUSTOM} custom voices: remove one first")
             self.custom[voice.name] = voice

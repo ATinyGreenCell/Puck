@@ -9,6 +9,7 @@ turns up).
 """
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -290,6 +291,58 @@ def keywords(text: str) -> set[str]:
     return {w for w in words - _COMMON if len(w) > 2 or any(c.isdigit() for c in w)}
 
 
+# A word in another form is the same word: "How many plants did I infiltrate?" found nothing in "Infiltrated four
+# benthamiana" (tried with the real model, 2026-12-22). Without its ending, and these as the word they are a form of.
+_OTHER_FORMS = {form: word for word, forms in {
+    "freeze": "froze frozen", "spin": "spun", "run": "ran", "grow": "grew grown", "throw": "threw thrown",
+    "keep": "kept", "take": "took taken", "make": "made", "send": "sent", "buy": "bought", "feed": "fed", "write": "wrote written",
+    "begin": "began begun", "break": "broke broken", "choose": "chose chosen", "dry": "dried", "leaf": "leaves leave",
+    "medium": "media", "bacterium": "bacteria", "callus": "calli callu", "virus": "viru viruse", "gas": "gase",
+    "lens": "len lense", "nucleus": "nuclei nucleu", "locus": "loci locu", "genus": "genera genu", "fungus": "fungi fungu",
+    "focus": "foci focu", "matrix": "matrice", "index": "indice", "spectrum": "spectra", "serum": "sera", "mouse": "mice",
+    "stamen": "stamina", "half": "halve", "shelf": "shelve", "knife": "knive", "larva": "larvae", "alga": "algae",
+    "find": "found", "lose": "lost", "shake": "shook shaken", "hold": "held", "build": "built", "draw": "drew drawn",
+    "give": "gave given", "fall": "fell fallen"}.items() for form in forms.split()}
+_IES = re.compile(r"(?<=[a-z]{2})ie[ds]?$")   # copies, copied, orchids, tried: of copy, orchid and try
+_ENDING = re.compile(r"(?<=[a-z]{3})(?:e?ment|ion|ing|(?<!e)ed)$")
+_LAST_VOWEL = re.compile(r"(?<=[a-z]{4})(?:ie|[eyi])$|(?<=[a-z]x)e$")
+
+
+@functools.lru_cache(maxsize=20000)
+def root(word: str) -> str:
+    """A word of keywords() without its ending: "infiltr" of infiltrate, infiltrated and infiltration."""
+    word = _OTHER_FORMS.get(word, word)
+    if not word.isalpha():
+        return word
+    word = _IES.sub("y", word)
+    stem = _ENDING.sub("", word)
+    if stem != word and re.fullmatch(r"[^aeiou][aeiou][^aeiouwxy]", stem):
+        stem += "e"   # ("timed" is of "time", and "cation" isn't a cat)
+    stem = re.sub(r"(?<=[a-z]{3})at$", "", _LAST_VOWEL.sub("", stem))   # ("transformat", "infiltrat")
+    return (stem[:-1] if len(stem) > 3 and stem[-1] == stem[-2] else stem)[:8]
+
+
+# What is measured and what is poured, in two letters, which keywords() leaves out: "What was the OD yesterday?"
+_TWO_LETTERS = re.compile(r"\b(?:[Oo][Dd]|[Pp][Hh]|LB|MS|TE|TB|UV)(?=\d*\b)")
+
+
+def two_letters(text: str) -> set[str]:
+    return {m[0].lower() for m in _TWO_LETTERS.finditer(text)}
+
+
+def shared(asked: set[str], text: str) -> set[str]:
+    """Those of these words that are in the text, in whatever form."""
+    there = {root(w) for w in keywords(text)} | two_letters(text)
+    return {w for w in asked if root(w) in there}
+
+
+def may_have(word: str, lower: str) -> bool:
+    """A quick look, for a notebook of years: False when the word is in this (lower-case) text in no form."""
+    of_it = root(word)   # (without the e or y that it ends in: "copies" and "timing" are of "copy" and "time")
+    return re.sub(r"[ey]$", "", of_it) in lower or \
+        any(form in lower for form, of in _OTHER_FORMS.items() if root(of) == of_it)
+
+
 _MARKUP = [(re.compile(p), r) for p, r in [
     (r"!\[[^\[\]\n]{0,200}\]\([^()\s]{0,400}\)", " "),      # images
     (r"\[([^\[\]\n]{0,200})\]\([^()\s]{0,400}\)", r"\1"),  # [label](url) -> label
@@ -297,6 +350,12 @@ _MARKUP = [(re.compile(p), r) for p, r in [
     # 10<sup>6</sup> cells is 10^6, never 106 — in any of the shapes a page writes it
     (r"(?is)\s*<sup\b[^>]{0,200}>\s*(?:<[^>]{0,80}>\s*){0,3}([-−+]?\d{1,4})\s*(?:</[^>]{0,80}>\s*){0,3}</sup>",
      r"^\1"),
+    # ...and as the Chinese catalogues do, "100 mg·L~(-1)" and "10~8 cfu": the 100 mg/L on such a page was "on none of the
+    # pages", and held back; so was the 20 of a range written "20~25 mg/L" (2026-12-22). (Not "about", as in "pH 7 ~25 mg")
+    (r"~\(([-−–+]?\d{1,4})\)", r"^\1"), (r"(?<![\d.,])10~(?=[1-9]\b)", "10^"),
+    # (or with signs of their own for a raised number, and for a space, that no font shows)
+    (r"\ue00b\ue008([-−–+]?\d{1,4})\ue009", r"^\1"), (r"[\ue000-\uf8ff]+", " "),
+    (r"(?<=[\d%℃])(\s?)[~～〜]\1(?=\d)", "-"),
     (r"</?[a-zA-Z][^>]{0,80}>", ""),         # other tags
     (r"\*\*|__", ""),
     (r"^ {0,8}#{1,6} +", ""),                  # heading marks
@@ -327,7 +386,7 @@ def best_part(text: str, about: set[str], budget: int) -> str:
     where the recipe is, not in the introduction to it). One stretch, beginning where something
     matches: "Tomorrow" is no use without the forecast under it. The start if nothing stands out."""
     lines = _lines(text)
-    hits = [about & keywords(line) for line in lines]
+    hits = [shared(about, line) for line in lines]
     numbers = [bool(re.search(r"\d", line)) for line in lines]
     common = Counter(word for h in hits for word in h)
     begin, end, used, best = 0, 0, 0, -1.0
@@ -348,14 +407,33 @@ def best_part(text: str, about: set[str], budget: int) -> str:
     return "\n".join(lines[begin:end])[:budget]
 
 
+_HEADING = re.compile(r"^From (?P<where>[^\n:]{1,120}): (?P<title>[^\n]{1,100})$", re.M)
+
+
+def title_behind(found: str, answer: str) -> str:
+    """The title of the page an answer came from, out of what brief() made of them: the page with the most of the
+    answer's words, its site's name among them ("..., according to PubMed"). "" when there is none like a paper's."""
+    heads = list(_HEADING.finditer(found))
+    said, best, most = keywords(answer), "", -1
+    for head, after in zip(heads, [*heads[1:], None]):
+        title = head["title"]
+        if len(title) == 100:   # brief() cut it there: without the half word at its end
+            title = title.rsplit(" ", 1)[0]
+        title = max(re.split(r" [|–—-] ", title), key=len).strip()   # without the site's name behind it
+        n = len(said & keywords(found[head.start():after.start() if after else len(found)]))
+        if len(title) > 15 and n > most:
+            best, most = title, n
+    return best
+
+
 def brief(pages: list[Page], query: str, today: date | None = None, most: int = PAGES) -> str:
     """The results as the model reads them: where each is from, and the part that matters. With
     `today` (they asked for the next of something), past dates are marked."""
-    about = keywords(query)
+    about = keywords(query) | two_letters(query)
     parts = []
     for page in pages[:most]:
         where = page.site + (f", {page.date}" if page.date else "")
         # What's in the title, the whole page is about: the other words find the right part of it.
-        part = best_part(page.text, about - keywords(page.title) or about, page.room or CHARS_PER_PAGE)
+        part = best_part(page.text, about - shared(about, page.title) or about, page.room or CHARS_PER_PAGE)
         parts.append(f"From {where}: {page.title[:100]}\n{mark_past(part, today) if today else part}")
     return "\n\n".join(parts)

@@ -4,8 +4,8 @@ A small Wear OS client for the same server as the puck: tap to talk, Puck answer
 through the watch, and timers it sets are real watch alarms that vibrate until stopped (90 s at a time,
 and again every three minutes, four times in all). **Three quick taps make Puck quiet at once** (Quiet.kt): the voice, the microphone and the
 conversation end, and tapping on doesn't set it off again. Leaving Puck (the crown, another app) does the
-same; lowering the wrist doesn't. (Left while it was still thinking, it stays silent but the timer that was
-asked for is still set: ten seconds at most.) A long press puts Puck away; the tile and the watch face's complication
+same; lowering the wrist doesn't, nor does a timer going off. (Left while it was still thinking, or with the crown right after the last word, it
+stays silent but the timer that was asked for is still set: ten seconds at most.) A long press puts Puck away; the tile and the watch face's complication
 bring it back. One app
 for any Wear OS 3+ watch (Galaxy Watch 4 and later, every Pixel Watch). It is laid out on the Pixel Watch 4's 240 dp
 screen; on any other the words, the gaps round them and the tile's ring go with the screen's width (`TileFace.scale`,
@@ -37,8 +37,9 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   test keeps in step with Cloud.
 - **A lab entry** ("start a lab entry"; server/README.md, "The lab notebook"): the screen shows an open book and
   "Writing. Tap when done", and the microphone goes back on by itself once Puck has said "Go ahead" (the server's
-  `tts stop` carries `"listening": true` whenever it is your turn). If a call or the crown cuts it off, the book turns amber
-  with a "Go on" button, and two short buzzes, once, when Puck is back on the screen. The server says how an entry stands with
+  `tts stop` carries `"listening": true` whenever it is your turn). It goes on behind the watch face, which takes Puck's
+  place by itself after a while: only Android's microphone mark shows it there. If a call or the crown cuts it off, the book
+  turns amber with a "Go on" button, and two short buzzes, once, when Puck is back on the screen. The server says how an entry stands with
   `{"type": "note", "state": "open" | "saved" | "left" | "none"}`; the button answers with `listen start` and `"note": "go on"`.
 - Puck's voice is shaped for a watch speaker (Audio.kt, VoiceShaper): cut below 350 Hz, a lift at
   2.5 kHz, a compressor and a limiter, played on the assistant path (the loudest of four, measured).
@@ -54,10 +55,11 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   edge run down with the first timer. 30 frames a second in a conversation, 20 idle, none when dimmed.
 - **Protocols on the wrist** (Protocol.kt): the server sends every step once, so the wrist turns the pages
   itself, connected or not: **a flick of the wrist** (out and back) is the next step, the arrows go either
-  way, the amber button starts the step's timer. It never speaks, never finishes a protocol, and after four
-  hours the first flick only says where you are. Steps turned out of reach are told at the next
-  conversation, and count unless the protocol was moved by voice since. While a timer rings, a flick stops it.
-  The limits of a flick are at the top of Motion.kt; `adb logcat -s PuckWrist` shows each movement judged.
+  way, the amber button starts the step's timer (again too, once that one is over). It never speaks, never
+  finishes a protocol, and after four hours the first flick only says where you are. Steps turned out of reach
+  are told at the next conversation, and count unless the protocol was moved by voice since. While a timer rings,
+  a flick stops it. The limits of a flick are at the top of Motion.kt; `adb logcat -s PuckWrist` shows each
+  movement judged.
 - **A machine's reading** (Readings.kt, 1.6.23): the server's `self.screen.reading` puts a measurement up, the
   NanoDrop's DNA concentration first: `{"title", "value", "unit", "lines": [up to 3], "note", "curve": {"x0", "dx",
   "y": [up to 1000 numbers, null for a missing one], "marks": [up to 6]}, "seconds"}` (default 300, kept within
@@ -92,6 +94,12 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   again, and one whose time passed meanwhile rings at once and says how late it is. One cut off while ringing
   rings again; one that rang itself out long ago doesn't. Leaving the alert with the crown only quiets it, Stop,
   a swipe, a flick or a tap on Puck ends it.
+- Printer alerts (PrinterAlert.kt; server: machines/alerts.py) come from a check in the background, every 20 s while
+  something prints and every 5 minutes otherwise; with the watch asleep and nothing printing, about every quarter of an
+  hour. It names the last 30 the watch was given (`"alerts": true, "alerts_had": [ids]`): the server gives an
+  alert until it is named, so one lost on the way comes again, and none buzzes twice. The answer says which of those are
+  still so (`"alerts_still": [ids]`). An alert's notification stays until Puck has said it to the end or a tap stopped it,
+  it was swiped away, or it is over; with no word from the server, for an hour at most.
 - The wearer's readings (Body.kt: heart rate, steps, activity) are logged in pieces of 64 KB, sent
   when Puck is next used, and deleted only when the server says a piece is on disk
   (`{"type": "body_log", "id", "entries"}`, answered `{"type": "body_log", "id", "saved": true}`).
@@ -110,7 +118,9 @@ Once per watch. Opened unpaired, the app shows `puck-net pair 4F2A91` at the top
 on the server. The key is the watch's own, made on first use, kept in the app's storage (reinstalling
 the app means pairing again; an update doesn't), and only ever sent over https. Once paired, an answer
 on a LAN counts only if the server signed it for the number the watch had just sent, so another machine at
-the same address on some other network gets nothing. `puck-net unpair <device>` for a lost watch: its
+the same address on some other network gets nothing. Nor does one that passes the watch's question on to the real
+Puck and its answer back: the token for the voice isn't in it, the watch and the server each work it out from the key
+(`ServerCheck.sealedToken`; an older server still sends one, and that counts too). `puck-net unpair <device>` for a lost watch: its
 key is dead at once, and a conversation from away ends.
 
 Server address: `puckServer` in gradle.properties (empty in this repository, so the app is set up on the watch,

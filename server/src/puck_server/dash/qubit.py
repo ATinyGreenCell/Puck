@@ -13,10 +13,12 @@ none of the names fit is refused, saying which headers it had.
 
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
 from datetime import datetime
@@ -45,9 +47,11 @@ TO_NG_UL = {"ng/µl": 1.0, "ng/ul": 1.0, "ug/ml": 1.0, "µg/ml": 1.0, "ng/ml": 0
             "ug/ul": 1000.0, "µg/µl": 1000.0, "mg/ml": 1000.0}
 FLAG = re.compile(r"out of range|too (?:low|high)|^[<>]|error|n/?a", re.I)
 DATE_FORMATS = ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p",
-                "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S",
-                "%m-%d-%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%Y/%m/%d %H:%M:%S",
-                "%m/%d/%y %H:%M:%S", "%m/%d/%y %H:%M", "%m/%d/%y %I:%M %p")
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S",
+                "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%Y/%m/%d %H:%M:%S",
+                "%m/%d/%y %H:%M:%S", "%m/%d/%y %H:%M", "%m/%d/%y %I:%M:%S %p", "%m/%d/%y %I:%M %p")
+# "3/12/2026", "03-12-26": which of the first two is the month, the file's other lines have to show (_day_first).
+_EITHER_WAY = re.compile(r"(\d{1,2})([/-])(\d{1,2})\2(\d{4}|\d{2})(?!\d)")
 
 
 class Unreadable(ValueError):
@@ -112,20 +116,55 @@ def _number(cell: str, comma_decimal: bool = False) -> float | None:
     elif re.fullmatch(r"-?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", t):   # (thousands never begin "0,")
         t = t.replace(",", "")
     try:
-        return float(t)
+        number = float(t)
     except ValueError:
         return None
+    # ("NaN" and "1e999" are no amounts, and what isn't JSON to a browser: one of them, and no reading was listed)
+    return number if math.isfinite(number) else None
 
 
 def _units(text: str) -> str:
     return text.strip().lower().replace("\u03bc", "\u00b5").replace(" ", "")   # (Greek mu as the micro sign)
 
 
-def _when(cells: list[str], cols: dict[str, int]) -> datetime | None:
+def _date(cells: list[str], cols: dict[str, int]) -> str:
+    """A line's date and time, as it writes them."""
     text = cells[cols["when"]].strip() if "when" in cols and cols["when"] < len(cells) else ""
     if "time" in cols and cols["time"] < len(cells) and cells[cols["time"]].strip():
         text = f"{text} {cells[cols['time']].strip()}".strip()
-    text = re.sub(r"\s+", " ", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def _two_ways(text: str) -> re.Match | None:
+    """A date whose first two numbers are the month and the day, or the day and the month. Not "26/12/13" in 2026: with
+    two figures for the year, that is sooner the year first than the 26th of December 2013, and neither is guessed."""
+    m, year = _EITHER_WAY.match(text), datetime.now().year % 100
+    return m if m and (len(m[4]) == 4 or abs(int(m[4]) - year) <= abs(int(m[1]) - year)) else None
+
+
+def _day_first(dates: dict[int, str]) -> tuple[bool, str]:
+    """Whether a file's dates (by line) have the day before the month, settled once for all of them by the lines that
+    show it, where one of the two is over 12. Line by line, a file's 13th of December was read right and its 3rd filed
+    under March 12, and nothing said so (2026-12-22). When nothing shows it, or some lines show one and some the other,
+    what could be either is read month first, and the sentence that comes with it says that."""
+    written = {n: (m[0], int(m[1]), int(m[3])) for n, text in dates.items() if (m := _two_ways(text))}
+    day_first = any(a > 12 >= b for _, a, b in written.values())
+    month_first = any(b > 12 >= a for _, a, b in written.values())
+    either = {n: w for n, w in written.items() if 1 <= w[1] <= 12 and 1 <= w[2] <= 12 and w[1] != w[2]}
+    if day_first != month_first or not either:
+        return day_first and not month_first, ""
+    text, month, day = next(iter(either.values()))
+    read = f"read month first, {text} as {calendar.month_name[month]} {day}"
+    if not day_first:
+        return False, f"Nothing in the file shows whether its dates have the month or the day first: {read}."
+    lines = ", ".join(str(n) for n in list(either)[:8]) + (" and more" if len(either) > 8 else "")
+    return False, f"Its dates are written both ways, so these could be either: {read} (lines: {lines})."
+
+
+def _when(text: str, day_first: bool) -> datetime | None:
+    if m := _two_ways(text):   # (month first from here on, unless only the other can be)
+        month, day = (m[3], m[1]) if day_first or int(m[1]) > 12 else (m[1], m[3])
+        text = f"{month}/{day}/{m[4]}{text[m.end():]}"
     for fmt in DATE_FORMATS:
         try:
             return datetime.strptime(text, fmt)
@@ -167,10 +206,14 @@ def parse(text: str) -> tuple[list[dict], list[str], list[str]]:
     body = rows[head_at + 1:MOST_ROWS + head_at + 1]
     comma = _comma_decimal([cells[cols[k]] for cells in body for k in ("tube", "stock", "volume", "dilution")
                             if k in cols and cols[k] < len(cells)], getattr(dialect, "delimiter", ",") == ";")
+    columns: list[str] = []   # (each by a name of its own: of two that only say "Units", the second took the first's place)
+    for i, h in enumerate(headers, start=1):
+        columns.append(f"column {i}" if not h else f"{h} (column {i})" if h in columns else h)
+    day_first, order = _day_first({n: _date(cells, cols) for n, cells in enumerate(body, start=head_at + 2)})
     out, problems = [], []
     for n, cells in enumerate(body, start=head_at + 2):
         cells = cells + [""] * (len(headers) - len(cells))
-        when = _when(cells, cols)
+        when = _when(_date(cells, cols), day_first)
         if when is None:
             problems.append(f"line {n}: its date isn't one Puck can read ({cells[cols['when']][:40]!r})")
             continue
@@ -182,19 +225,28 @@ def parse(text: str) -> tuple[list[dict], list[str], list[str]]:
                   and not FLAG.search(c)]
         if unread:   # (kept, with no concentration: what the row said is in it)
             problems.append(f"line {n}: {unread[0][:40]!r} isn't a number Puck can read")
-        stock_units, tube_units = _units(get("stock_units")), _units(get("tube_units"))
-        ng_ul = None
-        if stock is not None and stock_units in TO_NG_UL:
-            ng_ul = stock * TO_NG_UL[stock_units]
-        elif stock is None and tube is not None and tube_units in TO_NG_UL and volume:
-            # (no dilution worked out on the Qubit: the tube's 200 µL over the sample's volume, as its calculator does)
-            ng_ul = tube * TO_NG_UL[tube_units] * 200.0 / volume
+        # (a stock of 0 is one the Qubit didn't work out, as a blank one is: the tube's 200 µL over the sample's volume then,
+        # as its calculator does)
+        amount, units = stock or tube, get("stock_units" if stock else "tube_units")
+        ng_ul, why = None, ""
+        if amount is None:
+            pass   # (nothing to work out: what the Qubit said instead is its flag, or a problem above)
+        elif _units(units) not in TO_NG_UL:   # (kept without a word, it was "—" on the page and nobody knew why)
+            why = f"{units[:20]!r} isn't a unit Puck knows" if units else "its concentration has no units"
+        elif stock:
+            ng_ul = stock * TO_NG_UL[_units(units)]
+        elif volume:
+            ng_ul = tube * TO_NG_UL[_units(units)] * 200.0 / volume
+        else:
+            why = "it has no sample volume, only what was in the Qubit's tube"
+        if why and not unread:   # (one reason is enough)
+            problems.append(f"line {n}: {why}, so it is kept without its ng/µL")
         assay = get("assay") or "Qubit"
         record = {"instrument": MACHINE, "sample": get("sample")[:40], "assay": assay[:40], "at": when.isoformat(),
                   "tube": {"value": tube, "units": get("tube_units")}, "stock": {"value": stock, "units": get("stock_units")},
                   "ng_ul": round(ng_ul, 4) if ng_ul is not None else None, "volume_ul": volume,
                   "dilution": num("dilution"), "flag": flag[:40],
-                  "row": {h or f"column {i + 1}": cells[i][:80] for i, h in enumerate(headers)}}
+                  "row": {h: cells[i][:80] for i, h in enumerate(columns)}}
         key = hashlib.sha256(json.dumps([record["at"], record["sample"], record["assay"], get("tube"), get("stock")],
                                         ensure_ascii=False).encode()).hexdigest()[:6]
         record["stem"] = f"{when:%H%M%S}-{_slug(assay)}-{key}"
@@ -202,16 +254,25 @@ def parse(text: str) -> tuple[list[dict], list[str], list[str]]:
         out.append(record)
     if not out and problems:
         raise Unreadable(problems[0])
-    return out, problems, headers
+    return out, [order, *problems] if order else problems, headers
+
+
+def _without_its_amount(path: Path) -> bool:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: None).get("ng_ul") is None
+    except (OSError, ValueError, AttributeError):
+        return True
 
 
 def keep(records: list[dict], file_name: str = "") -> dict:
-    """Keep what isn't kept yet: {added: [...], already: n}."""
+    """Keep what isn't kept yet: {added: [...], already: n}. One kept without its ng/µL (its units weren't read: the
+    file was saved again by a spreadsheet) counts as not kept yet for the same reading with it: the right file was
+    "already here" (2026-12-22)."""
     added, already = [], 0
     for r in records:
         folder = root() / r["day"][:4] / r["day"]
         path = folder / f"{r['stem']}.json"
-        if path.exists():
+        if path.exists() and not (r["ng_ul"] is not None and _without_its_amount(path)):
             already += 1
             continue
         folder.mkdir(parents=True, exist_ok=True)
@@ -226,12 +287,31 @@ def keep(records: list[dict], file_name: str = "") -> dict:
     return {"added": added, "already": already}
 
 
+def _digits(x: float) -> str:
+    """Three figures, or a whole number, never "1.08e+03": Puck read that back from the notebook as 3 (2026-12-22)."""
+    return f"{x:.0f}" if abs(x) >= 100 else f"{x:.3g}"
+
+
+def _strength(r: dict) -> str:
+    """The sample's, as well as the row tells it. What was in the assay tube is said to be that: written down as the
+    sample's, it was a hundred times too weak or more (2026-12-22)."""
+    tube, stock = r["tube"], r["stock"]
+    if r["ng_ul"] is not None:
+        return f"{_digits(r['ng_ul'])} ng/µL"
+    if r["flag"]:
+        return r["flag"]
+    if stock["value"]:   # (units Puck doesn't know: as the Qubit wrote them)
+        return f"{_digits(stock['value'])} {stock['units'] or 'with no units'}"
+    if tube["value"] is not None:
+        return f"{_digits(tube['value'])} {tube['units'] or 'with no units'} in the assay tube"
+    return "no concentration Puck can read"
+
+
 def notebook_text(added: list[dict], file_name: str) -> str:
     def one(r: dict) -> str:
-        value = (f"{r['ng_ul']:.3g} ng/µL" if r["ng_ul"] is not None else
-                 r["flag"] or f"{r['tube']['value']} {r['tube']['units']}".strip())
+        value = _strength(r)
         name = f"{r['sample']}, " if r["sample"] else ""
-        return f"{name}{r['assay']}: {value} ({r['at'][:16].replace('T', ' ')})"
+        return f"{name}{r['assay']}: {value} ({r['at'][:16].replace('T', ' at ')})"   # (without "at", said "14 to 03")
     shown = "; ".join(one(r) for r in added[:10])
     more = f"; and {len(added) - 10} more" if len(added) > 10 else ""
     return (f"Qubit readings taken off its USB drive{f' ({file_name})' if file_name else ''}, {len(added)} new: "

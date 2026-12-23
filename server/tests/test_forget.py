@@ -1355,10 +1355,11 @@ class PucksOwnNotes(World):
         at, turn = datetime(2026, 12, 20, 14, 0), "20261220-140000-paperp"
         self.add_log(log_line(at, f"heard 3.0s of speech at -30 dBFS: {'Send me the paper on ' + asked!r}", turn))
         finder = papers.Papers(self.notes / "papers")
-        finder.note(papers.Paper(title="Gene editing in zebrafish", authors=["A. Author"], year=2024, doi="10.1/x"),
-                    asked_for=asked)
-        finder.note(papers.Paper(title="Autoclave validation", authors=["B. Author"], year=2023, doi="10.1/y"),
-                    asked_for="the autoclave validation from Thursday")
+        with mock.patch.object(papers, "date", mock.Mock(today=lambda: DAY)):   # (found the day it was asked for)
+            finder.note(papers.Paper(title="Gene editing in zebrafish", authors=["A. Author"], year=2024, doi="10.1/x"),
+                        asked_for=asked)
+            finder.note(papers.Paper(title="Autoclave validation", authors=["B. Author"], year=2023, doi="10.1/y"),
+                        asked_for="the autoclave validation from Thursday")
         r = forget.forget([e for e in forget.exchanges(DAY) if e.turn == turn])
         self.assertEqual(r["verdict"], "gone", r["left_behind"])
         listing = (self.notes / "papers" / "reading-list.md").read_text()

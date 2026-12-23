@@ -12,7 +12,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 from kokoro_onnx import Kokoro
 
-from . import pitchgraph
+from . import labwords, pitchgraph
 from .config import DATA_DIR, MODELS_DIR
 
 log = logging.getLogger(__name__)
@@ -44,10 +44,17 @@ _LAB_FIXES = [(re.compile(p, re.I), r) for p, r in [
     (r"\bagro bacterium\b", "Agrobacterium"),
     (r"\bx[- ]?gal\b|\bexgal\b", "X-gal"),
     (r"\bmicro ?leaders?\b", "microliters"),
+    # "And for a liter?" is written "And for a leader", whoever says it (Parakeet, in four voices of four: 2026-12-22).
+    # Only where an amount belongs, so "the leader of the group" stays one.
+    (r"\bmilli ?leaders?\b", "milliliters"),
+    (r"\b(half a|per|(?<!the )(?<!our )(?:\d+(?:\.\d+)?|two|three|four|five|ten|twenty)) leader(s?)\b", r"\1 liter\2"),
+    (r"\b((?:for|in|into|to|make|makes|need|prepare|pour|add|of|with|use|and|autoclave)(?: me| up)? (?:a|one)) leader\b"
+     r"(?= of (?!(?:the|our|a|an|my|your|his|her|their|this|that|men|people)\b)|\W*$)", r"\1 liter"),
     (r"\bnano molar\b", "nanomolar"),
     (r"\bmicro molar\b", "micromolar"),
     (r"\bmilli molar\b", "millimolar"),
     (r"\blegation\b", "ligation"),
+    (r"\bed ?2\b", "EDTA"),   # its letters, said one by one
     # Gelrite, a gellan gum that sets plant media: written "gel right" in a dictated entry
     # (2026-12-17). Only where a strength follows, so "run the gel right now" is left alone.
     (r"\bgelright\b", "gelrite"),
@@ -70,10 +77,17 @@ def _filtered(text: str, keep_all: bool = False) -> str:
     return text if keep_all or text.lower().strip(" .!?,") not in _HALLUCINATIONS else ""
 
 
+def dropped_as_noise(text: str) -> bool:
+    """Whether these are words _filtered drops: heard, but as likely in noise as said."""
+    return bool(text) and not _filtered(text)
+
+
 PARAKEET_DIR = MODELS_DIR / "asr" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
 # Rare lab words (drug, enzyme, species names) the recognizer is told to listen for: it boosts them
 # while decoding. Measured on synthetic speech: hard lab terms right 39/120 -> 106/120, ordinary
-# speech no worse (WER 2.4% -> 1.5%, no lab word heard that wasn't said), ~75 ms more per sentence.
+# speech no worse (WER 2.4% -> 1.5%), ~75 ms more per sentence. Not so for the shortest things people say, which
+# weren't measured then: "Sure.", "Start.", "Skip." and "Sunday." came out as "Salmonella." (2026-12-22), so what
+# it hears that way is checked (ParakeetSTT.checked).
 LAB_WORDS_FILE = Path(__file__).with_name("lab_words.txt")
 HOTWORDS_SCORE = 3.0
 
@@ -86,19 +100,19 @@ def lab_words(path: Path = LAB_WORDS_FILE) -> list[str]:
     return [w for w in (line.split("#", 1)[0].strip() for line in lines) if w]
 
 
-def write_hotwords(words: list[str], tokens: Path, out_dir: Path) -> tuple[Path, Path] | None:
-    """The hotwords file (each word as said mid-sentence and capitalized) and a BPE vocab for
-    sherpa-onnx to split them into the model's word pieces (BPE piece score = -merge rank = -id)."""
+def write_hotwords(words: list[str], tokens: Path, out_dir: Path) -> tuple[str, Path] | None:
+    """What to listen for, as sherpa-onnx takes it with each recording (every word as said mid-sentence and
+    capitalized, with a slash between), and a BPE vocab for it to split them into the model's word pieces
+    (BPE piece score = -merge rank = -id)."""
     if not words:
         return None
     out_dir.mkdir(parents=True, exist_ok=True)
     vocab = out_dir / "bpe.vocab"
     pieces = [line.rsplit(" ", 1) for line in tokens.read_text().splitlines() if " " in line]
     vocab.write_text("".join(f"{p}\t{0 if i == '0' else -int(i)}\n" for p, i in pieces))
-    variants = dict.fromkeys(v for w in words for v in (w, w[0].upper() + w[1:]))
-    hotwords = out_dir / "hotwords.txt"
-    hotwords.write_text("".join(f"{v}\n" for v in variants))
-    return hotwords, vocab
+    return "/".join(dict.fromkeys(v for w in words for v in (w, w[0].upper() + w[1:]))), vocab
+
+
 # This laptop's CPU mixes 4.7 GHz performance cores with 3.4 GHz efficiency cores; ONNX models run
 # fastest on 4 threads (measured: Parakeet 155 ms per short command at 4 threads, 344 ms at 8).
 PARAKEET_THREADS = 4
@@ -117,32 +131,50 @@ class ParakeetSTT:
         common = dict(encoder=str(d / "encoder.int8.onnx"), decoder=str(d / "decoder.int8.onnx"),
                       joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"),
                       num_threads=PARAKEET_THREADS, model_type="nemo_transducer")
-        self.recognizer, self.hotwords = None, 0
+        self.recognizer, self.listen_for, self.lab = None, "", set()
+        words = lab_words()
         try:
-            words = lab_words()
-            files = write_hotwords(words, d / "tokens.txt", DATA_DIR / "asr")
-            if files:
+            if made := write_hotwords(words, d / "tokens.txt", DATA_DIR / "asr"):
                 self.recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-                    **common, decoding_method="modified_beam_search", hotwords_file=str(files[0]),
-                    hotwords_score=HOTWORDS_SCORE, modeling_unit="bpe", bpe_vocab=str(files[1]))
-                self.hotwords = len(words)
+                    **common, decoding_method="modified_beam_search", hotwords_score=HOTWORDS_SCORE,
+                    modeling_unit="bpe", bpe_vocab=str(made[1]))
+                self.listen_for, self.lab = made[0], {labwords.flat(w) for w in words} - {"puck"}
         except Exception as e:  # never lose speech recognition over the word list
             log.warning("lab word list not used (%s); plain decoding", e)
-            self.recognizer = None
+            self.recognizer, self.listen_for, self.lab = None, "", set()
         if self.recognizer is None:
             self.recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
                 **common, decoding_method="greedy_search")
         self.transcribe(np.zeros(16000, np.float32))  # warm-up
         log.info("speech recognition (Parakeet TDT 0.6B, %d lab words) ready in %.1fs",
-                 self.hotwords, time.monotonic() - t)
+                 len(words) if self.listen_for else 0, time.monotonic() - t)
+
+    def _hear(self, audio: np.ndarray, listen_for: str = "") -> str:
+        stream = self.recognizer.create_stream(listen_for) if listen_for else self.recognizer.create_stream()
+        stream.accept_waveform(16000, audio)
+        self.recognizer.decode_stream(stream)
+        return fix_lab_terms(stream.result.text.strip())
+
+    def listening(self, audio: np.ndarray) -> str:
+        """What it hears while it listens for the lab words. Now and then that is one nobody said (checked)."""
+        return self._hear(audio, self.listen_for)
+
+    def checked(self, audio: np.ndarray, heard: str) -> str:
+        """What `listening` heard, with only the lab words that were said: with one in it the recording is heard once
+        more without the list, and it stays only where that hearing has something that sounds like it. That takes as
+        long again, but only where there is one."""
+        if not any(labwords.is_lab(w, self.lab) for w in heard.split()):
+            return heard
+        plain = self._hear(audio)
+        text = labwords.only_those_said(heard, plain, self.lab)
+        if text != heard:
+            log.info("heard %r, listening for the lab words %r: %r", plain, heard, text)
+        return text
 
     def transcribe(self, audio: np.ndarray, keep_all: bool = False) -> str:
         """float32 mono 16 kHz -> text ('' when nothing intelligible was said). keep_all: also
         what's usually dropped as noise ("okay", "thank you"), e.g. to label a training recording."""
-        stream = self.recognizer.create_stream()
-        stream.accept_waveform(16000, audio)
-        self.recognizer.decode_stream(stream)
-        return _filtered(fix_lab_terms(stream.result.text.strip()), keep_all)
+        return _filtered(self.checked(audio, self.listening(audio)), keep_all)
 
 
 def make_stt(name: str):

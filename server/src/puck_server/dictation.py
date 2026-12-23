@@ -9,6 +9,7 @@ A call, the crown, a lost connection: the entry is in the notebook at once, as f
 which one it was, so that they can go on with it.
 """
 
+import itertools
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import notebook
+from . import notebook, quickparse
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,16 @@ _SMALL = frozenset("a an the and but or so then if as at by for from in into of 
                    "most other than too".split())
 
 
+# A number, or what is left of one at the end of a piece ("two", "one hundred and") or at the beginning of the next
+# ("Point five grams", "And twenty volts").
+_FIGURE = rf"(?:\d(?:[\d.,:]*\d)?%?|(?:{quickparse._NUM_WORD})(?:-(?:{quickparse._NUM_WORD}))?)"
+_ONE_NUMBER = rf"(?:a\s(?=hundred|thousand))?{_FIGURE}" \
+              rf"(?:(?:(?:(?<=hundred)|(?<=thousand)|(?<=00))\sand)?\s{_FIGURE})*(?:\spoint(?:\s{_FIGURE})+)?"
+_NUMBER_LAST = re.compile(rf"(?<!\S)({_ONE_NUMBER}(?:\s(?:and|point))?)[.,;:?!]*$", re.I)
+_NUMBER_FIRST = re.compile(rf"((?:and\s)?{_ONE_NUMBER}|point(?:\s{_FIGURE})+)([.,;:?!]*)(?!\S)", re.I)
+_NUMBER_IN = re.compile(rf"(?<!\S)(?:{_ONE_NUMBER}|point(?:\s{_FIGURE})+)(?=[.,;:?!]*(?:\s|$))", re.I)
+
+
 def _plain(word: str) -> str:
     return re.sub(r"[^a-z0-9]", "", word.lower())
 
@@ -52,11 +63,52 @@ def unfinished(text: str) -> bool:
     return bool(text) and not _ENDS.search(text.rstrip())
 
 
+def _halves(first: str, second: str, whole: str) -> bool:
+    """Are these the two parts of that one number: "two" and "point five" of 2.5, "one hundred" and "and twenty" of
+    120?"""
+    def read(said: str) -> str:
+        return quickparse.normalize(said.lower()).rstrip("%")
+    one, a, b = read(whole), read(re.sub(r"(?i) (?:and|point)$", "", first)), read(re.sub(r"(?i)^and ", "", second))
+    if read(f"{first} {second}") == one:
+        return True
+    if one in (a, b):   # (cut within the "point": all of it, and an end of it again: "2.5." "5 grams")
+        return a.partition(".")[2] == b or b.startswith(f"{a}.")
+    if not a.isdigit():
+        return False
+    if second.lower().startswith("point"):   # ("2" "point five")
+        return one == a + b.removeprefix("0")
+    return b.isdigit() and (one in (f"{a}.{b}", f"{a}:{b}")     # ("2" "5" with the point lost in the breath; "10" "30")
+                            or one == a + b and (len(a), len(b)) == (1, 2)       # ("one" "fifty")
+                            or one == str(int(a) + int(b)) and len(b) <= len(a) - len(a.rstrip("0")))   # ("100" "20")
+
+
+def _number_across(a: list[str], b: list[str], heard: str) -> tuple[list[str], list[str]] | None:
+    """A number with a breath in it: "We added two." "Point five grams of agar." Where the seam has one number between
+    the same words, and the pieces have its two parts, that is it. Else only the full stop between them goes."""
+    last, first = _NUMBER_LAST.search(" ".join(a[-8:])), _NUMBER_FIRST.match(" ".join(b[:8]))
+    if last is None or first is None:
+        return None
+    ahead, behind = a[:-len(last[1].split())], b[len(first[0].split()):]
+    for one in _NUMBER_IN.finditer(heard):
+        same = [sum(1 for _ in itertools.takewhile(lambda xy: _plain(xy[0]) == _plain(xy[1]) != "", zip(*sides)))
+                for sides in ((ahead[:-4:-1], heard[:one.start()].split()[::-1]),
+                              (behind[:3], heard[one.end():].lstrip(".,;:?!").split()))]
+        if all(n or not there for n, there in zip(same, (ahead, behind))) and \
+                sum(same) >= min(2, len(ahead) + len(behind)):
+            if _halves(last[1], first[1], one[0]):
+                return ahead, [one[0] + first[2], *behind]
+            break
+    else:
+        if not first[1].lower().startswith("point"):   # (no sentence begins with "Point five")
+            return None
+    return [*a[:-1], re.sub(r"[.,;:?!]+$", "", a[-1])], [b[0].lower(), *b[1:]]
+
+
 def join(before: str, after: str, heard: str = "") -> str:
     """Two pieces as one text. A recognizer begins every piece with a capital and mostly ends it with a full stop,
     wherever it was cut: "focus on" + "Plating some". `heard` is the sound around the seam, heard in one go: how it
     writes the place where they meet is taken over -- the mark between them and that capital, never a word or a
-    number."""
+    number, but for one number that was cut in two (_number_across)."""
     a, b, whole = before.split(), after.split(), heard.split()
     if not a or not b:
         return before.strip() or after.strip()
@@ -73,6 +125,8 @@ def join(before: str, after: str, heard: str = "") -> str:
         a[-1] = re.sub(r"[.,;:?!]+$", "", a[-1]) + mark
         if b[0][:1].isalpha() and whole[at][:1].isalpha() and b[0][1:] == b[0][1:].lower():
             b[0] = (b[0][0].upper() if whole[at][0].isupper() else b[0][0].lower()) + b[0][1:]
+    elif (number := _number_across(a, b, heard)) is not None:
+        a, b = number
     elif unfinished(before) and _plain(b[0]) in _SMALL and not re.match(r"I\b", b[0]):
         b[0] = b[0][0].lower() + b[0][1:]
     return " ".join(a + b)
@@ -195,9 +249,10 @@ def draft(text: str) -> None:
         _remove(DRAFT_FILE)
 
 
-def recover() -> None:
+def recover(keep: Callable[[str, datetime], bool] = lambda text, when: False) -> None:
     """At start-up: the server went down (a power cut, a crash) in the middle of an entry. As far as it had been
-    written down it goes into the notebook, where they would look for it."""
+    written down it goes into the notebook, where they would look for it. `keep`: for a notebook that can't be written
+    yet (its disk comes up later): the draft it would stay in is the next entry's."""
     try:
         found = json.loads(DRAFT_FILE.read_text(encoding="utf-8"))
         text, when = str(found["text"]).strip(), datetime.fromtimestamp(float(found["at"]))
@@ -211,6 +266,8 @@ def recover() -> None:
             path = notebook.add_entry(text, when)
         except (OSError, ValueError) as e:
             log.error("a lab entry from before the restart couldn't be written (it is in %s): %s", DRAFT_FILE, e)
+            if keep(text, when):
+                draft("")
             return
         log.info("a lab entry was cut off by the server's end: saved -> %s", path)
         Left(text, when.timestamp(), str(path), f"{when:%H:%M}").keep()

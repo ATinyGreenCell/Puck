@@ -31,6 +31,7 @@ reach. A name is never taken bare ("what is labpc?" is a question), and "how lon
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import logging
@@ -38,9 +39,11 @@ import os
 import re
 import tempfile
 import time
+from collections import deque
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 
 from .. import commands
@@ -106,6 +109,7 @@ class Machine:
         return self.called[:1].upper() + self.called[1:]
 
 
+@lru_cache(maxsize=256)   # (asked for each name of each machine, for every piece of every sentence)
 def _heard(name: str) -> str:
     """A name as a sentence holds it once Puck has heard it: lower case, without "the" (skills.plain)."""
     from ..skills import plain   # (skills imports commands, which imports this module lazily)
@@ -158,6 +162,30 @@ def read() -> list[Machine]:
     return list(out)
 
 
+class Unreadable(ValueError):
+    """One of these files has a slip in it: what, and that nothing was changed, for whoever gave the command."""
+
+
+def to_change(path: Path) -> dict:
+    """What is in one of these files, to be changed and written back. (One that couldn't be read counted as empty: with
+    a comma missing in machines.json, the next "machines add" wrote it without the other machines. A review,
+    2026-12-22.)"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as e:
+        why = f"line {e.lineno}: {e.msg}"
+    except (OSError, ValueError) as e:
+        why = str(e)
+    else:
+        if isinstance(raw, dict):
+            return raw
+        why = "it isn't a { ... } of names"
+    raise Unreadable(f"{path} can't be read ({why}). Nothing was changed: written anew, it would lose what is in it. "
+                     "Put it right first.")
+
+
 def _write_json(path: Path, data: dict, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
@@ -180,27 +208,18 @@ def save(m: Machine) -> None:
     """Enrol a machine, or change one: its record (no secret in it)."""
     if not ID.fullmatch(m.id) or m.kind not in KINDS:
         raise ValueError(f"{m.id!r} ({m.kind}) isn't a machine Puck can keep")
-    path = machines_file()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = {}
+    raw = to_change(machines_file())
     raw[m.id] = {"called": m.called, "kind": m.kind, "address": m.address, "scopes": list(m.scopes),
                  "aliases": list(m.aliases), "extra": m.extra, "enrolled": m.enrolled or f"{date.today():%Y-%m-%d}"}
-    _write_json(path, raw, 0o600)
+    _write_json(machines_file(), raw, 0o600)
 
 
 def remove(mid: str) -> bool:
     """Forget a machine, and its secrets."""
-    path = machines_file()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    raw, keys = to_change(machines_file()), to_change(keys_file())
     if raw.pop(mid, None) is None:
         return False
-    _write_json(path, raw, 0o600)
-    keys = _keys()
+    _write_json(machines_file(), raw, 0o600)
     if keys.pop(mid, None) is not None:
         _write_json(keys_file(), keys, 0o600)
     return True
@@ -221,7 +240,7 @@ def secret(mid: str) -> dict:
 
 
 def set_secret(mid: str, values: dict) -> None:
-    keys = _keys()
+    keys = to_change(keys_file())
     keys[mid] = {k: str(v) for k, v in values.items()}
     _write_json(keys_file(), keys, 0o600)
 
@@ -252,16 +271,48 @@ def stand_down(on: bool) -> None:
 
 # ---- what is said ----
 
-_ALL = re.compile(r"(?:how are|how(?:'s| is) (?:everything|everyone)(?: with)?|check(?: on)?|what are|status of|"
-                  r"what(?:'s| is) going on with) (?:all )?(?:of )?(?:my|our) "
-                  r"(?P<which>machines|instruments|printers|computers)(?: doing| up to)?|"
-                  r"(?P<which2>machine|printer|instrument|computer) status")
+# How one is asked to be, well or not: "Is the box well?" went to the web, as a search for its status, and "Is the Prusa
+# broken?" to the model, which can't see it (with the real model, 2026-12-22).
+_WELL = (r"(?:(?:still|all|doing|running|working|feeling|looking|really|very|quite) )*(?:well|fine|good|great|healthy|happy|"
+         r"ok(?:ay)?|all ?right|alright|normal|properly|in (?:good|bad) (?:shape|health|order)|broken|down|off|offline|online|"
+         r"reachable|connected|responding|stuck|dead|frozen|hung|crashed|sick|ill|unwell|in trouble|having (?:trouble|problems|issues))"
+         r"(?: again| now| right now| today)?")
+_AILS = (r"(?:is )?(?:there )?(?:anything|something|everything|a problem|any problems?|any trouble|trouble) "
+         r"(?:(?:wrong|the matter|going on|ok(?:ay)?|all ?right|alright|fine|good|well) )?(?:with|on)|"
+         r"any (?:problems?|trouble|issues) (?:with|on)|what(?:'s| is) (?:wrong|the matter|the problem|the trouble) with")
+
+
+def _wellness_forms(n: str) -> list[str]:
+    return [rf"(?:is|are) {n} {_WELL}", rf"(?:{_AILS}) {n}", rf"how (?:well|healthy) (?:is|are) {n}(?: doing| running| working)?",
+            rf"(?:does|do) {n} (?:still )?(?:work|run|respond|(?:feel|look|seem) {_WELL})"]
+
+
+_THEM = r"(?:machines|instruments|printers|computers)"
+_ALL = re.compile(rf"(?:how are|check(?: on)?|what are) (?:all )?(?:of )?(?:my|our) {_THEM}(?: doing| up to)?|"
+                  # (with "the" only when asked how they are doing: "What are the instruments?" may be about a method,
+                  # and "Check the computers." said to somebody else)
+                  rf"(?:how|what) are (?:all )?(?:of )?the {_THEM} (?:doing|up to)|"
+                  r"(?:how(?:'s| is) (?:everything|everyone)(?: with)?|status of|what(?:'s| is) going on with) "
+                  rf"(?:all )?(?:of )?(?:my|our|the) {_THEM}(?: doing| up to)?|"
+                  r"(?:machine|printer|instrument|computer) status|" +
+                  "|".join(_wellness_forms(rf"(?:(?:all|any) )?(?:of )?(?:my|our|the) {_THEM}")))
+_ALL_OF_WHICH = re.compile(r"machine|printer|instrument|computer")
 # (not "how long left on the print": a timer can be called "print", and that question was a timer's first)
 _PRINT = re.compile(r"how(?:'s| is) (?:the|my) print(?: going| doing| coming along)?|how far along is (?:the|my) print|"
                     r"what(?:'s| is) printing")
 _STAND_DOWN = re.compile(r"stand down")
 _STAND_UP = re.compile(r"stand up|carry on with (?:the|my) machines|you can act again")
-_PAUSE_PRINT = re.compile(r"pause (?:the|my) print")
+# (the printer is the one that is printing: "Pause the printer." went to the model, which said that it had -- a review,
+# 2026-12-22)
+_THE_PRINT = r"(?:the|my|that|this) (?:print(?: job)?|(?:3d |three d )?printer)"
+_PAUSE_PRINT = re.compile(rf"pause {_THE_PRINT}|pause (?:the )?printing")
+_CANCEL = r"(?:stop|cancel|abort|end|kill)"
+_CANCEL_PRINT = re.compile(rf"{_CANCEL} {_THE_PRINT}|{_CANCEL} printing(?: it| that| this)?")
+# ...and the ways to say so that are only about a print while one is on its way to the printer (_STARTS): with the last
+# part still on the plate, "Wait!" is one of them, and so is "No, don't!"
+_CALL_OFF = re.compile(rf"(?:(?:oh|no|wait|actually|sorry|hold on|hang on)[,.!]? )*(?:wait|hold on|hang on|"
+                       rf"(?:{_CANCEL}|don'?t|do not)(?: (?:print|start|send|upload)(?:ing)?)?(?: (?P<what>.+))?)")
+_IT = ("", "it", "that", "this", "the file", "the upload", "file", "upload")
 # Starting a print: what is waiting, and asking for one (on a printer that may: the "start" scope, prints.py).
 _PRINTS_WAITING = re.compile(r"what(?:'s| is| are) (?:waiting|ready|queued|lined up|staged) (?:to (?:be )?print(?:ed)?|"
                              r"for (?:the |my )?(?:printers?|prusa))|what (?:can|could) you print|"
@@ -269,7 +320,8 @@ _PRINTS_WAITING = re.compile(r"what(?:'s| is| are) (?:waiting|ready|queued|lined
                              r"what prints are (?:waiting|ready|queued)|(?:are there )?any prints (?:waiting|ready|queued)")
 # (as heard: "Hey Puck, can you print please?" is "print" by the time it gets here -- skills.plain takes "can you" and
 # "please" off -- and it was asked "What would you like me to print?" by the model, 2026-12-21)
-_START_BARE = re.compile(r"(?:start|begin) (?:the |a |my )?print(?:ing)?(?: job)?|start printing(?: it)?|"
+_START_BARE = re.compile(r"(?:start|begin) (?:the |a |my )?(?:next |waiting |queued )?print(?:ing)?(?: job)?|"
+                         r"start printing(?: it)?|"
                          r"print(?: it| that| this)?")
 _PRINT_WHAT = re.compile(r"(?:print|start printing|begin printing) (?P<what>.+)")
 
@@ -290,7 +342,7 @@ def _status_forms(name: str, kind: str) -> list[str]:
              rf"(?:check on|check|look at|status of|any news from) {n}",
              rf"{n}(?:'s|')? status",
              rf"what(?:'s| is) {n} (?:printing|running|making|doing|up to)",
-             rf"how(?:'s| is) (?:the print on|the run on) {n}"]
+             rf"how(?:'s| is) (?:the print on|the run on) {n}", *_wellness_forms(n)]
     if kind in PRINTERS:   # (only a printer's: "how long left on the incubator" is a timer's question)
         forms.append(rf"how long (?:is )?left on {n}(?:'s print)?")
     return forms
@@ -336,12 +388,14 @@ _WHICH = re.compile(r"(?:what|which) (?:machines|instruments|devices) (?:do you 
 def _act_forms(name: str, kind: str) -> list[tuple[str, str]]:
     n = rf"(?:the |my )?{name}(?:'s|s|')?"
     if kind == "opentrons":
-        return [(rf"(?:turn|switch|put) on {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? on|"
-                 rf"{n} (?:deck )?lights? on|lights? on (?:on|for) (?:the )?{name}", "lights_on"),
-                (rf"(?:turn|switch|put) off {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? off|"
-                 rf"{n} (?:deck )?lights? off|lights? off (?:on|for) (?:the )?{name}", "lights_off")]
+        the, on = "(?:the )?(?:deck )?lights?", f"(?:on|of|in|at|for) {n}"
+        return [(rf"(?:turn|switch|put) {way} {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? {way}|"
+                 rf"{n} (?:deck )?lights? {way}|lights? {way} (?:on|for) (?:the )?{name}|"
+                 rf"(?:turn|switch|put) {way} {the} {on}|(?:turn|switch) {the} (?:{way} {on}|{on} {way})",
+                 f"lights_{way}") for way in ("on", "off")]
     if kind in PRINTERS:
-        return [(rf"pause (?:the print on )?{n}(?: print)?", "pause")]
+        return [(rf"pause (?:(?:the (?:print|job)|printing) on )?{n}(?: print)?", "pause"),
+                (rf"{_CANCEL} (?:(?:the print|printing) on )?{n}(?: print)?", "cancel")]
     if kind == "nanodrop":
         on = rf"(?:on|with|using) {n}"
         return [(rf"blank {n}|blank (?:it |the sample |this )?{on}|{n} blank|take a blank {on}", "blank"),
@@ -369,6 +423,12 @@ _BARE_ACTS = {"nanodrop": [(r"blank|blank it|take a blank|blank (?:the )?nano ?d
                            (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna")]}
 
 
+# Each machine's names stand in patterns of their own, and seven machines come to about 550 of them: more than Python keeps
+# compiled for `re.fullmatch` (512), so every one was compiled again for every sentence, 0.4 s each time one was understood
+# (2026-12-22). Kept here by their own text, which has the names in it: a renamed machine has new ones.
+_compiled = lru_cache(maxsize=4096)(re.compile)
+
+
 def parse(text: str) -> commands.Command | None:
     """A sentence about your machines, or None. With none enrolled, only "how are my machines?" and "stand down"
     (which says there is nothing to act on) are taken."""
@@ -385,7 +445,7 @@ def parse(text: str) -> commands.Command | None:
         return commands.Command("stand_up")
     m = _ALL.fullmatch(said)
     if m is not None:
-        return commands.Command("machine_all", text=(m["which"] or m["which2"] or "machines").rstrip("s") + "s")
+        return commands.Command("machine_all", text=_ALL_OF_WHICH.search(m.group())[0] + "s")
     known = read()
     if _WHICH.fullmatch(said):
         return commands.Command("machine_can")
@@ -395,6 +455,14 @@ def parse(text: str) -> commands.Command | None:
         return commands.Command("machine_all", text="printing")
     if _PAUSE_PRINT.fullmatch(said) and any(k.kind in PRINTERS for k in known):
         return commands.Command("machine_act", text="pause")   # (whichever printer is printing: speak() decides)
+    if _CANCEL_PRINT.fullmatch(said) and any(k.kind in PRINTERS for k in known):
+        return commands.Command("machine_act", text="cancel")
+    # (a bare "stop", or "cancel", stays Puck's own: a ringing timer comes first there -- Session.run_command)
+    if _STARTS and not commands._STOP.match(said) and (hit := _CALL_OFF.fullmatch(said)) is not None:
+        from . import prints
+        for act in _STARTS.values():
+            if (hit["what"] or "") in _IT or prints.find(hit["what"], [act.job]) is not None:
+                return commands.Command("machine_act", label=act.m.id, text="cancel")
     starters = [k for k in known if k.kind in PRINTERS and k.may("start")]
     if starters and _PRINTS_WAITING.fullmatch(said):
         return commands.Command("machine_print_list")
@@ -405,31 +473,66 @@ def parse(text: str) -> commands.Command | None:
         if hit is not None:   # ("print the protocol" is no print: only a name of one that is waiting is taken,
             from . import prints   # or words for the one waiting, said with none waiting: "nothing is", not a search)
             if prints.means_the_one(hit["what"]) or \
-                    prints.find(hit["what"], prints.waiting(starters[0].id, meta=False)) is not None:
+                    prints.fits(hit["what"], prints.kept(starters[0].id, meta=False)):
                 return commands.Command("machine_print", label=starters[0].id, text=hit["what"])
     for kind, forms in _BARE_ACTS.items():
         mine = [k for k in known if k.kind == kind]
         if len(mine) == 1:
             for pattern, action in forms:
-                if re.fullmatch(pattern, said):
+                if _compiled(pattern).fullmatch(said):
                     return commands.Command("machine_act", label=mine[0].id, text=action)
     for machine in known:
         for name in _names_for(machine, known):
             esc = r"\s+".join(re.escape(w) for w in name.split())
             for pattern, action in _act_forms(esc, machine.kind):
-                if re.fullmatch(pattern, said):
+                if _compiled(pattern).fullmatch(said):
                     return commands.Command("machine_act", label=machine.id, text=action)
             if machine.kind in PRINTERS:   # (any printer: one that may not start prints says so, not the model)
                 for pattern in _start_forms(esc):
-                    hit = re.fullmatch(pattern, said)
+                    hit = _compiled(pattern).fullmatch(said)
                     if hit is not None:
                         return commands.Command("machine_print", label=machine.id,
                                                 text=hit.groupdict().get("what") or "")
-            if any(re.fullmatch(p, said) for p in _status_forms(esc, machine.kind)):
+            if any(_compiled(p).fullmatch(said) for p in _status_forms(esc, machine.kind)):
                 return commands.Command("machine_status", label=machine.id)
-            if any(re.fullmatch(p, said) for p in _can_forms(esc)):
+            if any(_compiled(p).fullmatch(said) for p in _can_forms(esc)):
                 return commands.Command("machine_can", label=machine.id)
     return None
+
+
+# "Home Jacques' axes", "start the run on the OT-2", "set the incubator to 40 degrees": something for a machine to do.
+# (Not with one of these words in it: "cool, the Prusa is done", "run me through ... on Jacques", "open the paper on".)
+_NO_ACT = (r"(?:(?:i|wa|ha|doe|need)s|(?:a|we)re|have|had|did|do|will|would|can|could|should|may|might|that|which|who|"
+           r"if|when|while|because|until|before|after|me|us|through|how|what|why|where|of|about|entry|search|"
+           r"(?:paper|page|manual|guide|note|list|timer|alarm|reminder|file|question|topic|subject|story)s?)\b")
+_ASKED = (r"(?:home|park|calibrate|level|zero|tare|reset|restart|reboot|power cycle|start|stop|begin|run|pause|resume|"
+          r"unpause|continue|cancel|abort|turn|switch|shut|power|wake|open|close|lock|unlock|move|load|unload|eject|"
+          r"heat|preheat|cool|set|change|update|shake|clean|flush|purge|prime)(?: up| down| on| off)?"
+          rf"(?:(?! (?:with|by|from|to) )(?: (?!{_NO_ACT})\S+){{1,6}} (?:on|in|at|with))? (?:the |my )?"
+          rf"(?P<name>NAMES)(?:'s|s|')?(?: (?!{_NO_ACT})\S+){{0,5}}")
+_ITS_ACTS = {"opentrons": r"\blights?\b", "prusalink": r"\bpause\b", "elegoo": r"\bpause\b",
+             "nanodrop": r"\bblank|\bmeasur"}
+
+
+def cannot(text: str) -> commands.Command | None:
+    """Something asked of a machine by its name that Puck has no way to do there: it says that, and what it can do
+    ("Home Jacques' axes." The model said "I can't control Jacques from here", and Puck switches its lights: live,
+    2026-12-21). Asked only of what no command and no skill took (Session.command_for). An act Puck does have there, in
+    words it doesn't know for it, isn't one of these: it would say that it can't."""
+    from ..skills import plain
+    said = plain(commands.strip_wake(text) or "")
+    known = read()
+    if not said or len(said) > 160 or not known:
+        return None
+    whose: dict[str, Machine] = {}
+    for m in known:
+        for name in _names_for(m, known):
+            whose.setdefault(name, m)
+    names = "|".join(re.escape(name) for name in sorted(whose, key=len, reverse=True))
+    hit = re.fullmatch(_ASKED.replace("NAMES", names), said)
+    if hit is None or re.search(_ITS_ACTS.get(whose[hit["name"]].kind, "(?!)"), said):
+        return None
+    return commands.Command("machine_can", label=whose[hit["name"]].id, text="asked")
 
 
 # ---- names heard wrong ----
@@ -605,7 +708,7 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
         # (an act is offered only where a yes would get it done: never on a machine Puck may only look at, nor while
         # it stands down -- the review found both offered, then refused after the yes)
         for pattern, action in _act_forms(_MARK, m.kind) if acting and m.may("act") else []:
-            hit = _slotted(pattern).fullmatch(said)
+            hit = _slotted(pattern).fullmatch(said) if action in _SAID_BEFORE else None   # (not "cancel": no act)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
                 offer = _SAID_BEFORE[action].format(m.called).removesuffix(".")
                 offer = (offer.replace("Turning", "turn").replace("Pausing", "pause").replace("Blanking", "blank")
@@ -654,6 +757,7 @@ class Reading:
     busy: bool = False       # running or printing, paused included: what "how's the print going?" asks about
     printing: bool = False   # printing now: what "pause the print" may pause
     trouble: str = ""        # what is wrong, said even when only one line is ("how are my machines?")
+    unsure: bool = False     # an act: sent, or some of it, and nobody can say whether it was done
     card: dict | None = None  # something to show as well (a NanoDrop's reading: self.screen.reading on the watch)
     # A printer's state in words every kind shares (alerts.py): printing, paused, attention, error, finished,
     # stopped, busy, idle; and the print's name and how far along it is, when it has one
@@ -747,24 +851,43 @@ def _printers(known: list[Machine], readings: dict[str, Reading], flag: str) -> 
             [m for m in printers if not readings[m.id].ok])
 
 
-async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[str]:
+def _with_trouble(line: str, r: Reading) -> str:
+    return f"{line} {r.trouble}" if r.trouble and r.trouble not in line else line
+
+
+async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=None,
+                ask_which=None) -> AsyncIterator[str]:
     """What Puck says, and does, for a machine command. show(card), when given, is awaited with what an act has to
     show besides what is said (a NanoDrop's reading, for the watch's screen). offer(command, what), when given, is
     called with an act described and waiting for a yes (a print's start): the conversation keeps it, and once its
     question has been said to the end, the yes that follows is that command (Session._offer). Without it, nothing is
-    offered, so nothing is started."""
+    offered, so nothing is started. doing(act), when given, is called with an act as it is announced (Act): the
+    conversation says what ends it (Session._doing). Without it, an act that hasn't begun ends with these lines.
+    heard(), when given, is awaited between an act's announcement and the act: it returns once all that was said so far
+    has been heard (Session._heard). ask_which(choices, names), when given, is called with every "Which one?": the
+    command each of the names said stands for, so that a name alone is an answer (Session._ask_which)."""
     if cmd.kind == "stand_down":
         stand_down(True)
         log.info("standing down: no machine acts until stand up")
+        stopped = call_off()   # (a print on its way to a printer)
         yield ("Standing down. I won't act on any machine, or draft any skill, until you say stand up. I'll still "
                "tell you how they are.")
+        async for line in stopped:
+            yield line
         return
     if cmd.kind == "stand_up":
         was = standing_down()
         stand_down(False)
         yield "Standing up: I can act on your machines again." if was else "I wasn't standing down."
         return
+    from . import alerts
     known = read()
+    if not known and cmd.kind in ("machine_all", "machine_can"):   # (none, or a list that can't be read?)
+        try:
+            to_change(machines_file())
+        except Unreadable:
+            yield "I can't read the list of your machines, so I can't reach any. There's a mistake in that file."
+            return
     if cmd.kind == "machine_all":
         which = cmd.text
         chosen = [m for m in known if which == "machines" or
@@ -775,21 +898,36 @@ async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[s
             yield ("I can't reach any machine yet: none is enrolled." if not known else
                    f"None of your {which} is enrolled.")
             return
+        under_way = [_STARTS[m.id] for m in chosen if m.id in _STARTS]   # (no print yet, and not nothing either)
+        for act in under_way:
+            yield starting(act)
+        chosen = [m for m in chosen if m.id not in {act.m.id for act in under_way}]
         readings = dict(zip([m.id for m in chosen], await asyncio.gather(*(status(m) for m in chosen))))
+        gone = []   # (the printers with a print on at the last look, and out of reach now)
         if which == "printing":
             busy, unknown = _printers(chosen, readings, "busy")
+            # (what went wrong comes first: of a print that had failed, or waited at the printer's screen to begin, they
+            # were told "Nothing is printing right now", and no more -- a review, 2026-12-22. And of the other printer,
+            # when that one printed)
+            for k in chosen:
+                if k not in busy and (r := readings[k.id]).ok and r.trouble:
+                    yield _with_trouble(r.lines[0], r)
             if not busy:
+                if under_way:
+                    return
                 yield ("Nothing is printing right now." if not unknown else
                        f"I couldn't reach {' or '.join(m.called for m in unknown)}, so I can't say whether anything "
                        "is printing.")
                 return
-            chosen = busy
+            chosen, gone = busy, [k for k in unknown if alerts.WATCHER.last(k.id)]
         for m in chosen[:MOST_TOLD]:
             reading = readings[m.id]
-            line = reading.lines[0] if which != "printing" else " ".join(reading.lines[:2])
-            yield f"{line} {reading.trouble}" if reading.trouble and reading.trouble not in line else line
+            yield _with_trouble(reading.lines[0] if which != "printing" else " ".join(reading.lines[:2]), reading)
         if len(chosen) > MOST_TOLD:
             yield f"And {len(chosen) - MOST_TOLD} more: ask me about each by name."
+        for m in gone:   # (told of the one print alone, they took it that the other was fine: a review, 2026-12-22)
+            was = alerts.doing(alerts.WATCHER.last(m.id))
+            yield f"I can't reach {m.called} just now. At my last look it was {was}."
         return
     # (lower case: the parser gives a label back as it was said, "Jacques", and an id is always lower case)
     m = next((k for k in known if k.id == cmd.label.lower()), None) if cmd.label else None
@@ -801,6 +939,8 @@ async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[s
         if not chosen:
             yield "None of your machines is enrolled yet, so I can't reach any."
             return
+        if m is not None and cmd.text:   # (asked for something Puck can't do there: cannot)
+            yield f"I can't do that on {m.called}."   # (as the nightly review knows a wish: review._CANT)
         for k in chosen[:MOST_TOLD]:
             yield can_say(k)
         if len(chosen) > MOST_TOLD:
@@ -812,6 +952,9 @@ async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[s
         if m is None:
             yield "I don't know that machine any more."
             return
+        if m.id in _STARTS:
+            yield starting(_STARTS[m.id])
+            return
         reading = await status(m)
         for line in reading.lines[:4]:
             yield line
@@ -820,7 +963,7 @@ async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[s
         if cmd.label and m is None:   # (offered, then gone before the yes: never "the print", whichever that is)
             yield "I don't know that machine any more."
             return
-        async for line in _act(cmd, known, m, show):
+        async for line in _act(cmd, known, m, show, doing, heard, ask_which):
             yield line
         return
     if cmd.kind == "machine_print_list":
@@ -831,7 +974,8 @@ async def speak(cmd: commands.Command, show=None, offer=None) -> AsyncIterator[s
         if m is None:
             yield "I don't know that printer any more."
             return
-        async for line in (_offer_print(cmd, m, offer) if cmd.kind == "machine_print" else _start_print(cmd, m)):
+        async for line in (_offer_print(cmd, m, offer, ask_which) if cmd.kind == "machine_print" else
+                           _start_print(cmd, m, doing, heard)):
             yield line
 
 
@@ -863,12 +1007,207 @@ def can_say(m: Machine) -> str:
     return f"{m.called[0].upper()}{m.called[1:]} is {what}: I can {can}." + (f" {never}" if never else "")
 
 
+class Act:
+    """What Puck has just said it is doing on a machine, from the saying to its end, in a task of its own.
+
+    It was the reply's own until a review (2026-12-22): "Pausing the print on the Prusa", another printer's alert in the
+    second and a half before it was done, or the watch out of range -- and no pause, nor a word of it. What cuts a reply
+    short has nothing to do with the act: what was announced is done, and if it doesn't go as asked, whoever asked is
+    told (unheard). Only a stop the person means ends it, before it has begun (stop) -- and a print's start for as long
+    as its file is going up (called_off): a minute or two, in which they see the last part still on the plate."""
+
+    def __init__(self, m: Machine, what: str, do, job=None) -> None:
+        self.m, self.what = m, what          # (what: as it goes on after "You asked me to")
+        self.job = job                       # a print's start: which (prints.Staged)
+        self.announced = asyncio.Event()     # that has been heard: the moment to stop it in runs from here
+        self.begun = asyncio.Event()         # ...and is over: it is being done, or won't be
+        self.reading: Reading | None = None  # what came of it
+        self._stopped = asyncio.Event()
+        if job is not None:
+            _STARTS[m.id] = self
+        self.task = _go(self._run(do))
+
+    @property
+    def over(self) -> bool:
+        return self.reading is not None
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped.is_set()
+
+    def stop(self) -> None:
+        self.announced.set()
+        self._stopped.set()
+
+    async def _run(self, do) -> None:
+        try:
+            await self._do(do)
+        finally:
+            if _STARTS.get(self.m.id) is self:
+                del _STARTS[self.m.id]
+                _STARTED.append((self, time.monotonic()))
+
+    async def _do(self, do) -> None:
+        await self.announced.wait()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stopped.wait(), ACT_GRACE_S)
+        if self.stopped or standing_down():
+            log.info("machine %s: not done, stopped before it began (%s)", self.m.id, self.what)
+            self.reading = Reading(["Okay, I didn't." if self.stopped else "I'm standing down now, so I didn't."],
+                                   ok=False)
+            self.begun.set()
+            return
+        self.begun.set()
+        try:
+            self.reading = await do()
+        except Exception:  # noqa: BLE001 -- (never without an end: somebody may be waiting for what came of it)
+            log.exception("couldn't %s", self.what)
+            self.reading = Reading([f"Something went wrong, so I can't say whether I did. Look at {self.m.called}."],
+                                   ok=False, unsure=True)
+
+    def unheard(self, ctx=None) -> None:
+        """The reply that would have said what came of it was cut short: what a printer didn't do as asked is an alert
+        then (alerts.py), told to a conversation open now, or to the watch at its next check."""
+        if self.m.kind in PRINTERS:
+            _go(self._tell(ctx))
+
+    async def _tell(self, ctx) -> None:
+        await asyncio.wait({self.task})
+        r = self.reading
+        if r is None or (not (r.ok or r.trouble or r.unsure) if self.stopped else r.ok):
+            return
+        from . import alerts
+        came = f"ou asked me {'not ' if self.stopped else ''}to {self.what}. {' '.join(r.lines[:2])}"
+        # (with its name, a start nobody could tell of is old news once it is seen to print: Watcher.look)
+        alert = alerts.WATCHER.add(self.m.id, "asked", f"Y{came}", f"{alerts.AGO}, y{came}",
+                                   self.job.called if self.job is not None and not self.stopped else "")
+        log.warning("nobody heard what came of an act: %s", alert.text)
+        if ctx is not None:
+            await alerts.tell_open(ctx)
+
+
+# The starts under way, by printer: from "Starting the P4 case on the Prusa" until it is known what came of it.
+_STARTS: dict[str, Act] = {}
+_STARTED: deque[tuple[Act, float]] = deque(maxlen=5)   # ...and the last ones that are over, and when (monotonic)
+STARTED_LATELY_S = 600.0
+
+
+def called_off(mid: str) -> bool:
+    """Is the print on its way to this printer not to be started any more? Asked between the blocks of its file, in the
+    thread that sends it (instruments.py): by a tap or a word from them (Act.stop), or a "stand down" from anywhere."""
+    act = _STARTS.get(mid)
+    return act is not None and act.stopped or standing_down()
+
+
+def starting(act: Act) -> str:
+    return f"I'm starting {act.job.called} on {act.m.called}: its file has to go up first."
+
+
+def said_yes_before(name: str = "") -> str:
+    """To a yes to a print's question when nothing is offered any more: what became of the print they had said it to
+    before, and now say it again, for they never heard the answer (the watch out of range, as like as not). "" if none
+    was sent to a printer of late, or they stopped it. name: the print that had been offered here, if one had.
+
+    They were told "That offer had lapsed, so I didn't start anything" while its file went up, and when it printed: with
+    that, one puts a hand into the printer, or sends it again (a review, 2026-12-22)."""
+    lately = [act for act, over in reversed(_STARTED) if time.monotonic() - over < STARTED_LATELY_S]
+    act = next((a for a in (*_STARTS.values(), *lately) if name in ("", a.job.name)), None)
+    if act is None or act.stopped:
+        return ""
+    if not act.over:
+        return starting(act)
+    r = act.reading
+    if r.ok:
+        return f"I've started {act.job.called} on {act.m.called} already."
+    return r.lines[0] if r.trouble or r.unsure else ""
+
+
+def call_off(mid: str = "") -> AsyncIterator[str]:
+    """Stops the prints on their way to a printer (to this one, if named), now; what to say of it: nothing, with none
+    under way."""
+    told = [stopping(act) for act in _STARTS.values() if not mid or act.m.id == mid]
+
+    async def lines() -> AsyncIterator[str]:
+        for said in told:
+            async for line in said:
+                yield line
+    return lines()
+
+
+def stopping(act: Act) -> AsyncIterator[str]:
+    """Stops an act they want stopped, now; what to say of it. With a file on its way to a printer, what that came to
+    takes a few seconds' look at the printer."""
+    sending = act.job is not None and act.begun.is_set()
+    act.stop()
+
+    async def lines() -> AsyncIterator[str]:
+        if sending:
+            yield "Stopping it."
+        await asyncio.wait({act.task})
+        yield act.reading.lines[0]
+    return lines()
+
+
+_going: set[asyncio.Task] = set()   # (held here: Python may drop a task nobody holds, half way)
+
+
+def _go(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _going.add(task)
+    task.add_done_callback(_going.discard)
+    return task
+
+
+@contextlib.contextmanager
+def _announcing(act: Act, doing):
+    """Around the line that says what Puck is about to do. However the reply that says it ends, the act may begin then
+    -- but for one that no conversation keeps (doing), which ends with the reply."""
+    if doing is not None:
+        doing(act)
+    try:
+        yield
+    finally:
+        act.announced.set()
+        if doing is None and not act.begun.is_set():
+            act.stop()
+
+
 _SAID_BEFORE = {"lights_on": "Turning on {}'s lights.", "lights_off": "Turning off {}'s lights.",
                 "pause": "Pausing the print on {}.", "blank": "Blanking {}.", "measure": "Measuring DNA on {}.",
                 "measure_rna": "Measuring RNA on {}.", "measure_ssdna": "Measuring single-stranded DNA on {}."}
 
 
-async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, show=None) -> AsyncIterator[str]:
+def _which(ask_which, cmd: commands.Command, names: dict[str, str]) -> None:
+    """Puck asks "Which one?": the answer is this command again, for what the name they say stands for (speak). "The
+    Prusa." went to the language model, which can pause nothing, and the print went on (a review, 2026-12-22)."""
+    slot = "label" if cmd.kind == "machine_act" else "text"
+    choices = {called: replace(cmd, **{slot: it}) for called, it in names.items()}
+    if ask_which is not None:
+        ask_which(choices, list(names)[:4])   # (those it names aloud: "the second one")
+
+
+async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, show=None,
+               doing=None, heard=None, ask_which=None) -> AsyncIterator[str]:
+    under_way = [a for a in _STARTS.values() if m is None or a.m.id == m.id]
+    if cmd.text == "cancel":   # "cancel the print": one whose file is still going up. (One that prints is only paused.)
+        async for line in call_off(m.id if m is not None else ""):
+            yield line
+        if not under_way:
+            yield (f"I can only pause a print, not stop it. Say pause {m.called}, or stop it at its screen."
+                   if m is not None else
+                   "I can only pause a print, not stop it. Say pause the print, or stop it at the printer's screen.")
+        return
+    if cmd.text == "pause" and under_way:
+        # They see the last part still on the plate: no printer is asked anything first. (Said without its name, another
+        # printer's good print was paused for it; and with that one switched off, all they heard was that it couldn't be
+        # reached, while this one began: a review, 2026-12-22)
+        from . import alerts
+        others = [k.called for k in known if m is None and k.kind in PRINTERS and k.id not in _STARTS
+                  and (last := alerts.WATCHER.last(k.id)) and last.state in ("printing", "busy")]
+        yield f"{starting(under_way[0])} Say cancel the print, and it won't." + (
+            f" Or say pause {others[0]}, if you mean that one." if len(others) == 1 else
+            " Or say pause, then the printer's name, if you mean another one." if others else "")
+        return
     if m is None:   # "pause the print": the one printer that is printing, or Puck asks which
         printers = [k for k in known if k.kind in PRINTERS]
         readings = dict(zip([k.id for k in printers], await asyncio.gather(*(status(k) for k in printers))))
@@ -881,7 +1220,18 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
             yield "Nothing is printing, so there's nothing to pause."
             return
         if len(busy) > 1:
+            _which(ask_which, cmd, {k.called: k.id for k in busy})
             yield f"Both {' and '.join(k.called for k in busy)} are printing: which one? Say pause, then its name."
+            return
+        # (A resin print went wrong with its printer off the Wi-Fi, and the good one on the Prusa was paused for it,
+        # without a word: a review, 2026-12-22. One switched off, and so not printing at the last look, is no question.)
+        from . import alerts
+        gone = [k for k in unknown if (last := alerts.WATCHER.last(k.id)) and last.state in ("printing", "busy")]
+        if gone:
+            _which(ask_which, cmd, {k.called: k.id for k in (busy[0], *gone)})
+            yield (f"{busy[0].said} is printing. {' and '.join([gone[0].said, *(k.called for k in gone[1:])])} "
+                   f"{'was' if len(gone) == 1 else 'were'} too, and I can't reach {'it' if len(gone) == 1 else 'them'} "
+                   "just now. Which one? Say pause, then its name.")
             return
         m = busy[0]
     action = cmd.text
@@ -895,29 +1245,47 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
     if standing_down():
         yield "I'm standing down, so I won't. Say stand up to let me act on your machines again."
         return
-    yield _SAID_BEFORE.get(action, "Doing that on {}.").format(m.called)   # (said before it is done)
-    if action == "pause":   # (Puck's own pause is no alert: alerts.py)
-        from . import alerts
-        alerts.WATCHER.expect(m.id, "paused")
-    # (and a moment to say "stop" in: the next line is asked for as soon as this one is made, so without this the act
-    # ran while it was being announced -- the review. "Stop" cancels this answer, and the act with it.)
-    await asyncio.sleep(ACT_GRACE_S)
-    started = time.monotonic()
-    try:
-        reading = await asyncio.wait_for(adapter.act(m, secret(m.id), action), getattr(adapter, "ACT_S", ASK_S))
-    except asyncio.TimeoutError:
-        reading = Reading([f"{m.said} didn't answer in time, so I can't say whether it happened."], ok=False)
-    except Exception as e:  # noqa: BLE001
-        log.warning("couldn't %s on %s: %s: %s", action, m.id, type(e).__name__, str(e)[:200])
-        reading = Reading([f"I couldn't reach {m.called}, so it didn't happen."], ok=False)
-    log.info("machine %s: %s (%s, %.1f s)", m.id, action, "done" if reading.ok else "not done",
-             time.monotonic() - started)
+    async def do() -> Reading:
+        if action == "pause":   # (Puck's own pause is no alert: alerts.py. From now, as it is sent...)
+            from . import alerts
+            expected = alerts.WATCHER.expected
+            before = expected.get(m.id)
+            alerts.WATCHER.expect(m.id, "paused")
+            this = expected[m.id]
+        started = time.monotonic()
+        try:
+            reading = await asyncio.wait_for(adapter.act(m, secret(m.id), action), getattr(adapter, "ACT_S", ASK_S))
+        except asyncio.TimeoutError:
+            reading = Reading([f"{m.said} didn't answer in time, so I can't say whether it happened."], ok=False,
+                              unsure=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("couldn't %s on %s: %s: %s", action, m.id, type(e).__name__, str(e)[:200])
+            reading = Reading([f"I couldn't reach {m.called}, so it didn't happen."], ok=False)
+        if action == "pause" and not reading.ok and expected.get(m.id) is this:
+            # (...and not if it didn't pause it, or can't say: what stops the print next is news. A pause tapped away,
+            # or refused, held back the alert that the filament had run out a minute later: a review, 2026-12-22.
+            # Asked for twice, the first one did pause it, and is still no news.)
+            expected.pop(m.id)
+            if before is not None:
+                expected[m.id] = before
+        log.info("machine %s: %s (%s, %.1f s)", m.id, action, "done" if reading.ok else "not done",
+                 time.monotonic() - started)
+        return reading
+    act = Act(m, f"pause the print on {m.called}" if action == "pause" else action, do)
+    with _announcing(act, doing):   # (said before it is done, with a moment to say "stop" in: Act)
+        yield _SAID_BEFORE.get(action, "Doing that on {}.").format(m.called)
+        if heard is not None:
+            await heard()
+        act.announced.set()
+        await act.begun.wait()
+    await asyncio.wait({act.task})
+    reading = act.reading
     if reading.card and show is not None:
         try:
             await show(reading.card)
         except Exception as e:  # noqa: BLE001 -- the screen is extra: what is said still gets said
             log.debug("couldn't show %s's reading: %s", m.id, e)
-    for line in reading.lines[:3]:
+    for line in reading.lines[:4]:   # (a NanoDrop's: the amount, its ratios, a word on them, "note it down yourself")
         yield line
 
 
@@ -937,17 +1305,30 @@ def _may_start(m: Machine) -> str:
 
 async def _waiting(known: list[Machine]) -> AsyncIterator[str]:
     from . import prints
-    jobs = await asyncio.to_thread(prints.waiting)
+    under_way = list(_STARTS.values())
+    kept = await asyncio.to_thread(prints.kept)
+    for act in under_way:
+        yield starting(act)
+    going = {act.job.name for act in under_way}
+    kept = [j for j in kept if j.name not in going]
+    jobs, doubted = [j for j in kept if not j.sent], [j for j in kept if j.sent]
     if not jobs:
-        yield "Nothing is waiting to print."
-        return
-    yield (f"{len(jobs)} prints are waiting:" if len(jobs) > 1 else "One print is waiting:")
+        yield f"Nothing {'else ' if going else ''}is waiting to print."
+    else:
+        yield (f"{len(jobs)} prints are waiting:" if len(jobs) > 1 else "One print is waiting:")
     for job in jobs[:MOST_TOLD]:
         for_ = next((k.called for k in known if k.id == job.printer), "")
         yield f"{job.said}, {job.how_much()}" + (f", for {for_}." if for_ else ".")
+    for job in doubted[:MOST_TOLD]:
+        yield f"I sent {job.called} {_when(job.sent)}, and can't say whether it started."
 
 
-async def _offer_print(cmd: commands.Command, m: Machine, offer) -> AsyncIterator[str]:
+def _when(stamp: str) -> str:
+    """When a print was queued, or sent, as said: "today at 2:05 PM"."""
+    return commands.say_when(stamp[:16].replace("T", " "))
+
+
+async def _offer_print(cmd: commands.Command, m: Machine, offer, ask_which=None) -> AsyncIterator[str]:
     """Said back, and offered: what it is, how long, how much filament, and "Is the bed clear?". Started only by the
     yes that follows (machine_print_go, carrying this file's hash)."""
     from . import prints
@@ -955,14 +1336,36 @@ async def _offer_print(cmd: commands.Command, m: Machine, offer) -> AsyncIterato
     if why:
         yield why
         return
-    jobs = await asyncio.to_thread(prints.waiting, m.id)
-    if not jobs:
-        yield f"Nothing is waiting to print on {m.called}. Put a sliced file in its queue with tools/puck machines stage."
+    for act in list(_STARTS.values()):   # (sent once: neither this printer another, nor this print a second time)
+        if act.m.id == m.id or not prints.means_the_one(cmd.text) and prints.find(cmd.text, [act.job]) is not None:
+            yield starting(act)
+            return
+    kept = [j for j in await asyncio.to_thread(prints.kept, m.id)
+            if j.name not in {act.job.name for act in _STARTS.values()}]
+    jobs, doubted = [j for j in kept if not j.sent], [j for j in kept if j.sent]
+    # (one that may have been printed is offered only when it is asked for by its name: never as "the print" that waits)
+    named = [] if prints.means_the_one(cmd.text) else prints.fits(cmd.text, jobs) or prints.fits(cmd.text, doubted)
+    job = prints.find(cmd.text, named or jobs)
+    if job is None and named:   # (never the first that fits: the older of two slices was printed so)
+        if len({j.called for j in named}) == len(named):
+            _which(ask_which, cmd, {j.called: j.called for j in named})
+            yield (f"More than one goes by that name: {' or '.join(j.called for j in named[:4])}. Which one? "
+                   "Say print, then its name.")
+        else:   # (staged before a new one took the old one's place: prints.stage)
+            each = ", and ".join(f"{j.how_much()}, from {_when(j.staged)}" for j in named[:4])
+            yield (f"{len(named)} prints are waiting by that name: {each}. Take one out with tools/puck machines "
+                   "unstage, and ask me again.")
         return
-    job = prints.find(cmd.text, jobs)
+    if job is None and not jobs:
+        yield (f"Nothing is waiting to print on {m.called}. " +
+               (f"I sent {doubted[-1].called} {_when(doubted[-1].sent)}, and can't say whether it started: ask for it "
+                "by name, and I'll send it again." if doubted else
+                "Put a sliced file in its queue with tools/puck machines stage."))
+        return
     if job is None:
         names = " or ".join(j.called for j in jobs[:4])
         if prints.means_the_one(cmd.text):   # ("start a print on the Prusa", with more than one waiting)
+            _which(ask_which, cmd, {j.called: j.called for j in jobs})
             yield f"Which one? Waiting: {names}."
         else:
             yield f"Nothing called {cmd.text} is waiting. Waiting: {names}."
@@ -981,6 +1384,13 @@ async def _offer_print(cmd: commands.Command, m: Machine, offer) -> AsyncIterato
     if not ok:
         yield why
         return
+    if job.sent:
+        note = f"I sent it {_when(job.sent)} already, and can't say whether it was printed. {note}".rstrip()
+    if job.replaced[1]:
+        note = f"It takes the place of the one from {_when(job.replaced[1])}. {note}".rstrip()
+    if others := [j.called for j in named if j.name != job.name]:   # (it is called so: they have it as an alias)
+        others = " and ".join(others) + (" goes" if len(others) == 1 else " go")
+        note = f"{others[0].upper()}{others[1:]} by that name too. {note}".rstrip()
     yield f"{job.said}: {job.how_much()}, on {m.called}." + (f" {note}" if note else "")
     yield "Is the bed clear? Say yes to start it."
     # Offered only now, once the question is asked: cut off before it (a tap, an alert), there is nothing a yes could
@@ -990,7 +1400,7 @@ async def _offer_print(cmd: commands.Command, m: Machine, offer) -> AsyncIterato
     log.info("machine %s: offered to print %s (%s)", m.id, job.name, job.sha)
 
 
-async def _start_print(cmd: commands.Command, m: Machine) -> AsyncIterator[str]:
+async def _start_print(cmd: commands.Command, m: Machine, doing=None, heard=None) -> AsyncIterator[str]:
     """The yes to "Is the bed clear?": the file that was described, unchanged, on a printer that can still take it."""
     from . import prints
     why = _may_start(m)
@@ -1005,42 +1415,63 @@ async def _start_print(cmd: commands.Command, m: Machine) -> AsyncIterator[str]:
     if job.printer not in ("", m.id):
         yield f"{job.said} is for another printer, so I didn't start it."
         return
+    for act in list(_STARTS.values()):   # (a second yes, on another watch, or once the connection was back: sent once)
+        if act.m.id == m.id or act.job.name == job.name:
+            yield starting(act)
+            return
     adapter = _adapter(m.kind)
-    yield f"Starting {job.called} on {m.called}."   # (said before it is done, with a moment to say stop)
-    await asyncio.sleep(ACT_GRACE_S)
-    started = time.monotonic()
     loop, key = asyncio.get_running_loop(), secret(m.id)
 
+    def note(how, *to) -> None:
+        try:
+            how(job, *to)
+        except OSError as e:
+            log.warning("couldn't take %s out of the print queue: %s", job.name, e)
+
     def send() -> Reading:
-        """The start, and what follows from it, in its own thread to the end: once the upload is on its way nothing
-        calls it back, so what was sent leaves the queue, and is watched for alerts, also when nobody waits for the
-        answer any more -- "stop" said during the upload, an alert said over it, or a big file outlasting START_S.
-        Done after the wait, both were skipped then, and the print started all the same (the review, 2026-12-21)."""
-        reading = adapter.start(m, key, job)
+        """The start, and what follows from it, in its own thread to the end: what was sent leaves the queue, and is
+        watched for alerts, also when nobody waits for the answer any more -- an alert said over it, or a big file
+        outlasting START_S. Done after the wait, both were skipped then, and the print started all the same (the
+        review, 2026-12-21). What the person says to stop it is seen in there (called_off)."""
+        note(prints.doubt, m.id)   # (until it is known what came of it: Puck may be stopped meanwhile)
+        try:
+            reading = adapter.start(m, key, job)
+        except Exception:
+            note(prints.waits_on)
+            raise
         if reading.ok:   # (watched for alerts from now: alerts.py, on the event loop that looks)
             from . import alerts
             try:
                 loop.call_soon_threadsafe(alerts.WATCHER.started, m.id, job.called)
             except RuntimeError:   # (Puck is stopping)
                 pass
-        if reading.ok or reading.trouble:   # (sent, at least: out of the queue, so it is never sent twice from here)
-            try:
-                prints.started(job)
-            except OSError as e:
-                log.warning("couldn't move %s out of the print queue: %s", job.name, e)
+        sent = reading.ok or reading.trouble   # (at least: never sent twice from the queue)
+        note(prints.doubt if reading.unsure else prints.started if sent else prints.waits_on)
         return reading
-    # (as long as the file takes to go up: START_S at least, more for a big one -- adapter.start_s)
-    limit = adapter.start_s(job) if hasattr(adapter, "start_s") else adapter.START_S
-    try:
-        reading = await asyncio.wait_for(asyncio.to_thread(send), limit)
-    except asyncio.TimeoutError:
-        reading = Reading([f"{m.said} didn't answer in time, so I can't say whether it started. Ask me how it is."],
-                          ok=False)
-    except Exception as e:  # noqa: BLE001
-        log.warning("couldn't start %s on %s: %s: %s", job.name, m.id, type(e).__name__, str(e)[:200])
-        reading = Reading([f"I couldn't reach {m.called}, so it didn't start."], ok=False)
-    log.info("machine %s: print %s (%s, %s, %.1f s)", m.id, job.name, job.sha, "started" if reading.ok else "not started",
-             time.monotonic() - started)
+
+    async def do() -> Reading:
+        started = time.monotonic()
+        try:
+            reading = await asyncio.to_thread(send)
+        except Exception as e:  # noqa: BLE001
+            log.warning("couldn't start %s on %s: %s: %s", job.name, m.id, type(e).__name__, str(e)[:200])
+            reading = Reading([f"I couldn't reach {m.called}, so it didn't start."], ok=False)
+        log.info("machine %s: print %s (%s, %s, %.1f s)", m.id, job.name, job.sha,
+                 "started" if reading.ok else "not started", time.monotonic() - started)
+        return reading
+    act = Act(m, f"print {job.called} on {m.called}", do, job)
+    with _announcing(act, doing):   # (said before it is done, with a moment to say stop: Act)
+        yield f"Starting {job.called} on {m.called}."
+        if heard is not None:
+            await heard()
+        act.announced.set()
+        await act.begun.wait()
+    # (waited for as long as the file takes to go up: START_S at least, more for a big one -- adapter.start_s)
+    await asyncio.wait({act.task}, timeout=adapter.start_s(job) if hasattr(adapter, "start_s") else adapter.START_S)
+    if not act.over:
+        yield f"{m.said} didn't answer in time, so I can't say whether it started. Ask me how it is."
+        return
+    reading = act.reading
     for line in reading.lines[:3]:
         yield line
     if reading.ok and job.minutes:

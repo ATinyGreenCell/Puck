@@ -17,7 +17,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from puck_server import app as app_mod
-from puck_server import commands, session as session_mod, voices
+from puck_server import brain, commands, session as session_mod, voices
 from puck_server.speech import TextToSpeech, speech_level, tone
 
 KOKORO = {"af_heart", "am_onyx", "am_michael", "bm_george", "am_puck", "bf_emma"}
@@ -221,7 +221,7 @@ class Answering(unittest.IsolatedAsyncioTestCase):
 
         ctx.set_voice, ctx.set_voice_speed = set_voice, set_voice_speed
         self.s = session_mod.Session.__new__(session_mod.Session)
-        self.s.ctx = ctx
+        self.s.ctx, self.s.conversation, self.s._utterance = ctx, brain.Conversation(), ""
 
     def tearDown(self):
         self.tmp.cleanup()

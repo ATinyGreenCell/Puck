@@ -69,7 +69,17 @@ echo "== models (only what the box uses: no Cohere, which wants a graphics card)
 
 echo "== python"
 ssh_box 'set -e; cd /data/puck/bin
-    [ -x uv ] || curl -sSL https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-unknown-linux-gnu.tar.gz | tar xz --strip-components=1
+    # (Fetched to the side, checked against what its publisher says it is, and only then put in place. Piped straight
+    # into tar, a download cut off half way left half a uv, and every later install took that for one: 2026-12-22.)
+    if ! ./uv --version >/dev/null 2>&1; then
+        from=https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-unknown-linux-gnu.tar.gz
+        new=$(mktemp -d ./.new.XXXXXX)
+        curl -fsSL --retry 3 -o "$new/uv.tgz" "$from"
+        echo "$(curl -fsSL --retry 3 "$from.sha256" | cut -d" " -f1)  $new/uv.tgz" | sha256sum -c --quiet -
+        tar xzf "$new/uv.tgz" -C "$new" --strip-components=1
+        mv -f "$new/uv" "$new/uvx" .
+        rm -rf "$new"
+    fi
     cd /data/puck/server
     UV_CACHE_DIR=/data/puck/.uv-cache UV_PYTHON_INSTALL_DIR=/data/puck/python nice /data/puck/bin/uv sync --frozen --python 3.12 -q'
 
@@ -148,6 +158,23 @@ ssh_box 'grep -q "^PUCK_UNIT=" /data/puck/puck.env || echo "PUCK_UNIT=puck" >> /
 [ "${voice_new:-}" = new ] && ssh_box 'grep -q "^PUCK_VOICE_NPU=" /data/puck/puck.env ||
     echo "PUCK_VOICE_NPU=/data/puck/kokoro-npu" >> /data/puck/puck.env' || true
 
+echo "== the PDF reader"
+# Papers are read with pdftotext. The box's system can't be added to, and has only the library it needs: since the move
+# there no paper Puck fetched could be read (2026-12-22). So the program alone, out of Debian's package, which apt checks
+# against Debian's signature, into Puck's own folder. When it can't be had the install goes on: papers are kept, unread.
+ssh_box 'set -e; cd /data/puck/bin
+    if ! ./pdftotext -v >/dev/null 2>&1; then
+        new=$(mktemp -d "$PWD/.new.XXXXXX"); trap "rm -rf \"$new\"" EXIT
+        mkdir -p "$new/state/lists/partial" "$new/cache/archives/partial"
+        apt() { nice apt-get -qq -o "Dir::State=$new/state" -o "Dir::Cache=$new/cache" \
+            -o Dir::State::status=/var/lib/dpkg/status -o APT::Update::Error-Mode=any "$@"; }
+        cd "$new"; apt update; apt download poppler-utils; dpkg-deb -x poppler-utils_*.deb x
+        x/usr/bin/pdftotext -v 2>/dev/null
+        cd ..; mv -f "$new/x/usr/bin/pdftotext" pdftotext
+    fi
+    grep -q "^PUCK_PDFTOTEXT=" /data/puck/puck.env || echo "PUCK_PDFTOTEXT=/data/puck/bin/pdftotext" >> /data/puck/puck.env' ||
+    echo "   it couldn't be put there: Puck keeps the papers it fetches and says it can't read them. Install again to try again."
+
 echo "== services"
 fast=$(ssh_box 'top=0; for c in /sys/devices/system/cpu/cpu[0-9]*; do f=$(cat $c/cpufreq/cpuinfo_max_freq); [ "$f" -gt "$top" ] && top=$f; done
     for c in /sys/devices/system/cpu/cpu[0-9]*; do f=$(cat $c/cpufreq/cpuinfo_max_freq); [ $((f * 10)) -ge $((top * 8)) ] && printf "%s " "${c##*cpu}"; done')
@@ -167,8 +194,18 @@ chown -R root:root /data/puck-root; chmod 755 /data/puck-root $T; chmod 700 $T/s
 cd $T
 want=$(curl -s -m 20 "https://pkgs.tailscale.com/stable/?mode=json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Tarballs"]["arm64"])' 2>/dev/null || true)
 [ -n "$want" ] || want=$(cat version 2>/dev/null || true)    # (the download site out of reach: keep what is there)
-if [ -n "$want" ] && { [ ! -x tailscaled ] || [ "$(cat version 2>/dev/null)" != "$want" ]; }; then
-    curl -sSL "https://pkgs.tailscale.com/stable/$want" | tar xz --strip-components=1 --no-same-owner && echo "$want" > version
+if [ -n "$want" ] && { ! ./tailscaled --version >/dev/null 2>&1 || [ "$(cat version 2>/dev/null)" != "$want" ]; }; then
+    # (As for uv above. Unpacked as it came, over the one that runs, a download cut off half way left half a tailscaled,
+    # and the restart below then took Puck off the tailnet -- which is how it is reached from away.)
+    new=$(mktemp -d $T/.new.XXXXXX)
+    if curl -fsSL --retry 3 -o $new/t.tgz "https://pkgs.tailscale.com/stable/$want" &&
+       echo "$(curl -fsSL --retry 3 "https://pkgs.tailscale.com/stable/$want.sha256" | cut -d' ' -f1)  $new/t.tgz" | sha256sum -c --quiet - &&
+       tar xzf $new/t.tgz -C $new --strip-components=1 --no-same-owner; then
+        mv -f $new/tailscale $new/tailscaled $T/ && echo "$want" > version
+    else
+        echo "$want couldn't be fetched whole: Tailscale stays as it was ($(cat version 2>/dev/null || echo none))" >&2
+    fi
+    rm -rf $new
 fi
 if [ -d /data/puck/tailscale/state ] && [ -z "$(ls -A $T/state)" ]; then   # the first install's: still signed in
     systemctl stop puck-tailscaled.service 2>/dev/null || true

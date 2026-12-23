@@ -234,6 +234,21 @@ class ToldToTheModel(test_brain.Brain):
         self.assertEqual([m["content"] for m in messages[-2:]], [self.convo.wearer, "How am I doing?"])
         self.assertNotIn("From their watch:", messages[0]["content"])
 
+    async def test_an_alert_goes_with_the_question_that_follows_it(self):
+        """"The Prusa needs you: it stopped the gear at 40 percent." -- "What should I do about it?" The model had never
+        heard of it (2026-12-22)."""
+        self.bridge.lines = [chunk("Look at the nozzle.", done=True, reason="stop")]
+        self.convo.unasked = "The Prusa needs you: it stopped the gear at 40 percent."
+        self.convo.spoke_at = time.monotonic()
+        await self.ask("What should I do about it?")
+        before, question = [m["content"] for m in self.bridge.requests[-1]["messages"][-2:]]
+        self.assertIn(self.convo.unasked, before)
+        self.assertEqual(question, "What should I do about it?")
+        self.assertNotIn("Prusa", self.convo.their_words(), "Puck's words, never theirs to search the web with")
+        self.convo.spoke_at -= 900
+        await self.ask("How do I store competent cells?")
+        self.assertNotIn("without being asked", json.dumps(self.bridge.requests[-1]["messages"]), "a while ago")
+
 
 class TheWatchesBatch(unittest.TestCase):
     def test_checked_and_kept_each_at_its_own_time(self):

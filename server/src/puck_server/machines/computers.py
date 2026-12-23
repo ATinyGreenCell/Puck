@@ -31,14 +31,25 @@ def _up(seconds: int) -> str:
     return f"{max(1, rest // 60)} minutes"
 
 
+def _failed(d: dict) -> str:
+    """The services that failed, as said, or ""."""
+    failed = d.get("failed") or []
+    return (f"{len(failed)} service{'s' if len(failed) != 1 else ''} failed: "
+            f"{', '.join(u.rsplit('.', 1)[0] for u in failed[:3])}.") if failed else ""
+
+
 def describe(said: str, d: dict) -> list[str]:
-    """What the agent reported, in a few sentences."""
+    """What the agent reported, in a few sentences: what failed right after the first, or a computer with a graphics
+    card and a battery has it in the fifth, and four are said (a review, 2026-12-22). An agent from before then doesn't
+    say when it couldn't ask what failed."""
     lines = []
     first = f"{said} has been up {_up(d['uptime_s'])}" if "uptime_s" in d else f"{said} answered"
     load, cpus = (d.get("load") or [0])[0], d.get("cpus") or 1
     busy = load / cpus
     first += ", and is " + ("barely busy" if busy < 0.15 else "fairly busy" if busy < 0.6 else "working hard")
     lines.append(first + ".")
+    if d.get("failed"):
+        lines.append(_failed(d))
     parts = []
     if d.get("mem_total_kb"):
         used = d["mem_total_kb"] - d.get("mem_available_kb", 0)
@@ -54,10 +65,9 @@ def describe(said: str, d: dict) -> list[str]:
         lines.append(f"Its graphics card is at {gpu['temp']} degrees, {gpu['util']} percent busy.")
     if d.get("battery"):
         lines.append(f"Its battery is at {d['battery']['percent']} percent, {d['battery']['status'] or 'not saying'}.")
-    failed = d.get("failed") or []
-    lines.append("Nothing has failed." if not failed else
-                 f"{len(failed)} service{'s' if len(failed) != 1 else ''} failed: "
-                 f"{', '.join(u.rsplit('.', 1)[0] for u in failed[:3])}.")
+    if not d.get("failed"):
+        lines.append("I can't tell whether a service has failed there." if d.get("failed_unknown") else
+                     "Nothing has failed.")
     return lines
 
 
@@ -97,7 +107,7 @@ class _Computer:
         if not isinstance(d, dict) or not d.get("ok"):
             return Reading([f"I couldn't reach {m.called}: it may be off, or it no longer lets me in."], ok=False)
         lines = describe(m.said, d)
-        return Reading(lines, trouble=lines[-1] if d.get("failed") else "")
+        return Reading(lines, trouble=_failed(d))
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         return Reading([f"I only read {m.called}."], ok=False)
@@ -111,8 +121,8 @@ class _Box:
         d = await asyncio.to_thread(here_status)
         lines = describe(m.said, d)
         if d.get("temp_c") is not None:
-            lines.insert(1, f"Its hottest part is at {round(d['temp_c'])} degrees.")
-        return Reading(lines)
+            lines.insert(2 if d.get("failed") else 1, f"Its hottest part is at {round(d['temp_c'])} degrees.")
+        return Reading(lines, trouble=_failed(d))
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         return Reading([f"I only read {m.called}."], ok=False)

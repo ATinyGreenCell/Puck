@@ -52,6 +52,7 @@ log = logging.getLogger(__name__)
 FOLDER = "puck-review"              # in the notebook
 AUDIO_DIR = DATA_DIR / "audio"      # audio_archive's, read only
 FLAGS_DIR = DATA_DIR / "review-flags"   # exchanges flagged on the dashboard (dash/conversations.py): a file a day
+FLAGGED = "## Flagged by you"
 # Whose journal Puck's log is in. On a laptop it is the user's own service, puck-server (the default); on the Tiiny
 # box it is the system's "puck" (box-install sets PUCK_UNIT=puck and PUCK_JOURNAL=system). With the old defaults on
 # the box, every night read a unit that isn't there and found nothing: no record and no report of anything said
@@ -243,9 +244,10 @@ class Day:
     refused: list[str] = field(default_factory=list)
     installs: list[str] = field(default_factory=list)
     strangers: list[tuple[datetime, float]] = field(default_factory=list)   # every "a voice I don't know"
+    flagged: list[tuple[Turn, str]] = field(default_factory=list)   # of earlier days, on this one (flagged_before)
 
     def worth_a_report(self) -> bool:
-        return bool(self.turns or self.empty or self.errors or self.refused)
+        return bool(self.turns or self.empty or self.errors or self.refused or self.flagged)
 
 
 def _key(text: str) -> str:
@@ -527,6 +529,32 @@ def flags(day: date) -> dict[str, dict]:
     return out
 
 
+def flagged_before(day: date, folder: Path) -> list[tuple[Turn, str]]:
+    """What was flagged this day of earlier ones, whose own reports were written by then: those are never written again,
+    so a flag was in none, after "Flagged for tonight's review." (2026-12-22)."""
+    out = []
+    for p in sorted(FLAGS_DIR.glob("*.jsonl")):
+        try:
+            then = date.fromisoformat(p.stem)
+        except ValueError:
+            continue
+        marked = {tid: f["note"] for tid, f in flags(then).items() if then < day and f["at"][:10] == f"{day:%Y-%m-%d}"}
+        if not marked:
+            continue
+        try:   # (its own report may have it: written since, when the nights before were missed)
+            own = (folder / f"{then:%Y-%m-%d}.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            own = ""
+        listed = own.partition(f"\n{FLAGGED}\n")[2]
+        d = without_forgotten(assemble(read_journal(then), then), then)
+        attach_audio(d, AUDIO_DIR / f"{then:%Y-%m-%d}" / "index.tsv")
+        mark_again(d.turns)
+        mark_now(d.turns)
+        out += [(t, note) for t in d.turns if (note := marked.get(t.turn)) is not None
+                and not (f"\n- **{t.at:%H:%M:%S}** " in listed and note[1:] in listed)]
+    return out
+
+
 def set_flag(day: date, turn: str, note: str | None) -> None:
     """Flag an exchange for the night's review (note: why, may be empty), or take the flag off (None)."""
     FLAGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -643,7 +671,21 @@ def _guess(family: str, text: str) -> str:
         return ("about_firmware" if re.search(r"version|firmware|software|build|update", text, re.I) else
                 "about_net" if re.search(r"network|wi-?fi|connect|\bip\b|address", text, re.I) else
                 "battery" if re.search(r"battery|charge", text, re.I) else "about")
+    if (family == "to-do" and re.search(r"\b(?:what|which|read|show|give me|tell me|how many|anything)\b", text, re.I)
+            and not re.search(r"\b(?:add|put|note|write|remind)\b", text, re.I)):
+        return "todo_read"   # ("Give me my to-do list." isn't something to put on it)
     return dict((f, k) for f, _, k in _FAMILIES).get(family, "")
+
+
+def _offered(t: "Turn", kind: str) -> str:
+    """', as "flashlight off"': what Puck offered for these words and they said yes to, for a draft test -- the kind of
+    command alone didn't say which way, and a fix that switched the light on instead passed for it (2026-12-22). Not an
+    offer with a number: that is meant.py's own example ("brightness 50"), whatever number they had said."""
+    g = t.guess
+    if (g is None or not g.said_yes or g.kind != kind or re.search(r"\d", g.like)
+            or getattr(commands.parse(g.like), "kind", None) != kind):
+        return ""
+    return f", as {json.dumps(g.like, ensure_ascii=False)}"
 
 
 def family(text: str) -> str:
@@ -1030,15 +1072,20 @@ def render(d: Day) -> str:
         out += ["", "## Drafted fixes", "",
                 "Test cases for what's still open, each with a guess at the command it should be. Check the "
                 "guess, add them to tests/test_commands.py, then teach commands.py the words:", ""]
-        out += [f'    ({json.dumps(_bare(t.heard), ensure_ascii=False)}, "{kind}"),   # {t.at:%H:%M}'
+        out += [f'    ({json.dumps(_bare(t.heard), ensure_ascii=False)}, "{kind}"),   # {t.at:%H:%M}{_offered(t, kind)}'
                 for t, kind in drafts[:SHOW * 2]]
     marked = flags(d.day)
-    by_turn = {t.turn: t for t in turns if t.turn}
-    flagged = [(by_turn[tid], f["note"]) for tid, f in marked.items() if tid in by_turn]   # (deleted since: not here)
+    flagged = [(t, marked[t.turn]["note"]) for t in turns if t.turn in marked]   # (deleted since: not here)
     if flagged:
-        out += ["", "## Flagged by you", "", "Marked on the dashboard as worth a look, with why when you said:", ""]
+        out += ["", FLAGGED, "", "Marked on the dashboard as worth a look, with why when you said:", ""]
         for t, note in flagged:
             out += _entry(t, note)
+    if d.flagged:
+        out += ["", f"{FLAGGED}, of earlier days", "",
+                "Marked on the dashboard this day, after the report of their own day was written:", ""]
+        for t, note in d.flagged:
+            # (with its id, which forget.py finds the entry by: its time is of another day than this report's)
+            out += [f'- **{t.at:%Y-%m-%d %H:%M:%S}** "{clip(t.heard)}" ({t.turn})', *_entry(t, note)[1:]]
     out += ["", "---", f"Written {datetime.now():%Y-%m-%d %H:%M} by puck_server.review from the server's log. "
             "Claude can work through it: ask it to fix what's open in this file.", ""]
     return _join(out)
@@ -1136,6 +1183,11 @@ def main(argv: list[str] | None = None) -> int:
             continue
         d = without_forgotten(assemble(lines, day), day)
         attach_audio(d, AUDIO_DIR / f"{day:%Y-%m-%d}" / "index.tsv")
+        try:
+            d.flagged = flagged_before(day, folder)
+        except (ReviewError, OSError) as e:   # (the day's own report is worth having without them)
+            log.error("%s: what was flagged of earlier days: %s", day, e)
+            failed = True
         if not d.worth_a_report():
             log.info("nothing heard on %s: no report", day)
             continue

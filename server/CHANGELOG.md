@@ -10,6 +10,148 @@
 
 ---
 
+## [1.29.0] — 2026-12-23
+
+A full review of all of Puck, by reviewers who knew nothing of the reviews before it: about 400 faults, each
+reproduced before it was fixed. Needs watch app 1.8.0 for what is said of the watch.
+
+### Lab number fixes
+
+- **A question with two substances in it got one weight, and a pore size or a time of day could become an amount.**
+  "How do I make 500 mL of 50 mM Tris and 150 mM NaCl?" gets both weights now, a recipe is no longer taken for a
+  dilution, and Bis-Tris is weighed as Bis-Tris. A formula that lost its brackets ("CaOH2") is asked about, and the
+  molecular weight used is said with every answer.
+- **What a stock goes into was counted twice.** "How much 6X loading dye for 25 microliters of PCR product?" is 5
+  microliters, not 4.17. For several bottles or reactions, the answer says that it is for one. What is in your flask
+  is no longer taken for the stock, and before an answer like "add 500 liters" Puck asks which volume you meant.
+- **"And for a liter?" after a calculation was left to the model.** Now it is that calculation again, for a liter;
+  "half of that", "10 percent more" and "and at 100 millimolar?" too, the answer to "What's your stock concentration?"
+  goes to the calculator, and "what if I have a 10X stock?" changes the stock, not what is made.
+- **A primer's melting temperature, a molecular weight or an antibiotic's strength could be the model's own number.**
+  It is worked out, read from your notes or a page, or searched for, and never said from memory. Temperatures, times,
+  speeds and enzyme units off a page are held to what the page says.
+- **"One-and-a-half hours" was half an hour, "By 1:30" a 30-fold dilution, and a minus sign or a decimal point at the
+  front of a number was lost.** A number said with a breath in it is one number in a lab entry.
+- **"96. That's the standard plate." was said without the 96.** Numbers that are the answer are said; those of a list
+  aren't.
+- **What 1 milliliter of 95 percent ethanol weighs was said to be 950 milligrams.** It is 0.804 grams: Puck has the
+  table, and uses it for volumes too.
+
+### Notebook and paper fixes
+
+- **Most questions about your own work never reached your notebook.** "When did I infiltrate the benthamiana?", "What
+  voltage did I run the gel at?", "Did the digest work?" got "I have no record of that", or a web page's answer. With
+  made-up notes, 17 of 17 are answered from the notebook now; it was 2.
+- **A number of yours was sometimes the model's guess, or put on the wrong thing, and sometimes a right one was held
+  back, even one the notes plainly hold.** What Puck says of your readings is checked against the notes in any unit
+  and in lists. Samples that differ only by a number, like plate 3 and plate 4, are told apart, and both amounts in
+  "100 mg/L kanamycin and 300 mg/L timentin" are the medium's. A reading of another kind, like an OD of the same
+  plant on another day, no longer holds an amount back.
+- **"What did I do last week?" was answered from two days of it.** It takes the whole week now, and a note three weeks
+  old is found. When your files can't be read, Puck says that, not that the thing isn't there.
+- **A paper's "1-2 mg/L" was read out of its PDF as 12, and "10^8" as 108.** Papers read before are read again. Web
+  pages that write "100 mg·L~(-1)" or "20~25 mg/L" are read right, too, and so are those that write a raised number
+  with signs no font shows: their figures counted as being on no page and were left unsaid. Where the number you
+  asked for is the one left out, Puck says so instead of answering around it.
+- **"Get me the Mullis 1987 paper" and "send me that paper" got another paper, or none.** Both work, and so does
+  "another one". Nobody's study is cited that Puck hasn't read.
+- **"Make a note of that" wrote down the words "of that".** It writes what was just said, with your question. A note
+  that can't be saved, or is said as the connection drops, is told and written as soon as it can be.
+- **"Open the notes from yesterday" started a new lab entry.** It reads them.
+- **An old day's entry could be damaged when it was changed.** Pages saved on Windows, in another alphabet, or edited
+  by hand keep every character, and "5 µL" on one of them is no longer read out as "5 L".
+
+### Timer and lab entry fixes
+
+- **"5 minutes for the gel and 10 for the PCR" set one timer of 15 minutes.** It sets two. Several things asked for in
+  one breath are all done, in order, and what isn't done is said. What you say twice is done once, and what you take
+  back in the same breath ("Cross off tips. No, cross off gloves.") isn't done.
+- **"No, fifteen" or "cancel that" right after a timer didn't reach it, or reached another one.** They mean the timer
+  just set. "My timers" are all of them, and a timer named "wash and stain" can be cancelled by its name.
+- **"A 45 second timer for the heat shock at 42 degrees" wasn't set.** It is, and a timer that repeats, or one for a
+  time of day, is answered with what Puck can do.
+- **"Go to the next step" and "go back one step" didn't move an open protocol.** They do, and "next, put the tubes on
+  ice", said to somebody beside you, doesn't. "Say that again, the centrifuge is loud." reads the step again. A
+  protocol keeps its place when its file is edited, and a step's timer can be started again.
+- **A ringing timer couldn't be snoozed, and rang on through "Stop, I'm coming over".** "Snooze", "Add five minutes"
+  and "Can I have five more minutes?" turn it off and set the next one.
+- **A lab entry could end when you looked at the watch, or go on through a phone call.** Now the look doesn't matter,
+  and the call ends it, as was always meant.
+
+### Printer and machine fixes
+
+- **A print could be called "it didn't start" when it was printing, or nobody could tell.** Only one the printer
+  didn't get whole is said not to have started. A print on its way up can be stopped, by "No, stop!" as well, and one
+  that was going up when Puck restarted is told of.
+- **"Thanks, that's it", said while Puck waited for "Is the bed clear?", would have started the print.** It takes a
+  clear yes: "okay" alone starts nothing and deletes nothing, and "Yes, please" is a yes at last.
+- **A printer alert could be lost, or said twice, and what you were saying as it came was gone.** It is given until
+  the watch has it, once for each stop. What you had just said is done all the same, and after an alert "pause it"
+  goes to the printer, in the middle of a lab entry too.
+- **What Puck said it was doing on a machine wasn't always done.** It is done, or you are told that it wasn't. "Pause
+  the printer" pauses the print; "Is the Prusa broken?" and "Is the box well?" ask that machine.
+- **The NanoDrop gave a reading when no light had reached the sample.** It says so instead. A blank too old to measure
+  with, a reading that couldn't be written down and an instrument put in another's place are said, too.
+- **Qubit files lost their units or their day when a spreadsheet had saved them.** Dates are read one way for the whole
+  file now, and dilute samples are no longer shown as 0.0. Readings kept before stay as they are.
+
+### Deletion and privacy fixes
+
+- **Deleting an exchange left parts of it behind.** They were pieces of a dictated entry, a second recording, a
+  picture of the screen, or a note not yet saved. All of it goes now, nothing of the exchange beside it does, and Puck
+  says what is still in your notebook.
+- **A question before something is deleted, tapped away at its first word, still took the next "Yes".** It is asked
+  again first, and only a yes to the whole question deletes.
+- **What was deleted for good could be written back by the night's work.** It no longer is, and no draft is made from
+  it.
+- **Deleting one fact could take others with it, unsaid.** They are named first, on the dashboard as well.
+- **Words out of your notes, protocols or a private question could end up in a web search.** They stay here in any
+  spelling, and a question about your own work is searched for online only when you say so.
+- **A spoken look-up went online during a breath in the middle of the sentence.** It waits until you have finished,
+  which takes up to 0.6 seconds longer.
+
+### Security fixes
+
+- **A stranger on the same Wi-Fi could end your watch's conversation, or use a token overheard at home.** Each
+  conversation has its own token now, and a paired watch works it out itself: nothing that could be passed on is sent.
+  A watch that goes back to an older app has to be paired again.
+- **A cafe could be taken for home, with a VPN on or with a Wi-Fi that names no router.** Home is known by its router.
+  On a network whose router can't be told, set `PUCK_HOME_NET=always` if it is home.
+- **A skill turned on by voice could read files and use the network.** It runs shut in now. One that needs more is
+  approved on the computer, and a yes turns on exactly the file the night checked.
+- **Humming at the watch could stop the whole server for seconds, and a stranger at home could fill its disk.**
+  Neither can happen any more, and a lost watch can be unpaired with the disk full.
+
+### Dashboard and watch fixes
+
+- **What you were writing on the dashboard was lost when the page drew itself again.** It stays, also when something
+  new comes in.
+- **Recordings on the Conversations page didn't play, and what was deleted stayed on the page.** They play, and it
+  goes.
+- **The Overview said "Puck is well" when it couldn't hear, think or speak.** It says what is wrong.
+- **A question asked with the wrist lowered was cut off, and the crown pressed right after the last word threw it
+  away.** Both are heard now. A tap gives as long to ask as any other start.
+- **"Volume ten" wasn't the loudest, and "turn the volume up two" turned it to two.** Ten is as loud as Puck goes.
+
+### Other fixes
+
+- **"Did you mean...?" was asked about commands heard perfectly, and an offer could go the other way than you asked.**
+  "Shut off blackout mode" turns it off.
+- **Crossing off, removing or forgetting could take the wrong thing.** When a word of yours doesn't fit, Puck asks
+  which one, by name, and listens to the answer: "the second one", or "both".
+- **"Please" and "right now" could lose a command, or end up in it.** "Open the miniprep protocol, please" opens it,
+  "Take a note, please" no longer writes a note that says "please", and "Is it raining right now?" is the weather
+  here. An order may begin and end as people talk: "Also, ...", "Would you mind ...", "..., would you?", "..., thanks
+  a lot". With a remark or a reason beside it ("Cancel the gel timer, it's done") it is done, too.
+- **With the watch and the desk puck asked at the same time, one could get the other's answer.** Each has its own.
+- **"Tonight" ended at midnight, the weather of a town came in Celsius unasked, and in another town Puck kept the last
+  one's time for twelve hours.** All three are right now.
+- **On a computer without a graphics card, "Sure." could be heard as "Salmonella", and "Stop." as "Streptomycin
+  Staphylococcus".** With a lab word in what it heard, Puck now listens to the recording once more without its list of
+  them, and the word stays only if it still sounds like that.
+- **Puck could begin to talk by itself a second after a tap had quieted it.** The morning's news waits until you ask
+  for something.
+
 ## [1.28.1] — 2026-12-22
 
 ### Fixes

@@ -33,7 +33,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import ID, KINDS, Machine, read, remove, save, set_secret, ssh_dir, status
+from . import (ID, KINDS, Machine, Unreadable, keys_file, machines_file, read, remove, save, set_secret, ssh_dir,
+               status, to_change)
 
 
 def _netrc(text: str) -> dict:
@@ -99,6 +100,8 @@ def _add(args) -> int:
         return 2
     m = Machine(id=args.id, called=args.called, kind=args.kind, address=address,
                 scopes=("read", "act") if args.act else ("read",), aliases=tuple(args.alias or ()), extra=extra)
+    if secret:
+        to_change(keys_file())   # (before anything is written: if it can't be read, it isn't enrolled without its key)
     save(m)
     if secret:
         set_secret(m.id, secret)
@@ -118,7 +121,9 @@ def _try(mid: str) -> int:
 
 
 def _sticks(args) -> int:
+    from . import sticks
     from .sticks import set_stick_key, stick_keys
+    to_change(sticks.keys_file())
     if args.what == "sticks":
         names = sorted(stick_keys())
         print("\n".join(f"  {n}" for n in names) if names else "No stick is known yet: softstick.py add NAME")
@@ -183,6 +188,9 @@ def _prints(args) -> int:
               f"{job.nozzle or '?'} mm nozzle. " + (f"Say \"print {job.called} on {starters[0]}\" on your watch."
                                                   if starters else "No printer may start prints yet: tools/puck "
                                                                    "machines scopes ID read,act,start"))
+        if job.replaced[0]:
+            print(f"It takes the place of {job.replaced[0]} (staged {job.replaced[1]}), which was waiting already and "
+                  "is in prints/started/ now, not printed.")
         return 0
     if args.what == "unstage":
         if prints.unstage(args.name):
@@ -190,12 +198,17 @@ def _prints(args) -> int:
             return 0
         print(f"nothing called {args.name!r} is waiting", file=sys.stderr)
         return 1
-    jobs = prints.waiting()
-    if not jobs:
+    jobs = prints.kept()
+    if not any(not j.sent for j in jobs):
         print("Nothing is waiting to print.")
     for j in jobs:
         print(f"  {j.name:32} {j.called:20} {j.how_much():36} {j.material or '?':5} for {j.printer or 'any'}"
               f"  (staged {j.staged or '?'}, {j.sha})")
+        if j.going_to:
+            print(f"      its file has been going up to {j.going_to} since {j.sent}")
+        elif j.sent:
+            print(f"      sent {j.sent}, and nobody can say whether it started: look at the printer. Ask Puck for it "
+                  "by name to send it again, or unstage it.")
     return 0
 
 
@@ -230,9 +243,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("stick-key").add_argument("name")
     sub.add_parser("stick-remove").add_argument("name")
     sub.add_parser("sticks")
-    args = p.parse_args(argv)
+    try:
+        return _run(p.parse_args(argv))
+    except Unreadable as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+def _run(args) -> int:
     if args.what in ("stick-key", "stick-remove", "sticks"):
         return _sticks(args)
+    to_change(machines_file())   # (one that can't be read is said as that, not as "no machine")
     if args.what == "list":
         machines = read()
         if not machines:

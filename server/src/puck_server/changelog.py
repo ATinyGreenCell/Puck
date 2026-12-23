@@ -62,23 +62,36 @@ class Release:
         """"two bug fixes and a new feature": what kind of release this was, before the detail."""
         parts = []
         for name, hs in self.sections:
-            one, many = SECTION_SAID.get(name.lower(), (name.lower(), name.lower()))
+            one, many = section_said(name)
             parts.append(f"one {one}" if len(hs) == 1 else f"{_spoken_count(len(hs))} {many}")
         if not parts:
             return ""
         return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
-#: What a section is called when it is counted aloud: one of these, two of those. Guessing from the
-#: heading gave "one performance", which is not a thing.
+#: What a section is called when it is counted aloud, one of these and two of those, where its heading isn't a plural
+#: that says so itself ("one performance" is not a thing).
 SECTION_SAID = {
-    "bug fixes": ("bug fix", "bug fixes"),
-    "new features": ("new feature", "new features"),
     "performance": ("speed-up", "speed-ups"),
     "hardening": ("bit of hardening", "bits of hardening"),
-    "documentation": ("documentation change", "documentation changes"),
     "code quality": ("tidy-up", "tidy-ups"),
 }
+
+
+def section_said(name: str) -> tuple[str, str]:
+    """(one of them, more of them) for a section's heading, whatever it is: "Fixes" was in no table, and Puck said
+    "Version 1.28.1, today: one fixes." (2026-12-22)."""
+    many = name.strip().lower()
+    if many in SECTION_SAID:
+        return SECTION_SAID[many]
+    for ending, one in (("ies", "y"), ("xes", "x"), ("ches", "ch"), ("shes", "sh"), ("sses", "ss")):
+        if many.endswith(ending):
+            return many[:-len(ending)] + one, many
+    if many.endswith("s") and not many.endswith("ss"):
+        return many[:-1], many
+    return f"{many} change", f"{many} changes"
+
+
 _ORDINAL = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth", 7: "seventh",
             8: "eighth", 9: "ninth", 10: "tenth", 11: "eleventh", 12: "twelfth", 13: "thirteenth",
             14: "fourteenth", 15: "fifteenth", 16: "sixteenth", 17: "seventeenth", 18: "eighteenth",

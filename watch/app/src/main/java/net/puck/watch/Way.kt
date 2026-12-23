@@ -63,10 +63,11 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
     /** Where the voice goes, and with what. [pin]: at home, when [url] names its host by name, the address that answered
      *  for it: the voice goes there and nowhere else (PuckClient.openSocket), not wherever the name leads by then. */
     class Voice(val url: String, val token: String, val pin: String? = null,
-                val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1)
+                val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1, val alertsStill: List<Int>? = null)
     /** Something Puck has to say unasked (a printer that needs you: the server's machines/alerts.py). [atS]: when the
-     *  server made it (seconds since 1970; 0: not said). */
-    class Note(val id: Int, val text: String, val atS: Long = 0)
+     *  server made it (seconds since 1970; 0: not said). [kept]: by a server that keeps it for as long as it is so, and says
+     *  so ("alerts_still"). */
+    class Note(val id: Int, val text: String, val atS: Long = 0, val kept: Boolean = false)
     class NotPaired : IOException("not paired with the server")
 
     /** The code to approve with tools/puck-net pair; "" when there is nothing to approve. */
@@ -88,27 +89,39 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
      *
      * Paired, the watch also proves it holds its key (X-Puck-Proof, [proof]): the server gives a paired watch's own token
      * off home only with it. Unpaired, its key isn't on the server, and nothing is sent.
+     *
+     * Nor is that token sent to it any more: it says that it can work it out itself ([sealedToken]) by beginning its nonce
+     * with [SEALED]. On a strange Wi-Fi with home's range the proof goes to whatever has Puck's address there, and one that
+     * passed it on to the real Puck was sent the watch's token (2026-12-22). The proof is made over the nonce, so nobody on the
+     * way can take that wish out; and an older server takes it for a number like any other, and sends a token as ever.
      */
     suspend fun home(http: OkHttpClient, lan: String = lanUrl(), signedOnly: Boolean = false, here: (String) -> Boolean): Voice {
-        val nonce = randomHex(16)
+        // Read once, for all of this question: whether the nonce asks for that, the proof goes along, and a salt is taken. A
+        // signed answer, this one's or another's meanwhile, turns it on; and the wish without the proof is refused (403), as
+        // one that somebody on the way took out.
+        val proves = who.paired
+        val nonce = if (proves) SEALED + random(10) else random(16)
         if (lan.removePrefix("http://").isEmpty()) throw IOException("no address for Puck at home")
         val asking = request(lan).header("X-Puck-Nonce", nonce)
-        if (who.paired) asking.header("X-Puck-Proof", proof(nonce))
+        if (proves) asking.header("X-Puck-Proof", proof(nonce))
         val answer = ask(http, asking, 6_000)
         if (answer.status != 200) throw IOException("config check ${answer.status}")
-        if (signed(nonce, answer)) paired()
+        val ours = signed(nonce, answer)
+        if (ours) paired()
         else if (who.paired || signedOnly) throw NotOurs()
         else if (answer.peer == null || !here(answer.peer)) throw NotHere(answer.peer)
-        return voice(answer, "ws://", lan, answer.peer)
+        return voice(answer, "ws://", lan, answer.peer, saltFor = nonce.takeIf { ours && proves })
     }
+    internal var random: (Int) -> String = { randomHex(it) }   // (a test's own numbers)
 
     /** [alerts]: the background check (PuckService), which asks for what Puck has to say unasked, and when to ask
-     *  again. A conversation's own check never does: it would use them up unsaid. */
-    suspend fun away(http: OkHttpClient, alerts: Boolean = false): Voice {
+     *  again. A conversation's own check never does: it would use them up unsaid. [had]: the ones this watch has had already
+     *  (PrinterAlert.had); the server gives one until it is named there. */
+    suspend fun away(http: OkHttpClient, alerts: Boolean = false, had: List<Int> = emptyList()): Voice {
         val awayUrl = awayUrl()
         if (awayUrl.isEmpty()) throw NoAway()
         if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
-        val answer = ask(http, request(awayUrl, alerts).header("X-Puck-Key", who.key), 10_000)
+        val answer = ask(http, request(awayUrl, had.takeIf { alerts }).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
             // refusal on the way (Funnel's own, say) must not undo the pairing: unpaired, the watch
@@ -131,34 +144,38 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         code.value = ""
     }
 
-    private fun request(base: String, alerts: Boolean = false): Request.Builder = Request.Builder()
+    private fun request(base: String, alertsHad: List<Int>? = null): Request.Builder = Request.Builder()
         .url("$base/xiaozhi/ota/")
         .header("Device-Id", who.deviceId)
         .header("Client-Id", who.clientId)
         .post(JSONObject()
             .put("application", JSONObject().put("version", version).put("name", "puck-watch"))
             .put("board", JSONObject().put("type", "puck-watch").put("name", "puck-watch"))
-            .apply { if (alerts) put("alerts", true) }
+            .apply { alertsHad?.let { put("alerts", true).put("alerts_had", org.json.JSONArray(it)) } }
             .toString().toRequestBody("application/json".toMediaType()))
 
     /** The voice channel an answer names: of [scheme], and on the host that was asked ([asked]), or at home on the address
      *  that answered ([peer]: a name was asked, and the server names itself by its address). Anywhere else, nothing goes:
-     *  plain connections may go to any address now (network_security_config), so this is where they are held to Puck. */
-    private fun voice(answer: Answer, scheme: String, asked: String, peer: String?): Voice {
+     *  plain connections may go to any address now (network_security_config), so this is where they are held to Puck.
+     *  [saltFor]: the nonce for which a salt counts, in place of a token (home); null: none does. */
+    private fun voice(answer: Answer, scheme: String, asked: String, peer: String?, saltFor: String? = null): Voice {
         val json = try { JSONObject(String(answer.body)) } catch (e: org.json.JSONException) {
             throw IOException("an answer that isn't Puck's: $e")
         }
         val (url, token) = try {
-            json.getJSONObject("websocket").let { it.getString("url") to it.getString("token") }
+            json.getJSONObject("websocket").let {
+                it.getString("url") to if (it.has("salt")) sealedToken(saltFor, it.getString("salt")) else it.getString("token")
+            }
         } catch (e: org.json.JSONException) {
             throw IOException("an answer that isn't Puck's: $e")
         }
+        val still = json.optJSONArray("alerts_still")?.let { a -> List(a.length()) { a.optInt(it) } }
         val given = json.optJSONArray("alerts")
         val notes = (0 until (given?.length() ?: 0)).mapNotNull { i ->
             val o = given?.optJSONObject(i) ?: return@mapNotNull null
             val id = o.optInt("id", -1)
             val text = o.optString("text").trim().take(400)
-            if (id > 0 && text.isNotEmpty()) Note(id, text, o.optLong("at", 0)) else null
+            if (id > 0 && text.isNotEmpty()) Note(id, text, o.optLong("at", 0), kept = still != null) else null
         }.take(5)
         val every = json.optInt("alerts_every", -1)
         if (!url.startsWith(scheme)) throw IOException("a voice channel of the wrong kind")
@@ -167,7 +184,7 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         if (host == null || host != askedHost && host != peer) throw IOException("a voice channel somewhere else ($host)")
         // Named by name, as asked: held to the address that just answered for that name (at home; away, TLS holds it).
         val byName = !host.all { it.isDigit() || it == '.' } && ':' !in host
-        return Voice(url, token, pin = if (byName && peer != null) peer else null, alerts = notes, alertsEvery = every)
+        return Voice(url, token, pin = if (byName && peer != null) peer else null, alerts = notes, alertsEvery = every, alertsStill = still)
     }
 
     private fun keyed(): Mac = Mac.getInstance("HmacSHA256").apply {
@@ -183,6 +200,13 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
     /** That this watch holds its key, for [nonce] and its own Device-Id exactly as sent: HMAC-SHA256 with the key's 32 bytes
      *  of "proof:" + nonce + "\n" + Device-Id, in lowercase hex. */
     private fun proof(nonce: String): String = hex(keyed().doFinal("proof:$nonce\n${who.deviceId}".toByteArray()))
+
+    /** The voice token that the server didn't send, only the [salt] for it: HMAC-SHA256 with the key's 32 bytes of "voice:" +
+     *  nonce + "\n" + Device-Id + "\n" + salt, in lowercase hex. The server works out the same (away.py, sealed_token). */
+    private fun sealedToken(nonce: String?, salt: String): String {
+        if (nonce == null || !SALT.matches(salt)) throw IOException("an answer that isn't Puck's: a salt nobody asked for, or none")
+        return hex(keyed().doFinal("voice:$nonce\n${who.deviceId}\n$salt".toByteArray()))
+    }
 
     /** A yes or no to a fix of Puck's code, signed with this watch's key: HMAC-SHA256 of "fix:" + nonce + "\n" +
      *  Device-Id + "\n" + id + "\n" + decision, in lowercase hex, with the nonce the server sent with its list. The
@@ -227,6 +251,8 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         private val CODE = Regex("[0-9A-F]{6}")
         private val UNPAIRED = setOf("not paired", "pairing busy")   // server: app.py, _away_refusal
         private const val MAX_ANSWER = 32 * 1024
+        private const val SEALED = "5ea1ed5ea1ed"   // server: away.py, SEALED_NONCE
+        private val SALT = Regex("[0-9a-f]{32}")
 
         private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
         fun randomHex(bytes: Int): String = hex(ByteArray(bytes).also { SecureRandom().nextBytes(it) })

@@ -5,7 +5,8 @@ model and checked by the whole test suite in a copy of Puck -- then waiting for 
     python -m puck_server.fixes._night --now   without waiting for quiet or the clock (to try it)
 
 A case is a sentence Puck didn't understand and the command the review guessed it meant ("Drafted fixes" in a day's
-report, notebook/puck-review). For each one Puck still doesn't understand, and never drafted before:
+report, notebook/puck-review). For each one Puck still doesn't understand, never drafted before, and that some wording
+could teach it (the least tried first):
 1. a copy of Puck (its src and its tests) is made, and the sentence is added to tests/test_learned.py there;
 2. the model sees the case, what Puck makes of it now, and the code that decides it, and answers with one of the
    patterns shown and a new wording for it, a regular expression -- no code: Puck writes the one line that adds it
@@ -13,7 +14,8 @@ report, notebook/puck-review). For each one Puck still doesn't understand, and n
 3. in the copy, test_learned and test_commands must pass (else the model is shown why, and tries once more);
 4. and the whole suite must fail nothing that an untouched copy doesn't fail too (that one is run once a night, when
    a fix gets this far).
-A fix that gets through is kept with its files (fixes.keep_files), waiting for you.
+A fix that gets through is kept with its files (fixes.keep_files), waiting for you. One that Puck's code has changed
+under since -- a deploy, or another fix you approved first -- is a case again, the wording it had as the first answer.
 
 When: after the wishes are drafted (their questions stop at 04:40), only once nobody has talked to Puck for ten
 minutes, at most MOST_A_NIGHT cases, and no question to the model after 04:58 (the memory job asks at 05:00): the box
@@ -39,10 +41,11 @@ from datetime import date, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
 
-from .. import commands, privlog, talking
+from .. import commands, forget, privlog, talking
 from ..config import SERVER_ROOT
-from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, Fix, code_hash, combined_problem, does, folder, for_heard,
-               keep_files, new_id, note, pattern_names, save, with_case, with_learned, wording_problem)
+from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, Fix, _key, _write, clear_work, code_hash, combined_problem, does,
+               does_as, done_with, folder, for_heard, get, keep_files, new_id, note, pattern_names, save, set_aside,
+               to_check_again, with_case, with_learned, wording_problem, work_folder)
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +73,7 @@ Answer ONLY with these two lines, nothing else:
 PATTERN: <the name of one of the patterns shown, such as _ABOUT>
 ADD: <the regular expression, on one line, without quotes>"""
 
-_CASE = re.compile(r'^    \((".*")\s*,\s*"([a-z_]+)"\),\s+# (\d\d:\d\d)\s*$')
+_CASE = re.compile(r'^    \((".*")\s*,\s*"([a-z_]+)"\),\s+# (\d\d:\d\d)(?:, as (".*"))?\s*$')
 
 
 @dataclass
@@ -79,6 +82,7 @@ class Case:
     meant: str
     day: str
     at: str
+    like: str = ""   # what Puck offered for it and they said yes to: the very command it must be
 
 
 # ---- what to fix ----
@@ -103,13 +107,15 @@ def cases(notebook: Path, today: date, days: int = DAYS) -> list[Case]:
             if (m := _CASE.match(line)) is None:
                 continue
             try:
-                heard = json.loads(m[1])
+                heard, like = json.loads(m[1]), json.loads(m[4] or '""')
             except ValueError:
                 continue
             heard = heard.strip() if isinstance(heard, str) else ""
+            if getattr(commands.parse(like), "kind", None) != m[2]:   # (said for another command since)
+                like = ""
             if heard and len(heard) <= LONGEST_HEARD and (heard, m[2]) not in seen:   # (shown whole on the watch)
                 seen.add((heard, m[2]))
-                out.append(Case(heard, m[2], day.isoformat(), m[3]))
+                out.append(Case(heard, m[2], day.isoformat(), m[3], like))
     return out
 
 
@@ -120,7 +126,10 @@ def parsed(heard: str) -> str:
 
 
 def still_open(case: Case) -> bool:
-    return getattr(commands.parse(case.heard), "kind", None) != case.meant
+    if case.like:
+        return commands.parse(case.heard) != commands.parse(case.like)
+    # (any of several asked for in one breath: "Add milk to my list and set a timer" sets the timer)
+    return case.meant not in {cmd.kind for cmd in commands.parts(commands.parse(case.heard))}
 
 
 def context(source: str, kind: str, most: int = MOST_CONTEXT_LINES) -> tuple[list[tuple[int, int]], list[str]]:
@@ -181,10 +190,13 @@ def prompt(case: Case, source: str, ranges: list[tuple[int, int]], names: list[s
     lines = source.splitlines()
     parts = [f"## The sentence\n\n{json.dumps(case.heard, ensure_ascii=False)}\n\nLowercased, with fillers taken out "
              f"(commands._clean), before the function shapes it further: {json.dumps(commands._clean(case.heard))}",
-             f"## The command it should give\n\n{case.meant!r}: Puck uses it to {does(case.meant)}",
+             f"## The command it should give\n\n{case.meant!r}: Puck uses it to {does(case.meant)}" +
+             (f"\n\nHere it should {does_as(commands.parse(case.like))}: just what {json.dumps(case.like)} gives, "
+              f"{commands.parse(case.like)}" if case.like else ""),
              f"## What commands.parse() gives now\n\n{parsed(case.heard)}",
              "## The test\n\n```python\nfrom puck_server import commands\n"
-             f"assert commands.parse({json.dumps(case.heard, ensure_ascii=False)}).kind == {case.meant!r}\n```",
+             f"assert commands.parse({json.dumps(case.heard, ensure_ascii=False)})" +
+             (f" == commands.parse({json.dumps(case.like)})" if case.like else f".kind == {case.meant!r}") + "\n```",
              "## The code that decides it: server/src/puck_server/commands.py"]
     for a, b in ranges:
         numbered = "\n".join(f"{n:5d}  {lines[n - 1]}" for n in range(a, b + 1))
@@ -194,6 +206,96 @@ def prompt(case: Case, source: str, ranges: list[tuple[int, int]], names: list[s
         parts.append(f"## Your last answer didn't do\n\n{said_wrong}\n\nAnswer again, in the two lines asked for "
                      "(your last answer was not kept).")
     return "\n\n".join(parts)
+
+
+def teachable(case: Case, root: Path) -> bool:
+    """Could any wording at all teach Puck this? The narrowest, the sentence itself, and the widest, anything, are tried
+    in each pattern that decides the command. No pattern decides a timer, a note or the weather, and a volume needs its
+    number, which no wording carries: two such cases took the night's two places three nights running, the model asked
+    nothing, and the one behind them that could be fixed was never tried (an audit, 2026-12-22)."""
+    try:
+        names = context((root / MAY_EDIT[0]).read_text(encoding="utf-8"), case.meant)[1]
+    except (OSError, SyntaxError, ValueError):
+        return True   # (trying it says what is wrong there)
+    for name in names:
+        was = getattr(commands, name, None)
+        if not isinstance(was, re.Pattern):
+            return True   # (not in the Puck this runs from: tried, to see)
+        for wording in (re.escape(commands._strip_lead(commands._clean(case.heard)).strip()), ".+"):
+            try:
+                setattr(commands, name, re.compile(f"(?:{was.pattern})|{commands._all_said(wording)}", was.flags))
+                if not still_open(case):
+                    return True
+            except Exception:  # noqa: BLE001 -- the command is made from what the pattern caught: a wording has none
+                pass
+            finally:
+                setattr(commands, name, was)
+    return False
+
+
+def _tried_file() -> Path:
+    return folder() / "tried.json"
+
+
+def _tried() -> dict[str, int]:
+    """How many nights each case was tried and came to nothing: by when it was said (_when), never by its words."""
+    try:
+        d = json.loads(_tried_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: n for k, n in d.items() if isinstance(n, int)} if isinstance(d, dict) else {}
+
+
+def _when(case: Case) -> str:
+    return f"{case.day} {case.at} {case.meant}"
+
+
+def to_do(root: Path, notebook: Path, today: date) -> list[tuple[str, Case, Fix | None]]:
+    """(its name in tried.json, the case, the fix it had already) for all that a wording could teach Puck now, the least
+    tried first, and otherwise: the fixes you approved after Puck's code had changed, the cases of the last reviews, and
+    the fixes still waiting that the code has changed under."""
+    approved, waiting = [], []
+    for fix in to_check_again(root):
+        case = Case(fix.heard, fix.meant, fix.day, fix.at, fix.like)
+        if still_open(case):
+            (approved if fix.state == "stale" else waiting).append((fix.id, case, fix))
+        elif fix.state == "drafted":
+            set_aside(fix.id, "stale", "Puck understands it without it by now")
+    had = {(_key(case.heard), case.meant) for _, case, _ in approved}
+    new = [(_when(c), c, None) for c in cases(notebook, today)
+           if still_open(c) and for_heard(c.heard, c.meant) is None and (_key(c.heard), c.meant) not in had]
+    every = [*approved, *new, *waiting]
+    out = [entry for entry in every if teachable(entry[1], root)]
+    if len(out) < len(every):
+        log.info("%d of %d cases are nothing a wording could teach", len(every) - len(out), len(every))
+    tried = _tried()
+    return sorted(out, key=lambda entry: tried.get(entry[0], 0))
+
+
+def _came_to_nothing(name: str, fix: Fix | None, todo: list) -> None:
+    """Tried to the end, and no fix: tomorrow night the others go first. A fix that had got through once is given up
+    after as many nights as a new case has, and said to have failed."""
+    tried = {k: n for k, n in _tried().items() if k in {entry[0] for entry in todo}}
+    tried[name] = tried.get(name, 0) + 1
+    _write(_tried_file(), json.dumps(tried, indent=1).encode())
+    if fix is not None and tried[name] >= DAYS:
+        set_aside(fix.id, "failed", "my code changed after I checked it, and I couldn't get it through my tests again")
+
+
+def deleted(case: Case) -> bool:
+    """Was what they said then deleted for good? By its minute alone: a case has no id, and "Hey Puck" is left out of
+    its words. (A sentence tried by hand has no minute, and nobody said it.)"""
+    try:
+        at = datetime.fromisoformat(f"{case.day}T{case.at}")
+    except ValueError:
+        return False
+    return forget.forgotten(at.date(), None, at)
+
+
+def _as_it_was(fix: Fix, ask):
+    """The wording a fix had is tried first, on the code as it is now: the model is asked only if that fails."""
+    had = [f"PATTERN: {fix.pattern}\nADD: {fix.alternative}"]
+    return lambda *args: had.pop() if had else ask(*args)
 
 
 # ---- a copy of Puck ----
@@ -266,6 +368,37 @@ def run_tests(tree: Path, args: list[str], timeout: int) -> Ran:
     return Ran(ok, int(ran[1]) if ran else 0, failed, time.monotonic() - started, text)
 
 
+_THERE = '''import json, sys
+from puck_server import commands, fixes
+print(json.dumps([cmd and [cmd.kind, fixes.does_as(cmd)] for cmd in map(commands.parse, json.load(sys.stdin))]))'''
+
+
+def parsed_there(tree: Path, sentences: list[str]) -> list[tuple[str, str] | None]:
+    """What a copy of Puck makes of each of these: (the command, what it does in words), or None for no command."""
+    r = subprocess.run([sys.executable, "-c", _THERE], cwd=tree / "tests", env=_env(tree), input=json.dumps(sentences),
+                       capture_output=True, text=True, timeout=QUICK_TIMEOUT_S, check=True)
+    return json.loads(r.stdout)
+
+
+def theirs() -> list[tuple[str, str]]:
+    """(a sentence, whose it is) for what they taught this machine's Puck: the words and the steps of their routines,
+    and how each skill of theirs is asked for. Puck's commands come first, so a fix that takes any of these ends it:
+    after one for "give me a battery check", "power check" read out the battery, and never wrote its note again
+    (2026-12-22). What can't be read stops nothing here: it doesn't run either."""
+    from .. import routines, skills
+    out: list[tuple[str, str]] = []
+    try:
+        out += [(s, "a routine") for r in routines.read() for s in (r.trigger, *r.steps)]
+        yours = skills.Registry(yours=skills.yours_dir(), approved=skills.approved_file())
+        try:
+            out += [(example, "a skill") for s in yours.yours_on() for example in s.examples]
+        finally:
+            yours.stop()
+    except Exception as e:  # noqa: BLE001 -- whatever is wrong with theirs, the night goes on
+        log.warning("couldn't look through their routines and skills (%s)", type(e).__name__)
+    return out
+
+
 # ---- one night ----
 
 
@@ -275,8 +408,26 @@ def _past(when: tuple[int, int], now: datetime | None = None) -> bool:
 
 
 def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True, may_ask=lambda: True,
-          baseline=None) -> Fix | None:
-    """A fix for one case, checked, kept and waiting; None when none got through (why is in the log)."""
+          baseline=None, had: Fix | None = None) -> Fix | None:
+    """A fix for one case, checked, kept and waiting; None when none got through (why is in the log). `had`: the fix it
+    had before Puck's code changed, whose place this one takes."""
+    fix_id = new_id()
+    try:
+        return _drafted(fix_id, case, root, work, settings, ask, think, may_ask, baseline, had)
+    except OSError:
+        if not deleted(case):
+            raise
+        log.info("a case: what was said was deleted while it was drafted, and the copy it was tried in with it")
+        return None
+    finally:
+        try:
+            (folder() / fix_id).rmdir()   # (nothing in it: no fix came of this)
+        except OSError:
+            pass
+
+
+def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, think: bool, may_ask, baseline,
+             had: Fix | None) -> Fix | None:
     tree = copy_of(root, work)   # (one copy: the files a fix replaces are these, as they were when it was made)
     before = {p: (tree / p).read_bytes() if (tree / p).exists() else None for p in (*MAY_EDIT, LEARNED_TEST)}
     if before[LEARNED_TEST] is None:
@@ -288,11 +439,13 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
     if not names:
         log.info("a case for %r: no pattern of commands.py decides it, so it isn't a fix for here", case.meant)
         return None
-    fix_id = new_id()
     said_wrong, answers = "", []
     for attempt in range(1 + REPAIRS):
         if not may_ask():
             log.info("too close to the morning's jobs: this case waits for tomorrow night")
+            return None
+        if deleted(case):
+            log.info("a case: what was said has been deleted, so it isn't drafted")
             return None
         started = time.monotonic()
         try:
@@ -309,15 +462,32 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
             log.info("a case: the model's answer can't be used (%s)", said_wrong[:80])
             continue
         written = {MAY_EDIT[0]: with_learned(source, pattern, wording, fix_id).encode("utf-8"),
-                   LEARNED_TEST: with_case(before[LEARNED_TEST].decode("utf-8"), case.heard, case.meant,
-                                           fix_id).encode("utf-8")}
-        for p, data in written.items():
-            (tree / p).write_bytes(data)
+                   LEARNED_TEST: with_case(before[LEARNED_TEST].decode("utf-8"), case.heard, case.meant, fix_id,
+                                           case.like).encode("utf-8")}
+        with privlog.Locked(folder()):   # (a deletion is seen here, or finds this copy with the words in: clear_work)
+            if deleted(case):
+                log.info("a case: what was said was deleted while the model thought, so it isn't tried")
+                return None
+            for p, data in written.items():
+                (tree / p).write_bytes(data)
         quick = run_tests(tree, ["test_learned", "test_commands"], QUICK_TIMEOUT_S)
         if not quick.ok:
             said_wrong = ("With your wording, these tests failed (the sentence must give the command, and no other "
                           "sentence may change):\n\n```\n" + quick.text[-2000:] + "\n```")
             log.info("a case: the model's wording failed test_learned or test_commands (%s)", sorted(quick.failed)[:5])
+            continue
+        mine = theirs()
+        try:
+            becomes, *after = parsed_there(tree, [case.heard, *(s for s, _ in mine)])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log.warning("a case: its copy of Puck couldn't say what the sentence does now (%s)", type(e).__name__)
+            return None
+        taken = next(((s, whose) for (s, whose), then in zip(mine, after)
+                      if (then[0] if then else None) != getattr(commands.parse(s), "kind", None)), None)
+        if taken is not None:
+            said_wrong = (f"It takes {json.dumps(taken[0], ensure_ascii=False)} as well, which is for {taken[1]} of "
+                          "their own. Give a narrower one: the sentence and close variants of it, and nothing else.")
+            log.info("a case: the model's wording takes what is for %s of theirs", taken[1])
             continue
         if baseline is not None:
             base = baseline()
@@ -338,8 +508,9 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
         else:
             checks = {"failed_before": True, "learned": "pass", "said": "my command tests pass with it"}
         fix = Fix(id=fix_id, made=datetime.now().isoformat(timespec="seconds"), heard=case.heard,
-                  meant=case.meant, does=does(case.meant), day=case.day, at=case.at, pattern=pattern,
-                  alternative=wording, code=code, model=str(getattr(settings, "tiiny_model", "")),
+                  meant=case.meant, does=becomes[1] if becomes else does(case.meant), day=case.day, at=case.at,
+                  pattern=pattern, alternative=wording, like=case.like, code=code,
+                  model=str(getattr(settings, "tiiny_model", "")),
                   seconds=round(seconds, 1), checks=checks)
         after = {p: (tree / p).read_bytes() for p in (*MAY_EDIT, LEARNED_TEST)}
         if after != written:
@@ -349,6 +520,18 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
             log.error("a case: the tests changed the files a fix writes, in the copy they ran in: no fix is kept")
             return None
         with privlog.Locked(folder()):   # (a deletion meanwhile sees all of it or none of it: fixes.one_at_a_time)
+            if deleted(case):
+                # Drafting takes minutes, and the tests up to hours. A sentence deleted for good meanwhile came back
+                # with the fix: in its files, on the watch, and for good, as its exchange was gone (2026-12-22)
+                log.info("a case: what was said was deleted while it was drafted, so nothing of it is kept")
+                return None
+            if had is not None:
+                if (had := get(had.id)) is None or had.state not in ("drafted", "stale") or had.heard != case.heard:
+                    log.info("a case: its fix was decided while it was checked again, so none takes its place")
+                    return None
+                fix.told = had.told   # (heard of already: it only stands on the watch again)
+                had.state, had.why = "stale", f"{had.why or 'the code changed under it'}; checked again as {fix.id}"
+                save(had)
             keep_files(fix, before, {p: b for p, b in after.items() if b != before.get(p)})
             save(fix)
             note(fix, "The model's answers:\n\n" + "\n\n----\n\n".join(answers) +
@@ -357,13 +540,6 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
         return fix
     log.info("a case: no fix got through in %d tries", 1 + REPAIRS)
     return None
-
-
-def _work() -> Path:
-    """A folder of this run's own for its copies of Puck: a try from the command line and the night's run may overlap,
-    and each takes its folder away when it is done."""
-    folder().mkdir(parents=True, exist_ok=True, mode=0o700)
-    return Path(tempfile.mkdtemp(prefix=".work-", dir=folder()))
 
 
 def _baseline(root: Path, work: Path):
@@ -393,7 +569,7 @@ def run_one(case: Case, root: Path = SERVER_ROOT, whole_suite: bool = True, sett
     if not (root / "tests").is_dir():
         log.error("Puck's tests aren't installed in %s (tools/box-install puts them there)", root)
         return None
-    work = _work()
+    work = work_folder()
     try:
         baseline = _baseline(root, work) if whole_suite else None
         for turn in range(1 + talking.GIVE_WAY_TIMES):
@@ -408,7 +584,7 @@ def run_one(case: Case, root: Path = SERVER_ROOT, whole_suite: bool = True, sett
                     return None
         return None
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        done_with(work)
 
 
 def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | None = None, wait: bool = True,
@@ -423,23 +599,24 @@ def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | No
         log.error("Puck's tests aren't installed in %s (tools/box-install puts them there): no fix can be checked",
                   root)
         return []
+    clear_work()
     notebook = notebook or review.notebook_dir()
     today = today or date.today()
-    todo = [c for c in cases(notebook, today) if still_open(c) and for_heard(c.heard, c.meant) is None]
+    todo = to_do(root, notebook, today)
     if not todo:
         log.info("no case to fix")
         return []
     settings = settings or Settings.load()
     ask = ask or ask_model
-    work = _work()
+    work = work_folder()
     may_ask = (lambda: not _past(STOP_ASKING_BY) and not machines.standing_down()) if wait else \
         (lambda: not machines.standing_down())
     baseline = _baseline(root, work)
     made: list[Fix] = []
     try:
         over = False   # the night's time is up, or "stand down": no more cases, and no more waiting for them
-        for case in todo[:MOST_A_NIGHT]:
-            fix = None
+        for name, case, had in todo[:MOST_A_NIGHT]:
+            fix, finished = None, False
             for turn in range(1 + talking.GIVE_WAY_TIMES):
                 if wait:
                     memory._wait_for_quiet(give_up=lambda: not may_ask())
@@ -447,21 +624,24 @@ def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | No
                     over = True
                     break
                 try:
-                    fix = draft(case, root, work, settings, ask, think=think, may_ask=may_ask,
-                                baseline=baseline if whole_suite else None)
+                    fix = draft(case, root, work, settings, _as_it_was(had, ask) if had else ask, think=think,
+                                may_ask=may_ask, baseline=baseline if whole_suite else None, had=had)
                 except talking.GaveWay:
                     # Someone started talking to Puck: the box is theirs, and this case waits for a quiet box.
                     log.info("a case: stopped, for someone talking to Puck")
                     if not wait and not talking.wait_until_quiet():
                         break
                     continue
+                finished = True
                 break
             if fix is not None:
                 made.append(fix)
             if over:
                 break
+            if fix is None and finished and may_ask():
+                _came_to_nothing(name, had, todo)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        done_with(work)
     return made
 
 

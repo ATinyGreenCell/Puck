@@ -14,7 +14,7 @@ import test_brain
 from test_brain import chunk
 from test_lookup import ECLIPSE
 
-from puck_server import bodies, brain, memory, tiiny_brain
+from puck_server import bodies, brain, health, memory, tiiny_brain
 from puck_server.brain import Conversation
 from puck_server.lookup import SearchFailed
 from puck_server.tiiny_brain import OPENING, TiinyBrain
@@ -161,6 +161,27 @@ class BehindTheScenes(Reads):
         await self.server.close()
         await self.brain.warm(self.convo)
         self.assertIsNotNone(self.brain.last_failure_at, "and \"is anything not working?\" knows of it")
+
+    async def test_while_it_waits_for_the_box_that_can_be_told(self):
+        """...by "is anything not working?" (health.py): a box that takes the call and says nothing isn't working."""
+        self.brain.get_ready(self.convo)
+        await asyncio.sleep(0)
+        self.assertIsNotNone(self.brain.waiting_since)
+        await asyncio.wait_for(self.brain._reading, 5)
+        self.assertIsNone(self.brain.waiting_since)
+        self.assertIsNotNone(self.brain.last_worked_at)
+
+    async def test_a_calculator_s_numbers_and_a_skill_s_question_are_answers_too(self):
+        """...after which nothing may say that the brain isn't working (health.py)."""
+        self.bridge.extract, self.bridge.lines = {"applies": False}, [chunk("Because.", done=True)]
+        for ask in (lambda: self.brain._extract("dilution", "Dilute it", []),
+                    lambda: self.brain.one_off("Be short.", "Why?")):
+            self.bridge.status = 500
+            await self.brain.warm(self.convo)
+            self.assertFalse(health.server_checks(types.SimpleNamespace(brain=self.brain))["brain"])
+            self.bridge.status = 200
+            await ask()
+            self.assertTrue(health.server_checks(types.SimpleNamespace(brain=self.brain))["brain"])
 
     async def test_stopping_the_server_stops_it(self):
         self.brain.get_ready(self.convo)

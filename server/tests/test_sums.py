@@ -28,6 +28,19 @@ class WorkingItOut(unittest.TestCase):
                             ("round(2.567, 1)", 2.6), ("sqrt(16)", 4), ("7 − 2", 5), ("1.5e3 / 3", 500)):
             self.assertAlmostEqual(evaluate(text), value, msg=text)
 
+    def test_a_percentage_on_top_is_a_share_of_what_is_there(self):
+        """"24 reactions of 20 microliters plus 10 percent" came to 480.1: a tenth of nothing on top (2026-12-22)."""
+        for text, value in (("24 * 20 + 10%", 528), ("12 * 25 plus 10 percent", 330), ("240 - 15%", 204),
+                            ("24 * (20 + 10%)", 528), ("ceil(24 * 20 + 10%)", 528), ("480 + (5% + 10%)", 552)):
+            self.assertAlmostEqual(evaluate(text), value, msg=text)
+        self.assertIsNone(evaluate("10% + 480"))     # a tenth of what?
+
+    def test_but_any_other_percentage_is_what_it_was(self):
+        for text, value in (("5% + 10%", 0.15), ("240 * (1 - 15%)", 204), ("240 * (100% - 15%)", 204),
+                            ("480 + 10% of 480", 528), ("480 + 480 * 10%", 528), ("500 / 10%", 5000), ("10%", 0.1),
+                            ("-10% + 5%", -0.05)):
+            self.assertAlmostEqual(evaluate(text), value, msg=text)
+
     def test_what_is_no_sum(self):
         for text in ("", "three * four", "10 / 0", "9**9**9", "2 ** 1000", "__import__('os').system('ls')",
                      "open('/etc/passwd')", "3 90", "1e400", "lambda: 1", "[1, 2]", "x * 2", "1 if 2 else 3",
@@ -88,13 +101,17 @@ class ItsOwnConversions(unittest.TestCase):
         for text in ("For three months that is 540 liters. That's 47.55 gallons.",
                      "That is 90 minutes, i.e. 2 hours.",
                      "The tube has 50 nanograms, that is 50 micrograms.",
-                     "That is 2 liters, which is 2000 gallons."):
+                     "That is 2 liters, which is 2000 gallons.",
+                     "That is 50 mg/mL, which is 5 g/L.",
+                     "It does 60 miles per hour, which is 50 kilometers per hour."):
             self.assertFalse(conversion_checks_out(text), text)
 
     def test_a_right_one_is_left_alone(self):
         for text in ("That is 540 liters, which is 142.7 gallons.", "That is 540 liters. That's 142.7 gallons.",
                      "Use 200 milliliters, which is 0.2 liters.", "That is 90 minutes, i.e. 1.5 hours.",
-                     "The tube has 50 nanograms, that is 0.05 micrograms."):
+                     "The tube has 50 nanograms, that is 0.05 micrograms.",
+                     # (was read as 50 mg that are 50 g, 2026-12-22)
+                     "That is 50 mg/mL, which is 50 g/L.", "That is 100 ng/µL, which is 100 µg/mL."):
             self.assertTrue(conversion_checks_out(text), text)
 
     def test_two_different_amounts_are_not_a_conversion(self):
@@ -208,9 +225,11 @@ class InAnswers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(said, ["That's 540 liters."])
 
     async def test_a_strength_is_not_made_good_by_a_sum(self):
-        self.bridge.lines = [chunk("That's [= 100 * 1000 / 1000] milligrams per liter. "), chunk("", True, "stop")]
+        # (100 milligrams per liter is what they said, in another unit: that may be given again, sum or no sum. The sum
+        # doesn't make any other strength sayable. 2026-12-22)
+        self.bridge.lines = [chunk("That's [= 100 * 1000 / 500] milligrams per liter. "), chunk("", True, "stop")]
         said = await self.ask("My plates have ampicillin at 100 micrograms per milliliter; how much is that per liter?")
-        self.assertNotIn("100 milligrams per liter", " ".join(said))
+        self.assertNotIn("200 milligrams per liter", " ".join(said))
 
     async def test_nor_an_instrument_s_own_dials_or_the_chemistry_tables(self):
         """psi and inches of mercury are an instrument's dials, where wrong by a step is a wasted run; a molecular

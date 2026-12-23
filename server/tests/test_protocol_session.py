@@ -322,6 +322,12 @@ class WhatAnAuditFound(Walking):
 
     async def test_the_same_timer_is_not_set_twice(self):
         s = self.puck()
+        answers = s.device_tool
+
+        async def device_tool(name, arguments, wait_s=None):   # (it is asked for its timers: the one set is there)
+            answer = await answers(name, arguments, wait_s)
+            return ("ok", {"timers": self.timers()}) if name == "self.timer.list" else answer
+        s.device_tool = device_tool
         await self.say(s, "Run the colony cracking protocol")
         await self.say(s, "next")
         await self.say(s, "start")

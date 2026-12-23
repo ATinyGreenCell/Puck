@@ -20,13 +20,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from puck_server import commands, machines
+from puck_server import commands, homenet, machines
 from puck_server.machines import Machine, Reading, computers, instruments
 
 AGENT = Path(machines.__file__).with_name("agent.py")
@@ -41,6 +42,7 @@ class Folder(unittest.TestCase):
         patch = mock.patch.dict("os.environ", {"PUCK_MACHINES": str(Path(self.tmp.name) / "machines.json")})
         patch.start()
         self.addCleanup(patch.stop)
+        machines._STARTED.clear()   # (the prints another test has started a moment ago)
 
     def enrol(self, **kw) -> Machine:
         m = Machine(**{"id": "jacques", "called": "Jacques", "kind": "opentrons", "address": "192.0.2.5",
@@ -92,7 +94,61 @@ class Saying(Folder):
             self.assertEqual(commands.parse(said).kind, kind, said)
 
 
+    def test_its_lights_and_a_pause_in_the_other_common_words(self):
+        self.enrol()
+        self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
+        for said, (which, act) in {"Turn off the lights on Jacques.": ("jacques", "lights_off"),
+                                   "Turn the lights on Jacques off.": ("jacques", "lights_off"),
+                                   "Switch on the deck lights in the OT-2.": ("jacques", "lights_on"),
+                                   "Pause printing on the Prusa.": ("prusa", "pause"),
+                                   "Pause the job on the Prusa.": ("prusa", "pause")}.items():
+            cmd = commands.parse(said)
+            self.assertEqual((cmd.kind, machines.find(cmd.label).id, cmd.text), ("machine_act", which, act), said)
+
+    def test_something_puck_has_no_way_to_do_on_a_machine_is_known_as_that(self):
+        """ "Home Jacques Axes." (live, 2026-12-21) went to the model: "I can't control Jacques from here", when Puck
+        can switch its lights. (The last one is an act Puck has, in words it doesn't know: not "I can't".)"""
+        self.enrol()
+        self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
+        self.enrol(id="incubator", called="the incubator", kind="reshape", aliases=())
+        self.enrol(id="nanodrop", called="the NanoDrop", kind="nanodrop", aliases=())
+        for said, which in {"Home Jacques Axes.": "jacques", "Can you home the robot, please?": "jacques",
+                            "Start the PCR protocol on Jacques.": "jacques", "Stop the OT-2!": "jacques",
+                            "Resume the print on the Prusa.": "prusa", "Turn off the Prusa.": "prusa",
+                            "Heat the Prusa's bed to 60.": "prusa", "Set the incubator to 37 degrees.": "incubator",
+                            "Set the temperature to 30 in the incubator.": "incubator"}.items():
+            with self.subTest(said=said):
+                self.assertIsNone(commands.parse(said))
+                self.assertEqual(machines.cannot(said), commands.Command("machine_can", label=which, text="asked"))
+        for said in ("How do I home Jacques?", "Don't home Jacques.", "Why can't you home Jacques?", "Home the axes.",
+                     "Cool the Prusa is done.", "Cool, the Prusa is done.", "Put the plate in the incubator.",
+                     "Run me through calibrating the pipette on Jacques.", "Open the paper on the OT-2.",
+                     "Start with the samples in the incubator.", "Stop calling it the robot.", "Tell me about Jacques.",
+                     "Continue the story of the robot.", "Run a blank on the NanoDrop."):
+            with self.subTest(said=said):
+                self.assertIsNone(machines.cannot(said))
+
+    def test_no_sentence_takes_long_to_be_seen_not_to_be_one(self):
+        self.enrol()
+        self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
+        for said in ("start " + "on the " * 21 + "jacque", "home " + "in jacques " * 13 + "is", "run" + " a" * 70,
+                     "turn on the lights on " * 6 + "x", "set " + "1" * 60 + " on jacques" + " on" * 9 + " is"):
+            took = time.perf_counter()
+            self.assertIsNone(machines.cannot(said))
+            commands.parse(said)
+            self.assertLess(time.perf_counter() - took, 0.5, said[:30])
+
+
 class AskedLive(Folder, unittest.IsolatedAsyncioTestCase):
+    async def test_a_list_it_can_t_read_isn_t_an_empty_one(self):
+        for kind, none in (("machine_all", "none is enrolled"), ("machine_can", "None of your machines is enrolled")):
+            for wrong in ("", '{"jacques" {}}'):
+                machines.machines_file().unlink(missing_ok=True)
+                if wrong:
+                    machines.machines_file().write_text(wrong)
+                said = [x async for x in machines.speak(commands.Command(kind, text="machines"))]
+                self.assertIn("I can't read the list of your machines" if wrong else none, said[0])
+
     """Asked on the watch (2026-12-21), and answered by the model with "I can't see Jacques from here", or "No, I
     don't have control of your Opentrons"."""
 
@@ -469,6 +525,12 @@ class HeardWrongInTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("I don't know that machine any more.", out)
         self.assertEqual(self.fake.did, [])
 
+    async def test_asked_for_something_it_can_t_do_there_puck_says_what_it_can(self):
+        self.assertEqual(" ".join(await self.turn("Home Jacques Axes.")),
+                         "I can't do that on Jacques. Jacques is your OT-2: I can check how it is and what it ran "
+                         "last, and switch its deck lights. I don't start runs on it.")
+        self.assertEqual(self.fake.did, [])
+
     async def test_a_misheard_name_is_answered_and_an_act_waits_for_a_yes(self):
         self.assertEqual(" ".join(await self.turn("How's Jacq doing?")), "Jacques is idle.")
         out = " ".join(await self.turn("Turn on Jacq lights."))
@@ -517,13 +579,14 @@ class LookingIn(Folder, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(machines.tend(), {"jacques": None, "jock": None})
 
     def test_off_the_box_home_is_what_the_server_says_it_is(self):
-        """No router to tell the network by: the server takes it for home, so Puck looks in (it stopped silently --
-        the review)."""
+        """No router to tell the network by, and no home recorded yet: the server takes it for home, so Puck looks in
+        (it stopped silently -- the review)."""
         asked = []
         server = self.serve(lambda h: asked.append(h.path) or (200, {}, {}))
         self.enrol(address=f"127.0.0.1:{server.port}")
         with mock.patch("puck_server.homenet.always", lambda: False), mock.patch.object(machines, "_home", None), \
-                mock.patch("puck_server.homenet.current", lambda: types.SimpleNamespace(mac="", gateway="")):
+                mock.patch("puck_server.homenet.FILE", Path(self.tmp.name) / "home_net.json"), \
+                mock.patch("puck_server.homenet.current", lambda: homenet.Network()):
             with self.assertLogs("puck_server.homenet", "WARNING"):
                 self.assertEqual(machines.tend(), {"jacques": True})
         self.assertEqual(asked, ["/health"])
@@ -531,8 +594,8 @@ class LookingIn(Folder, unittest.IsolatedAsyncioTestCase):
     def test_never_from_another_network(self):
         self.enrol(address="127.0.0.1:9")
         with mock.patch("puck_server.homenet.always", lambda: False), mock.patch.object(machines, "_home", None), \
-                mock.patch("puck_server.homenet.current", lambda: types.SimpleNamespace(mac="02:00:00:00:00:01",
-                                                                                        gateway="192.0.2.1")), \
+                mock.patch("puck_server.homenet.current", lambda: homenet.Network("192.0.2.1",
+                                                                                  "02:00:00:00:00:01")), \
                 mock.patch("puck_server.homenet.known", lambda: [{"mac": "02:00:00:00:00:99"}]), \
                 mock.patch("puck_server.homenet.FILE", Path(self.tmp.name) / "home_net.json"), \
                 mock.patch.object(instruments.OT2, "tend", side_effect=AssertionError("asked")):
@@ -875,6 +938,43 @@ class TheCommandLine(Folder):
         self.assertNotIn("hunter2", out)
         self.assertEqual(self.run_cli("remove", "prusa")[0], 0)
         self.assertEqual(machines.secret("prusa"), {})
+
+
+    def test_a_file_with_a_slip_in_it_is_said_and_never_written_over(self):
+        """A review, 2026-12-22: with a comma missing in machines.json, edited by hand, the next "machines add" wrote it
+        without every other machine; the same with the machines' secrets, and the sticks' keys."""
+        from puck_server.machines import sticks
+        self.enrol()
+        machines.set_secret("jacques", {"password": "s3cret"})
+        sticks.set_stick_key("bench", "7c" * 32)
+        folder, netrc = Path(self.tmp.name), "machine 192.0.2.9 login maker password hunter2\n"
+        add = ("add", "prusa", "--kind", "prusalink", "--called", "the Prusa", "--netrc", "-")
+        for path, calls in ((machines.machines_file(), (add, ("list",), ("scopes", "jacques", "read"),
+                                                        ("try", "jacques"), ("remove", "jacques"))),
+                            (machines.keys_file(), (add, ("remove", "jacques"))),
+                            (sticks.keys_file(), (("stick-key", "laptop"), ("stick-remove", "bench"), ("sticks",)))):
+            right = path.read_text()
+            for wrong, why in ((right.replace(":", "", 1), "line 2: "), ("", "line 1: "), ("[]", "it isn't")):
+                path.write_text(wrong)
+                before = {p.name: p.read_text() for p in folder.iterdir()}
+                for call in calls:
+                    with self.subTest(file=path.name, wrong=wrong[:20], call=call[0]):
+                        code, out = self.run_cli(*call, stdin=netrc if call == add else "8d" * 32 + "\n")
+                        self.assertNotEqual(code, 0, out)
+                        self.assertIn(f"{path} can't be read ({why}", out)
+                        self.assertEqual({p.name: p.read_text() for p in folder.iterdir()}, before)
+            path.write_text(right)
+        self.assertEqual(self.run_cli(*add, stdin=netrc)[0], 0)
+        self.assertEqual(sorted(m.id for m in machines.read()), ["jacques", "prusa"])
+
+    def test_an_entry_puck_can_t_use_stays_in_its_file(self):
+        from puck_server.machines import sticks
+        machines.machines_file().write_text(json.dumps({"x": {"called": "X", "kind": "telporter"}}))
+        sticks.keys_file().write_text(json.dumps({"bench": "7c" * 31}))   # (a digit lost, by hand)
+        self.enrol()
+        sticks.set_stick_key("laptop", "8d" * 32)
+        self.assertEqual(sorted(json.loads(machines.machines_file().read_text())), ["jacques", "x"])
+        self.assertEqual(sorted(json.loads(sticks.keys_file().read_text())), ["bench", "laptop"])
 
 
 class TheSituation(Folder):

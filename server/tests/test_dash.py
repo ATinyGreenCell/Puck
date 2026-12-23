@@ -333,6 +333,15 @@ class Settings(Dash):
         self.assertFalse(keys & {"PUCK_PORT", "PUCK_PUBLIC_HOST", "PUCK_TIINY_URL", "PUCK_TIINY_MODEL", "PUCK_DATA_DIR",
                                  "PUCK_HOME_NET", "PUCK_JOURNAL_DETAIL", "PUCK_BRAIN"})
 
+    async def test_printer_alerts_switched_on_say_when_the_watch_will_know(self):
+        """A review, 2026-12-22: "Saved: Puck tells your watch at once... (at once)", and the watch, told half an hour
+        before that they are off, had not asked since."""
+        with mock.patch.dict(os.environ, {}):
+            for url in ("/api/v1/settings/preview", "/api/v1/settings"):
+                status, p = await self.post(url, {"key": "PUCK_PRINTER_ALERTS", "value": True})
+                self.assertEqual(status, 200)
+                self.assertIn("your watch learns of it when it next asks, within half an hour or so", p["takes"])
+
     async def test_a_change_is_shown_then_kept_then_taken_back(self):
         with mock.patch.dict(os.environ, {}):
             os.environ.pop("PUCK_LOG_DAYS", None)
@@ -403,6 +412,14 @@ class Settings(Dash):
 class Notebook(Dash):
     async def day(self):
         return (await self.get(f"/api/v1/notebook/day/{date.today():%Y-%m-%d}"))[1]
+
+    async def test_half_a_character_is_turned_down_not_an_error(self):
+        """"\\ud800" is half a Unicode pair: no file can keep it, and it came back as the server's own error (500)."""
+        for path, body in (("/api/v1/notebook/entries", {"text": "x \ud800"}), ("/api/v1/memory/remember", {"text": "I like \udfff"}),
+                           ("/api/v1/readings/qubit/import", {"csv": "Sample \ud800,1"}), ("/api/v1/notebook/entries", {"\ud800": 1})):
+            with self.subTest(path):
+                status, _ = await self.post(path, body)
+                self.assertEqual(status, 400)
 
     async def test_a_change_keeps_what_it_replaced(self):
         await self.post("/api/v1/notebook/entries", {"text": "Eluted in 30 microliters"})
@@ -635,8 +652,8 @@ class QubitReadings(Dash):
         from puck_server.dash import qubit
         rows = [["Name", "Date", "Assay Type", "Qubit tube conc.", "Qubit tube conc. units", "Original sample conc.",
                  "Original sample conc. units"],
-                ["S1", "12/03/2026 10:15:00", "dsDNA HS", "0,523", "ng/mL", "0,105", "ng/µL"],
-                ["S2", "12/03/2026 10:16:00", "dsDNA HS", "12,5", "ng/mL", "2,5", "ng/µL"]]
+                ["S1", "12/13/2026 10:15:00", "dsDNA HS", "0,523", "ng/mL", "0,105", "ng/µL"],
+                ["S2", "12/13/2026 10:16:00", "dsDNA HS", "12,5", "ng/mL", "2,5", "ng/µL"]]
         tabs = "".join("\t".join(r) + "\n" for r in rows)
         commas = "".join(",".join(f'"{c}"' if "," in c else c for c in r) + "\n" for r in rows)
         for text in (tabs, commas):
@@ -652,6 +669,91 @@ class QubitReadings(Dash):
         records, problems, _ = qubit.parse(both)
         self.assertIsNone(records[0]["ng_ul"])
         self.assertEqual(problems, ["line 2: '0,105' isn't a number Puck can read"])
+
+    async def in_the_notebook(self, *rows) -> dict:
+        """{sample: what the notebook says of it} for rows of NEW_STYLE's columns up to the dilution factor."""
+        status, body = await self.importing(self.NEW_STYLE.split("\n")[0] + "\n" + "".join(
+            f"r{i},dsDNA HS,{row}\n" for i, row in enumerate(rows)))
+        self.assertEqual((status, body["added"]), (200, len(rows)), body)
+        _, entries = notebook.read_day(notebook.day_of(date.today()))
+        said = entries[-1].text.split(" new: ")[1].removesuffix(".").split("; ")
+        return {name: rest.rsplit(" (", 1)[0] for name, _, rest in (s.partition(", dsDNA HS: ") for s in said)}
+
+    async def test_a_strong_stock_is_written_in_plain_digits(self):
+        """Any maxiprep: 1080 ng/µL was written "1.08e+03 ng/µL", which Puck itself read back as 3."""
+        from puck_server import quickparse
+        from puck_server.text import speakable, voice_text
+        when = "2026-12-21 14:03:11,5.4,ng/uL"
+        said = await self.in_the_notebook(f"maxiprep,{when},1080,ng/uL,1,200", f"midiprep,{when},999.6,ng/uL,1,200",
+                                          f"miniprep,{when},104.6,ng/uL,1,200", f"PCR,{when},9.996,ng/uL,1,200",
+                                          f"library,{when},0.0123,ng/uL,1,200", f"mg,{when},12.5,mg/mL,1,200")
+        self.assertEqual(said, {"maxiprep": "1080 ng/µL", "midiprep": "1000 ng/µL", "miniprep": "105 ng/µL",
+                                "PCR": "10 ng/µL", "library": "0.0123 ng/µL", "mg": "12500 ng/µL"})
+        self.assertEqual(quickparse.written_quantities(said["maxiprep"]), {(1080.0, "ng/uL")})
+        _, entries = notebook.read_day(notebook.day_of(date.today()))
+        self.assertIn("maxiprep, dsDNA HS: 1080 nanograms per microliter (December 21, 2026 at 14:03)",
+                      voice_text(speakable(entries[-1].text)))
+
+    async def test_what_was_in_the_assay_tube_is_not_written_as_the_samples_strength(self):
+        """With no stock worked out on the Qubit (left blank, or at 0), "523 ng/mL" went in the notebook: that was in
+        the 200 µL of the assay, after 1 to 20 µL of the sample had gone into it."""
+        when = "2026-12-21 14:03:11"
+        said = await self.in_the_notebook(
+            f"blank,{when},523,ng/mL,,,,", f"nought,{when},523,ng/mL,0,ng/uL,0,0", f"2 uL in,{when},523,ng/mL,0,,2,0",
+            f"2 uL and no stock,{when},523,ng/mL,,,2,", f"known,{when},523,ng/mL,104.6,ng/uL,1,200",
+            f"water,{when},0,ng/mL,0,ng/uL,2,100", f"too low,{when},Too low,ng/mL,0,ng/uL,2,100", f"none,{when},,,,,,")
+        self.assertEqual(said, {
+            "blank": "523 ng/mL in the assay tube", "nought": "523 ng/mL in the assay tube", "2 uL in": "52.3 ng/µL",
+            "2 uL and no stock": "52.3 ng/µL", "known": "105 ng/µL", "water": "0 ng/µL", "too low": "Too low",
+            "none": "no concentration Puck can read"})
+        _, listed = await self.get("/api/v1/readings")
+        self.assertEqual({r["sample"]: r["ng_ul"] for r in listed["readings"]}, {
+            "blank": None, "nought": None, "2 uL in": 52.3, "2 uL and no stock": 52.3, "known": 104.6, "water": 0.0,
+            "too low": None, "none": None})
+
+    async def test_units_it_does_not_know_are_said_to_be_that(self):
+        """A "µ" lost on the way left "ng/\ufffdL": what was in the tube was written down instead, and nothing said."""
+        row = "r1,dsDNA HS,{},2026-12-21 14:03:11,0.523,{},104.6,{},1,200\n"
+        text = (self.NEW_STYLE.split("\n")[0] + "\n" + row.format("lost", "ng/\ufffdL", "ng/\ufffdL")
+                + row.format("none", "ng/uL", "") + row.format("fine", "ng/\ufffdL", "ng/\u03bcL"))
+        status, body = await self.importing(text)
+        self.assertEqual((status, body["added"]), (200, 3), body)
+        self.assertEqual(body["problems"], [
+            "line 2: 'ng/\ufffdL' isn't a unit Puck knows, so it is kept without its ng/\u00b5L",
+            "line 3: its concentration has no units, so it is kept without its ng/\u00b5L"])
+        self.assertEqual([r["ng_ul"] for r in body["readings"]], [None, None, 104.6])
+        book = notebook.day_of(date.today()).read_text()
+        self.assertIn("lost, dsDNA HS: 105 ng/\ufffdL (", book)
+        self.assertIn("none, dsDNA HS: 105 with no units (", book)
+
+    def test_the_dates_of_one_file_are_read_one_way(self):
+        """Row by row, a file with the day first had its 13/12 filed under 13 December and its 05/12 under 12 May."""
+        from puck_server.dash import qubit
+
+        def days(*dates):
+            text = "Name,Date,Original sample conc.,Units\n" + "".join(f"S,{d},5,ng/mL\n" for d in dates)
+            records, problems, _ = qubit.parse(text)
+            return [r["day"] for r in records], problems
+
+        for dates, want in (
+                (("05/12/2026 14:03", "13/12/2026 14:03"), ["2026-12-05", "2026-12-13"]),
+                (("13/12/2026 2:03:11 PM", "05/12/2026 2:03:11 PM"), ["2026-12-13", "2026-12-05"]),
+                (("05-12-2026 14:03:11", "13-12-2026 14:03:11"), ["2026-12-05", "2026-12-13"]),
+                (("12/05/2026 14:03", "12/13/2026 14:03"), ["2026-12-05", "2026-12-13"]),   # the month first
+                (("12/05/26 14:03", "12/13/26 14:03"), ["2026-12-05", "2026-12-13"]),
+                (("05.12.2026 14:03",), ["2026-12-05"]), (("2026-12-05 14:03",), ["2026-12-05"]),
+                (("2026/12/05 14:03:11", "2026/12/13 14:03:11"), ["2026-12-05", "2026-12-13"]),
+                (("12/12/2026 14:03",), ["2026-12-12"])):
+            self.assertEqual(days(*dates), (want, []), dates)
+        for dates, want in ((("05/12/2026 14:03", "06/12/2026 14:03"), ["2026-05-12", "2026-06-12"]),
+                            (("13/12/2026 14:03", "12/14/2026 14:03", "05/12/2026 14:03"),
+                             ["2026-12-13", "2026-12-14", "2026-05-12"])):
+            got, (said,) = days(*dates)
+            self.assertEqual(got, want)       # (nothing in it tells, or it says both: as before, and that is said)
+            self.assertIn("read month first, 05/12/2026 as May 12", said)
+            self.assertIn("written both ways" if len(dates) == 3 else "Nothing in the file shows", said)
+        got, problems = days("05/12/26 14:03", "13/12/26 14:03", "26/12/13 14:03")
+        self.assertEqual((got, len(problems)), (["2026-12-05", "2026-12-13"], 1))   # (26/12/13: December 2026, or 2013?)
 
     async def test_its_name_is_a_file_s_name_in_the_notebook(self):
         """The name an import is given went whole into the notebook's entry: any length, line breaks and all (the

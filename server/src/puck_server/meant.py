@@ -19,28 +19,33 @@ What it may do is limited on purpose:
 - Only ever for what did NOT parse. A real command always wins.
 - `TELLS` -- only reporting (the time, the battery, how it hears) -- is carried out. Being wrong there
   costs one wrong answer, which they hear immediately. Those carry nothing that could be got wrong:
-  "the weather" means here and now, which is what was asked.
+  "the weather" means here and now, which is what was asked. What Puck keeps about them is told only
+  when they ask about themselves.
 - `WAYS` -- the flashlight, the screen, the voice -- is offered, never done: "Did you mean: flashlight
   off? Say yes." Acting on a guess is what a mishearing must never buy. Each way of asking carries the
   words Puck offers back, so "light off" is never offered as "flashlight on", and every one of those
   really parses to that same command (`tests/test_meant.py` checks all of them): Puck never offers
-  words that would fail if they said them.
+  words that would fail if they said them. The sentence itself then says which way it goes and to what
+  number (`_as_asked`): "you're too quiet" gets "louder", and where that isn't clear nothing is offered.
 - Timers, notes, protocols, "forget", anything that writes or that someone depends on: never. They stay
   exactly as strict as they are, whatever this module thinks.
 
 Measured against every sentence Puck has really heard (`bench/20261216-meant`): of the 39 that should
 have been commands it finds 36, with no wrong kind, and no false alarm among the 427 that the language
-model should go on answering.
+model should go on answering. (Since 2026-12-22 a mishearing is checked word by word, `_misheard`: as
+many of the labelled ones are found, and "What do you know about CRISPR?" is a question again.)
 
 With no model files, or if they break, the sound matcher still works and meaning returns nothing, so
 Puck behaves as it did before.
 """
 
 import difflib
+import functools
 import logging
 import re
 
 from . import meaning
+from .quickparse import normalize
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +149,9 @@ _PUCKS_SOUND = re.compile(
     # "Have you measured how loud I am?" begins, and that was sent back to Puck's volume: second review)
     r"|\b(?:i|we) (?:have|had|left|leave|put) you\b|\b(?:set|hear|hearing|turn|turned) you\b"
     r"|\byou (?:are |were )?(?:set|turned)\b", re.I)
+# What Puck keeps about them is private, and read out loud: never the answer to a question that doesn't ask for it.
+# "What do you know about CRISPR?" and "What have you learned today?" were answered with it (2026-12-22).
+_ABOUT_US = re.compile(r"\b(?:me|us|myself|ourselves|(?:my|our) (?:work|lab))\b", re.I)
 ONLY_ABOUT_THEM = frozenset({"speech_level"})
 NEVER_ABOUT_THEM = frozenset({"volume_ask"})
 
@@ -180,7 +188,7 @@ WAYS: dict[str, tuple[tuple[str, str], ...]] = {
                     ("talk slower", "talk slower"), ("speak more slowly", "talk slower"),
                     ("talk a bit more slowly", "talk slower"), ("slow down a little", "talk slower"),
                     ("double your speed", "double your speed"),
-                    ("set your speaking speed to one hundred and twenty percent", "double your speed"),
+                    ("set your speaking speed to one hundred and twenty percent", "set your speed to 120 percent"),
                     ("speak at your normal speed", "normal speed")),
     "persona_set": (("set your humor to seventy percent", "set your humor to 70 percent"),
                     ("set your honesty to ninety percent", "set your honesty to 90 percent"),
@@ -214,6 +222,7 @@ DOES = frozenset(WAYS)
 NEVER = frozenset({"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_multi",
                    "timer_ask", "timer_query", "timer_clock", "timer_too_long", "alarm_ignore",
                    "stop", "forget", "forget_last", "note", "note_start", "note_end", "note_go_on", "note_leave", "dictate", "remember",
+                   "note_that", "note_delete", "remember_that", "hold_on",
                    "unremember", "todo_add", "todo_done", "todo_remove", "todo_read", "todo_ask",
                    "protocol_start", "protocol_stop", "protocol_next", "protocol_back", "protocol_goto",
                    "protocol_repeat", "protocol_more", "protocol_where", "protocol_materials",
@@ -290,8 +299,165 @@ def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z]+", text.lower()) if w not in _SMALL}
 
 
+# A misheard sentence still has every word of what was meant, some with their sounds knocked about: so what differs has
+# to sound alike where it stands, not only over the whole line. "Do you know what EDTA is?" is 0.86 of "do you know what
+# time it is", and was told the time; "Which antibiotic are you using?" got the name of Puck's voice (2026-12-22).
+WORD_SOUNDS = 0.5
+LITTLE_SOUNDS = 0.75   # ...with little words among them, which sound like anything: "limit" is not "is it"
+# These come and go without making it another sentence...
+_LITTLE = _SMALL | frozenset("was were did does has have had can could will would should s re ve ll d m know now right "
+                             "currently just still then so too very really again here there more less much bit little "
+                             "notch put turn switch set get give make".split())
+# ...and another of these makes it another question: "how are you" is not "who are you".
+_QUESTIONS = frozenset("what who how where when why".split())
+
+
+def _spoken(text: str) -> list[str]:
+    return re.findall(r"[a-z]+", re.sub(r"\bwhich\b", "what", re.sub(r"\bwi[- ]fi\b", "wifi", text.lower())))
+
+
+def _same(one: str, other: str) -> bool:
+    """One word, or two forms of it: "batteries" and "battery", "dim" and "dimmer"."""
+    return one[:4] == other[:4] or min(len(one), len(other)) == 3 and one[:3] == other[:3]
+
+
+def _alike(one: list[str], other: list[str]) -> float:
+    """How alike a word or a few run together sound, 0 to 1: as _sounds has them, or with the spelling seen through
+    ("might" is one sound off "mic"), whichever is nearer."""
+    ways = []
+    for s in ("".join(one), "".join(other)):
+        heard = re.sub(r"c(?=[eiy])", "s", s.replace("gh", "").replace("ph", "f").replace("ck", "k"))
+        heard = re.sub(r"(?<=..)e$", "", re.sub(r"c(?!h)", "k", heard))
+        ways.append([re.sub(r"(.)\1+", r"\1", x.translate(_THE_SOUNDS)) for x in (s, heard)])
+    return max(difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() for a, b in zip(*ways))
+
+
+def _misheard(text: str, phrasing: str) -> bool:
+    """Whether they can have said `phrasing`, going word by word."""
+    mine, other = _spoken(text), _spoken(phrasing)
+    as_said = changed = False
+    for what, a, b, c, d in difflib.SequenceMatcher(None, mine, other, autojunk=False).get_opcodes():
+        x, y = mine[a:b], other[c:d]
+        long_x, long_y = ([w for w in words if w not in _LITTLE] for words in (x, y))
+        if what == "equal" or long_x and len(long_x) == len(long_y) and all(map(_same, long_x, long_y)):
+            as_said = as_said or any(w not in _QUESTIONS for w in long_x)
+            continue
+        if not long_x and not long_y or what == "delete" and a == 0 and b <= 2:   # ("Oh pug, what's ...": to Puck)
+            continue
+        if not _QUESTIONS.isdisjoint(x) and not _QUESTIONS.isdisjoint(y) or long_x and _own_words().issuperset(long_x):
+            return False       # another question, or a word Puck knows and has heard right: "loudly" is no "slowly"
+        if _alike(long_x, long_y) <= WORD_SOUNDS and _alike(x, y) <= LITTLE_SOUNDS:
+            return False
+        changed = True
+    return as_said or not changed   # (nothing of it as it is said: any sentence of that shape)
+
+
+@functools.cache
+def _own_words() -> frozenset[str]:
+    return frozenset(w for p in _all_phrasings() for w in _spoken(p))
+
+
+# The kinds that go two ways: what Puck offers for more, what for less, and the words for either. The nearest phrasing
+# doesn't know which way a sentence goes: "Shut off blackout mode" was offered as "blackout mode", "You're too quiet" as
+# "quieter", "The screen is too bright" as "brighten the screen", and the yes did it (2026-12-22).
+_MORE_OR_LESS = {
+    "volume": (("louder", "quieter", r"loud\w*|shout\w*|yell\w*", r"quiet\w*|soft\w*|whisper\w*"),),
+    "screen_brightness": (("brighten the screen", "dim the screen", r"bright(?!ness)\w*|light\w*", r"dim\w*|dark\w*"),),
+    "voice_speed": (("talk faster", "talk slower", r"fast\w*|quick\w*", r"slow\w*"),),
+    "mic_gain": (("turn your mic up", "turn your mic down", r"sensitive", r"deaf"),),
+    "persona_step": (("turn your honesty up", "turn your honesty down", r"honest\w*|blunt\w*|direct\w*|rude\w*",
+                      r"tactful\w*|nice\w*|kind\w*|gentl\w*|polite\w*"),
+                     ("turn your humor up", "turn your humor down", r"funn\w*|playful\w*|silly|humou?r\w*|jok\w*",
+                      r"serious\w*")),
+}
+_ON_OR_OFF = {"flashlight": ("flashlight on", "flashlight off"),
+              "screen_mode": ("blackout mode", "back to normal colours")}
+_UP = r"up|raise|high(?:er|est)?|increase\w*|boost|bump|max\w*"
+_DOWN = r"down|low(?:er|est)?|decrease\w*|reduce\w*|min(?:imum)?"
+_NOT = re.compile(r"\b(?:no|not|never|without|don'?t)\b")
+_ENDS = re.compile(r"\b(?:off|(?<!black )out|over|kill|end|quit|exit|stop|lose|shut|cancel|cut|done|finish\w*|enough|rid|undo|"
+                   r"deactivate|disable|less|too|leav(?:e|ing)(?!.*\bon\b)|of$)\b")
+_STARTS = re.compile(r"\b(?:on|into|enter|start|activate|enable|use|go to|back to)\b")
+# One asks how it is, or says so: nothing to switch.
+_HOW_IT_IS = re.compile(r"^\W*(?:(?:and|so|but|well|puck)\W+)*(?:(?:is|are)(?! (?:it possible|there a|you able))|was|were|"
+                        r"did|does|has|have|why|when|what|which|who|where|how(?! (?:do|can|could|would|should|to|about)\b))\b|"
+                        r"\b(?:work(?:s|ing)?|broken)\b|\b(?:is|isn'?t|are)(?: \w+)? (?:on|off)\b")
+# A change ("up", "dimmer", "slow down"), as against how it is ("bright", "so fast").
+_A_CHANGE = re.compile(r"(?:up|down|raise|lower\w*|increase\w*|boost|bump|max\w*|decrease\w*|reduce\w*|(?!whisper)\w+er|"
+                       r"\w+en(?:ing)?|dimming|slowing)\b|dim (?:the|your|my|it|that|screen)\b|\w+ (?:it |that )?(?:up|down)\b")
+_SAID_OF_IT = re.compile(r"(?:\b(?:is|are|was|were)(?:n'?t)?|\b(?:seems?|sounds?|looks?|went|gone|got)|'s|'re|"
+                         r"\byou (?:don'?t )?(?:talk|speak|go)|re (?:talk|speak|go)ing)"
+                         r"(?: (?:not|so|that|very|really|quite|pretty|rather|awfully|super|a bit|a little|way|just|always|still))* $")
+_DENIED = re.compile(r"\b(?:no|not|never|without|stop|quit|(?:do|does|did|is|are|was|were|has|have|should|need)n'?t|off|kill|"
+                     r"cut|end|lose|drop|enough)\b")
+
+
+def _way(s: str, more: str, less: str, remarks: bool = True) -> int | None:
+    """Which way a sentence goes: 1 for more, -1 for less, 0 if it's to be left as it is or that isn't clear, None with
+    none of the words in it. `remarks`: saying how it is asks for a change of it ("you're very loud" does, "you're very
+    funny" doesn't)."""
+    ways = set()
+    for m in re.finditer(rf"\b(un-?)?(?:({_UP}|{more})|(?:{_DOWN}|{less}))\b", s):
+        way = 1 if bool(m[2]) != bool(m[1]) else -1
+        before = re.split(r"[.,;:!?]", s[max(0, m.start() - 60):m.start()])[-1]
+        change = _A_CHANGE.match(s, m.end(1) if m[1] else m.start()) is not None
+        denied = len(_DENIED.findall(before))
+        if re.search(r"\bhow $", before):                # "how loud are you?"
+            way = 0
+        elif re.match(r" enough\b", s[m.end():]):        # "not loud enough"; "loud enough" is right as it is
+            way = way if denied else 0
+        elif re.search(r"\b(?:too|less|fewer|overly)(?: \w+)? $", before):
+            way = -way
+        elif not change and (_SAID_OF_IT.search(before) or not denied and before.endswith(" so ")):
+            way = 0 if not remarks else way if denied else -way      # "it isn't very bright", "why are you so loud"
+        elif denied:                                     # "don't talk so fast"; but "don't slow down" is: leave it
+            way = 0 if change or denied > 1 else -way
+        elif not change and re.match(r"\W*(?:is|are|do|does)\b", s):
+            way = 0
+        ways.add(way)
+    return None if not ways else sum(ways)     # (1 and -1: both ways)
+
+
+def _as_asked(said: str, kind: str, phrasing: str, offer: str) -> str:
+    """What Puck offers, made to go the way they asked and to have their number in it; "" if it can't."""
+    s = normalize(said.lower().replace("\u2019", "'"))
+    if re.search(r"\d", offer):
+        numbers = re.findall(r"\d+", s)
+        if len(numbers) == 1 and " by " not in s:      # ("by ten percent" isn't to ten percent)
+            return re.sub(r"\d+", numbers[0], offer)
+        offer = ""
+    clause = next((c for c in re.split(r"[.,;:!?]", s) if _words(c) & _words(phrasing)), s)
+    rest = s[s.index(clause) + len(clause):]
+    clause = clause.strip()
+    denied, ends = _NOT.search(clause), _ENDS.search(clause)
+    if kind in _ON_OR_OFF:
+        on, off = _ON_OR_OFF[kind]
+        after = re.search(r"\b(?:it|that) (on|off|out)\b|^\W*(?:(?:please|now)\W+)?(on|off|out)\b|\bno more\b", rest)
+        if after is not None:     # "The light, turn it off."
+            return "" if _NOT.search(rest[:after.start()]) else on if "on" in after.groups() else off
+        if _HOW_IT_IS.search(clause) or denied and (ends or _STARTS.search(clause)):   # (asked to leave it as it is)
+            return ""
+        if kind == "screen_mode" and re.search(r"\b(?:normal|colou?rs?)\b", clause):
+            return "" if denied or ends else off
+        if denied or ends or " from " in clause:       # "come back from blackout mode"
+            return off
+        return "red flashlight" if kind == "flashlight" and re.search(r"\bred\b", clause) else on
+    if kind in _MORE_OR_LESS:
+        ways = [(w, up, down) for up, down, more, less in _MORE_OR_LESS[kind]
+                if (w := _way(s, more, less, remarks=kind != "persona_step")) is not None]
+        if ways:
+            way, up, down = ways[0]
+            return "" if len(ways) > 1 or not way else up if way > 0 else down
+        if not (_words(phrasing) <= _words(said) or _misheard(said, phrasing)):
+            return ""     # (nothing in it says which way: the nearest phrasing's would be made up)
+    if bool(denied) + bool(ends) == bool(_NOT.search(phrasing)) + bool(_ENDS.search(phrasing)):
+        return offer
+    return "go back to your normal voice" if kind == "voice_set" and "normal" not in clause else ""
+
+
 def _offer_for(text: str, kind: str) -> str:
-    """The words Puck offers back for a kind: "" for one that just reports.
+    """The words Puck offers back for a kind: "" for one that just reports, or when it can't be told which way they
+    want it.
 
     Which way they asked decides it, by the words they used first and how it sounds second. Sound
     alone cannot carry a direction -- "flashlight off please" is one letter from "flashlight on" and
@@ -303,7 +469,7 @@ def _offer_for(text: str, kind: str) -> str:
     said = _words(text)
     phrasing, offer = max(ways, key=lambda way: (len(said & _words(way[0])),
                                                  _sounds_like(text, [way[0]], guard=False)[0]))
-    return offer
+    return _as_asked(text, kind, phrasing, offer)
 
 
 def asked(kind: str) -> tuple[tuple[str, str], ...]:
@@ -345,15 +511,17 @@ def guess(text: str, on_watch: bool = False) -> tuple[str, str, float, str] | No
         return None
     about_them = _THEIR_VOICE.search(said) is not None and _PUCKS_SOUND.search(said) is None
     left_out = (NEVER_ABOUT_THEM if about_them else ONLY_ABOUT_THEM) | \
-        (ONLY_ABOUT_THEM if not _HOW_MUCH.search(said) else frozenset())
+        (ONLY_ABOUT_THEM if not _HOW_MUCH.search(said) else frozenset()) | \
+        (frozenset({"remembered"}) if not _ABOUT_US.search(said) else frozenset())
     mine = [k for k in kinds(on_watch) if k not in left_out]
 
     # Misheard first: the words are nearly right, so this is both cheaper and surer than meaning.
     sounded = sorted(((_sounds_like(said, [p for p, _ in asked(k)]), k) for k in mine), reverse=True)
     if sounded and sounded[0][0][0] >= SOUNDS and sounded[0][0][0] - sounded[1][0][0] >= SOUND_MARGIN:
         (score, phrasing), kind = sounded[0]
-        log.info("%r sounds like %r (%.2f, next %.2f)", said[:60], phrasing, score, sounded[1][0][0])
-        return kind, "sound", score, _offer_for(said, kind)
+        if any(_sounds_like(said, [p])[0] >= SOUNDS and _misheard(said, p) for p, _ in asked(kind)):
+            log.info("%r sounds like %r (%.2f, next %.2f)", said[:60], phrasing, score, sounded[1][0][0])
+            return _found(said, kind, "sound", score)
 
     if not meaning.available():
         return None
@@ -373,4 +541,12 @@ def guess(text: str, on_watch: bool = False) -> tuple[str, str, float, str] | No
     if (score < bar and not clear) or score - second < MARGIN:
         return None
     log.info("%r means %r (%.2f, next %.2f)", said[:60], kind, score, second)
-    return kind, "meaning", score, _offer_for(said, kind)
+    return _found(said, kind, "meaning", score)
+
+
+def _found(said: str, kind: str, why: str, score: float) -> tuple[str, str, float, str] | None:
+    offer = _offer_for(said, kind)
+    if kind in DOES and not offer:
+        log.info("%r is about %s, but it doesn't say which way: nothing offered", said[:60], kind)
+        return None
+    return kind, why, score, offer

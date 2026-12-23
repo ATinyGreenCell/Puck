@@ -41,8 +41,10 @@ patterns, matched against the whole sentence as said (lower case, without "hey P
   only in a skill that says `does=True`: a skill that says it changes nothing can't.
 - `await ask.think("...")` asks the box's model, once, for a short answer. Only with `needs=("brain",)`.
 
-The doors are what a skill is given, not a cell it is locked in: a skill is Python running inside Puck, and could
-reach past them if it were written to. **Your approval is the boundary**, which is why nothing runs without it.
+The doors are what a skill is given, not a cell it is locked in: a skill is Python, and could reach past them if it
+were written to. **Your approval is the boundary**, which is why nothing runs without it, and it counts for what you
+have read: a draft you turned on with a spoken yes, unread, is locked in as well (_confine.py). It can open no file,
+reach no network and start no program, until you read it and approve it with the tool.
 
 **A skill runs beside the conversation, never inside it.** Yours each run in a process of their own (_worker.py),
 started when the skill loads and kept for its next question: Puck hands it the turn and reads back its lines, and
@@ -55,7 +57,8 @@ and run in a thread with an event loop of their own: one that waits, raises or e
 
 Patterns are the one part of yours that runs in Puck's own process, on every sentence, so they are held to what can't
 run away: no repeat over a body that can match two ways without a separator, sentences of at most MATCH_AT_MOST
-characters, and a trial in a process of their own before any is matched here.
+characters, a trial in a process of their own before any is matched here -- and, whatever got through all that, a match
+that takes longer than MATCH_S is stopped, and the sentence goes on without the skill (_within_limit).
 
 **What a skill may not do yet:** keep anything said to it. Deleting for good (forget.py) reads every file Puck keeps,
 so a skill's own store of words would be found and not deleted. What you have Puck keep goes where you can see it:
@@ -105,12 +108,15 @@ _SRC = HERE.parents[1]   # where puck_server is: a skill's own process imports i
 NAME = re.compile(r"[a-z][a-z0-9_]{1,39}")
 RUN_S = 30.0          # a skill that takes longer is stopped: someone is waiting for the answer
 MOST_LINES = 6        # lines one skill may say
-LONGEST_LINE = 400    # characters a line
+LONGEST_LINE = 400    # characters a line: a longer one is said in pieces (_break)
 LONGEST_SAID = 120    # characters in what it says it can do
 REFRESH_S = 5.0       # how often your folder is looked at again, at most
 PROBE_S = 3.0         # your patterns must finish every trial sentence, all of them together, in this long
 TRIAL_AGAIN_S = 60.0  # a pattern that failed its trial is tried again this long after
+TRIED_AGAIN = " (it is tried again in a minute)"
+NOT_APPROVED = "not approved yet"
 MATCH_AT_MOST = 200   # characters of a sentence, said plainly: no skill is asked for in more (and none is matched)
+MATCH_S = 0.02        # of the thread's own time that a skill of yours may take over a sentence (some millionths do)
 LONGEST_FILE = 256 * 1024
 LOAD_S = 15.0         # one of yours whose file takes longer than this to load, in its own process, isn't loaded
 LONGEST_PATTERN = 2000
@@ -120,12 +126,37 @@ LONGEST_QUESTION = 4000   # characters of a question or a system prompt for the 
 # dictation, no protocol to step through, nothing that forgets or deletes.
 DOABLE = frozenset({"timer_set", "timer_cancel", "note", "todo_add", "flashlight", "screen_mode",
                     "screen_brightness", "volume"})
+# Everyday talk at a bench, for the model with the conversation before it: a pattern that matches any of these is made
+# for anything, not for one kind of request. No drafted skill may have one, nor a fix (fixes.wording_problem): a skill
+# drafted to define words took every "What is ...?", "the annealing temperature we settled on" too (an audit,
+# 2026-12-22). Only what no narrow skill is for: "what is an epitope" isn't here, since one for definitions may take it.
+ORDINARY = (
+    "what is the annealing temperature we settled on for those primers", "what is wrong with my gel",
+    "what's the difference between those two", "what are the next two steps after this one",
+    "what do you think of the second one", "what did you say about the buffer a minute ago",
+    "what should i do with the rest of it", "what if i leave it overnight", "what about the other two tubes",
+    "how do i stop rnase degradation", "how do you know that", "how long should i leave it in there",
+    "how much of it is left", "how many of those did i use up", "how did the last one turn out",
+    "why did my ligation fail again", "when should i take them out", "where did i leave the tube rack",
+    "who else was using the centrifuge", "which of the two was better", "is it normal that the pellet is brown",
+    "is that right", "are those two buffers compatible", "was that the right tube", "do i need to keep it on ice",
+    "does it matter if it warms up a bit", "did you get that", "should i use the old aliquot or a new one",
+    "can i leave it on the bench", "tell me what you know about phage lysis", "tell me more about that",
+    "explain why the yield was so low", "give me a moment with this", "show me what you mean by that",
+    "let me think about it for a moment", "i think the second sample is contaminated", "i need a hand with this",
+    "we should do that again tomorrow", "the gel looks a bit smeared", "it still doesn't work",
+    "that's not what i meant", "yes", "yes that one", "no", "no the other one", "okay", "thank you", "never mind", "")
 THINK_SYSTEM = ("You are helping Puck, a voice assistant at a biology lab bench, with one step of a task. Answer in "
                 "plain words, briefly, with no markdown. Never do arithmetic in your head: say what you would need.")
 
 
 def yours_dir() -> Path:
     return Path(os.environ.get("PUCK_SKILLS_DIR") or DATA_DIR / "skills").expanduser()
+
+
+def drafted_file(approvals: Path | None = None) -> Path:
+    """What the night's drafts were when it wrote them (_draft.note_drafted): kept as the approvals are, beside them."""
+    return (approvals or approved_file()).with_name("skills-drafted.json")
 
 
 def approved_file() -> Path:
@@ -136,7 +167,7 @@ def approved_file() -> Path:
 
 _LEAD = re.compile(r"^(?:(?:can|could|would) you |please )?(?:(?:tell|show) me |do you know |i want to know |"
                    r"i'?d like to know |let me know )")
-_TAIL = re.compile(r"(?:[\s,]+(?:right now|right|at the moment|currently|these days|today))+$")
+_TAIL = re.compile(r"(?:[\s,]+(?:right now|(?<!\ball )right|at the moment|currently|these days|today))+$")   # (not "all right")
 
 
 def plain(text: str) -> str:
@@ -157,7 +188,7 @@ def runaway(pattern: str) -> str:
     """'' when a pattern can't take Python exponentially long, otherwise the pattern.
 
     "(?:\\d+ ?)+" tried on a row of digits takes four times as long for every two digits more (the review, 2026-12-20),
-    and nothing can stop a regular expression once it has started. What does that is a repeat -- three times or more,
+    and holds up all of Puck until it is stopped (_within_limit). What does that is a repeat -- three times or more,
     or without end -- whose body can match a stretch in more than one way: a repeat or a choice inside it. Unless the body
     has a part it can't do without that none of those inner parts can match -- the comma in "\\d+(?:, \\d+)*", the
     space in "(?:\\w+ )+" -- in which case there is only one way through, and it runs in a line. That one is left to the
@@ -277,26 +308,63 @@ def runaway(pattern: str) -> str:
         return ""
 
 
+class _TooSlow(Exception):
+    """A skill of yours took more than MATCH_S over a sentence."""
+
+
+_matching: float | None = None   # since when Puck's main thread is matching a skill of yours, in that thread's own time
+
+
+def _late(signum, frame) -> None:
+    # (its own time, not the clock's: on a busy box the clock runs on while the match waits for its turn)
+    global _matching
+    if _matching is not None and time.thread_time() - _matching >= MATCH_S:
+        _matching = None
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        raise _TooSlow
+
+
+def _within_limit(match: Callable, *args):
+    """match(*args), stopped with _TooSlow once it has taken MATCH_S. No check of a pattern can promise that it never
+    runs away, and one that did held up every conversation for seconds, with nothing to stop it (2026-12-22). But a
+    regular expression looks for signals while it works, and an alarm's handler may raise. That holds in the main
+    thread only, which is the one Puck's loop runs in; for any other there is `finishing`."""
+    global _matching
+    if threading.current_thread() is not threading.main_thread():
+        return match(*args)
+    if signal.getsignal(signal.SIGALRM) is not _late:   # (never taken off again: an alarm with no handler ends Puck)
+        signal.signal(signal.SIGALRM, _late)
+    _matching = time.thread_time()
+    signal.setitimer(signal.ITIMER_REAL, MATCH_S, MATCH_S)
+    try:
+        return match(*args)
+    finally:
+        _matching = None
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 _PROBE = r"""
 import json, re, sys
-patterns, examples, cap = json.load(sys.stdin)
+patterns, examples, cap, around = json.load(sys.stdin)
 probes = []
-def add(s):
-    probes.append(s[:cap])
+def add(s):   # (cut in the middle: the end is what doesn't fit the pattern, and has it try every other way)
+    probes.append(s if len(s) <= cap else s[:cap - 3] + s[-3:])
 for e in examples:
     words = e.split() or ["x"]
     add(e)
+    if not around:
+        continue
     add(e * 20 + "!")
     add(" ".join([e] * 20) + " ?")
     add(" ".join(words * 40) + " zzz")
-    for i in range(1, min(len(words), 4) + 1):
+    for i in range(1, min(len(words), 12) + 1):
         add(" ".join(words[:i] * 60) + " !")
         lead = " ".join(words[:i]) + " "
         for tail in ("1" * 190 + " x", "1 " * 95 + "x", "1, " * 64 + "x", "1." * 95 + "x", "a " * 95 + "!",
                      "- " * 95 + "x"):
             add(lead + tail)
 for s in ("1 " * 200, "1" * 200 + " x", "12 " * 80 + "!", ". " * 200, "a" * 200 + "!", "x " * 100 + "?",
-          "what can you " * 30, "the " * 60 + "!", "1, " * 70 + "x", "1." * 100 + "x"):
+          "what can you " * 30, "the " * 60 + "!", "1, " * 70 + "x", "1." * 100 + "x") if around else ():
     add(s)
 for p in patterns:
     c = re.compile(p, re.I)
@@ -309,14 +377,32 @@ print("finished")
 def patterns_finish(skill: "Skill", others: list[str] = ()) -> bool:
     """Do its patterns finish, quickly, on long repeats of its own examples, rows of digits and punctuation, and the
     other skills' examples? Tried in a process of its own, which can be stopped where this one couldn't."""
+    return _trial(skill.patterns, (*skill.examples, *others), around=True)
+
+
+def _trial(patterns: tuple[str, ...], sentences: tuple[str, ...], around: bool) -> bool:
+    """Do these patterns finish on these sentences -- and `around` them, on long ones made of them?"""
     try:
         done = subprocess.run([sys.executable, "-I", "-c", _PROBE],
-                              input=json.dumps([list(skill.patterns), [plain(e) for e in (*skill.examples, *others)],
-                                                MATCH_AT_MOST]),
+                              input=json.dumps([list(patterns), [plain(e) for e in sentences], MATCH_AT_MOST, around]),
                               capture_output=True, text=True, timeout=PROBE_S)
     except (subprocess.TimeoutExpired, OSError):
         return False
     return done.returncode == 0 and done.stdout.strip() == "finished"
+
+
+def finishing(skills: list["Skill"], sentences: list[str]) -> list["Skill"]:
+    """`skills`, less those of yours that may not be matched with these sentences here. In the main thread any may: a
+    match that takes too long is stopped. In another, nothing stops it, and it holds up all of Puck from there as well:
+    so yours go through the sentences in a process of their own first, and one that doesn't finish is left out."""
+    yours = [s for s in skills if s.origin == "yours"]
+    if not yours or threading.current_thread() is threading.main_thread() \
+            or _trial(tuple(p for s in yours for p in s.patterns), tuple(sentences), around=False):
+        return skills
+    late = [s for s in yours if not _trial(s.patterns, tuple(sentences), around=False)]
+    for skill in late:
+        log.warning("your skill %s takes too long over a sentence: passed over for it", skill.name)
+    return [s for s in skills if not any(s is x for x in late)]
 
 
 # ---- the contract ----
@@ -364,11 +450,16 @@ class Skill:
         s = plain(text) if said_plainly is None else said_plainly
         if not s or len(s) > MATCH_AT_MOST:
             return None
-        for pattern in self._compiled:
-            m = pattern.fullmatch(s)
-            if m is not None:
-                return m
-        return None
+        if self.origin != "yours":
+            return self._matched(s)
+        try:
+            return _within_limit(self._matched, s)
+        except _TooSlow:
+            log.warning("your skill %s takes too long over a sentence: passed over for it", self.name)
+            return None
+
+    def _matched(self, s: str) -> re.Match | None:
+        return next((m for pattern in self._compiled if (m := pattern.fullmatch(s)) is not None), None)
 
     def pattern_problems(self) -> list[str]:
         """What is wrong with its patterns as patterns, found without matching anything."""
@@ -473,8 +564,8 @@ class Ask:
         if not self.skill.does:
             raise Refused(f"{self.skill.name} says it changes nothing (does=False), so it can't have Puck do things")
         if isinstance(words, str) and len(words) > LONGEST_ASKED:
-            raise Refused(f"what it asked Puck to do is longer than {LONGEST_ASKED} characters")
-        cmd = commands.parse(words) if isinstance(words, str) else None
+            raise Refused(_TOO_LONG)
+        cmd = commands.parse_one(words) if isinstance(words, str) else None
         if cmd is None:
             raise Refused(f"Puck has no command in {words!r}")
         if cmd.kind not in DOABLE or cmd.then is not None:
@@ -502,12 +593,43 @@ def _quiet(line) -> bool:
 
 
 _SPACES = re.compile(r"\s+")
+_READ_OF_A_LINE = 20_000   # characters
+_MORE = " There's more."
+_TOO_LONG = f"what it asked Puck to do is longer than {LONGEST_ASKED} characters"
+
+
+def _break(line: str, room: int) -> tuple[str, str]:
+    """As much of a line as fits in `room` characters, and the rest of it: up to the end of a sentence, else between two
+    words, but never after a number without its unit. It was cut wherever it was full: "...and plate 10", of 100
+    microliters (an audit, 2026-12-22). Letters without a space in all that are no words: only their beginning."""
+    if len(line) <= room:
+        return line, ""
+    from ..brain import _ENDS_IN_A_NUMBER, _SENTENCE_END, _is_false_end   # (what the voice goes by, "E. coli" too)
+    ends = [m.end() for m in _SENTENCE_END.finditer(line[:room + 1]) if not _is_false_end(line, m)]
+    if ends and ends[-1] > room // 4:
+        return line[:ends[-1]].rstrip(), line[ends[-1]:].lstrip()
+    at = last = line.rfind(" ", 0, room + 1)
+    if last <= 0:
+        return line[:room], line[room:].partition(" ")[2]
+    while at > room // 2 and _ENDS_IN_A_NUMBER.search(line[max(0, at - 40):at]):
+        at = line.rfind(" ", 0, at)
+    if at <= room // 2:   # (numbers all the way: between two of them)
+        at = last
+    return line[:at].rstrip(), line[at:].lstrip()
+
+
+def _and_more(line: str) -> str:
+    """The last line Puck says of an answer that goes on, saying so."""
+    if _quiet(line):
+        return line
+    head, _ = _break(line, LONGEST_LINE - len(_MORE) - 3)
+    return f"{head}{'' if head[-1:] in '.!?' else '...'}{_MORE}"
 
 
 def _clean(value, most: int) -> list[str]:
-    """At most `most` lines of words out of what a skill answered: each cut before it is cleaned, and no more of a list
-    read than that, so a skill answering with megabytes costs nothing to turn away. Line breaks and tabs become
-    spaces ("4000 rpm" and "for 10 minutes" stay two words)."""
+    """At most `most` lines of words out of what a skill answered, a long one in pieces: each cut before it is cleaned,
+    and no more of a list read than that, so a skill answering with megabytes costs nothing to turn away. Line breaks
+    and tabs become spaces ("4000 rpm" and "for 10 minutes" stay two words)."""
     if value is None or most <= 0:
         return []
     if isinstance(value, str):
@@ -520,10 +642,14 @@ def _clean(value, most: int) -> list[str]:
         if not isinstance(line, str):
             log.warning("a skill answered with %s, not words: left unsaid", type(line).__name__)
             continue
-        cut = "".join(ch if ch.isprintable() else " " for ch in line[:LONGEST_LINE * 2])
-        cut = _SPACES.sub(" ", cut).strip()[:LONGEST_LINE]
-        if cut:   # (a quiet line is cut like any other, and stays quiet: it is kept in the conversation all the same)
-            out.append(type(line)(cut) if _quiet(line) else cut)
+        rest = "".join(ch if ch.isprintable() else " " for ch in line[:_READ_OF_A_LINE])
+        rest = _SPACES.sub(" ", rest).strip()
+        if _quiet(line):   # (cut as well, and it stays quiet: it is kept in the conversation all the same)
+            rest, cut = "", rest[:LONGEST_LINE]
+            out += [type(line)(cut)] if cut else []
+        while rest and len(out) < most:
+            cut, rest = _break(rest, LONGEST_LINE)
+            out.append(cut)
         if len(out) >= most:
             break
     return out
@@ -562,6 +688,8 @@ def _still_stuck() -> list[tuple[str, threading.Thread]]:
 
 
 async def _go(skill: Skill, ask: Ask, put: Callable[[object], None]) -> None:
+    """Run the skill and hand over what it says: one line more than Puck says, if there is one, so that perform knows
+    there was more."""
     said = 0
     result = skill.run(ask)
     if inspect.isawaitable(result):
@@ -569,7 +697,7 @@ async def _go(skill: Skill, ask: Ask, put: Callable[[object], None]) -> None:
     if inspect.isasyncgen(result):
         remote = getattr(skill.run, "stop_now", None) is not None
         async for piece in result:
-            for line in _clean(piece, MOST_LINES - said):
+            for line in _clean(piece, MOST_LINES + 1 - said):
                 put(line)
                 said += 1
             if said >= MOST_LINES and not remote:
@@ -579,13 +707,13 @@ async def _go(skill: Skill, ask: Ask, put: Callable[[object], None]) -> None:
         await result.aclose()
     elif inspect.isgenerator(result):
         for piece in result:
-            for line in _clean(piece, MOST_LINES - said):
+            for line in _clean(piece, MOST_LINES + 1 - said):
                 put(line)
                 said += 1
             if said >= MOST_LINES:
                 break
     else:
-        for line in _clean(result, MOST_LINES):
+        for line in _clean(result, MOST_LINES + 1):
             put(line)
 
 
@@ -669,6 +797,7 @@ async def perform(skill: Skill, ask: Ask) -> AsyncIterator[str]:
         return
     deadline = time.monotonic() + RUN_S
     said = 0
+    last = None   # the last line Puck says of it, held until it is known whether there is more
     try:
         while True:
             try:
@@ -680,34 +809,49 @@ async def perform(skill: Skill, ask: Ask) -> AsyncIterator[str]:
                 item = await asyncio.wait_for(lines.get(), left)
             if item is _END:
                 ended = True
+                if last is not None:
+                    yield last
                 break
             if isinstance(item, _Failed):
                 ended = True
                 close()
-                for line in _failure(skill, item):
+                for line in ([last] if last is not None else []) + _failure(skill, item):
                     yield line
                 return
             said += 1
-            yield item
+            if said < MOST_LINES:
+                yield item
+            elif said == MOST_LINES:
+                last = item
+            elif last is not None:
+                last, line = None, _and_more(last)
+                yield line
     except (TimeoutError, asyncio.TimeoutError):
         close()
         if stop_now is None:   # (one of yours is stopped already: its process is gone)
             _stuck.append((skill.name, thread))   # (it goes from the list when its thread ends)
         log.warning("the %s skill took more than %.0f s: %s", skill.name, RUN_S,
                     "stopped" if stop_now is not None else "left to itself")
+        if last is not None:
+            yield last
         yield f"My {skill.called} took too long, so I stopped it."
         return
     finally:
         close()
     if not said:   # it said nothing itself: what Puck said doing what it asked for, a light switched on silently included
-        done = _clean(ask._done, MOST_LINES)
+        done = _clean(ask._done, MOST_LINES + 1)
+        if len(done) > MOST_LINES:
+            done = [*done[:MOST_LINES - 1], _and_more(done[MOST_LINES - 1])]
         for line in done or ["Done." if skill.does else "I've nothing to say to that."]:
             yield line
 
 
 def _failure(skill: Skill, failed: _Failed) -> list[str]:
     if failed.kind == "refused":
-        log.warning("the %s skill was refused: %s", skill.name, (failed.said.strip().splitlines() or [""])[-1][:300])
+        why = (failed.said.strip().splitlines() or [""])[-1]
+        log.warning("the %s skill was refused: %s", skill.name, why[:300])
+        if why.endswith(_TOO_LONG):
+            return [f"My {skill.called} wanted me to do something with more words than I take at once. I didn't do it."]
         return [f"My {skill.called} tried something it isn't allowed to, so I stopped it."]
     if failed.kind == "cancelled":
         log.warning("the %s skill was cancelled", skill.name)
@@ -755,8 +899,9 @@ class _Worker:
     kept for its next question; started again, from the same approved text, when it has ended; stopped outright the
     moment Puck stops waiting for it, or lets go of the skill."""
 
-    def __init__(self, name: str, text: str, path: Path, digest: str) -> None:
+    def __init__(self, name: str, text: str, path: Path, digest: str, confined: bool = True) -> None:
         self.name, self.text, self.path, self.digest = name, text, path, digest
+        self.confined = confined   # shut in before its code runs (_confine.py): nobody has read it
         self.meta: dict | None = None
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()        # the process, and who listens to it
@@ -797,7 +942,8 @@ class _Worker:
                              daemon=True).start()
             # (from a thread of its own: a process that never reads would hold this one forever on a long file)
             threading.Thread(target=self._send, args=(proc, {"op": "load", "name": self.name, "path": str(self.path),
-                                                             "text": self.text}), daemon=True).start()
+                                                             "text": self.text, "confined": self.confined}),
+                             daemon=True).start()
         except RuntimeError as e:   # (no more threads to be had: the process goes, rather than run on unread)
             self.kill(proc)
             raise _WontLoad(f"its process couldn't be looked after: {e}") from None
@@ -822,6 +968,10 @@ class _Worker:
             raise _WontLoad("started again, it said something different about itself than when it was loaded")
         self.kill(proc)
         if msg.get("op") == "failed":
+            if msg.get("kind") == "open":
+                raise _WontLoad("read it, then approve it with the tool, PUCK_TTY=1 tools/puck skills approve "
+                                f"{self.name}: turned on by voice, unread, it may only run shut in, with no files, "
+                                f"network or other programs, and that can't be done here: {msg.get('said', '')}")
             if isinstance(msg.get("trace"), str):
                 log.warning("your skill %s failed to load:\n%s", self.name, msg["trace"][-4000:])
             raise _WontLoad(f"it failed to load: {str(msg.get('said', ''))[:300]}")
@@ -1175,6 +1325,9 @@ def readable(source: bytes) -> tuple[str | None, str]:
         return None, f"it isn't UTF-8 ({e.reason} at byte {e.start})"
     text = text.removeprefix("\ufeff")
     for i, ch in enumerate(text):
+        if ch == "\r" and text[i + 1:i + 2] != "\n":   # (Python starts a new line there: code, after a "comment")
+            line = text.count("\n", 0, i) + 1
+            return None, f"line {line} holds a carriage return on its own, which can hide code behind a comment"
         if ch in "\n\t\r\f" or ch == " " or ch.isascii() and ch.isprintable():
             continue
         cat = unicodedata.category(ch)
@@ -1220,7 +1373,7 @@ def write_approved(approved: dict[str, dict], path: Path | None = None) -> None:
 
 
 @contextmanager
-def _approvals_locked(path: Path | None = None):
+def approvals_locked(path: Path | None = None):
     """One change to the approvals at a time, across processes: the server's voice yes and tools/puck skills approve
     each read them, changed their own entry and wrote them back -- at the same moment, one approval was lost
     (2026-12-21)."""
@@ -1364,7 +1517,10 @@ class Registry:
         mine: list[Skill] = []
         waiting: dict[str, str] = {}
         folder = self.yours
-        for path in sorted(folder.glob("*.py")) if folder is not None and folder.is_dir() else []:
+        files = sorted(folder.glob("*.py")) if folder is not None and folder.is_dir() else []
+        # In the order you approved them: of two that would take one sentence the later isn't loaded, and the one you
+        # have been using goes on. (By their names, a new one had put an older one out without a word: 2026-12-22)
+        for path in sorted(files, key=lambda p: str(approved.get(p.stem, {}).get("at", ""))):
             name = path.stem
             if path.name.startswith(("_", ".")):
                 continue
@@ -1388,7 +1544,7 @@ class Registry:
         if not NAME.fullmatch(name):
             return "its file name isn't a skill name (lower-case letters, digits and _)"
         if entry is None:
-            return "not approved yet"   # (and never read: an unapproved file is nobody's business yet)
+            return NOT_APPROVED   # (and never read: an unapproved file is nobody's business yet)
         try:
             source = read_file(path)
         except (OSError, ValueError) as e:
@@ -1398,11 +1554,11 @@ class Registry:
         text, why = readable(source)
         if text is None:
             return why
-        worker = self._workers.get(name)
-        if worker is None or worker.digest != entry["sha256"] or worker.meta is None:
+        worker, confined = self._workers.get(name), not was_read(entry, text)
+        if worker is None or worker.digest != entry["sha256"] or worker.confined != confined or worker.meta is None:
             # (in a process of its own: its code -- this text, decoded once from the bytes checked against your
             # approval -- never runs in Puck's)
-            worker = _Worker(name, text, path, entry["sha256"])
+            worker = _Worker(name, text, path, entry["sha256"], confined)
             try:
                 worker.start()
             except _WontLoad as e:
@@ -1428,18 +1584,25 @@ class Registry:
             return (f"the pattern {bad[0]!r} has a repeat inside a repeat (or a choice inside one), which can take "
                     "Puck minutes on a long sentence: say it without")
         key = (name, entry["sha256"], skill.patterns, skill.examples)   # (what was tried, not only which file)
+        with self._lock:
+            taught = list(self._routines)
         if key not in self._finished:
-            others = [e for s in (*self._own, *mine) for e in s.examples]
+            others = [e for s in (*self._own, *taught, *mine) for e in s.examples]
             if not patterns_finish(skill, others):
                 self._trial_failed_at = time.monotonic()
                 return (f"a pattern of it didn't finish its trial within {PROBE_S:g} s, so it would freeze Puck "
-                        "mid-conversation (it is tried again in a minute)")
+                        f"mid-conversation{TRIED_AGAIN}")
             self._finished.add(key)
+        # (and those loaded before it on its examples: nothing below is matched for the first time in this process)
+        before = (tuple(p for s in mine for p in s.patterns), skill.examples)
+        if mine and before not in self._finished:
+            if not _trial(*before, around=False):
+                self._trial_failed_at = time.monotonic()
+                return f"a pattern of a skill loaded before it takes too long over its examples{TRIED_AGAIN}"
+            self._finished.add(before)
         problems = skill.problems()
         if skill.name != name:
             problems.append(f"it is called {skill.name!r} inside, and {name!r} outside: make them the same")
-        with self._lock:
-            taught = list(self._routines)
         problems += self._clashes(skill, [*self._own, *taught, *mine])
         return "; ".join(problems)[:500] if problems else ""
 
@@ -1453,9 +1616,11 @@ class Registry:
                 return
             made: list[Skill] = []
             trouble: dict[str, str] = {}
+            taught = routines_mod.read()
             with self._lock:
                 mine = list(self._mine)
-            for routine in routines_mod.read():
+            mine = finishing(mine, [r.trigger for r in taught])
+            for routine in taught:
                 try:
                     skill = routines_mod.as_skill(routine)
                     why = routines_mod.trigger_trouble(routine.trigger) or "; ".join(
@@ -1512,6 +1677,20 @@ class Registry:
     def get(self, name: str) -> Skill | None:
         return next((s for s in self.all() if s.name == name), None)
 
+    def yours_on(self) -> list[Skill]:
+        return [s for s in self.all() if s.origin == "yours"]
+
+    def stopped(self) -> list[tuple[str, str]] | None:
+        """(which, why) for each routine and each approved skill of yours that can't run as things are: a command of
+        Puck's has taken its words since, say. None before the first look at them."""
+        approved = read_approved(self.approved)
+        with self._lock:
+            if self._seen is None or self._routines_seen is None:
+                return None
+            return ([(f"routine {words}", why) for words, why in self.routine_trouble.items()] +
+                    [(f"skill {name.replace('_', ' ')}", why) for name, why in self.waiting.items()
+                     if name in approved and why != NOT_APPROVED and not why.endswith(TRIED_AGAIN)])
+
     def match(self, text: str) -> Skill | None:
         """The skill that answers this sentence, or None. (Puck's own commands have been tried before this.)"""
         if not isinstance(text, str) or not text.strip() or len(text) > MATCH_AT_MOST * 5:
@@ -1519,7 +1698,7 @@ class Registry:
         s = plain(text)
         if not s or len(s) > MATCH_AT_MOST:
             return None
-        return next((skill for skill in self.all() if skill.matches(text, s) is not None), None)
+        return next((skill for skill in finishing(self.all(), [text]) if skill.matches(text, s) is not None), None)
 
     def said_here(self, situation: Situation | None) -> list[tuple[str, str]]:
         """(what it does, how to ask) for each listed skill that can run here: for "what can you do?"."""
@@ -1555,21 +1734,34 @@ def registry() -> Registry:
         return _registry
 
 
-def approve(name: str, source: bytes | None = None, now: datetime | None = None) -> str:
+def was_read(entry: dict, text: str) -> bool:
+    """Was this approval given for a file you had read (tools/puck skills approve shows all of it first), not with a
+    yes said aloud to what Puck said it does? Only then does the skill run with all you may do yourself (_confine.py).
+    Approvals from before this was written down (2026-12-22) don't say: a draft of Puck's is taken to have been turned
+    on by voice, and any other file to have been read, as there was no other way."""
+    if entry.get("how") is None:
+        from ._draft import is_draft   # (it imports this module)
+        return not is_draft(text)
+    return entry["how"] == "read"
+
+
+def approve(name: str, source: bytes | None = None, now: datetime | None = None, how: str = "read") -> str:
     """Approve your skill NAME: these bytes of it (what was shown to you), or its file as it is now. Returns the hash
-    approved. A file that differs from what was approved is not loaded."""
+    approved. A file that differs from what was approved is not loaded. `how`: "read", or "voice" for a yes said aloud
+    to a file nobody has read (was_read)."""
     if not NAME.fullmatch(name):
         raise ValueError(f"{name!r} isn't a skill name")
     digest = file_hash(source if source is not None else read_file(yours_dir() / f"{name}.py"))
-    with _approvals_locked():
+    with approvals_locked():
         approved = read_approved()
-        approved[name] = {"sha256": digest, "at": (now or datetime.now()).isoformat(timespec="seconds")}
+        approved[name] = {"sha256": digest, "at": (now or datetime.now()).isoformat(timespec="microseconds"),
+                          "how": how}
         write_approved(approved)
     return digest
 
 
 def revoke(name: str) -> bool:
-    with _approvals_locked():
+    with approvals_locked():
         approved = read_approved()
         if approved.pop(name, None) is None:
             return False

@@ -41,8 +41,10 @@ STATIC = Path(__file__).resolve().parent / "static"
 FILES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
          "app.css": "text/css; charset=utf-8", "fonts/fredoka-400.woff2": "font/woff2",
          "fonts/fredoka-600.woff2": "font/woff2"}
+# (media-src: the recordings of what Puck heard. Without it no browser played one -- 2026-12-22)
 PAGE_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; "
-               "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+               "media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; "
+               "frame-ancestors 'none'")
 # The page is cross-origin isolated (everything it loads is its own), so the Voice tab's tuner, framed in it, may run
 # its model on several threads: a framed page is isolated only when the page around it is.
 PAGE_ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp"}
@@ -227,6 +229,7 @@ class Shared:
     voice_changed: dict    # {"at": monotonic}: changed in place
     voice_fetching: asyncio.Lock
     readings: dict         # {"kept": (monotonic, the machines' answers)}: changed in place
+    nights: dict           # {a setting for the nights: (when it was changed, what the night before ran with)}: in place
 
 
 def _shared(app: web.Application) -> Shared:
@@ -236,7 +239,7 @@ def _shared(app: web.Application) -> Shared:
     if not isinstance(found, Shared):
         found = Shared(keys=auth.Keys(config.DATA_DIR), door=auth.Doorman(), started=time.time(),
                        forgetting=asyncio.Lock(), voice_changed={"at": float("-inf")}, voice_fetching=asyncio.Lock(),
-                       readings={})
+                       readings={}, nights={})
         ctx.dash_shared = found
     return found
 
@@ -250,6 +253,7 @@ def add_routes(app: web.Application) -> None:
     app["dash_forgetting"] = shared.forgetting
     app["dash_voice_changed"] = shared.voice_changed   # (changed in place: an app's own keys are set before it starts)
     app["dash_readings"] = shared.readings
+    app["dash_nights"] = shared.nights
     for r in ROUTES:
         app.router.add_route(r.method, r.path, _guarded(r))
     app.router.add_get("/dash", _to_page)
@@ -264,8 +268,9 @@ def add_routes(app: web.Application) -> None:
 async def _body(request: web.Request) -> dict:
     try:
         body = await request.json()
+        json.dumps(body, ensure_ascii=False).encode()   # ("\\ud800" is half a character: no file can keep it)
     except (ValueError, LookupError, RecursionError):
-        raise Refused(400, "the body must be a JSON object")
+        raise Refused(400, "the body must be a JSON object, of whole characters")
     if not isinstance(body, dict):
         raise Refused(400, "the body must be a JSON object")
     return body
@@ -436,7 +441,8 @@ def _counts() -> dict:
 async def status(request, who):
     ctx, app = _ctx(request), request.app
     here = {"brain": _brain(ctx), "speech": _speech(ctx), "bodies": _bodies(ctx),
-            "away_listener": app.get("away_runner") is not None}
+            "away_listener": bool(getattr(ctx, "away_listening", False)),
+            "reached_from_away": bool(getattr(ctx, "away_listening", False)) and ctx.away.reached()}
 
     def files() -> dict:
         return {"system": look.system(), "disk": look.disk(_home(request)), "code": look.code(config.SERVER_ROOT),
@@ -447,7 +453,7 @@ async def status(request, who):
                      "news": list(release.headlines[:3]) if release else [], "code": there.pop("code"),
                      "up_s": round(time.time() - app["dash_started"]), "pid": os.getpid(),
                      "unit": there.pop("unit")},
-            **here, **there, "now": datetime.now().isoformat(timespec="seconds")}
+            **here, **there, "now": datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
 @route("GET", "/api/v1/storage", "What each part of Puck's data folder holds, and the notebook (kept a minute; "
@@ -492,7 +498,7 @@ async def notebook_days(request, who):
                 continue
             hist = notebook.NOTEBOOK_DIR / notebook.HISTORY / p.stem
             out.append({"day": p.stem, "entries": len(re.findall(r"(?m)^## ", text)), "bytes": len(text.encode()),
-                        "changed": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"),
+                        "changed": datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds"),
                         "history": len(list(hist.glob("*.md"))) if hist.is_dir() else 0})
         return out
     return {"days": await asyncio.to_thread(make)}
@@ -509,7 +515,8 @@ async def notebook_day(request, who):
             "entries": [{"index": e.index, "heading": e.heading, "text": e.text, "sha": e.sha} for e in entries]}
 
 
-@route("GET", "/api/v1/notebook/search", "Entries with these words in them: ?q=words.")
+@route("GET", "/api/v1/notebook/search", "Entries with all of these words in them, those that have them side by side "
+       "first: ?q=words.")
 async def notebook_search(request, who):
     q = request.query.get("q", "")
     if not q.strip() or len(q) > 200:
@@ -567,7 +574,8 @@ async def _change(request: web.Request, remove: bool) -> dict:
 @route("GET", "/api/v1/notebook/day/{day}/history", "The day's earlier versions of entries changed or taken out.")
 async def notebook_history(request, who):
     day = _day(request.match_info["day"])
-    return {"day": f"{day:%Y-%m-%d}", "versions": await asyncio.to_thread(notebook.history, f"{day:%Y-%m-%d}")}
+    versions = await asyncio.to_thread(notebook.history, f"{day:%Y-%m-%d}")
+    return {"day": f"{day:%Y-%m-%d}", "versions": [{**v, "at": look.in_full(v["at"])} for v in versions]}
 
 
 @route("POST", "/api/v1/notebook/day/{day}/history/put-back", "Put an earlier version back where it was, as an "
@@ -653,19 +661,22 @@ async def memory_forget(request, who):
 
 
 @route("POST", "/api/v1/memory/delete/preview", "What deleting a fact for good would delete: {text, on} -> the "
-                                                "exchanges it was learned from (your words, when) and a confirm key "
-                                                "to delete exactly those. Deletes nothing.", writes=True)
+                                                "exchanges it was learned from (your words, when), the other facts "
+                                                "that go with them, as they were learned from them too, and a confirm "
+                                                "key to delete exactly those. Deletes nothing.", writes=True)
 async def memory_delete_preview(request, who):
     text, on = _fact(await _body(request))
     async with request.app["dash_forgetting"]:
         found = await asyncio.to_thread(_learned_from, text, on)
-    return {"exchanges": [_shown(e) for e in found], "confirm": _key_of(found)}
+        others = await asyncio.to_thread(_others, text, found)
+    return {"exchanges": [_shown(e) for e in found], "facts": others, "confirm": _key_of(found, others)}
 
 
 @route("POST", "/api/v1/memory/delete", "Delete a fact for good: {text, on, confirm} (confirm: the key "
-                                        "/memory/delete/preview gave, for exactly the exchanges it showed). What "
-                                        "was said that it was learned from goes from everywhere Puck keeps it, every "
-                                        "file is checked, and a receipt says so (forget.py). Takes a while.",
+                                        "/memory/delete/preview gave, for exactly the exchanges and the other facts "
+                                        "it showed). What was said that it was learned from goes from everywhere Puck "
+                                        "keeps it, every file is checked, and a receipt says so (forget.py). Takes a "
+                                        "while.",
        writes=True)
 async def memory_delete(request, who):
     body = await _body(request)
@@ -676,68 +687,85 @@ async def memory_delete(request, who):
         if not gone:
             raise Refused(404, "Puck has nothing kept that this fact was learned from (you wrote it, its words were too "
                                "short to tell apart, or what it came from is gone already): forget it instead.")
-        if body.get("confirm") != _key_of(gone):
+        others = await asyncio.to_thread(_others, text, gone)
+        if body.get("confirm") != _key_of(gone, others):
             raise Refused(409, "what it would delete isn't what was shown: preview it again",
-                          exchanges=[_shown(e) for e in gone], confirm=_key_of(gone))
+                          exchanges=[_shown(e) for e in gone], facts=others, confirm=_key_of(gone, others))
+        before = await asyncio.to_thread(memory.read)
         stripped = forget_mod.strip_conversations(gone, ctx)   # here, on the server's own thread
         receipt = await asyncio.to_thread(forget_mod.forget, gone, True, stripped, len(gone))
-        if any(f.text == text for f in await asyncio.to_thread(memory.read)):
+        left = {f.text for f in await asyncio.to_thread(memory.read)}
+        if text in left:
             await asyncio.to_thread(memory.forget_exactly, text, on)
+    went = [f.text for f in before if f.text not in left and f.text != text]
     log.info("dashboard: a fact deleted for good with %d exchange(s): %s", len(gone), receipt.get("verdict"))
-    return {"verdict": receipt.get("verdict"), "said": forget_mod.spoken(receipt),
+    said = forget_mod.spoken(receipt)
+    if went:
+        said += " What else was learned from it went too: " + "; ".join(f'"{t.rstrip(".")}"' for t in went) + "."
+    return {"verdict": receipt.get("verdict"), "said": said, "facts": went,
             "receipt": Path(str(receipt.get("file", ""))).name}
 
 
 MIN_SOURCE_WORDS = 3   # a fact's source shorter than this ("yes", "okay then") could be anyone's, any day
 
 
-def _sources(text: str) -> set[str]:
-    """The words a fact was learned from, as the memory keeps them, long enough to tell one exchange from another."""
-    words = {forget_mod.norm(w) for w in memory.links().get(text, {}).get("from", []) if isinstance(w, str)}
-    return {w for w in words if len(w.split()) >= MIN_SOURCE_WORDS}
-
-
-def _source_days(on: str, sources: set[str]) -> set[date]:
-    """The days to look in: the fact's own and the day before (the nightly memory learns the day before's), and the
-    days the memory's own log says it learned these words on (a fact changed or updated since is dated today, and
-    keeps its old sources: the review found it searching only today and yesterday)."""
-    days = set()
-    try:
-        first = date.fromisoformat(on) if on else None
-    except ValueError:
-        first = None
-    if first is not None:
-        days |= {first, first - timedelta(days=1)}
+def _sources(text: str, on: str) -> list[tuple[dict, datetime | None]]:
+    """What the memory has on what a fact was learned from, each with when it had been learned at the latest: its link
+    (the last dozen words it is from), and its lines in the memory's own log (all of them), those of the facts it took
+    the place of too. Without words that can't be told apart: too short, and nothing says when they were said."""
+    out, chain = [(memory.links().get(text, {}), forget_mod.learned_by(on))], {text}
     try:
         lines = (memory.STATE_DIR / "log.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()[-20000:]
     except OSError:
         lines = []
-    for line in lines:
+    for line in reversed(lines):
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(e, dict) or "added" not in e or not isinstance(e.get("from"), list):
+        if not isinstance(e, dict) or not isinstance(e.get("added"), str) \
+                or forget_mod.fact_text(e["added"]) not in chain:
             continue
-        if {forget_mod.norm(w) for w in e["from"] if isinstance(w, str)} & sources:
+        chain |= {forget_mod.fact_text(f) for f in str(e.get("instead_of") or "").split(" / ")} - {""}
+        try:
+            out.append((e, datetime.fromisoformat(str(e.get("at")))))
+        except ValueError:
+            continue
+    told_apart = [[(w, t) for w, t in memory.said_when(link)
+                   if len(t) > 10 or len(forget_mod.norm(w).split()) >= MIN_SOURCE_WORDS] for link, _ in out]
+    return [({"from": [w for w, _ in said], "when": [[t] for _, t in said]}, by)
+            for said, (_, by) in zip(told_apart, out) if said]
+
+
+def _source_days(sources: list[tuple[dict, datetime | None]]) -> set[date]:
+    """The days to look in: those its words were said on (and the day before, for what began before midnight). Where
+    the memory doesn't say, as it didn't before 2026-12-22, every day kept up to when the fact had been learned: the
+    night's big read learns from weeks, and only the last two days were searched, with the rest called gone."""
+    days = set()
+    for link, by in sources:
+        for _, when in memory.said_when(link):
             try:
-                at = datetime.fromisoformat(str(e.get("at"))).date()
+                days |= {date.fromisoformat(when[:10]) - timedelta(days=n) for n in (0, 1)}
             except ValueError:
-                continue
-            days |= {at, at - timedelta(days=1)}
+                days |= {d for d in forget_mod.days_kept() if by is None or d <= by.date()}
     return days
 
 
 def _learned_from(text: str, on: str) -> list:
     """The exchanges a fact was learned from: where what you said (never what Puck said back) is one of the words it
-    was learned from, on the days it was learned."""
-    sources = _sources(text)
-    if not sources:
-        return []
-    out = []
-    for d in sorted(_source_days(on, sources)):
-        out += [e for e in forget_mod.exchanges(d) if forget_mod.users_own_texts(e) & sources]
+    was learned from, and was said then."""
+    sources, out = _sources(text, on), []
+    for d in sorted(_source_days(sources)):
+        found = forget_mod.exchanges(d)
+        said = forget_mod.Sources(found, [forget_mod.users_own_texts(e) for e in found])
+        out += [found[i] for i in sorted(set().union(*(said.of(link, by) for link, by in sources)))]
     return out
+
+
+def _others(text: str, gone: list) -> list[str]:
+    """The other facts that go with these exchanges: deleting one took others out of the memory, and nothing said so,
+    before or after (2026-12-22)."""
+    return [t for t in forget_mod.facts_from(gone) if t != text]
 
 
 def _shown(e) -> dict:
@@ -745,9 +773,9 @@ def _shown(e) -> dict:
             "said": " ".join(e.said)[:200]}
 
 
-def _key_of(found: list) -> str:
-    """Which exchanges, as a key: a delete goes ahead only for the selection that was shown."""
-    ids = sorted(f"{e.day}|{e.at.isoformat()}|{e.turn}|{forget_mod.norm(e.heard)[:80]}" for e in found)
+def _key_of(found: list, others: list[str]) -> str:
+    """Which exchanges, and which facts go with them, as a key: a delete goes ahead only for what was shown."""
+    ids = sorted(f"{e.day}|{e.at.isoformat()}|{e.turn}|{forget_mod.norm(e.heard)[:80]}" for e in found) + sorted(others)
     return hashlib.sha256("\n".join(ids).encode()).hexdigest()[:24]
 
 
@@ -768,7 +796,22 @@ async def conversations(request, who):
     return {"conversations": out}
 
 
-@route("GET", "/api/v1/receipts", "Receipts of what was deleted for good, and how it was checked (never the words).")
+def _still_there(found: dict) -> dict:
+    """What a check of a deletion found that should have gone, and what it couldn't read: files and line numbers, never
+    the words ("I deleted it, but my check still found some of it. The receipt says where", and nothing showed where)."""
+    left: dict[str, list[int]] = {}
+    for x in found.get("left_behind") or found.get("found") or []:   # (a reset's are files' names alone)
+        where, line = (x.get("where"), x.get("line")) if isinstance(x, dict) else (x, 0)
+        lines = left.setdefault(str(where), [])
+        if line and line not in lines and where != "the system journal":   # (its numbers count the check's own reading)
+            lines.append(line)
+    read = found.get("checked") if isinstance(found.get("checked"), dict) else found
+    return {"left_behind": [{"where": where, "lines": lines} for where, lines in left.items()],
+            "unread": [str(name) for name in read.get("unreadable") or []]}
+
+
+@route("GET", "/api/v1/receipts", "Receipts of what was deleted for good, and how it was checked: anything still found "
+                                  "by its file and lines (never the words).")
 async def receipts(request, who):
     def make() -> list[dict]:
         out = []
@@ -784,14 +827,15 @@ async def receipts(request, who):
             except Exception:  # noqa: BLE001 -- an older receipt's shape
                 said = ""
             out.append({"name": p.name, "verdict": r.get("verdict"), "said": said,
-                        "when": r.get("made") or r.get("when") or r.get("at") or p.stem,
-                        "deleted": (r.get("deleted") or {}).get("count") if isinstance(r.get("deleted"), dict) else None})
+                        "when": look.in_full(r.get("made") or r.get("when") or r.get("at") or p.stem),
+                        "deleted": (r.get("deleted") or {}).get("count") if isinstance(r.get("deleted"), dict) else None,
+                        **_still_there(r)})
         return out
     return {"receipts": await asyncio.to_thread(make)}
 
 
-@route("POST", "/api/v1/receipts/check", "Check a receipt again now: {name}. Reads every file: takes a while.",
-       writes=True)
+@route("POST", "/api/v1/receipts/check", "Check a receipt again now: {name}. Reads every file: takes a while. Says where "
+                                         "anything is still found, as the list of receipts does.", writes=True)
 async def receipt_check(request, who):
     name = (await _body(request)).get("name")
     if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,120}\.json", name):
@@ -801,18 +845,31 @@ async def receipt_check(request, who):
         raise Refused(404, "no such receipt")
     async with request.app["dash_forgetting"]:
         result = await asyncio.to_thread(forget_mod.verify, path)
-    return {"verdict": result.get("verdict"), "why": result.get("why", "")}
+    return {"verdict": result.get("verdict"), "why": result.get("why", ""), **_still_there(result)}
 
 
 # ---- settings ----
 
-def _tuned(home: Path) -> list[dict]:
-    saved = config.read_overrides(home / "settings.json", quiet=True)
+def _has_run_since(job: str, at: float) -> bool:
+    """Whether this nightly job has begun since then (False when systemd doesn't say)."""
+    try:
+        return any(j["unit"] == job and j["last"] and datetime.fromisoformat(j["last"]).timestamp() > at
+                   for j in look.nightly())
+    except ValueError:   # (an older systemd's own way of writing a time)
+        return False
+
+
+def _tuned(request: web.Request) -> list[dict]:
+    saved = config.read_overrides(_home(request) / "settings.json", quiet=True)
     out = []
     for t in config.TUNABLES:
         from_env = config.FROM_ENV.get(t.key)
         value = saved[t.key] if t.key in saved else t.value(from_env)
         running = t.value(os.environ.get(t.key) if t.takes == "now" else config.AT_START.get(t.key))
+        if t.takes == "night" and t.key in request.app["dash_nights"]:
+            # A job is a process of its own, which reads the settings as it starts: once it has, nothing waits any more.
+            at, before = request.app["dash_nights"][t.key]
+            running = value if _has_run_since(t.job, at) else before
         out.append({"key": t.key, "name": t.name, "kind": t.kind, "about": t.about, "on": t.on, "off": t.off,
                     "low": t.low, "high": t.high, "unit": t.unit, "takes": t.takes, "default": t.value(t.default),
                     "puck_env": None if from_env is None else t.value(from_env), "saved": saved.get(t.key),
@@ -826,7 +883,17 @@ def _effect(t: config.Tunable, value) -> str:
     return f"{t.name}: {value:g} {t.unit}".strip()
 
 
+def _older_days(files: list[Path], what: str) -> str:
+    """What fewer days of log do to those there are ("; 18 older ones deleted"), and nothing when none is older."""
+    n = len({p.stem[-10:] for p in files})   # (a day has the server's file, and the nightly jobs' beside it)
+    return f"; {n} older {'one' if n == 1 else 'ones'} {what}" if n else ""
+
+
 _TAKES = {"now": "at once", "restart": "the next time Puck starts", "night": "at the nightly jobs' next run"}
+
+
+def _when(t: config.Tunable) -> str:
+    return t.when or _TAKES[t.takes]
 
 
 def _checked(body: dict) -> tuple[config.Tunable, object]:
@@ -859,7 +926,7 @@ async def settings(request, who):
         only_me = await asyncio.to_thread(lambda: {"available": vp.available(), "known": bool(vp.known),
                                                    "on": bool(vp.only_them), "said": vp.describe()})
     unit = await asyncio.to_thread(look.restarts)
-    return {"tunables": await asyncio.to_thread(_tuned, _home(request)),
+    return {"tunables": await asyncio.to_thread(_tuned, request),
             "personality": {"humor": persona.humor, "honesty": persona.honesty} if persona is not None else None,
             "voice": voice, "only_me": only_me,
             "restart": {"possible": unit["possible"], "unit": unit["unit"],
@@ -871,9 +938,12 @@ async def settings(request, who):
 @route("POST", "/api/v1/settings/preview", "What a change would do, without making it: {key, value}.", writes=True)
 async def settings_preview(request, who):
     t, value = _checked(await _body(request))
-    state = next(s for s in await asyncio.to_thread(_tuned, _home(request)) if s["key"] == t.key)
+    state = next(s for s in await asyncio.to_thread(_tuned, request) if s["key"] == t.key)
     to = t.value(config.FROM_ENV.get(t.key)) if value is None else value
-    return {"key": t.key, "from": state["value"], "to": to, "effect": _effect(t, to), "takes": _TAKES[t.takes],
+    effect = _effect(t, to)
+    if t.key == "PUCK_LOG_DAYS":
+        effect += _older_days(await asyncio.to_thread(privlog.older, to), "will be deleted for good")
+    return {"key": t.key, "from": state["value"], "to": to, "effect": effect, "takes": _when(t),
             "restart_needed": t.takes == "restart" and to != state["running"], "back_to_puck_env": value is None}
 
 
@@ -882,10 +952,13 @@ async def settings_preview(request, who):
 async def settings_save(request, who):
     t, value = _checked(await _body(request))
     path = _home(request) / "settings.json"
+    before = next(s for s in await asyncio.to_thread(_tuned, request) if s["key"] == t.key)["running"]
     try:
         await asyncio.to_thread(config.save_override, t.key, value, path)
     except OSError as e:
         raise Refused(500, f"it couldn't be saved ({type(e).__name__})")
+    if t.takes == "night":
+        request.app["dash_nights"][t.key] = (time.time(), before)
     if t.takes == "now":
         if value is not None:
             os.environ[t.key] = t.encoded(value)
@@ -894,8 +967,11 @@ async def settings_save(request, who):
         else:
             os.environ[t.key] = config.FROM_ENV[t.key]
     log.info("dashboard: %s set to %s (%s)", t.key, "puck.env's" if value is None else value, t.takes)
-    state = next(s for s in await asyncio.to_thread(_tuned, path.parent) if s["key"] == t.key)
-    return {**state, "effect": _effect(t, state["value"]), "takes": _TAKES[t.takes]}
+    state = next(s for s in await asyncio.to_thread(_tuned, request) if s["key"] == t.key)
+    effect = _effect(t, state["value"])
+    if t.key == "PUCK_LOG_DAYS":   # (the log itself looks once a day: what was to be gone stayed until after midnight)
+        effect += _older_days(await asyncio.to_thread(privlog.prune), "deleted")
+    return {**state, "effect": effect, "takes": _when(t)}
 
 
 @route("POST", "/api/v1/settings/personality", "Puck's humor and honesty, 0-100: {humor?, honesty?}. At once.",
@@ -976,7 +1052,7 @@ async def restart(request, who):
 
 def _machine(m: machines.Machine) -> dict:
     return {"id": m.id, "called": m.called, "kind": m.kind, "address": m.address, "scopes": list(m.scopes),
-            "names": list(m.names), "enrolled": m.enrolled}
+            "names": list(m.names), "enrolled": look.in_full(m.enrolled)}
 
 
 @route("GET", "/api/v1/machines", "Your machines: how Puck reaches each and what it may do, whether it stands "
@@ -985,14 +1061,18 @@ def _machine(m: machines.Machine) -> dict:
 async def machines_list(request, who):
     from ..machines import prints, sticks
     found = await asyncio.to_thread(machines.read)
-    waiting = await asyncio.to_thread(prints.waiting)
+    kept = await asyncio.to_thread(prints.kept)
     return {"machines": [_machine(m) for m in found], "standing_down": machines.standing_down(),
             "sticks": [{"stick": s["stick"], "fw": s["fw"], "since": s["since"], "devices": s["devices"]}
                        for s in sticks.status()],
             # (shown, never started from here: a print starts by voice, on your own watch, after "Is the bed clear?")
             "prints_waiting": [{"name": j.name, "called": j.called, "printer": j.printer, "minutes": j.minutes,
                                 "grams": j.grams, "material": j.material, "nozzle": j.nozzle, "model": j.model,
-                                "staged": j.staged, "sha": j.sha} for j in waiting]}
+                                "staged": look.in_full(j.staged), "sha": j.sha}
+                               for j in kept if not j.sent or j.going_to],
+            # (sent to a printer, and nobody can say whether it started: prints.doubt)
+            "prints_in_doubt": [{"name": j.name, "called": j.called, "sent": look.in_full(j.sent)}
+                                for j in kept if j.sent and not j.going_to]}
 
 
 @route("GET", "/api/v1/machines/status", "How each machine is, asked of the machine itself (kept a minute; "
@@ -1032,10 +1112,10 @@ async def machines_stand_down(request, who):
 async def skills_list(request, who):
     def make() -> dict:
         reg = skills.registry()
-        approved = skills.read_approved()
+        approved = {name: look.in_full(a.get("at", "")) for name, a in skills.read_approved().items() if a}
         return {"skills": [{"name": s.name, "said": s.said, "origin": s.origin, "does": s.does, "needs": list(s.needs),
                             "examples": list(s.examples[:4]), "file": Path(s.file).name if s.file else "",
-                            "approved": (approved.get(s.name) or {}).get("at", "") if s.origin == "yours" else ""}
+                            "approved": approved.get(s.name, "") if s.origin == "yours" else ""}
                            for s in reg.all()],
                 "waiting": [{"name": k, "why": v} for k, v in sorted(getattr(reg, "waiting", {}).items())]}
     return await asyncio.to_thread(make)
@@ -1064,9 +1144,9 @@ async def fixes_list(request, who):
         for f in reversed(fixes.all_fixes()):
             seen = f.for_watch()
             out.append({"id": f.id, "state": f.state, "title": f.title, "heard": f.heard, "does": f.does,
-                        "meant": f.meant, "made": f.made, "said_on": f.day, "decided": f.decided,
-                        "shipped": f.shipped, "undone": f.undone, "why": f.why, "changed": seen.get("changed"),
-                        "checked": seen.get("checked")})
+                        "meant": f.meant, "said_on": f.day, "why": f.why, "changed": seen.get("changed"),
+                        "checked": seen.get("checked"),
+                        **{k: look.in_full(getattr(f, k)) for k in ("made", "decided", "shipped", "undone")}})
         return out
     return {"fixes": await asyncio.to_thread(make), "approve_on": "the watch"}
 

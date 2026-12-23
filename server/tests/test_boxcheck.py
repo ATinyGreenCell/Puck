@@ -119,6 +119,23 @@ class TheBox(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await box.look(session, None))
         self.assertIsNone(box.took_it_back_at)
 
+    async def test_nobody_s_model_is_thrown_off_for_nobody(self):
+        """A restart of Puck at night, another program at work on the box: Puck read its prompt ahead, found no room,
+        and took the box, with nobody there to ask it anything or to be told."""
+        box = await self.serve(["tiiny/Qwen/Qwen3.8-27B:latest"])
+        self.assertFalse(await box.in_the_background(self.session, None, asked=False))
+        self.assertEqual((self.loads, self.resident), ([], ["tiiny/Qwen/Qwen3.8-27B:latest"]))
+        self.assertIsNone(box.took_it_back_at)
+        self.assertEqual(box.knows_a_squatter(), "Qwen3.8-27B", "whose it is can be said")
+
+    async def test_a_question_that_fails_during_such_a_look_still_gets_its_own(self):
+        box = await self.serve(["tiiny/Qwen/Qwen3.8-27B:latest"])
+        box.in_the_background(self.session, None, asked=False)
+        theirs = box.in_the_background(self.session, None)
+        self.assertIs(box.in_the_background(self.session, None, asked=False), theirs)
+        self.assertTrue(await theirs)
+        self.assertEqual(self.resident, ["tiiny/Qwen/Qwen4-35B-A3B"])
+
     async def test_never_while_puck_s_own_brain_is_answering(self):
         import time
         box = await self.serve(["tiiny/Qwen/Qwen3.8-27B:latest"])
@@ -175,6 +192,19 @@ class WhatPuckSays(unittest.IsolatedAsyncioTestCase):
         await brain.box._working      # (this bridge refuses every load, so the mending itself cannot finish)
         self.assertEqual(brain.box.squatter, "Qwen3.8-27B", "the look never saw whose model it was")
         self.assertIsNotNone(brain.box.took_it_back_at, "it saw the squatter and did nothing")
+
+    async def test_the_question_that_has_the_box_taken_back_is_told_so(self):
+        """...once the read-ahead, which only looks, has seen whose model is there."""
+        brain = await self.brain(text='{"error": "cannot allocate 134217728 bytes of model slot state"}')
+        await brain.warm()
+        await brain.box._working
+        self.assertEqual((self.asked, brain.box.took_it_back_at), ("m", None), "nobody has asked anything yet")
+        said = [s async for s in brain.reply(Conversation(), "What time is it in Paris?")]
+        self.assertEqual(said, [boxcheck.TAKING_IT_BACK])
+        await brain.box._working
+        self.assertIsNotNone(brain.box.took_it_back_at)
+        said = [s async for s in brain.reply(Conversation(), "What time is it in Paris?")]
+        self.assertIn("no room for my brain", said[0], "tried just now, and not again for a while")
 
     async def test_a_plain_failure_says_so_while_the_look_runs(self):
         brain = await self.brain(text="busy")

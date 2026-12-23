@@ -85,7 +85,8 @@ class WhatCounts(unittest.TestCase):
             self.assertNotEqual(self.kind(q), "weather", q)
 
     def test_what_they_asked_for(self):
-        for q, what in (("is it going to rain tomorrow", "rain"), ("will it snow tonight", "rain"),
+        for q, what in (("is it going to rain tomorrow", "rain"), ("will it snow tonight", "snow"),
+                        ("will it be dry", "dry"),
                         ("is it windy out there", "wind"), ("when is sunset", "sun"),
                         ("do I need an umbrella", "rain"), ("what's the weather like", "")):
             self.assertEqual(parse(q).label, what, q)

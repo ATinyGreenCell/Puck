@@ -11,6 +11,7 @@ Nothing here asks the box's model anything.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import threading
@@ -22,7 +23,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .. import forget, privlog, review
-from . import Refused, _body, _cookies, _day, _keys, route
+from . import Refused, _body, _cookies, _day, _keys, look, route
 
 LOOK_S = 1.0          # how often the live stream looks at the log
 BEAT_S = 15.0         # a comment line this often, so nothing between here and the page closes a quiet stream
@@ -30,7 +31,7 @@ MOST_STREAMS = 6      # live streams open at once, every listener's together: ne
 ENDING_S = 2.0        # a stream that made way has this long to say so, before its connection is let go
 KEEP_DAYS = 4         # days kept worked out (today, and a few being looked back at)
 TURN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
-CLIP = re.compile(r"\d{6}-[\d.]+s\.wav")
+CLIP = re.compile(r"\d{6}-[\d.]+s(?:-\d+)?\.wav")   # ("-1": a second one of the same second, audio_archive.create_new)
 _BODY = re.compile(r"this body: (\w+)")
 TITLES = {key: title for key, title, _ in review.SECTIONS}
 _cache: dict[date, tuple[tuple, list[dict]]] = {}
@@ -93,12 +94,25 @@ def _body_of(device: str, bodies: dict[str, str]) -> str:
     return "puck" if device else ""
 
 
-def _shown(t: review.Turn, day: date, section: str, note: str, bodies: dict[str, str],
+def _ids(turns: list[review.Turn]) -> list[str]:
+    """An id for each exchange: its turn's, and a number behind it for any but the turn's first. Every piece of a lab
+    entry being dictated is of one turn, and with one id between them they took one another's place on the page, live:
+    of four said, only the last was there (2026-12-22). (Its flag still goes by the turn.)"""
+    out, seen = [], {}
+    for t in turns:
+        turn = t.turn or f"{t.at:%H%M%S}"
+        seen[turn] = n = seen.get(turn, 0) + 1
+        out.append(turn if n == 1 else f"{turn}-{n}")
+    return out
+
+
+def _shown(t: review.Turn, eid: str, day: date, section: str, note: str, bodies: dict[str, str],
            flagged: dict[str, dict]) -> dict:
+    flag = flagged.get(t.turn)
     # (its day is the log's it came from, where its recording and its flag are: a page reckoning the day by its own
     # clock sent them to the wrong one past midnight, or from another time zone -- the audit, 2026-12-21)
-    return {"id": t.turn or f"{t.at:%H%M%S}", "turn": t.turn, "day": f"{day:%Y-%m-%d}",
-            "at": t.at.isoformat(timespec="seconds"),
+    return {"id": eid, "turn": t.turn, "day": f"{day:%Y-%m-%d}",
+            "at": look.in_full(t.at.isoformat(timespec="seconds")),
             "time": f"{t.at:%H:%M:%S}", "body": _body_of(t.device, bodies), "heard": t.heard,
             "speech_s": round(t.speech_s, 1), "level_db": round(t.level_db), "route": t.route, "command": t.command,
             "searches": t.searches[:5], "notes_searched": t.own, "said": t.said,
@@ -110,7 +124,7 @@ def _shown(t: review.Turn, day: date, section: str, note: str, bodies: dict[str,
             "errors": [review._hidden(e)[:200] for e in t.errors][:5],
             "audio": Path(t.audio).name if t.audio else "",
             "trouble": section, "trouble_title": TITLES.get(section, ""), "trouble_note": note,
-            "flag": flagged.get(t.turn)}
+            "flag": {**flag, "at": look.in_full(flag["at"])} if flag else None}
 
 
 def day_turns(day: date) -> list[dict]:
@@ -140,7 +154,7 @@ def day_turns(day: date) -> list[dict]:
             if 0 <= (line.at - at).total_seconds() <= 10:
                 bodies.setdefault(line.device, kind)
     flagged = review.flags(day)
-    out = [_shown(t, day, *review.classify(t), bodies, flagged) for t in d.turns]
+    out = [_shown(t, eid, day, *review.classify(t), bodies, flagged) for t, eid in zip(d.turns, _ids(d.turns), strict=True)]
     out.reverse()
     with _cache_lock:
         # (read before a deletion let go of every day kept, and put away after it, a day held the deleted words in
@@ -150,6 +164,19 @@ def day_turns(day: date) -> list[dict]:
             while len(_cache) > KEEP_DAYS:
                 _cache.pop(min(_cache))
     return out
+
+
+def _as_of(day: date) -> tuple[tuple, list[dict]]:
+    """The day's exchanges, and its signature from before they were read: what is written down meanwhile makes it another
+    one. Taken after, an exchange heard in between was never sent to a page, live, until something else was said
+    (2026-12-22)."""
+    sig = _signature(day)
+    return sig, day_turns(day)
+
+
+def _mark(sig: tuple) -> str:
+    """A signature as a page is given it, to say how far it has got."""
+    return hashlib.sha256(repr(sig).encode()).hexdigest()[:16]
 
 
 def forget_cache() -> None:
@@ -188,13 +215,16 @@ def days() -> list[str]:
                                              "the wait for the first word, the night review's verdict, the recording.")
 async def conversations_turns(request, who):
     day = _day(request.query["day"]) if request.query.get("day") else date.today()
-    turns, kept = await asyncio.gather(asyncio.to_thread(day_turns, day), asyncio.to_thread(days))
-    return {"day": f"{day:%Y-%m-%d}", "today": f"{date.today():%Y-%m-%d}", "turns": turns, "days": kept}
+    (sig, turns), kept = await asyncio.gather(asyncio.to_thread(_as_of, day), asyncio.to_thread(days))
+    return {"day": f"{day:%Y-%m-%d}", "today": f"{date.today():%Y-%m-%d}", "turns": turns, "days": kept,
+            "as_of": _mark(sig)}
 
 
 @route("GET", "/api/v1/conversations/live", "Today's exchanges as they happen (Server-Sent Events): an event \"turn\" "
                                             "each time one is heard or more of it is written down, and \"gone\" with "
-                                            "the ids of any deleted for good.", stream=True)
+                                            "the ids of any deleted for good. ?since=AS_OF, as the day's exchanges gave "
+                                            "it: anything from after that comes too, and \"ready\" (again at midnight) "
+                                            "has the day and the ids of all that is there.", stream=True)
 async def conversations_live(request, who):
     me = _Stream(who=str((who or {}).get("session") or "token"), since=time.monotonic(), transport=request.transport)
     _make_way(me)
@@ -211,11 +241,21 @@ async def conversations_live(request, who):
         # page that comes back says so (Last-Event-ID; ?back=1 from a page that had to make its EventSource again): it
         # is sent the whole day. A page that has just asked for the day's exchanges has them already.
         back = request.headers.get("Last-Event-ID") is not None or request.query.get("back") == "1"
-        if not back:
-            for t in await asyncio.to_thread(day_turns, day):   # (what is there now: the page has it already)
-                sent[t["id"]] = json.dumps(t, sort_keys=True)
-        await resp.write(f"id: {day:%Y-%m-%d}\nevent: ready\ndata: {{}}\n\n".encode())
-        last, quiet = (None if back else await asyncio.to_thread(_signature, day)), 0.0
+        # What was deleted for good while it was away never came either: it stayed on the page, words and all, once that
+        # was "live" again (2026-12-22). A page that says since when it has them is told what there is, and takes off
+        # what isn't among it; and it is sent the day when more was written down before this stream was open.
+        since = request.query.get("since")
+
+        def ready(turns: list[dict]) -> bytes:
+            there = json.dumps({"day": f"{day:%Y-%m-%d}", "ids": [t["id"] for t in turns]}) if since is not None else "{}"
+            return f"id: {day:%Y-%m-%d}\nevent: ready\ndata: {there}\n\n".encode()
+        last, turns = await asyncio.to_thread(_as_of, day)
+        if back or (since is not None and since != _mark(last)):
+            last, sent = None, {t["id"]: "" for t in turns}
+        else:   # (the page has it already)
+            sent = {t["id"]: json.dumps(t, sort_keys=True) for t in turns}
+        await resp.write(ready(turns))
+        quiet = 0.0
         while True:
             try:
                 await asyncio.wait_for(me.ended.wait(), LOOK_S)
@@ -230,12 +270,17 @@ async def conversations_live(request, who):
             if request.transport is None or request.transport.is_closing():
                 break
             quiet += LOOK_S
-            if date.today() != day:   # (midnight: a new day's log)
-                day, sent = date.today(), {}
+            midnight = date.today() != day
+            if midnight:   # (a new day's log)
+                day = date.today()
+                _, turns = await asyncio.to_thread(_as_of, day)
+                last, sent = None, {t["id"]: "" for t in turns}
             sig, still = await asyncio.to_thread(lambda: (_signature(day), _signed_in(request)))
             if not still:   # (said, so that the page doesn't come back: it would be turned away)
                 await resp.write(b'event: ended\ndata: {"signed_out": true}\n\n')
                 break
+            if midnight and since is not None:   # (or yesterday's stay on the page, among today's)
+                await resp.write(ready(turns))
             if sig != last:
                 last = sig
                 turns = await asyncio.to_thread(day_turns, day)
@@ -272,12 +317,11 @@ async def conversations_audio(request, who):
     if not CLIP.fullmatch(name):
         raise Refused(400, "not a recording's name")
     path = review.AUDIO_DIR / f"{day:%Y-%m-%d}" / name
-    try:
-        body = await asyncio.to_thread(path.read_bytes)
-    except FileNotFoundError:
-        raise Refused(404, "that recording isn't kept (deleted, or past the archive's 2 GB)") from None
-    return web.Response(body=body, content_type="audio/wav",
-                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    if not await asyncio.to_thread(path.is_file):
+        raise Refused(404, "that recording isn't kept (deleted, or past the archive's 2 GB)")
+    # (in parts, when a part is asked for: an iPhone asks for the first two bytes, and plays nothing when it gets it all)
+    return web.FileResponse(path, headers={"Content-Type": "audio/wav", "Cache-Control": "no-store",
+                                           "X-Content-Type-Options": "nosniff"})
 
 
 def _flag_args(body: dict) -> tuple[date, str]:
@@ -287,8 +331,9 @@ def _flag_args(body: dict) -> tuple[date, str]:
     return day, turn
 
 
-@route("POST", "/api/v1/conversations/flag", "Flag an exchange for that night's review: {day, turn, note} (note: why, "
-                                             "may be empty). It is listed under \"Flagged by you\".", writes=True)
+@route("POST", "/api/v1/conversations/flag", "Flag an exchange for tonight's review: {day, turn, note} (note: why, may "
+                                             "be empty). It is listed under \"Flagged by you\", one of an earlier day "
+                                             "under \"Flagged by you, of earlier days\".", writes=True)
 async def conversations_flag(request, who):
     body = await _body(request)
     day, turn = _flag_args(body)

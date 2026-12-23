@@ -43,10 +43,10 @@ ABILITIES: tuple[Ability, ...] = (
             (), group="bench"),   # the brain's calculators, not a command: see labcalc.py and quickparse.py
     Ability("write in your lab notebook, go on with an entry that was cut off, and read the last one back",
             "note that the gel ran at 120 volts",
-            ("note", "note_start", "note_go_on", "note_read"), group="bench"),
+            ("note", "note_that", "note_start", "note_go_on", "note_read"), group="bench"),
     Ability("remember things about your work for good, and learn some by myself each night",
             "remember that my lettuce is in tray 4",
-            ("remember", "unremember", "remembered"), group="finding"),
+            ("remember", "remember_that", "unremember", "remembered"), group="finding"),
     Ability("keep your to-do list", "add fresh ampicillin to my to-do list",
             ("todo_add", "todo_ask", "todo_done", "todo_read", "todo_remove"), group="bench"),
     Ability("learn routines: you say a few words, and I do the steps you taught me",
@@ -157,6 +157,9 @@ INTERNAL = frozenset({
     "note_leave",        # "no", to going on with one
     "abilities",         # this list itself
     "repeat",            # "say that again": the last answer once more
+    "not_done",          # what was asked in the same breath and isn't done: said, never left out
+    "note_delete",       # taking a note out again, which Puck can't: it says where that's done
+    "hold_on",           # "just a second", to a question of Puck's: it waits
     "meant_offer",       # "did you mean the flashlight?", when nothing parsed (meant.py)
 })
 

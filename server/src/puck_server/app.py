@@ -3,12 +3,14 @@
 import asyncio
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
 import re
 import secrets
 import socket
+import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +33,7 @@ from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings
 from .lookup import Web
 from .session import ENTRY_REMEMBERED, GREETINGS, Session  # noqa: F401 (GREETINGS: the ones tests check are cached)
-from .session import drop_print_offer
+from .session import drop_print_offer, keep_note, write_unsaved
 from .speech import TextToSpeech, make_stt
 from .tiiny_brain import LOOKING, LOOKING_HERE, TiinyBrain
 
@@ -51,12 +53,15 @@ DEVICES_FILE = DATA_DIR / "devices.json"
 CONVERSATIONS_FILE = DATA_DIR / "conversations.json"  # what was said lately, so a restart isn't the end of it
 # What a message is marked as, kept with it through a restart. Each decides something:
 #   own       it read out their notes, list or memory (their words never word a web search);
+#   from_theirs  it was answered with their notes still in view, so its answer may say something out of them;
 #   dictated  it is a lab entry they spoke into the notebook, which is not a question they asked and
 #             must not word a search either (Conversation.their_words). Only `own` used to be kept, so
 #             every restart of the server took the mark off an entry made that day and gave its words
 #             back to the search: eleven restarts on 2026-12-18 alone;
-#   quiet     it was done and not said (session.Quietly), so "repeat that" passes over it.
-KEPT_MARKS = ("own", "dictated", "quiet")
+#   quiet     it was done and not said (session.Quietly), so "repeat that" passes over it;
+#   untold    it was done as the connection went, or an alert came, before they were answered: said when they are
+#             back, or behind the alert (Session._tell_of_unsaved).
+KEPT_MARKS = ("own", "from_theirs", "dictated", "quiet", "untold")
 # One Puck across its bodies (the puck, the watch): one conversation. PUCK_UNIFIED=0: one each.
 UNIFIED = os.environ.get("PUCK_UNIFIED", "1") != "0"
 UNIFIED_KEY = "puck"
@@ -94,6 +99,7 @@ VOICE_RETRY_S = 60  # how often to retry speech models that failed to load
 
 TTS_CACHE_SIZE = 128
 MAX_DEVICES = 16          # devices.json entries: a LAN client can't grow it without bound
+MAX_DEVICE_ID = 64        # characters
 MAX_SNAPSHOTS = 20        # screenshots kept in data/snapshots
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -262,7 +268,7 @@ def _clean_record(info) -> dict | None:
     clean = {"board": info["board"]}
     for key in ("elf_sha256", "assets_sha256", "ip", "version"):
         if isinstance(info.get(key), str):
-            clean[key] = info[key]
+            clean[key] = info[key][:64]
     offer = info.get("offer")
     if isinstance(offer, dict) and isinstance(offer.get("elf"), str):
         clean["offer"] = {"elf": offer["elf"], "tries": _count(offer.get("tries")),
@@ -291,6 +297,46 @@ def _clean_net(net) -> dict | None:
     if isinstance(net.get("at"), int) and not isinstance(net.get("at"), bool):
         clean["at"] = net["at"]
     return clean or None
+
+
+_SAVES = itertools.count(1)   # each save of devices.json has a number, and none goes over one asked for after it
+_SAVING = threading.Lock()
+_saved = 0
+
+
+def _write_devices(number: int, text: str) -> bool:
+    """Context.save_devices, from any thread."""
+    global _saved
+    tmp = DEVICES_FILE.with_suffix(".json.tmp")
+    with _SAVING:
+        if number < _saved:
+            return True
+        _saved = number
+        try:
+            with open(tmp, "w") as f:
+                f.write(text + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, DEVICES_FILE)
+            return True
+        except OSError as e:
+            log.error("couldn't save %s (%s): update bookkeeping is in memory only", DEVICES_FILE, e)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return False
+
+
+async def _devices_saved(ctx) -> None:
+    """ctx.save_devices for a config check, which anybody at home can make as often as they like: off the event loop,
+    and one write for all that come while another goes on. Every conversation waited for each one's (2026-12-22)."""
+    if (turn := getattr(ctx, "_devices_turn", None)) is None:
+        turn = ctx._devices_turn = asyncio.Lock()
+    number = next(_SAVES)
+    async with turn:
+        if _saved < number:   # (else one that began after this was asked for has it already)
+            await asyncio.to_thread(_write_devices, next(_SAVES), json.dumps(ctx.devices, indent=2))
 
 
 def _set_aside(text: str | None, why: str) -> None:
@@ -410,6 +456,7 @@ class Context:
         except Exception:
             log.exception("away-from-home support failed to start: LAN only")
             self.away = None
+        self.away_listening = False         # whether the listener Funnel forwards to is up (start_away_listener)
         self.reboot_to_update = False       # ask the puck to reboot (and so update) when it connects
         # Debug: puck settings to apply when it next connects (tool name, arguments), then reboot.
         self.pending_tools: list[tuple[str, dict]] = []
@@ -587,21 +634,7 @@ class Context:
         """Atomic, so a crash mid-write can't lose the update bookkeeping. A failure (disk full,
         read-only) is logged and the bookkeeping stays in memory: it must never stop a config
         check from being answered (a fresh build that can't check in rolls itself back)."""
-        tmp = DEVICES_FILE.with_suffix(".json.tmp")
-        try:
-            with open(tmp, "w") as f:
-                f.write(json.dumps(self.devices, indent=2) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, DEVICES_FILE)
-            return True
-        except OSError as e:
-            log.error("couldn't save %s (%s): update bookkeeping is in memory only", DEVICES_FILE, e)
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            return False
+        return _write_devices(next(_SAVES), json.dumps(self.devices, indent=2))
 
     def describe_firmware(self, device: str) -> str:
         """For "what version are you running?": Puck's own version (its newest release notes, which go out with its code),
@@ -732,7 +765,7 @@ class Context:
 
     async def run_blocking(self, fn, *args):
         pool = self.tts_pool if self.tts is not None and fn == self.tts.synthesize else self.stt_pool
-        return await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+        return await asyncio.get_running_loop().run_in_executor(pool, privlog.carried(fn), *args)
 
     async def synthesize(self, text: str):
         """TTS with a small cache: greetings and repeated phrases come back instantly."""
@@ -904,6 +937,16 @@ class Context:
         elif over or fewer:
             self._write_conversations()
 
+    def network_looked_at(self) -> None:
+        """After each look at which network this is (announce.Keeper): who was let in for being at home, and isn't any
+        more, goes. For up to a minute Puck answers in a cafe as at home, and a stranger who got in then would have gone
+        on being read the notebook when it had noticed (an audit, 2026-12-22)."""
+        for ws, request in list(_guests(self).items()):
+            if not _home_or_here(request):
+                log.warning("not at home there now: ending the conversation of %s, which hasn't shown that it is a "
+                            "paired device", request.remote)
+                _spawn(self, ws.close(code=4003, message=b"not a home network"))
+
     def device_log_line(self, address: str, line: str) -> None:
         """Every line the puck logs over UDP. A hearing check reads the wake word's scores from
         here: they are reported nowhere else, and a miss is reported nowhere at all.
@@ -1033,6 +1076,20 @@ def _warn_rarely(kind: str, message: str, *args) -> None:
     log.warning(message + (f" ({quiet} more in the last minute)" if quiet else ""), *args)
 
 
+@web.middleware
+async def _strangers(request: web.Request, handler) -> web.StreamResponse:
+    """What anybody but this machine has Puck write down is a stranger's, so much a minute (privlog.STRANGER), until
+    they prove to be a paired device."""
+    here = request.remote in ("127.0.0.1", "::1") and not _proxied(request)
+    privlog.STRANGER.set(None if here else request.remote or "?")
+    return await handler(request)
+
+
+def _device_id(request: web.Request) -> str:
+    """What a request says it is from: anything at all, and it goes into the log and the records."""
+    return request.headers.get("Device-Id", request.remote or "unknown")[:MAX_DEVICE_ID]
+
+
 def _not_a_web_page(request: web.Request) -> None:
     """Browsers say which page a request comes from; the puck and the watch never do. Without this, any page
     open on a computer at home could check in as a puck."""
@@ -1055,7 +1112,8 @@ def _bearer(request: web.Request) -> str:
 
 
 NOT_HOME = ("Puck is on a network it doesn't know as home: only paired devices get a token here "
-            "(tools/puck homenet --here, on Puck's machine, makes it home)")
+            "(tools/puck homenet, on Puck's machine, says which it is and how to make it home)")
+THROUGH_A_PROXY = "This came through a proxy, so from anywhere: only paired devices get a token that way"
 _SAID_UNPROVEN: set[str] = set()
 
 
@@ -1064,11 +1122,14 @@ def _unproven(request: web.Request, away: Away, device: str) -> web.Response | N
     with it of its nonce and Device-Id: Away.proof_ok), and off home it must: anyone can say its Device-Id, which is on
     the air. At home a watch app that doesn't send one yet is let in, as before (said once a device); a wrong one
     never is."""
-    proof = request.headers.get("X-Puck-Proof", "")
+    proof, nonce = request.headers.get("X-Puck-Proof", ""), request.headers.get("X-Puck-Nonce", "")
     request["puck_proved"] = False
-    if proof:
-        if away.proof_ok(device, request.headers.get("X-Puck-Nonce", ""), proof):
+    # (A nonce that asks for no token to be sent never comes without its proof: somebody on the way took that out, to
+    # hand the watch the answer anyone at home gets, signed for its own nonce.)
+    if proof or nonce.startswith(away_mod.SEALED_NONCE):
+        if away.proof_ok(device, nonce, proof):
             request["puck_proved"] = True   # (its own token, then: the one a fix may be decided over)
+            privlog.STRANGER.set(None)
             return None
         _warn_rarely("proof", "refused a config check from %s as %s: its proof of the key is wrong", request.remote, device)
         return web.json_response({"error": "wrong proof"}, status=403)
@@ -1084,14 +1145,29 @@ def _unproven(request: web.Request, away: Away, device: str) -> web.Response | N
     return None
 
 
-def _home_or_here(request: web.Request) -> bool:
-    """On a home network (homenet.py, announce.Keeper sets ctx.at_home), or asked from this machine itself (devsim),
-    not through a proxy: where the shared token may be handed out and used."""
-    if getattr(request.app["ctx"], "at_home", True):
-        return True
-    proxied = any(h in request.headers for h in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded")) \
+def _proxied(request: web.Request) -> bool:
+    """Through a proxy: a Funnel or Serve pointed at the home port by mistake. Its requests come from this machine, and
+    whoever sent them may be anywhere."""
+    return any(h in request.headers for h in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded")) \
         or any(h.lower().startswith("tailscale-") for h in request.headers)
-    return request.remote in ("127.0.0.1", "::1") and not proxied
+
+
+def _home_or_here(request: web.Request) -> bool:
+    """On a home network (homenet.py, announce.Keeper sets ctx.at_home and ctx.strange), or asked from this machine
+    itself (devsim), not through a proxy: where the shared token may be handed out and used."""
+    if _proxied(request):   # (at home this wasn't asked: the token for anybody at all, an audit, 2026-12-22)
+        _warn_rarely("proxied", "somebody came to the home port through a proxy: only paired devices get in that way. "
+                     "Is Tailscale Funnel or Serve pointed at it, instead of at the away port?")
+        return False
+    ctx = request.app["ctx"]
+    if getattr(ctx, "at_home", True):
+        strange = getattr(ctx, "strange", None)
+        if strange is None:
+            return True
+        here = request.transport.get_extra_info("sockname") if request.transport is not None else None
+        if not strange.brought(here[0] if here else "", request.remote or ""):
+            return True
+    return request.remote in ("127.0.0.1", "::1")
 
 
 def _forwarded_for(request: web.Request) -> str:
@@ -1135,7 +1211,7 @@ async def ota(request: web.Request) -> web.Response:
     away: Away | None = getattr(ctx, "away", None)
     from_away = bool(request.app.get("away"))
     _not_a_web_page(request)
-    device = request.headers.get("Device-Id", request.remote or "unknown")
+    device = _device_id(request)
     if from_away:
         refused = _away_refusal(request, away, device)
         if refused is not None:
@@ -1149,7 +1225,8 @@ async def ota(request: web.Request) -> web.Response:
         # network is everybody's.
         _warn_rarely("not-home", "refused a config check from %s (%s): not a home network, and it isn't paired",
                      request.remote, device)
-        return web.json_response({"error": "not a home network", "message": NOT_HOME}, status=403)
+        return web.json_response({"error": "not a home network",
+                                  "message": THROUGH_A_PROXY if _proxied(request) else NOT_HOME}, status=403)
     try:
         body = await request.json()
     except Exception:
@@ -1160,8 +1237,8 @@ async def ota(request: web.Request) -> web.Response:
     reported = body.get("puck_net") if isinstance(body.get("puck_net"), dict) else {}
     # (a watch asking for alerts asks every 20 s while something prints: not a line each time)
     (log.debug if body.get("alerts") is True else log.info)(
-        "config check from %s%s (%s, firmware %s, ip %s, wifi %s dBm)",
-        request.headers.get("Device-Id", request.remote),
+        "config check from %s%s (%.60s, firmware %.60s, ip %.60s, wifi %.60s dBm)",
+        device,
         f" away from home, on {_forwarded_for(request)}" if from_away else "",
         board.get("name") or board.get("type"),
         application.get("version"),
@@ -1169,28 +1246,48 @@ async def ota(request: web.Request) -> web.Response:
         board.get("rssi"),
     )
     running = application.get("elf_sha256", "")
-    running = running if isinstance(running, str) else ""
+    running = running if isinstance(running, str) and _SHA256.fullmatch(running) else ""
     board_type = board.get("type") or board.get("name")
+    paired = from_away or _paired_as(ctx, device) == device
+    proved = paired and not from_away and request.get("puck_proved", False)
+    seals = request.headers.get("X-Puck-Nonce", "").startswith(away_mod.SEALED_NONCE)
+    if proved:
+        away.show(device, "proves", *(("token_a_check", "sealed") if seals else ()))
+    if board_type == "puck-watch" and (from_away or proved):
+        away.show(device, "token_a_check")
+    # What a paired body says of itself is kept when this check proved that it is itself; without that only while it
+    # has never sent a proof (an older firmware or app). Anyone at home can say its Device-Id: the puck was then at
+    # the stranger's address, and downloads begun from there used up its goes at an update (2026-12-22).
+    believed = from_away or not paired or proved or not away.shown(device, "proves")
     if from_away:
         links = away.links(device, request.headers.get("Host", ""))
         if links is None:  # Funnel always says which name it was reached on
             return web.json_response({"error": "this server doesn't know its public name"}, status=503)
-        voice_token = away.voice_token(device)
+        voice = {"token": away.voice_token(device)}
     else:
         links = Links(f"http://{server_host(request, settings)}:{settings.port}")
         # A paired body gets a token of its own at home too, in a reply signed with its key (below), and it
         # is the only one that opens its channel here: the shared token is for bodies with no key here yet.
-        voice_token = away.lan_token(device, proved=request.get("puck_proved", False)) \
-            if _paired_as(ctx, device) == device else settings.token
+        if not paired:
+            voice = {"token": settings.token}
+        elif proved and away.shown(device, "sealed"):
+            if not seals:
+                _warn_rarely("not-sealed", "%s works out its own voice token, and now asked to be sent one, as an "
+                             "older app does: it isn't. If its app was put back to an older one, pair it again", device)
+            voice = {"salt": away.sealed_token(device, request.remote or "", request.headers["X-Puck-Nonce"])}
+        elif proved and away.shown(device, "token_a_check"):
+            voice = {"token": away.token_for_check(device, request.remote or "")}
+        else:
+            voice = {"token": away.lan_token(device, proved=proved)}
     firmware = {"version": application.get("version", "0.0.0"), "url": ""}
     version = application.get("version")
-    if board_type == "puck-watch" and isinstance(version, str) and re.fullmatch(r"[\w.-]{1,32}", version) and (
-            device in ctx.watch_apps or len(ctx.watch_apps) < MAX_DEVICES):
+    if board_type == "puck-watch" and believed and isinstance(version, str) and re.fullmatch(
+            r"[\w.-]{1,32}", version) and (paired or device in ctx.watch_apps or len(ctx.watch_apps) < MAX_DEVICES):
         ctx.watch_apps[device] = version
-    if board_type == BOARD and device not in ctx.devices and len(ctx.devices) >= MAX_DEVICES:
+    if board_type == BOARD and believed and device not in ctx.devices and len(ctx.devices) >= MAX_DEVICES:
         _make_room(ctx)
     known = device in ctx.devices or len(ctx.devices) < MAX_DEVICES
-    if board_type == BOARD and known:  # a puck (simulators send no board): remember what it runs
+    if board_type == BOARD and believed and known:  # a puck (simulators send no board): remember what it runs
         info = ctx.devices.setdefault(device, {})
         info.update({"elf_sha256": running, "board": board_type})
         if isinstance(application.get("version"), str):
@@ -1233,10 +1330,10 @@ async def ota(request: web.Request) -> web.Response:
                        f"{_count(offer.get('reboots'))} times without getting all of it")
                 log.warning("not offering %s to %s again: %s. POST /puck/debug/reset-offer to let it try again",
                             elf[:12], device, why)
-        ctx.save_devices()
+        await _devices_saved(ctx)
     offset = datetime.now().astimezone().utcoffset()
     reply = {
-        "websocket": {"url": links.voice, "token": voice_token},
+        "websocket": {"url": links.voice, **voice},
         "server_time": {
             "timestamp": int(time.time() * 1000),
             "timezone_offset": int(offset.total_seconds() // 60) if offset else 0,
@@ -1246,19 +1343,25 @@ async def ota(request: web.Request) -> web.Response:
     if away is not None and board_type == BOARD and away_mod.MAC.fullmatch(device):
         try:  # whether it is paired, and (sealed with its key) the Wi-Fi networks it should know
             reply["puck_net"] = away.reply(device, reported)
-            if "box" in reply["puck_net"] and isinstance((ctx.devices.get(device) or {}).get("net"), dict):
+            if believed and "box" in reply["puck_net"] and isinstance((ctx.devices.get(device) or {}).get("net"),
+                                                                      dict):
                 ctx.devices[device]["net"]["sent"] = away.payload()["sync"]  # applied as it arrives
-                ctx.save_devices()
+                await _devices_saved(ctx)
         except Exception:  # never let this cost the puck its config check
             log.exception("couldn't prepare the Wi-Fi update for %s", device)
     # Printer alerts (machines/alerts.py), for your own paired watch's background check, which asks for them: the
-    # ones it hasn't had (each once), and when to ask again. Not in the check before a conversation, which would use
-    # them up unsaid: a conversation open is told them itself (alerts.tell_open).
+    # ones it hasn't had, and when to ask again. Not in the check before a conversation, which would use
+    # them up unsaid: a conversation open is told them itself (alerts.tell_open). "alerts_had" in the check is the ids
+    # of those that have reached it: an app that says so (from 2026-12-22 on) is given one until it does, in case an
+    # answer is lost, and is told which of the ones it names are still so.
     if body.get("alerts") is True and (from_away or (_paired_as(ctx, device) == device and request.get("puck_proved"))):
         from .machines import alerts as alerts_mod
+        on, had = alerts_mod.enabled(), body.get("alerts_had")
+        if names := isinstance(had, list):
+            reply["alerts_still"] = alerts_mod.WATCHER.has(device, had) if on else []
         # (no more than the watch keeps of one answer: the rest were marked as had, and never heard -- the review)
-        reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN)] \
-            if alerts_mod.enabled() else []
+        reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN, names)] \
+            if on else []
         reply["alerts_every"] = alerts_mod.WATCHER.every(device)
     if not from_away and away is not None and away_mod.MAC.fullmatch(device):
         body = json.dumps(reply).encode()
@@ -1367,9 +1470,7 @@ _LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?", re.
 def _require_local_debug(request: web.Request) -> None:
     """Debug endpoints: this machine only (both the connection and the Host header must say so,
     which also stops DNS rebinding), and with a header a web page can't send without asking."""
-    proxied = any(h in request.headers for h in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded")) \
-        or any(h.lower().startswith("tailscale-") for h in request.headers)
-    if (request.remote not in ("127.0.0.1", "::1") or proxied  # a Funnel/Serve pointed here by mistake
+    if (request.remote not in ("127.0.0.1", "::1") or _proxied(request)
             or request.headers.get("X-Puck-Debug") != "1"
             or not _LOCAL_HOST.fullmatch(request.headers.get("Host", ""))):
         raise web.HTTPForbidden(
@@ -1391,7 +1492,8 @@ async def ask_by_text(request: web.Request) -> web.Response:
                                         f"{'' if away else ' --home'}, on Puck's machine\n")
     if not away and not _home_or_here(request):   # (a --home token travels in plain http: home only, as it says)
         _warn_rarely("ask-not-home", "refused a Shortcut's question from %s off home", request.remote)
-        return web.json_response({"say": "I'm not on my home network, so I only answer through Tailscale here.",
+        return web.json_response({"say": "That token only works on my home network itself. "
+                                         "Through Tailscale I need the other kind.",
                                   "error": "not a home network"}, status=403)
     now = time.monotonic()
     recent = [t for t in _ASKS.get(name, []) if now - t < 60]
@@ -1437,7 +1539,7 @@ async def forget_local(request: web.Request) -> web.Response:
             if day not in days:
                 days[day] = forget_mod.exchanges(day)   # (each day read once)
             for e in days[day]:
-                if (e.turn == turn) if (turn and e.turn) else (e.heard.strip() == heard.strip() and e.near(at)):
+                if (e.turn == turn) if (turn and e.turn) else (e.heard.strip() == heard.strip() and e.near(at, 1)):
                     gone[id(e)] = e
         return list(gone.values())
 
@@ -1694,7 +1796,7 @@ async def alert_test(request: web.Request) -> web.Response:
     text = " ".join(str(body.get("text") or "This is a test of the printer alert. Nothing is wrong.").split())[:300]
     alert = alerts.WATCHER.add("test", "test", text)
     await alerts.tell_open(request.app["ctx"])
-    return web.json_response({**alert.public(), "given_to": sorted(alert.given)})
+    return web.json_response({**alert.public(), "given_to": sorted(alert.given | alert.telling)})
 
 
 async def voices_list(request: web.Request) -> web.Response:
@@ -1791,10 +1893,14 @@ async def net_pair(request: web.Request) -> web.Response:
     away = _local_away(request)
     body = await _body(request)
     try:
-        device = away.approve(str(body.get("code", "")), str(body.get("device", "") or ""),
+        device = away.approve(str(body.get("code", "")), str(body.get("device", "") or "").strip().lower(),
                               replace=body.get("replace") is True)
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e}\n")
+    except OSError as e:
+        log.error("couldn't pair: %s can't be written (%s)", away.keys_file.name, e)
+        raise web.HTTPInternalServerError(text=f"it couldn't be written down ({e}), so nothing has changed. Make room "
+                                               "on the disk, then pair it again.\n")
     await _end_away_sessions(request.app["ctx"], device)
     return web.json_response({"paired": device})
 
@@ -1804,13 +1910,21 @@ async def net_unpair(request: web.Request) -> web.Response:
     {"pending": true}: everyone who is waiting to pair, forgotten."""
     away = _local_away(request)
     body = await _body(request)
-    device = str(body.get("device", ""))
+    device = str(body.get("device", "")).strip().lower()
     if body.get("pending") is True:
         return web.json_response({"forgotten": away.forget_pending()})
-    waiting = device in away.pending or device in away.contested
-    if not away.unpair(device) and not waiting:  # (it also clears requests waiting to pair)
-        raise web.HTTPNotFound(text=f"{device!r} isn't paired or waiting to pair\n")
+    waiting, trouble = device in away.pending or device in away.contested, None
+    try:
+        if not away.unpair(device) and not waiting:  # (it also clears requests waiting to pair)
+            raise web.HTTPNotFound(text=f"{device!r} isn't paired or waiting to pair\n")
+    except OSError as e:
+        trouble = e
     await _end_away_sessions(request.app["ctx"], device)
+    if trouble is not None:
+        log.error("%s is unpaired until a restart only: %s can't be written (%s)", device, away.keys_file.name, trouble)
+        raise web.HTTPInternalServerError(
+            text=f"{device} is shut out now, but only until Puck restarts: its key couldn't be taken out of "
+                 f"{away.keys_file.name} ({trouble}). Make room on the disk, then unpair it again.\n")
     return web.json_response({"unpaired": device})
 
 
@@ -1863,30 +1977,45 @@ def _open_channels(ctx) -> set:
 
 
 def _channel_info(ctx) -> dict:
-    """Each open voice channel: (the address it came from, its Device-Id, whether a token from its own key opened it)."""
+    """Each open voice channel: (the address it came from, its Device-Id, whether a token from its own key opened it,
+    and whether that was one only a proof of the key gets)."""
     info = getattr(ctx, "channel_info", None)
     if info is None:
         info = ctx.channel_info = {}
     return info
 
 
-def _no_room(ctx, device: str, address: str, own_key: bool) -> str:
+def _guests(ctx) -> dict:
+    """The open voice channels let in only for being at home, no key proved: each with the request it came by."""
+    guests = getattr(ctx, "guests", None)
+    if guests is None:
+        guests = ctx.guests = {}
+    return guests
+
+
+def _no_room(ctx, device: str, address: str, own_key: bool, proved: bool = False) -> str:
     """Why another voice channel can't open now, or "". The one this device has open already is about to end
     (a body that connects again ends its older connection), so it doesn't count. Channels a body's own key
-    opened are counted per body, apart from the shared token's: strangers filling those can't keep it out."""
+    opened are counted per body, apart from the shared token's: strangers filling those can't keep it out. Nor can
+    they with channels that only say its Device-Id: those don't count against one that proved its key."""
     going = getattr(_live_sessions(ctx).get(device), "ws", None)
     others = [what for ws, what in _channel_info(ctx).items() if ws is not going]
     if len(others) >= MAX_VOICE_CHANNELS:
         return f"{len(others)} open"
     if own_key:
-        mine = sum(1 for _, d, own in others if own and d == device)
+        mine = sum(1 for _, d, own, sure in others if own and d == device and (sure or not proved))
         return f"{mine} open for {device}" if mine >= MAX_CHANNELS_PER_DEVICE else ""
-    shared = [a for a, _, own in others if not own]
+    shared = [a for a, _, own, _ in others if not own]
     if len(shared) >= MAX_SHARED_CHANNELS:
         return f"{len(shared)} open on the shared token"
     if (n := shared.count(address)) >= MAX_CHANNELS_PER_ADDRESS:
         return f"{n} open from there"
     return ""
+
+
+def _own_is_open(ctx, device: str) -> bool:
+    """Whether the body itself has a channel open under this Device-Id: one that proved its key."""
+    return getattr(_live_sessions(ctx).get(device), "own_key", False)
 
 
 def _is_hello(text: str) -> bool:
@@ -1913,12 +2042,12 @@ async def _hello_or_close(ws: web.WebSocketResponse, said_hello: asyncio.Event, 
 async def voice_channel(request: web.Request) -> web.WebSocketResponse:
     ctx: Context = request.app["ctx"]
     _not_a_web_page(request)
-    links = None
+    links, bearer = None, _bearer(request)
     if request.app.get("away"):
         # From away: the token only a paired puck's authenticated config check was given.
         away: Away | None = getattr(ctx, "away", None)
         device = request.headers.get("Device-Id", "")
-        if away is None or not away_mod.MAC.fullmatch(device) or not away.voice_token_ok(device, _bearer(request)):
+        if away is None or not away_mod.MAC.fullmatch(device) or not away.voice_token_ok(device, bearer):
             _warn_rarely("voice-away", "rejected voice connections from away (%s): not a paired puck's token",
                          _forwarded_for(request))
             raise web.HTTPUnauthorized()
@@ -1928,7 +2057,7 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         own_key, address = True, _forwarded_for(request)
         proved = True   # (from away, its config check showed the key itself, over https: _away_refusal)
     else:
-        device = request.headers.get("Device-Id", request.remote or "unknown")
+        device = _device_id(request)
         address = request.remote or ""
         if (paired := _paired_as(ctx, device)) is not None:
             # A paired body: only the token from its own key (its signed config check hands it over) opens
@@ -1937,10 +2066,24 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
             own_key = True
             # (proved: its config check proved it holds its key. Without that -- an older watch app, or anyone at
             # home who says its Device-Id -- it talks, but decides nothing only its key may: session.own_key)
-            proved = ctx.away.lan_token_ok(device, _bearer(request))
-            if paired != device or not (proved or ctx.away.lan_token_ok(device, _bearer(request), proved=False)):
+            proved = ctx.away.check_token_ok(device, bearer, address) or ctx.away.lan_token_ok(device, bearer)
+            if paired != device or not (proved or ctx.away.lan_token_ok(device, bearer, proved=False)):
                 _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
                 raise web.HTTPUnauthorized()
+            if not proved:
+                # Good at home only, as the config check that hands it out is (_unproven). It stays the same for as long
+                # as the pairing lasts, so a visitor who was given it at home once could open Puck in any cafe, and be
+                # read the notebook (an audit, 2026-12-22).
+                if not _home_or_here(request):
+                    _warn_rarely("voice-not-home", "rejected voice connections from %s: no proof of its key, off home",
+                                 request.remote)
+                    raise web.HTTPForbidden(text="not a home network: a paired device proves it is itself here\n")
+                # And never in the place of the body itself: anyone at home can say the watch's Device-Id, and doing so
+                # would end the lab entry being dictated into it, as often as it came back (an audit, 2026-12-22).
+                if _own_is_open(ctx, device):
+                    _warn_rarely("voice-taken", "refused a voice connection from %s as %s, without a proof of its key: "
+                                 "it has one open that proved it", request.remote, device)
+                    raise web.HTTPConflict(text="that device is talking to Puck already\n")
         elif away_mod.same(request.headers.get("Authorization", ""), f"Bearer {ctx.settings.token}"):
             if not _home_or_here(request):   # (off home the shared token isn't handed out, nor taken: homenet.py)
                 _warn_rarely("voice-not-home", "rejected voice connections from %s: the shared token, off home",
@@ -1950,19 +2093,26 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         else:
             _warn_rarely("voice-lan", "rejected voice connections from %s: wrong token", request.remote)
             raise web.HTTPUnauthorized()
+    if proved:
+        privlog.STRANGER.set(None)
     if not getattr(ctx, "voice_ready", True):
         log.warning("refused a voice connection from %s: speech models not loaded (%s)", request.remote,
                     getattr(ctx, "voice_error", None) or "still loading")
         raise web.HTTPServiceUnavailable(text="voice not ready\n")
-    if full := _no_room(ctx, device, address, own_key):
+    if full := _no_room(ctx, device, address, own_key, proved):
         _warn_rarely("voice-full", "refused a voice connection from %s (%s): %s", address, device, full)
         raise web.HTTPServiceUnavailable(text="too many voice connections open\n")
     # Heartbeat: a puck that lost power or Wi-Fi is noticed in ~30 s instead of when TCP gives
     # up (~15 min), so its session (and anything it was doing on the box) ends.
     ws = web.WebSocketResponse(max_msg_size=1 << 20, heartbeat=20)
     await ws.prepare(request)
+    if own_key and not proved and _own_is_open(ctx, device):   # (it came in while this one was being opened)
+        await ws.close(code=4003, message=b"that device is talking to Puck already")
+        return ws
     _open_channels(ctx).add(ws)
-    _channel_info(ctx)[ws] = (address, device, own_key)
+    _channel_info(ctx)[ws] = (address, device, own_key, proved)
+    if not proved:
+        _guests(ctx)[ws] = request
     live = _live_sessions(ctx)
     if (before := live.get(device)) is not None:
         # The same device again: its other connection is dead, whether TCP knows it yet or not. Left alone
@@ -1978,10 +2128,11 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
     except BaseException:   # (or the room it was counted in would stay taken)
         _open_channels(ctx).discard(ws)
         _channel_info(ctx).pop(ws, None)
+        _guests(ctx).pop(ws, None)
         raise
     if own_key:  # opened with its own key's token: closed if it is unpaired or paired with a new key
         _away_sessions(ctx).setdefault(device, set()).add(ws)
-    log.info("puck %s connected%s (protocol v%s)", device, " from away" if links else "",
+    log.info("puck %s connected%s (protocol v%.20s)", device, " from away" if links else "",
              request.headers.get("Protocol-Version"))
     said_hello = asyncio.Event()
     _spawn(ctx, _hello_or_close(ws, said_hello, address, device))
@@ -1991,6 +2142,8 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
                 if msg.type == WSMsgType.TEXT:
                     if not said_hello.is_set() and _is_hello(msg.data):
                         said_hello.set()
+                        if proved and links is None:   # (at home its token is for this one conversation)
+                            ctx.away.spend(device, bearer)
                     await session.handle_text(msg.data)
                 elif msg.type == WSMsgType.BINARY:
                     await session.handle_audio(msg.data)
@@ -2005,6 +2158,7 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         said_hello.set()   # (over either way: nothing left to wait for)
         _open_channels(ctx).discard(ws)
         _channel_info(ctx).pop(ws, None)
+        _guests(ctx).pop(ws, None)
         if live.get(device) is session:
             del live[device]
         await session.close()
@@ -2042,6 +2196,7 @@ async def _say_when_talking(ctx) -> None:
 async def _printer_alerts_later(ctx) -> None:
     """The printer alerts' watch, a little after the start (a server up for a test's few seconds never looks)."""
     from .machines import alerts
+    await alerts.take_up()
     await asyncio.sleep(30)
     await alerts.watch_forever(ctx)
 
@@ -2054,8 +2209,18 @@ async def _confirm_fix_later() -> None:
         log.exception("couldn't confirm the fix being shipped")
 
 
+async def _papers_again_later(folder: Path) -> None:
+    """The papers here that aren't read yet, or not well (papers.read_again), once Puck is well up."""
+    papers.can_read()   # (what is missing is said at once)
+    await asyncio.sleep(90)
+    try:
+        await papers.read_again(folder)
+    except Exception:  # noqa: BLE001 -- the old copies do, without the numbers that may be wrong
+        log.exception("couldn't read the papers here again")
+
+
 def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_strangers])
     app["ctx"] = ctx
     app.router.add_post("/xiaozhi/ota/", ota)
     app.router.add_get("/xiaozhi/ota/", health)
@@ -2097,7 +2262,9 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             ctx.forget_expired()
 
     async def on_startup(_app: web.Application) -> None:
-        dictation.recover()   # a lab entry the server went down in the middle of
+        write_unsaved()   # the notes that couldn't be written when they were made
+        dictation.recover(keep_note)   # a lab entry the server went down in the middle of
+        ctx.note_untold = bool(write_unsaved())
         # The conversation that goes on next, as its prompts will begin (the place and the body included): its
         # first answer then finds the box has read it. An empty one, as before, began like no real prompt at all.
         ctx.warm_brain(ctx.likely_next() if hasattr(ctx, "likely_next") else None)
@@ -2106,6 +2273,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         if (mine := getattr(getattr(ctx, "brain", None), "own", None)) is not None:
             app["vault_warm"] = asyncio.create_task(mine.warm())
             app["meaning"] = asyncio.create_task(asyncio.to_thread(memory.take_in_later))
+            app["papers_again"] = asyncio.create_task(_papers_again_later(mine.papers_folder()))
         # The ways of asking that meant.py matches against, taken in behind the scenes: without this
         # the first guess of the day waits for a hundred of them.
         app["meant"] = asyncio.create_task(asyncio.to_thread(meant.prepare))
@@ -2139,7 +2307,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             try:
                 await app["announcer"].start()
             except Exception:  # noqa: BLE001 -- never a reason not to start
-                log.exception("couldn't look at the network or announce Puck on it")
+                log.exception("couldn't look at the network")
         if not getattr(ctx, "voice_ready", True):
             app["voice_loader"] = asyncio.create_task(_load_voice_until_ready(ctx))
         elif getattr(ctx, "pin_lines", None) is not None:
@@ -2188,9 +2356,12 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await ctx.papers.close()
         if "voice_loader" in app:
             app["voice_loader"].cancel()
-        for name in ("forgetting", "pinning", "tending", "printer_alerts", "fix_confirmed", "talking"):
+        for name in ("forgetting", "pinning", "tending", "printer_alerts", "fix_confirmed", "talking", "papers_again"):
             if name in app:
                 app[name].cancel()
+        if "printer_alerts" in app:   # (who has had which since the last look: not given again after a restart)
+            from .machines import alerts
+            await alerts.keep()
         if "vault_warm" in app:
             app["vault_warm"].cancel()
         saving = getattr(ctx, "_saving", None)
@@ -2212,11 +2383,19 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     return app
 
 
+@web.middleware
+async def _by_a_way_in(request: web.Request, handler) -> web.StreamResponse:
+    """Whoever comes to the away listener through a proxy shows that there is one, if Puck couldn't tell (Away.reached)."""
+    if _proxied(request):
+        request.app["ctx"].away.came_in = True
+    return await handler(request)
+
+
 def build_away_app(ctx: Context) -> web.Application:
     """What Tailscale Funnel reaches (127.0.0.1:PUCK_AWAY_PORT): the puck's own routes and nothing
     else, each checking that it is a paired puck. No debug endpoint is ever added here: Funnel's
     requests come from localhost, which the debug endpoints trust on the LAN listener."""
-    app = web.Application()
+    app = web.Application(middlewares=[_by_a_way_in])
     app["ctx"] = ctx
     app["away"] = True
     app.router.add_post("/xiaozhi/ota/", ota)
@@ -2234,6 +2413,7 @@ async def start_away_listener(app: web.Application, ctx: Context) -> None:
     port = getattr(ctx.settings, "away_port", 0)
     if away is None or not port:
         return
+    away.port = port   # (what it asks Tailscale about: Away.reached)
     away.start()
     runner = web.AppRunner(build_away_app(ctx), **LISTENER)
     await runner.setup()
@@ -2244,6 +2424,7 @@ async def start_away_listener(app: web.Application, ctx: Context) -> None:
         await runner.cleanup()
         return
     app["away_runner"] = runner
+    ctx.away_listening = True   # (said on the dashboard, which has another app: its listener is its own)
     log.info("away listener on 127.0.0.1:%d, for Tailscale Funnel (sudo tailscale funnel --bg %d)",
              port, port)
 

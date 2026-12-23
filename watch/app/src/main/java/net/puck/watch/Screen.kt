@@ -484,6 +484,10 @@ private fun ProtocolFace(o: Protocol.Open, phase: Phase, note: Note, heard: Stri
     val other = said.takeIf { it.isNotEmpty() && (phase == Phase.Speaking || phase == Phase.Error) && !it.contains(o.now.cue.take(24), ignoreCase = true) }
     val middle = other ?: o.now.cue.ifEmpty { "Step ${o.step}" }
     val k = screenScale()
+    // Whether the step's timer runs, looked at again each second as TimerLine does: it ends without a word to this screen.
+    val look = remember { mutableIntStateOf(0) }
+    LaunchedEffect(ambient) { while (!ambient) { delay(1000); look.intValue++ } }
+    val timerWaits = o.now.seconds > 0 && look.intValue.let { !client.stepTimerRuns(o) }
     Column(Modifier.fillMaxSize().padding(horizontal = 34.dp * k, vertical = 20.dp * k), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("${o.step} of ${o.steps.size}", fontSize = 13.sp * k, color = if (ambient) DIM else Color(0xFFFFB547))
         TimerLine(ambient)
@@ -498,7 +502,7 @@ private fun ProtocolFace(o: Protocol.Open, phase: Phase, note: Note, heard: Stri
             phase == Phase.Thinking && heard.isNotEmpty() -> Text(heard, fontSize = 11.sp * k, color = Color(0xFF9DB0AA), maxLines = 1, overflow = TextOverflow.Ellipsis)
             phase != Phase.Idle -> Text(labelFor(phase, note), fontSize = 12.sp * k, color = Color(0xFF9DB0AA))
             !ambient && note == Note.Left -> Button("Go on with the note") { client.goOn() }
-            !ambient && seconds > 0 && o.timerAt != o.step -> Button("Start " + length(seconds)) { client.startStepTimer() }
+            !ambient && timerWaits -> Button("Start " + length(seconds)) { client.startStepTimer(); look.intValue++ }
             !ambient -> Text("Flick, or say next", fontSize = 11.sp * k, color = DIM)
         }
     }

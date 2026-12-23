@@ -14,7 +14,7 @@ Two things come of knowing this:
 * **Getting it back.** Only when Puck really has no brain: the box says its own model is not resident, a reply
   has just failed, and nothing has worked for a minute. The box is shared -- other programs use whatever chat
   model is loaded there -- so evicting one is not done quietly or often: at most once in ten minutes, and Puck
-  says it out loud.
+  says it out loud. Nor for nobody: what Puck reads ahead, as it starts and as a watch connects, only looks.
 
 **Whether Puck has a brain is asked of the box, not read out of an error.** On the day it happened the server
 never saw the allocation message at all: the box kept trying to load 39.5 GB past the 20-second read timeout,
@@ -89,6 +89,7 @@ class Box:
         self.squatter = ""          # the model holding the box, as /api/ps last said
         self.asked_at: float | None = None   # when that was
         self._working: asyncio.Task | None = None
+        self._for_a_question = False   # ...and whether somebody asked something that failed (look)
 
     async def loaded(self, session: aiohttp.ClientSession) -> list[str] | None:
         """The models resident on the box, or None when the box couldn't be asked."""
@@ -127,16 +128,20 @@ class Box:
             return self.squatter
         return ""
 
-    async def look(self, session: aiohttp.ClientSession, last_worked_at: float | None) -> bool:
+    async def look(self, session: aiohttp.ClientSession, last_worked_at: float | None, asked: bool = True) -> bool:
         """A reply has just failed: ask the box whether Puck's own model is even loaded, and if somebody else's
         is, take the box back. True when something was done about it.
 
-        This is the honest check. The words of a failure are a shortcut; this is the answer."""
-        if not self.may_take_it_back(last_worked_at):
+        This is the honest check. The words of a failure are a shortcut; this is the answer.
+
+        asked=False: it wasn't a reply. Puck, restarted for an update, read its prompt ahead, found no room, and threw
+        the model another program was working with off the box: for nobody, and nobody was told (a review, 2026-12-22).
+        Then whose model it is, is all that is found out: for what is said when somebody does ask."""
+        if asked and not self.may_take_it_back(last_worked_at):
             return False
         if not await self.someone_else(session):
             return False         # Puck's own brain is there (or the box is away): being busy is just busy
-        return await self.take_it_back(session)
+        return asked and await self.take_it_back(session)
 
     async def _load(self, session: aiohttp.ClientSession, model: str) -> bool:
         """One short request, which is how a model is loaded on this box. True if it answered. False with
@@ -230,12 +235,19 @@ class Box:
             self._working.cancel()
             await asyncio.gather(self._working, return_exceptions=True)
 
-    def in_the_background(self, session: aiohttp.ClientSession,
-                          last_worked_at: float | None = None) -> asyncio.Task | None:
+    def in_the_background(self, session: aiohttp.ClientSession, last_worked_at: float | None = None,
+                          asked: bool = True) -> asyncio.Task | None:
         """look as a task, at most one at a time: nobody waits for /api/ps and a 40 GB load."""
-        if self.looking():
-            return self._working
-        self._working = asyncio.create_task(self.look(session, last_worked_at))
+        before = self._working if self.looking() else None
+        if before is not None and (self._for_a_question or not asked):
+            return before
+
+        async def look() -> bool:
+            if before is not None:   # (one that only looks: it takes milliseconds, and this one may do more)
+                await asyncio.wait({before})
+            return await self.look(session, last_worked_at, asked)
+        self._for_a_question = asked
+        self._working = asyncio.create_task(look())
         return self._working
 
 

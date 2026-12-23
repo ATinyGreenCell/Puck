@@ -43,6 +43,33 @@ class TimersTest {
         set("5 minute", 300); set("5 minute", 300)
         println(cancel("5 minute")); assertTrue("both gone", t.all().isNotEmpty())
     }
+    // "Cancel that", right after setting one (the server: session.py, _that_timer). By its name alone the first of two went,
+    // minutes along, and the one just set ran on (2026-12-22).
+    private fun setting(label: String, s: Int) = t.call("self.timer.set", JSONObject().put("seconds", s).put("label", label))!!.getInt("id")
+    private fun cancelThat(label: String, id: Int) = t.call("self.timer.cancel", JSONObject().put("label", label).put("all", false).put("id", id))!!
+
+    @Test fun `cancel that takes the timer just set, not an earlier one of the same length`() {
+        val first = setting("5 minute", 300); age(240_000)
+        val second = setting("5 minute", 300)
+        val r = cancelThat("5 minute", second)
+        assertEquals("the one with a minute to go runs on", listOf(first), t.all().map { it.id })
+        assertEquals("what Puck says it cancelled", listOf("5 minute"), r.getJSONArray("cancelled").let { a -> (0 until a.length()).map { a.getJSONObject(it).getString("label") } })
+        assertFalse(r.getBoolean("ambiguous"))
+    }
+    @Test fun `cancel that, for a timer stopped meanwhile, takes no other in its place`() {
+        val first = setting("5 minute", 300); val second = setting("5 minute", 300); setting("5 minute", 300)
+        t.dismiss(second)   // (stopped on the screen)
+        val r = cancelThat("5 minute", second)
+        assertTrue("another one was cancelled for it", first in t.all().map { it.id } && t.all().size == 2)
+        assertFalse("nothing to choose between: that one is gone", r.getBoolean("ambiguous"))
+        assertEquals(0, r.getJSONArray("cancelled").length())
+    }
+    @Test fun `cancel that while an earlier one of the same name buzzes - the buzzing one, as by name`() {
+        val first = setting("5 minute", 1); val second = setting("5 minute", 300)
+        t.ring(first); Alert.start(c)
+        cancelThat("5 minute", second)
+        assertFalse("still vibrating", World.vibrating); assertEquals("the one just set is lost", listOf(second), t.all().map { it.id })
+    }
     @Test fun `one that rang itself out yesterday doesn't ring again when the watch restarts at night`() {
         set("gel", 1); val id = t.all().first().id
         t.ring(id)

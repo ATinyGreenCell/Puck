@@ -840,10 +840,11 @@ class WhatTheProcessReviewFound(_Processes):
                           patterns=(r"hide things",), run=run)
         ''')
         out = await said(sk, "hide things")
-        self.assertEqual(len(out), 1)
-        self.assertNotEqual(type(out[0]).__name__, "Quietly")
-        self.assertLessEqual(len(out[0]), skills.LONGEST_LINE)
-        self.assertNotIn("\u202e", out[0])
+        self.assertTrue(out)
+        for line in out:   # (one too long for a line is said in pieces)
+            self.assertNotEqual(type(line).__name__, "Quietly")
+            self.assertLessEqual(len(line), skills.LONGEST_LINE)
+            self.assertNotIn("\u202e", line)
 
     async def test_a_second_question_given_up_doesn_t_stop_the_first(self):
         sk = await self.add("slowpoke", '''

@@ -57,6 +57,19 @@ class LabTerms(unittest.TestCase):
         self.assertEqual(fix_lab_terms("50 micro leaders at 200 nano molar"), "50 microliters at 200 nanomolar")
         self.assertEqual(fix_lab_terms("What legation ratio"), "What ligation ratio")
 
+    def test_a_liter_heard_as_a_leader_is_a_liter_where_an_amount_belongs(self):
+        """What Parakeet wrote for "And for a liter?" in four voices of four (2026-12-22): the sum wasn't done again."""
+        from puck_server.speech import fix_lab_terms
+        for heard, meant in (("And for a leader.", "And for a liter."),
+                             ("How do I make a leader of one X TAE?", "How do I make a liter of one X TAE?"),
+                             ("How much sucrose for half a leader?", "How much sucrose for half a liter?"),
+                             ("25 mg per leader", "25 mg per liter"), ("I need 1.5 leaders.", "I need 1.5 liters."),
+                             ("a 2 leader flask", "a 2 liter flask"), ("50 milli leaders", "50 milliliters")):
+            self.assertEqual(fix_lab_terms(heard), meant)
+        for said in ("She is a leader.", "Who is the group leader?", "Anna is one of the two leaders.",
+                     "For a leader of the group it was brave.", "Note that the team needs a leader."):
+            self.assertEqual(fix_lab_terms(said), said)
+
     def test_leaves_normal_words(self):
         from puck_server.speech import fix_lab_terms
         s = "Spin the miniprep columns for one minute at full speed."
@@ -116,7 +129,7 @@ class LabWordList(unittest.TestCase):
             tokens = Path(tmp) / "tokens.txt"
             tokens.write_text("<unk> 0\n▁mer 1\no 2\n")
             hot, vocab = speech.write_hotwords(["meropenem", "cscA"], tokens, Path(tmp) / "out")
-            self.assertEqual(hot.read_text().split(), ["meropenem", "Meropenem", "cscA", "CscA"])
+            self.assertEqual(hot, "meropenem/Meropenem/cscA/CscA")
             self.assertEqual(vocab.read_text(), "<unk>\t0\n▁mer\t-1\no\t-2\n")
             self.assertIsNone(speech.write_hotwords([], tokens, Path(tmp) / "out"))
 

@@ -5,8 +5,9 @@ What these hold:
   waiting at the printer's screen while Puck said nothing), an error, paused or stopped by itself,
   finished, can't be reached while printing; never Puck's own pause, never on the first look, and an alert nobody
   heard yet is dropped when the print carries on;
-- your own paired watch's background check is given each alert once, with when to ask again (20 s while a print is
-  on, 5 minutes otherwise, never with alerts off); a conversation's own check never uses them up;
+- your own paired watch's background check is given each alert once -- one that says which have reached it, until it has
+  -- with when to ask again (20 s while a print is on, 5 minutes otherwise, never with alerts off); a conversation's own
+  check never uses them up;
 - a conversation open on your own watch is interrupted with it; one the watch opens for an alert says it first;
 - each printer says its state in the words the alerts go by.
 """
@@ -111,12 +112,17 @@ class Rules(unittest.TestCase):
 
     def test_one_that_can_t_be_reached_doesn_t_keep_the_watch_asking_every_20_s(self):
         """The review, 2026-12-21: a Prusa switched off at the wall once its print was done stayed "printing" to the
-        watcher, and the watch was told to ask every 20 s, all night."""
+        watcher, and the watch was told to ask every 20 s, all night. (Every minute for some hours, since another
+        review, 2026-12-22: sent away for five minutes it has no alarm set, and a printer back after 40 s stopped
+        unheard.)"""
         self.look(at("printing", 99))
         self.look(None)
         self.assertEqual(self.w.every(), 20, "one look missed: still as often")
         self.look(None)
-        self.assertEqual(self.w.every(), 300, "lost (and said so): as when nothing prints")
+        self.assertEqual(self.w.every(), 60, "lost (and said so)")
+        self.w.seen["prusa"].lost -= alerts.LOST_PACE_S
+        self.look(None)
+        self.assertEqual(self.w.every(), 300, "for hours: as when nothing prints")
         self.assertEqual(self.look(at("finished", 100)), [("done", "The Prusa finished the P4 case.")])
 
     def test_a_printer_no_longer_enrolled_doesn_t_keep_the_watch_asking_every_20_s(self):
@@ -168,7 +174,8 @@ class Rules(unittest.TestCase):
 
     def test_heard_minutes_late_it_says_how_long_ago(self):
         """The decision, 2026-12-21: an alert heard more than 2 minutes after it was made (a watch off the wrist, a
-        conversation opened later) says how long ago; asked for by id after KEEP_S, it isn't said at all."""
+        conversation opened later) says how long ago; asked for by id after KEEP_S, it isn't said at all -- unless it is
+        still so (2026-12-22)."""
         late = 6 * 60 + 10
         for state, said in (("attention", "Six minutes ago, the Prusa needed you: it stopped the P4 case at 50 percent "
                                           "and was waiting at its screen."),
@@ -196,7 +203,9 @@ class Rules(unittest.TestCase):
         self.w.give("watch")
         self.assertEqual(self.w.by_ids("watch", [a.id]), [a])
         a.at -= alerts.KEEP_S + 1
-        self.assertEqual(self.w.by_ids("watch", [a.id]), [], "an hour-old notification opened: not said")
+        self.assertEqual(self.w.by_ids("watch", [a.id]), [a], "it stands still as it did")
+        self.look(at("printing", 12, job="case{v2}"))
+        self.assertEqual(self.w.by_ids("watch", [a.id]), [], "an hour-old notification opened, and it prints: not said")
 
     def test_given_once_by_id_and_for_a_while(self):
         self.look(at("printing", 10))
@@ -208,7 +217,12 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.w.by_ids("watch", [first[0].id]), first)
         self.assertEqual(self.w.by_ids("stranger", [first[0].id]), [], "only one given to it")
         self.assertEqual(self.w.by_ids("watch", "1"), [])
-        first[0].at -= alerts.KEEP_S + 1
+        first[0].at -= alerts.NEWS_KEEP_S + 1
+        self.assertEqual(self.w.pending("a third"), first, "still paused, so still news to it (2026-12-22)")
+        self.look(at("finished", 100))
+        done, = self.w.pending("a third")
+        self.assertEqual(done.kind, "done", "what it does now, in the place of what it did")
+        done.at -= alerts.NEWS_KEEP_S + 1
         self.assertEqual(self.w.pending("a third"), [])
 
     def test_when_to_ask_again(self):
@@ -375,6 +389,29 @@ class ToTheWatch(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict("os.environ", {"PUCK_PRINTER_ALERTS": "0"}):
             off = await self.check(alerts=True)
         self.assertEqual((off["alerts"], off["alerts_every"]), ([], 0))
+
+    async def test_one_that_says_which_have_reached_it_is_given_an_alert_until_it_has(self):
+        """Two reviews, 2026-12-22: one answer lost on its way to the watch, and the alert in it was never given again.
+        So an app names those that have reached it (watch/: "alerts_had"), and hears which of them are still so."""
+        w = alerts.WATCHER
+        w.look({"prusa": (PRUSA, at("printing", 82))})
+        w.look({"prusa": (PRUSA, at("attention", 83))})
+        lost = await self.check(alerts=True, alerts_had=[])
+        self.assertEqual(([a["kind"] for a in lost["alerts"]], lost["alerts_every"]), (["attention"], 20))
+        got = await self.check(alerts=True, alerts_had=[])
+        self.assertEqual(got["alerts"], lost["alerts"], "the same one again, by its id")
+        had = [a["id"] for a in got["alerts"]]
+        told = await self.check(alerts=True, alerts_had=had)
+        self.assertEqual((told["alerts"], told["alerts_still"], told["alerts_every"]), ([], had, 60))
+        w.look({"prusa": (PRUSA, at("printing", 84))})
+        self.assertEqual((await self.check(alerts=True, alerts_had=had))["alerts_still"], [], "it carried on")
+        w.look({"prusa": (PRUSA, at("finished", 100))})
+        with mock.patch.dict("os.environ", {"PUCK_PRINTER_ALERTS": "0"}):
+            off = await self.check(alerts=True, alerts_had=had)
+        self.assertEqual((off["alerts"], off["alerts_still"], off["alerts_every"]), ([], [], 0))
+        odd = await self.check(alerts=True, alerts_had=["1", None, {}, [2], 10 ** 40, -1])
+        self.assertEqual((len(odd["alerts"]), odd["alerts_still"]), (1, []))
+        self.assertNotIn("alerts_still", await self.check(alerts=True), "the app from before: as ever")
 
     async def test_no_more_at_once_than_the_watch_keeps(self):
         """The review, 2026-12-21: the watch keeps five alerts of one answer (Way.kt); the server marked every one it
@@ -559,6 +596,25 @@ class InTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
         await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
         self.assertFalse(s._locked, "unlocked: the next listen start says so")
 
+    async def test_a_pause_heard_wrong_is_offered_there_too(self):
+        """"Pause the pressa." was refused ("Unlock your watch for that."), and its offer, which nobody had heard,
+        stayed open: unlocked, a yes to anything paused the printer (2026-12-22)."""
+        from puck_server import session as session_mod
+        self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
+        self.enrol()
+        s, run = self.mine, self.mine.run_command
+        s.run_command = lambda cmd: s._lines([f"{cmd.text} {cmd.label}"]) if cmd.kind == "machine_act" else run(cmd)
+        s.ctx.stt = types.SimpleNamespace(transcribe=lambda audio: "")
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto", "locked": True}))
+        self.assertEqual(" ".join(await self.turn(s, "Pause the pressa.")),
+                         "Did you mean: pause the print on the Prusa? Say yes, and I will.")
+        self.assertEqual(" ".join(await self.turn(s, "Okay.")),
+                         "Did you mean: pause the print on the Prusa? Say yes, and I will.")
+        self.assertEqual(await self.turn(s, "Yes, pause it."), ["pause prusa"])
+        self.assertEqual(await self.turn(s, "Turn on Jaque's lights."), [session_mod.LOCKED_SAY])
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto"}))
+        self.assertNotIn("lights_on jacques", await self.turn(s, "Yes."))
+
     async def test_a_conversation_opened_for_it_says_it_first(self):
         a = alerts.WATCHER.add("prusa", "paused", "The Prusa paused the P4 case at 41 percent.")
         alerts.WATCHER.give("02:00:00:00:01:01")
@@ -568,6 +624,60 @@ class InTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
         await self.other.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto", "alert": [a.id]}))
         await self.settle(self.other)
         self.assertEqual(self.said(self.other), [], "only your own watch, and only what it was given")
+
+    async def opened(self, what="", cut="", **alert):
+        """The watch opens itself for an alert, and its microphone comes on once it is said. What was said after that"""
+        from puck_server import dictation, session as session_mod
+        s = self.mine
+        if what == "an entry":
+            dictation.Left("I poured plates one and two.", time.time() - 600, "2026-12-22.md", "10:00").keep()
+        else:
+            s.ctx.training_paused = {"kind": "wake_word", "place": 0, "at": time.monotonic(),
+                                     "counts": {"wake_word": 7}}
+        a = alerts.WATCHER.add("prusa", "attention", "The Prusa needs you.")
+        alerts.WATCHER.give("02:00:00:00:01:01")
+        self.enterContext(mock.patch.object(session_mod, "GO_ON_OFFER_AFTER_S", 0.02))
+        await self.start(s, alert=[a.id], locked=True, **alert)
+        if cut:
+            await s.handle_text(json.dumps({"type": "abort", "reason": "user"}))
+        since = len(s.ws.sent)
+        await self.start(s, locked=not cut)
+        return " ".join(self.said(s, since))
+
+    async def start(self, s, **more):
+        await s.handle_text(json.dumps({"type": "listen", "state": "start", "mode": "auto", **more}))
+        await self.settle(s)
+
+    async def test_and_offers_nothing_else_until_a_tap(self):
+        """The microphone that comes on by itself after an alert counted as a tap: "Shall we pick up where we left
+        off?", aloud, on a locked watch that nobody had touched, and the entry's one asking was used up (2026-12-22)."""
+        from puck_server import dictation
+        s = self.mine
+        self.assertEqual(await self.opened("an entry"), "")
+        self.assertFalse(dictation.left_off().asked)
+        self.assertEqual(await self.turn(s, "What time is it?"), ["Unlock your watch for that."])
+        since = len(s.ws.sent)
+        await self.start(s)
+        self.assertIn("left off", " ".join(self.said(s, since)))
+
+    async def test_a_training_left_on_its_way_waits_for_that_too(self):
+        """...and it went on by itself: "Pause the Prusa." was kept as a recording for it, and nothing was paused."""
+        s = self.mine
+        self.assertEqual(await self.opened("a training"), "")
+        self.assertIsNone(s._training)
+        self.assertEqual(await self.turn(s, "Which printer?"), ["Unlock your watch for that."])
+        since = len(s.ws.sent)
+        await self.start(s)
+        self.assertIn("7 recordings so far", " ".join(self.said(s, since)))
+
+    async def test_a_tap_that_cut_the_alert_off_makes_the_next_one_a_tap(self):
+        self.assertIn("7 recordings so far", await self.opened("a training", cut="a tap in its last words"))
+
+    async def test_an_alert_that_puck_no_longer_knows_brings_nothing_else_either(self):
+        s = self.mine
+        s.ctx.training_paused = {"kind": "wake_word", "place": 0, "counts": {"wake_word": 7}, "at": time.monotonic()}
+        await self.start(s, alert=[4711], locked=True)
+        self.assertEqual((self.said(s), s._training), ([], None))
 
 
 if __name__ == "__main__":

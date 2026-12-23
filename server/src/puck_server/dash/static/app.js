@@ -82,6 +82,8 @@ async function call(method, path, body) {
   try { r = await fetch(path, init); } catch (e) { throw new Refused(0, "Puck isn't answering: is the box on?"); }
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
+  // (`tailscale serve` is there when Puck isn't, and answers for it: a 502 with nothing in it, which Puck never said)
+  if (!data && r.status >= 502 && r.status <= 504) throw new Refused(0, "Puck isn't answering: is it restarting?");
   if (r.status === 401 && path !== '/api/v1/login') { signedOut(); throw new Refused(401, 'sign in'); }
   if (!r.ok) throw new Refused(r.status, (data && data.error) || `Puck said ${r.status}`);
   return data;
@@ -124,8 +126,8 @@ function toast(words, kind = '') {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.remove(), kind === 'amber' ? 6000 : 3200);
 }
-// A button that does something slow: busy while it runs, its answer as a toast, its error in amber.
-async function doing(button, work, said) {
+// A button that does something slow: busy while it runs, its answer as a toast, its error in amber (and to `refused`).
+async function doing(button, work, said, refused) {
   if (button) { button.disabled = true; button.classList.add('busy'); }
   try {
     const out = await work();
@@ -133,6 +135,7 @@ async function doing(button, work, said) {
     return out;
   } catch (e) {
     if (e.status !== 401) toast(e.message, 'amber');
+    if (refused) refused(e);
     return undefined;
   } finally {
     if (button) { button.disabled = false; button.classList.remove('busy'); }
@@ -156,6 +159,46 @@ function switchFor(on, onchange, kind = '') {
   const s = h('button', { class: `switch ${kind}`, role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false' });
   s.addEventListener('click', () => onchange(s.getAttribute('aria-checked') !== 'true', s));
   return s;
+}
+
+// ── words being written ──
+// Kept, by the box they are in, until they are sent or given up, and put back when the page draws itself again: an entry
+// being changed was lost as soon as another was noted, a flag's note when its exchange went on, a new entry on a look at
+// another day (2026-12-22). In this page's memory only, never in the browser's own; signing out drops them.
+const drafts = new Map();   // box -> {text, and what it is about}; a setting not saved yet -> {value}
+function writing(box, key, about = {}) {
+  box.dataset.draft = key;
+  if (drafts.has(key)) box.value = drafts.get(key).text;
+  box.addEventListener('input', () => drafts.set(key, { ...about, text: box.value }));
+  return box;
+}
+const boxOf = (key) => [...document.querySelectorAll('[data-draft]')].find((b) => b.dataset.draft === key);
+// These words arrived. What was typed on top of them while they were on their way stays.
+function settled(key, words) { if (drafts.has(key) && drafts.get(key).text === words) drafts.delete(key); }
+function sent(key, words) {   // (and the box for them is empty again: the one on the page now, which may be a newer one)
+  settled(key, words);
+  const box = boxOf(key);
+  if (box && box.value === words) box.value = '';
+}
+// Draws something again, and gives the keyboard back to the box that had it.
+function redrawn(draw) {
+  const had = document.activeElement, key = had && had.dataset && had.dataset.draft, at = key && [had.selectionStart, had.selectionEnd];
+  draw();
+  const box = key && !had.isConnected && boxOf(key);
+  if (!box) return;
+  box.focus();
+  if (at[0] !== null) box.setSelectionRange(...at);   // (a box for numbers has no such thing)
+}
+// Words for something that isn't there any more (changed or taken out by voice, or on another page): kept as something
+// new, or given up.
+function homeless(key, said, keep, path, kept, done) {
+  const area = writing(h('textarea', {}), key, drafts.get(key)), go = h('button', { class: 'btn small', type: 'button' }, keep);
+  go.addEventListener('click', async () => {
+    const words = area.value;
+    if (await doing(go, () => post(path, { text: words }), kept)) { settled(key, words); done(); }
+  });
+  return h('div', { class: 'entry' }, h('div', { class: 'small amber', text: said }), area, h('div', { class: 'tools' }, go,
+    h('button', { class: 'btn quiet small', type: 'button', onclick: () => { drafts.delete(key); done(); } }, 'Never mind')));
 }
 
 // ── Puck itself: the cloud of dots, as on the watch ──
@@ -321,8 +364,8 @@ function frame(here) {
   return main;
 }
 
-async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } signedOut(); }
-function signedOut() {
+async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } drafts.clear(); signedOut(); }
+function signedOut() {   // (by Puck, a sign-in that ran out: what was being written is there again after the next one)
   signed = false;
   if (stopView) { stopView(); stopView = null; }
   clear(app);
@@ -356,6 +399,13 @@ async function route() {
   stopView = VIEWS[view](main, rest.map(words)) || null;
 }
 window.addEventListener('hashchange', route);
+// Going where the address already is changes nothing in a browser, and a click on it did nothing: on an entry a search
+// found of the day that is open, on the reading that was open before a Qubit's were taken in (2026-12-22).
+const goTo = (to) => { if (location.hash === to) route(); else location.hash = to; };
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a[href^="#"]');
+  if (link && link.getAttribute('href') === location.hash && !e.ctrlKey && !e.metaKey && !e.shiftKey) route();
+});
 
 function card(title, ...kids) { return h('section', { class: 'card' }, title ? h('h2', { text: title }) : null, ...kids); }
 function fail(where, e) { fill(where, h('p', { class: 'amber' }, e.message)); }
@@ -369,7 +419,9 @@ function overview(main) {
   const slots = {};
   for (const id of ['brain', 'speech', 'bodies', 'timers', 'machine', 'waiting', 'storage', 'nightly', 'code']) grid.append(slots[id] = h('section', { class: 'card' }));
   let timersShown = null;
-  const timerText = (t) => (t && typeof t === 'object' ? [t.name || t.label, t.remaining_s !== undefined ? span(t.remaining_s) : t.remaining || t.left || t.ends || ''].filter(Boolean).join(' · ') || JSON.stringify(t) : String(t));
+  // (as the watch and the puck have them: a label or none, the whole seconds left; to the second, for an incubation)
+  const left = (s) => (s >= 60 && s < 3600 ? `${Math.floor(s / 60)} min ${Math.floor(s % 60)} s left` : `${span(s)} left`);
+  const timerText = (t) => `${t.label || 'a timer'} · ${t.ringing ? 'ringing' : left(t.remaining)}${t.snoozed ? ', snoozed' : ''}`;
   const drawTimers = (connected) => {
     if (timersShown === connected && slots.timers.firstChild) return;
     timersShown = connected;
@@ -395,8 +447,10 @@ function overview(main) {
     let badge = fixesTab && $('.count', fixesTab);
     if (fixesTab && waitingFixes) { if (!badge) fixesTab.append(badge = h('span', { class: 'count' })); badge.textContent = waitingFixes; }
     else if (badge) badge.remove();
-    cloud.colour(b.ok === false ? '255,77,94' : s.standing_down ? '255,181,71' : '94,242,214');
-    head.textContent = b.ok === false ? "Puck can't think right now" : s.standing_down ? 'Puck is standing down' : 'Puck is well';
+    // (without its speech models nobody can talk to it: that comes before anything else)
+    const [colour, words] = sp.ready === false ? (sp.trouble ? ['255,77,94', "Puck can't hear or speak"] : ['255,181,71', 'Puck is starting']) :
+      b.ok === false ? ['255,77,94', "Puck can't think right now"] : s.standing_down ? ['255,181,71', 'Puck is standing down'] : ['94,242,214', 'Puck is well'];
+    cloud.colour(colour); head.textContent = words;
     said.textContent = `${puck.version ? `version ${puck.version}` : 'version unknown'} · up ${span(puck.up_s)} · ${s.bodies.filter((x) => !x.sim).length ? 'talking with you' : 'nobody connected'}`;
     fill(chips, 
       chip(b.ok === false ? 'brain unreachable' : `brain: ${short(b.model)}`, b.ok === false ? 'bad' : ''),
@@ -404,7 +458,7 @@ function overview(main) {
       chip(sp.voice_on ? `voice on the ${sp.voice_on}` : 'no voice', sp.voice_on ? '' : 'warn'),
       chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
       waitingFixes ? chip(`${waitingFixes} fix${waitingFixes > 1 ? 'es' : ''} waiting on the watch`, 'warn') : null,
-      s.away_listener ? chip('reachable from away') : chip('home only', 'off'));
+      s.reached_from_away ? chip('reachable from away') : chip('home only', 'off'));
     fill(slots.brain, h('h2', { text: 'Brain' }), kv(
       'model', b.model || '—', 'where', b.place || '—', 'last answered', b.worked_s_ago === null ? 'not yet' : `${span(b.worked_s_ago)} ago`,
       'last trouble', b.failed_s_ago === null ? 'none' : `${span(b.failed_s_ago)} ago`,
@@ -434,8 +488,15 @@ function overview(main) {
       'commit', puck.code && puck.code.commit ? `${puck.code.commit}${puck.code.dirty ? ' (with changes)' : ''}` : 'not known here',
       'runs as', puck.unit && puck.unit.unit ? `${puck.unit.unit}${puck.unit.possible ? ', restarts itself' : ''}` : 'by hand'), puck.news.length ? h('ul', { class: 'small dim' }, puck.news.map((n) => h('li', { text: n }))) : null);
   };
+  // How it was is no answer to how it is ("Puck is well" stayed over a box that was off).
+  const lost = (e) => {
+    cloud.colour('85,98,94'); fill(chips);
+    const [what, why] = e.status ? ["Puck can't say how it is", e.message] : e.message.split(': ');
+    head.textContent = what;
+    said.textContent = [why, slots.brain.firstChild ? 'below is how it was' : ''].filter(Boolean).join(' · ');
+  };
   const stopStatus = every(8000, async () => {
-    try { show(await get('/api/v1/status')); } catch (e) { if (e.status !== 401) said.textContent = e.message; }
+    try { show(await get('/api/v1/status')); } catch (e) { if (e.status !== 401) lost(e); }
     if (Date.now() - nightlyAt > 60000) { nightlyAt = Date.now(); get('/api/v1/nightly').then((n) => {
       fill(slots.nightly, h('h2', { text: 'Nightly jobs' }), n.jobs.length ? n.jobs.map((j) => h('div', { class: `row dot${j.result && j.result !== 'success' ? ' warn' : ''}${j.running ? '' : ''}` },
         h('div', { class: 'grow' }, j.about, h('div', { class: 'small dim', text: `last ${when(j.last)}${j.result && j.result !== 'success' ? ` (${j.result})` : ''} · next ${when(j.next)}${j.running ? ' · running now' : ''}` })))) :
@@ -452,18 +513,24 @@ function overview(main) {
 const short = (model) => String(model || '?').split('/').pop();
 
 // ── notebook ──
-function notebookView(main, [day]) {
+function notebookView(main, [asked]) {
+  let day = asked, left = false;
   const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack' });
   const search = h('input', { type: 'search', placeholder: 'Find in the notebook', 'aria-label': 'find in the notebook' });
-  const box = h('textarea', { placeholder: 'A new entry, now (as "note that ..." does)', 'aria-label': 'new entry' });
+  const box = writing(h('textarea', { placeholder: 'A new entry, now (as "note that ..." does)', 'aria-label': 'new entry' }), 'entry');
   const add = h('button', { class: 'btn', type: 'button' }, 'Note it');
   addTo(main, h('h1', { text: 'Notebook' }), h('div', { class: 'cols' },
     h('div', { class: 'stack' }, card(null, search), card('Days', list)),
     h('div', { class: 'stack' }, card('New entry', box, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow small dim', text: 'Goes into today, with the time.' }), add)), pane)));
   add.addEventListener('click', async () => {
-    const text = box.value.trim(); if (!text) return box.focus();
+    const typed = box.value, text = typed.trim(); if (!text) return box.focus();
     const r = await doing(add, () => post('/api/v1/notebook/entries', { text }), 'Noted.');
-    if (r) { box.value = ''; location.hash = `#/notebook/${r.day}`; if (r.day === day) showDay(r.day); loadDays(); }
+    if (!r) return;
+    sent('entry', typed);
+    if (left) return;
+    if (r.day === day) showDay(day);
+    else if (!$('[data-draft]', pane)) return goTo(`#/notebook/${r.day}`);   // (an entry being changed stays where it is)
+    loadDays();
   });
   let found = 0;
   search.addEventListener('input', () => {
@@ -472,6 +539,7 @@ function notebookView(main, [day]) {
       const q = search.value.trim(); if (!q) return day ? showDay(day) : clear(pane);
       try {
         const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`);
+        if (search.value.trim() !== q) return;   // (typed on since: a shorter word finds more, and its answer came after the one asked for last)
         fill(pane, card(`Found ${r.found.length}${r.found.length >= 100 ? '+' : ''}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
           h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), h('div', { class: 'pre', text: f.text }))) :
           h('p', { class: 'empty', text: 'Nothing has those words.' })));
@@ -479,45 +547,77 @@ function notebookView(main, [day]) {
     }, 250);
   });
   const dayRow = (d) => h('div', { class: `row dot${d.day === day ? ' here' : ''}`, tabindex: '0',
-    onclick: () => { location.hash = `#/notebook/${d.day}`; }, onkeydown: (e) => { if (e.key === 'Enter') location.hash = `#/notebook/${d.day}`; } },
+    onclick: () => goTo(`#/notebook/${d.day}`), onkeydown: (e) => { if (e.key === 'Enter') goTo(`#/notebook/${d.day}`); } },
     h('div', { class: 'grow' }, d.day, h('div', { class: 'tiny dim', text: `${d.entries} entr${d.entries === 1 ? 'y' : 'ies'}${d.history ? ` · ${d.history} earlier version${d.history > 1 ? 's' : ''}` : ''}` })));
   async function loadDays(all = false) {
     try {
       const r = await get('/api/v1/notebook/days'), shown = all ? r.days : r.days.slice(0, 14);
+      const newest = !day && !left && r.days.length > 0;
+      if (newest) day = r.days[0].day;
       const more = r.days.length > shown.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => loadDays(true) }, `All ${r.days.length} days`) : null;
       fill(list, r.days.length ? [shown.map(dayRow), more] : h('p', { class: 'empty', text: 'No notes yet.' }));
-      if (!day && r.days.length) location.hash = `#/notebook/${r.days[0].day}`;
+      // (shown here, under its own address: going there drew the page again, and took what had been typed on it by then
+      // -- or whoever had gone somewhere else meanwhile)
+      if (newest) { history.replaceState(null, '', `#/notebook/${day}`); if (!search.value.trim()) showDay(day); }
     } catch (e) { fail(list, e); }
+  }
+  // This day's drafts, each by the entry it is about: the one whose words are still the same, or else (changed since) the
+  // only one of that time. The rest have none any more.
+  function changing(d, entries) {
+    const by = new Map(), alone = [];
+    for (const [key, x] of [...drafts]) {
+      if (x.day !== d) continue;
+      const same = entries.find((e) => e.sha === x.sha), then = entries.filter((e) => e.heading === x.heading);
+      if (same) by.set(same, key);
+      else if (x.text === x.was) drafts.delete(key);   // (nothing was written yet)
+      else if (then.length === 1 && !by.has(then[0])) by.set(then[0], key);
+      else alone.push(key);
+    }
+    return [by, alone];
   }
   async function showDay(d) {
     try {
-      const r = await get(`/api/v1/notebook/day/${d}`);
-      const entries = card(dayName(d), r.entries.length ? r.entries.map((e) => entryView(d, e)) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
+      const r = await get(`/api/v1/notebook/day/${d}`), [by, alone] = changing(d, r.entries);
+      const entries = card(dayName(d), alone.map((key) => homeless(key, `The entry of ${drafts.get(key).heading} you were changing isn't there any more. What you wrote:`,
+        'Note it', '/api/v1/notebook/entries', 'Noted, as a new entry of today.', () => { showDay(d); loadDays(); })),
+      r.entries.length ? r.entries.map((e) => entryView(d, e, by.get(e))) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
       const history = h('details', {}, h('summary', { text: 'Earlier versions' }));
       history.addEventListener('toggle', () => { if (history.open) showHistory(d, history); });
-      fill(pane, entries, card(null, history));
-    } catch (e) { fail(pane, e); }
+      redrawn(() => fill(pane, entries, card(null, history)));
+    } catch (e) { if ($('[data-draft]', pane)) toast(e.message, 'amber'); else fail(pane, e); }
   }
-  function entryView(d, e) {
+  function entryView(d, e, draft) {
     const text = h('div', { class: 'pre', text: e.text });
     const node = h('div', { class: 'entry' }, h('div', { class: 'when', text: e.heading }), text);
     const tools = h('div', { class: 'tools' });
+    function open(key) {
+      const x = drafts.get(key), area = writing(h('textarea', {}), key, x);
+      const save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
+      const back = h('button', { class: 'btn quiet small', type: 'button', onclick: () => { drafts.delete(key); showDay(d); } }, 'Never mind');
+      save.addEventListener('click', async () => {
+        const words = area.value;
+        const ok = await doing(save, () => post(`/api/v1/notebook/day/${d}/entry`, { index: e.index, sha: e.sha, text: words }), 'Changed. The old words are kept in its earlier versions.',
+          (err) => { if (err.status === 409) showDay(d); });
+        if (ok) { settled(key, words); showDay(d); }
+      });
+      // (changed since, by voice or on another page: nothing takes the place of words that weren't seen)
+      if (x.sha === e.sha) text.replaceWith(area);
+      else { text.before(h('div', { class: 'tiny amber', text: 'It changed while you were writing. It says now:' })); text.after(area); }
+      fill(tools, save, back);
+      return area;
+    }
     const change = h('button', { class: 'btn small', type: 'button' }, 'Change');
     change.addEventListener('click', () => {
-      const area = h('textarea', {}); area.value = e.text;
-      const save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
-      const back = h('button', { class: 'btn quiet small', type: 'button', onclick: () => showDay(d) }, 'Never mind');
-      save.addEventListener('click', async () => {
-        const ok = await doing(save, () => post(`/api/v1/notebook/day/${d}/entry`, { index: e.index, sha: e.sha, text: area.value }), 'Changed. The old words are kept in its earlier versions.');
-        if (ok) showDay(d);
-      });
-      text.replaceWith(area); fill(tools, save, back); area.focus();
+      const key = `change ${d} ${e.sha}`;
+      drafts.set(key, { day: d, heading: e.heading, sha: e.sha, was: e.text, text: e.text });
+      open(key).focus();
     });
     const out = sure('Take out', 'Sure? (kept as an earlier version)', async (b) => {
       const ok = await doing(b, () => post(`/api/v1/notebook/day/${d}/entry/remove`, { index: e.index, sha: e.sha }), 'Taken out. It can be put back from its earlier versions.');
       if (ok) { showDay(d); loadDays(); }
     });
     addTo(tools, change, out); node.append(tools);
+    if (draft) open(draft);
     return node;
   }
   async function showHistory(d, into) {
@@ -537,78 +637,123 @@ function notebookView(main, [day]) {
   }
   loadDays();
   if (day) showDay(day);
+  return () => { left = true; };
 }
 
 // ── memory ──
 function memoryView(main) {
   const factsCard = card('What Puck remembers'), convCard = card('Conversations now'), receiptsCard = card('Deleted for good: the receipts');
   const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'filter facts' });
-  const box = h('input', { type: 'text', placeholder: 'Remember that…', 'aria-label': 'a new fact' });
+  const box = writing(h('input', { type: 'text', placeholder: 'Remember that…', 'aria-label': 'a new fact' }), 'remember');
   const keep = h('button', { class: 'btn', type: 'button' }, 'Remember');
   main.append(h('h1', { text: 'Memory' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), keep)), factsCard, convCard, receiptsCard));
   keep.addEventListener('click', async () => {
-    const text = box.value.trim(); if (!text) return box.focus();
+    const typed = box.value, text = typed.trim(); if (!text) return box.focus();
     const r = await doing(keep, () => post('/api/v1/memory/remember', { text }), (r) => r.said);
-    if (r) { box.value = ''; loadFacts(); }
+    if (r) { sent('remember', typed); loadFacts(); }
   });
-  let facts = [];
+  let facts = null;   // (not known yet)
+  // (the filter stands outside of what it draws again: taken out and put back it lost the keyboard at every letter)
+  const known = $('h2', factsCard), list = h('div');
+  addTo(factsCard, filter, list);
   filter.addEventListener('input', () => drawFacts());
   function drawFacts() {
+    if (!facts) return;
     const q = filter.value.trim().toLowerCase(), shown = facts.filter((f) => !q || f.text.toLowerCase().includes(q) || f.about.join(' ').toLowerCase().includes(q));
-    fill(factsCard, h('h2', { text: `What Puck remembers (${facts.length})` }), filter,
-      shown.length ? shown.map(factView) : h('p', { class: 'empty', text: facts.length ? 'None like that.' : 'Nothing yet. Say "remember that …", or write it above.' }));
+    known.textContent = `What Puck remembers (${facts.length})`;
+    // (the words for a fact that isn't there any more: changed or forgotten since, by voice or on another page)
+    const alone = [...drafts].filter(([key, x]) => x.fact && !facts.some((f) => factKey(f) === key));
+    for (const [key, x] of alone) if (x.text === x.was) drafts.delete(key);
+    redrawn(() => fill(list, alone.filter(([key]) => drafts.has(key)).map(([key]) => homeless(key, "The fact you were changing isn't there any more. What you wrote:", 'Remember it', '/api/v1/memory/remember', 'Kept.', loadFacts)),
+      shown.length ? shown.map(factView) : h('p', { class: 'empty', text: facts.length ? 'None like that.' : 'Nothing yet. Say "remember that …", or write it above.' })));
   }
+  const factKey = (f) => `fact ${f.on} ${f.text}`;
   function factView(f) {
+    const key = factKey(f);
     const words = h('div', { class: 'grow' }, h('div', { text: f.text }), h('div', { class: 'tiny dim' },
       [f.on ? `learned ${f.on}` : 'written by you', f.told ? 'you asked' : null, f.kind || null, f.about.length ? `about ${f.about.join(', ')}` : null].filter(Boolean).join(' · ')),
       f.from.length ? h('details', { class: 'tiny' }, h('summary', { text: 'what it was learned from' }), f.from.map((w) => h('div', { class: 'dim pre', text: `“${w}”` }))) : null);
+    function open() {
+      const input = writing(h('input', { type: 'text' }), key, drafts.get(key)), save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
+      save.addEventListener('click', async () => {
+        const typed = input.value;
+        const ok = await doing(save, () => post('/api/v1/memory/change', { text: f.text, on: f.on, new: typed }), 'Changed.', (err) => { if (err.status === 409) loadFacts(); });
+        if (ok) { settled(key, typed); loadFacts(); }
+      });
+      fill(words, input, h('div', { class: 'split', style: { 'margin-top': '6px' } }, save, h('button', { class: 'btn quiet small', type: 'button', onclick: () => { drafts.delete(key); drawFacts(); } }, 'Never mind')));
+      return input;
+    }
+    if (drafts.has(key)) open();
     const change = h('button', { class: 'btn small', type: 'button' }, 'Change');
-    change.addEventListener('click', () => {
-      const input = h('input', { type: 'text' }); input.value = f.text;
-      const save = h('button', { class: 'btn small', type: 'button' }, 'Keep this');
-      save.addEventListener('click', async () => { if (await doing(save, () => post('/api/v1/memory/change', { text: f.text, on: f.on, new: input.value }), 'Changed.')) loadFacts(); });
-      fill(words, input, h('div', { class: 'split', style: { 'margin-top': '6px' } }, save, h('button', { class: 'btn quiet small', type: 'button', onclick: drawFacts }, 'Never mind')));
-      input.focus();
-    });
-    const forget = sure('Forget', "Sure? Puck won't learn it again", async (b) => { if (await doing(b, () => post('/api/v1/memory/forget', { text: f.text, on: f.on }), 'Forgotten.')) loadFacts(); });
+    change.addEventListener('click', () => { if (!drafts.has(key)) drafts.set(key, { fact: true, was: f.text, text: f.text }); open().focus(); });
+    const forget = sure('Forget', "Sure? Puck won't learn it again", async (b) => { if (await doing(b, () => post('/api/v1/memory/forget', { text: f.text, on: f.on }), 'Forgotten.')) { drafts.delete(key); loadFacts(); } });
     // Delete for good: first what it would delete (what you said, when), then exactly that, or nothing.
     const gone = h('button', { class: 'btn small', type: 'button' }, 'Delete for good');
-    gone.addEventListener('click', async () => {
-      const p = await doing(gone, () => post('/api/v1/memory/delete/preview', { text: f.text, on: f.on }));
-      if (!p) return;
-      if (!p.exchanges.length) { toast('Nothing kept that it was learned from (or too short to tell apart): Forget takes it out of the memory.', 'amber'); return; }
-      const go = sure(`Delete these ${p.exchanges.length} for good`, 'Sure? They cannot come back', async (b) => {
-        const r = await doing(b, () => post('/api/v1/memory/delete', { text: f.text, on: f.on, confirm: p.confirm }));
-        if (r) { toast(r.said || r.verdict, r.verdict && /left|still/.test(r.verdict) ? 'amber' : ''); loadFacts(); loadReceipts(); }
+    gone.addEventListener('click', () => preview());
+    async function preview() {
+      const p = await doing(gone, () => post('/api/v1/memory/delete/preview', { text: f.text, on: f.on }), '', (err) => { if (err.status === 409) loadFacts(); });
+      if (!p) return false;
+      if (!p.exchanges.length) { toast('Nothing kept that it was learned from (or too short to tell apart): Forget takes it out of the memory.', 'amber'); return false; }
+      // (they went without a word on the page: a dozen things you had told it, one of them the fact you meant)
+      const others = p.facts || [];
+      const go = sure(`Delete ${others.length ? 'all of this' : `these ${p.exchanges.length}`} for good`, 'Sure? They cannot come back', async (b) => {
+        // (more goes with it now than was shown, learned or said meanwhile: that is shown, and asked about again)
+        const r = await doing(b, () => post('/api/v1/memory/delete', { text: f.text, on: f.on, confirm: p.confirm }), '',
+          async (err) => { if (err.status === 409 && await preview()) toast('What it would delete has changed since it was shown: here it is now.', 'amber'); });
+        // (the conversations too: what was deleted stood there still, under "nothing of it is left")
+        if (r) { toast(r.said || r.verdict, allGone(r.verdict) ? '' : 'amber'); drafts.delete(key); loadFacts(); loadReceipts(); loadConversations(); }
       });
       fill(words, h('div', { class: 'small dim', text: 'Deleting it for good deletes what it was learned from, from everywhere Puck keeps it:' }),
         p.exchanges.map((e) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow' },
           h('div', { class: 'tiny dim', text: `${e.day} ${e.at}` }), h('div', { class: 'pre', text: `you: ${e.heard}` }),
           e.said ? h('div', { class: 'pre dim', text: `Puck: ${e.said}` }) : null))),
+        others.length ? [h('div', { class: 'small dim', text: `${others.length === 1 ? 'Another fact was' : `${others.length} more facts were`} learned from that, and ${others.length === 1 ? 'goes' : 'go'} with it:` }),
+          others.map((t) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow', text: t })))] : null,
         h('div', { class: 'split', style: { 'margin-top': '6px' } }, go, h('button', { class: 'btn quiet small', type: 'button', onclick: drawFacts }, 'Never mind')));
-    });
+      return true;
+    }
     return h('div', { class: 'row dot' }, words, h('div', { class: 'split' }, change, forget, gone));
   }
-  async function loadFacts() { try { facts = (await get('/api/v1/memory')).facts; drawFacts(); } catch (e) { fail(factsCard, e); } }
+  async function loadFacts() { try { facts = (await get('/api/v1/memory')).facts; drawFacts(); } catch (e) { fail(list, e); } }
   async function loadConversations() {
     try {
       const r = await get('/api/v1/conversations');
-      fill(convCard, h('h2', { text: 'Conversations now' }), r.conversations.length ? r.conversations.map((c) => h('details', {},
+      const open = [...convCard.querySelectorAll('details')].filter((d) => d.open).map((d) => d.dataset.key);
+      fill(convCard, h('h2', { text: 'Conversations now' }), r.conversations.length ? r.conversations.map((c) => h('details', { 'data-key': c.key, open: open.includes(c.key) },
         h('summary', { text: `${c.sim ? 'simulator' : c.key} · ${c.messages} messages · quiet for ${span(c.idle_s)}${c.fullness !== null ? ` · memory ${Math.round(c.fullness * 100)}% full` : ''}` }),
         c.latest.map((m) => h('div', { class: `row dot${m.role === 'user' ? '' : ' off'}` }, h('div', { class: 'grow' },
           h('div', { class: 'tiny dim', text: `${m.role === 'user' ? 'you' : 'Puck'}${m.marks.length ? ` · ${m.marks.join(', ')}` : ''}` }), h('div', { class: 'pre', text: m.text })))))) :
         h('p', { class: 'empty', text: 'None: the last day is quiet.' }));
     } catch (e) { fail(convCard, e); }
   }
+  // Only these two say that nothing of it is left: "NOT all gone", the worst there is, went by like a success.
+  const allGone = (verdict) => verdict === 'gone' || verdict === 'still gone';
+  function receiptView(x) {
+    const check = h('button', { class: 'btn small', type: 'button' }, 'Check again'), found = h('div', { class: 'tiny amber' });
+    const some = (list, most) => list.slice(0, most).join(', ') + (list.length > most ? ` and ${list.length - most} more` : '');
+    const row = h('div', { class: 'row dot' }, h('div', { class: 'grow' }, x.said || x.verdict || x.name, found, h('div', { class: 'tiny dim', text: `${when(x.when)} · ${x.name}` })), check);
+    function show(v, said) {
+      row.classList.toggle('warn', !!v.verdict && !allGone(v.verdict));
+      fill(found, said ? h('div', { class: allGone(v.verdict) ? 'dim' : '', text: said }) : null,
+        v.left_behind.slice(0, 12).map((f) => h('div', { text: `${f.where}${f.lines.length ? `, line${f.lines.length > 1 ? 's' : ''} ${some(f.lines, 12)}` : ''}` })),
+        v.left_behind.length > 12 ? h('div', { text: `and ${v.left_behind.length - 12} more files` }) : null,
+        v.unread.length ? h('div', { text: `Couldn't be read: ${some(v.unread, 12)}` }) : null);
+    }
+    check.addEventListener('click', async () => {
+      const v = await doing(check, () => post('/api/v1/receipts/check', { name: x.name }));
+      if (!v) return;
+      const said = allGone(v.verdict) ? 'Checked again: nothing of it is left.' : v.why ? `It can't be checked again: ${v.why}.` :
+        v.left_behind.length ? 'Checked again: some of it is still there.' : `Checked again: ${v.verdict}.`;
+      toast(said, allGone(v.verdict) ? '' : 'amber'); show(v, said);
+    });
+    show(x);
+    return row;
+  }
   async function loadReceipts() {
     try {
       const r = await get('/api/v1/receipts');
       fill(receiptsCard, h('h2', { text: 'Deleted for good: the receipts' }), h('p', { class: 'small dim', text: 'What was deleted, from where, and how every file was checked after. Never the words.' }),
-        r.receipts.length ? r.receipts.map((x) => {
-          const check = h('button', { class: 'btn small', type: 'button' }, 'Check again');
-          check.addEventListener('click', () => doing(check, () => post('/api/v1/receipts/check', { name: x.name }), (v) => `Checked again: ${v.verdict}`));
-          return h('div', { class: `row dot${x.verdict && /left|still|can't/.test(x.verdict) ? ' warn' : ''}` }, h('div', { class: 'grow' }, x.said || x.verdict || x.name, h('div', { class: 'tiny dim', text: `${when(x.when)} · ${x.name}` })), check);
-        }) : h('p', { class: 'empty', text: 'Nothing has been deleted for good yet.' }));
+        r.receipts.length ? r.receipts.map(receiptView) : h('p', { class: 'empty', text: 'Nothing has been deleted for good yet.' }));
     } catch (e) { fail(receiptsCard, e); }
   }
   loadFacts(); loadConversations(); loadReceipts();
@@ -620,6 +765,18 @@ function settingsView(main) {
   main.append(h('h1', { text: 'Settings' }), h('p', { class: 'dim small', text: 'Kept for good on the box (data/settings.json, over puck.env). Each says what it will do before it is saved.' }),
     h('div', { class: 'stack' }, tuned, h('div', { class: 'grid' }, persona, voice, only, doors)));
   let restart = null;
+  // A slider in percent that stands where Puck is: at what Puck answered (a voice has its own fastest and slowest), and back
+  // where it was when the answer was no. send gives what was answered.
+  function slider(label, value, range, send, said) {
+    const out = h('span', { class: 'teal', text: `${value}%` }), r = h('input', { type: 'range', step: '5', ...range, value: String(value), 'aria-label': label });
+    r.addEventListener('input', () => { out.textContent = `${r.value}%`; });
+    r.addEventListener('change', async () => {
+      const asked = r.value, answer = await doing(null, () => send(Number(asked)), said);
+      if (answer !== undefined) value = answer;
+      if (r.value === asked) { r.value = String(value); out.textContent = `${value}%`; }   // (not when it has been moved on since)
+    });
+    return [out, r];
+  }
   async function load() {
     let s;
     try { s = await get('/api/v1/settings'); } catch (e) { return fail(tuned, e); }
@@ -629,25 +786,22 @@ function settingsView(main) {
       h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('div', { class: `grow small ${waiting ? 'amber' : 'dim'}`, text: `${waiting ? 'Some changes wait for a restart. ' : ''}${s.restart.how}` }),
         s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), 'Restarting: back in a few seconds.')) setTimeout(load, 9000); }) : null));
     if (s.personality) {
-      const slider = (key, label, about) => {
-        const out = h('span', { class: 'teal', text: `${s.personality[key]}%` });
-        const r = h('input', { type: 'range', min: '0', max: '100', step: '5', value: String(s.personality[key]), 'aria-label': label });
-        r.addEventListener('input', () => { out.textContent = `${r.value}%`; });
-        r.addEventListener('change', () => doing(null, () => post('/api/v1/settings/personality', { [key]: Number(r.value) }), `${label}: ${r.value}%, from the next reply.`));
+      const trait = (key, label, about) => {
+        const [out, r] = slider(label, s.personality[key], { min: '0', max: '100' }, async (v) => (await post('/api/v1/settings/personality', { [key]: v }))[key],
+          (v) => `${label}: ${v}%, from the next reply.`);
         return [h('label', { class: 'field' }, `${label} `, out), r, h('div', { class: 'tiny dim', text: about })];
       };
-      fill(persona, h('h2', { text: 'Personality' }), slider('humor', 'Humor', 'How often a dry joke gets in.'), slider('honesty', 'Honesty', 'How bluntly Puck says what it thinks.'));
+      fill(persona, h('h2', { text: 'Personality' }), trait('humor', 'Humor', 'How often a dry joke gets in.'), trait('honesty', 'Honesty', 'How bluntly Puck says what it thinks.'));
     } else fill(persona, h('h2', { text: 'Personality' }), h('p', { class: 'empty', text: 'Not loaded.' }));
     if (s.voice) {
-      const names = h('div', { class: 'chips' }, s.voice.names.map((n) => {
+      // (one of Kokoro's own can be chosen by voice, and isn't on the list: with it in use none was marked, and it wasn't said which)
+      const names = h('div', { class: 'chips' }, [...new Set([...s.voice.names, s.voice.current])].map((n) => {
         const b = h('button', { class: `btn small${n === s.voice.current ? ' on' : ''}`, type: 'button', 'aria-pressed': n === s.voice.current ? 'true' : 'false' }, n);
         b.addEventListener('click', async () => { if (await doing(b, () => post('/api/v1/settings/voice', { name: n }), `Puck speaks as ${n} now.`)) load(); });
         return b;
       }));
-      const pace = h('span', { class: 'teal', text: `${s.voice.speed_percent}%` });
-      const r = h('input', { type: 'range', min: '50', max: '200', step: '5', value: String(s.voice.speed_percent), 'aria-label': 'speaking pace' });
-      r.addEventListener('input', () => { pace.textContent = `${r.value}%`; });
-      r.addEventListener('change', () => doing(null, () => post('/api/v1/settings/voice', { percent: Number(r.value) }), `Pace ${r.value}%.`));
+      const [pace, r] = slider('speaking pace', s.voice.speed_percent, { min: '50', max: '200' }, async (v) => (await post('/api/v1/settings/voice', { percent: v })).speed_percent,
+        (v) => `Pace ${v}%.`);
       fill(voice, h('h2', { text: 'Voice' }), names, h('label', { class: 'field' }, 'Pace ', pace), r,
         h('div', { class: 'tiny dim', text: 'Changing the voice has Puck record its greetings again: a few seconds of its voice.' }));
     } else fill(voice, h('h2', { text: 'Voice' }), h('p', { class: 'empty', text: "Speech isn't loaded yet." }));
@@ -666,30 +820,38 @@ function settingsView(main) {
       fill(doors, h('h2', { text: 'Who can come in' }), h('p', { class: 'small dim', text: 'The token, and these browsers signed in with it.' }),
         ss.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, x.agent || 'a browser', h('div', { class: 'tiny dim', text: `since ${when(x.made)} · seen ${when(x.seen)}` })))),
         h('div', { class: 'split', style: { 'margin-top': '8px' } },
-          sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) signedOut(); }),
-          sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) signedOut(); }, 'small amber')));
+          sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) { drafts.clear(); signedOut(); } }),
+          sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) { drafts.clear(); signedOut(); } }, 'small amber')));
     } catch (e) { fail(doors, e); }
   }
   function tunableView(t) {
-    const preview = h('div');
+    const preview = h('div'), key = `set ${t.key}`, dropped = () => { drafts.delete(key); load(); };
     const where = [t.puck_env !== null ? `puck.env: ${show(t, t.puck_env)}` : `default: ${show(t, t.default)}`, t.saved !== null ? `yours: ${show(t, t.saved)}` : null,
       t.waiting ? `running with ${show(t, t.running)} until ${t.takes === 'night' ? 'tonight' : 'a restart'}` : null].filter(Boolean).join(' · ');
     let control;
+    const stand = (value) => { if (t.kind === 'switch') control.setAttribute('aria-checked', value ? 'true' : 'false'); else control.value = String(value); };
     const propose = async (value) => {
+      const mine = { value };   // (kept until it is saved or dropped: with another setting saved, all of them are drawn again)
+      drafts.set(key, mine);
       try {
         const p = await post('/api/v1/settings/preview', { key: t.key, value });
+        if (drafts.get(key) !== mine) return;
         const save = h('button', { class: 'btn small', type: 'button' }, 'Save');
-        save.addEventListener('click', async () => { if (await doing(save, () => post('/api/v1/settings', { key: t.key, value }), (r) => `Saved: ${r.effect || t.name} (${r.takes}).`)) load(); });
-        const never = h('button', { class: 'btn quiet small', type: 'button', onclick: load }, 'Never mind');
+        save.addEventListener('click', async () => { if (await doing(save, () => post('/api/v1/settings', { key: t.key, value }), (r) => `Saved: ${r.effect || t.name} (${r.takes}).`)) dropped(); });
+        const never = h('button', { class: 'btn quiet small', type: 'button', onclick: dropped }, 'Never mind');
         fill(preview, h('div', { class: 'preview' }, h('div', { text: p.effect }), h('div', { class: 'tiny dim', text: `Takes effect ${p.takes}.${p.restart_needed ? ' Puck needs a restart for it.' : ''}${p.back_to_puck_env ? ' Back to what puck.env says.' : ''}` }),
           h('div', { class: 'split', style: { 'margin-top': '6px' } }, save, never)));
-      } catch (e) { toast(e.message, 'amber'); }
+      } catch (e) {
+        if (drafts.get(key) !== mine) return;
+        drafts.delete(key); stand(t.value); fill(preview); toast(e.message, 'amber');   // (nor is what was proposed before still there to save)
+      }
     };
-    if (t.kind === 'switch') control = switchFor(t.value, (on, el) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); propose(on); });
+    if (t.kind === 'switch') control = switchFor(t.value, (on) => { stand(on); propose(on); });
     else {
       control = h('input', { type: 'number', min: String(t.low), max: String(t.high), value: String(t.value), style: { width: '110px' }, 'aria-label': t.name });
       control.addEventListener('change', () => propose(Number(control.value)));
     }
+    if (drafts.has(key)) { const { value } = drafts.get(key); if (value !== null) stand(value); propose(value); }
     const reset = t.saved !== null ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => propose(null) }, 'back to puck.env') : null;
     return h('div', { class: `row dot${t.waiting ? ' warn' : ''}` }, h('div', { class: 'grow' }, h('div', { class: 'split' }, h('strong', { class: 'grow', text: t.name }), control),
       h('div', { class: 'small dim', text: t.about }), h('div', { class: 'tiny faint', text: `${where}${t.unit ? ` · in ${t.unit}` : ''} · ${t.key}` }), reset, preview));
@@ -706,19 +868,26 @@ function machinesView(main) {
   async function load(fresh) {
     try {
       const m = await get('/api/v1/machines'); machines = m.machines;
-      const sw = switchFor(m.standing_down, async (on, el) => {
+      const sw = switchFor(m.standing_down, async (on) => {
         const r = await doing(null, () => post('/api/v1/machines/stand-down', { on }), on ? 'Puck stands down: it acts on none of your machines.' : 'Puck may act on your machines again.');
-        if (r) el.setAttribute('aria-checked', r.standing_down ? 'true' : 'false');
+        if (r) stand(r.standing_down);
       }, 'amber');
+      const title = h('h2'), says = h('div', { class: 'small dim' });
+      const stand = (down) => {   // (all three by what Puck answered: only the switch was, under a heading that said the opposite)
+        sw.setAttribute('aria-checked', down ? 'true' : 'false');
+        title.textContent = down ? 'Standing down' : 'Puck may act on them';
+        says.textContent = down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run, and nothing from this page.';
+      };
+      stand(m.standing_down);
       const ask = h('button', { class: 'btn small', type: 'button' }, 'Ask them again');
       ask.addEventListener('click', () => readings(true, ask));
-      fill(top, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', { text: m.standing_down ? 'Standing down' : 'Puck may act on them' }),
-        h('div', { class: 'small dim', text: m.standing_down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run, and nothing from this page.' })), sw),
+      fill(top, h('div', { class: 'split' }, h('div', { class: 'grow' }, title, says), sw),
         h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow tiny faint', text: 'Each machine is asked when this page opens, at most once a minute.' }), ask),
         (m.sticks || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Puck sticks connected now' }),
           m.sticks.map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${s.stick} stick · ${s.fw || '?'} · ${(s.devices || []).map((d) => d.product || d.dev).join(', ') || 'nothing plugged in'}` })))) : null,
         (m.prints_waiting || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Waiting to print: say "print it on the Prusa" on your watch' }),
-          m.prints_waiting.map((p) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${p.called} · ${p.minutes ?? '?'} min · ${p.grams != null ? Math.round(p.grams) : '?'} g ${p.material || ''} · for ${p.printer || 'any printer that may start prints'}` })))) : null);
+          m.prints_waiting.map((p) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${p.called} · ${p.minutes ?? '?'} min · ${p.grams != null ? Math.round(p.grams) : '?'} g ${p.material || ''} · for ${p.printer || 'any printer that may start prints'}` })))) : null,
+        (m.prints_in_doubt || []).map((p) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow', text: `${p.called} · sent ${when(p.sent)}, and nobody can say whether it started: look at the printer. Asked for by name, Puck sends it again` }))));
       draw({});
       readings(fresh);
     } catch (e) { fail(top, e); }
@@ -749,7 +918,7 @@ function puckView(main) {
       f.title, h('div', { class: 'tiny dim', text: `${f.state}${f.state === 'drafted' ? ': waiting for you on the watch' : ''} · ${f.changed || ''} · ${when(f.made)}${f.why ? ` · ${f.why}` : ''}` })))) :
       h('p', { class: 'empty', text: 'None drafted yet.' }))).catch((e) => fail(fixesCard, e));
   get('/api/v1/skills').then((r) => fill(skillsCard, h('h2', { text: `Skills (${r.skills.length})` }),
-    r.skills.map((s) => h('div', { class: `row dot${s.origin === 'yours' ? '' : ' off'}` }, h('div', { class: 'grow' }, s.name, h('div', { class: 'tiny dim', text: `I can ${s.said}${s.origin === 'yours' ? ` · yours, approved ${s.approved || ''}` : s.origin === 'routine' ? ' · a routine' : ''}${s.does ? ' · changes things' : ''}` })))),
+    r.skills.map((s) => h('div', { class: `row dot${s.origin === 'yours' ? '' : ' off'}` }, h('div', { class: 'grow' }, s.name, h('div', { class: 'tiny dim', text: `I can ${s.said}${s.origin === 'yours' ? ` · yours, approved ${when(s.approved)}` : s.origin === 'routine' ? ' · a routine' : ''}${s.does ? ' · changes things' : ''}` })))),
     r.waiting.length ? [h('h3', { text: 'Waiting for your approval' }), r.waiting.map((w) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow' }, w.name, h('div', { class: 'tiny dim', text: w.why }))))] : null,
     h('p', { class: 'tiny faint' }, 'Approve one with ', h('code', { text: 'PUCK_TTY=1 tools/puck skills approve NAME' }), ': it shows the code first.'))).catch((e) => fail(skillsCard, e));
   get('/api/v1/routines').then((r) => fill(routinesCard, h('h2', { text: 'Routines' }), r.routines.length ? r.routines.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' },
@@ -763,11 +932,11 @@ function puckView(main) {
 
 // ── to-do ──
 function todoView(main) {
-  const box = h('input', { type: 'text', placeholder: 'Something to do', 'aria-label': 'something to do' });
+  const box = writing(h('input', { type: 'text', placeholder: 'Something to do', 'aria-label': 'something to do' }), 'todo');
   const add = h('button', { class: 'btn', type: 'button' }, 'Add');
   const list = card(null);
   main.append(h('h1', { text: 'To-do' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add)), list));
-  const go = async () => { const text = box.value.trim(); if (!text) return box.focus(); if (await doing(add, () => post('/api/v1/todo', { text }), 'Added.')) { box.value = ''; load(); } };
+  const go = async () => { const typed = box.value, text = typed.trim(); if (!text) return box.focus(); if (await doing(add, () => post('/api/v1/todo', { text }), 'Added.')) { sent('todo', typed); load(); } };
   add.addEventListener('click', go); box.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   async function load() {
     try {
@@ -790,9 +959,9 @@ function logsView(main) {
   const dayPick = h('select', { 'aria-label': 'day' }), words = h('input', { type: 'search', placeholder: 'words', 'aria-label': 'words' });
   const levels = h('div', { class: 'chips' }), streams = h('div', { class: 'chips' }), lines = h('div', { class: 'log' });
   const info = h('div', { class: 'tiny faint' });
-  let follow = true;
+  let follow = true, offered = '', asking = '';
   const followSw = switchFor(true, (on, el) => { follow = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); });
-  main.append(h('h1', { text: 'Log' }), card(null, h('div', { class: 'split' }, h('div', { style: { width: '150px' } }, dayPick), streams, levels, h('div', { class: 'grow' }, words),
+  main.append(h('h1', { text: 'Log' }), card(null, h('div', { class: 'split' }, h('div', { style: { width: '150px' } }, dayPick), streams, levels, h('div', { class: 'grow', style: { 'min-width': '150px' } }, words),
     h('span', { class: 'small dim', text: 'follow' }), followSw), info, lines));
   const pills = (into, values, key) => fill(into, values.map((v) => {
     const b = h('button', { class: `btn small${state[key] === v ? ' on' : ''}`, type: 'button', 'aria-pressed': state[key] === v ? 'true' : 'false' }, v.toLowerCase());
@@ -806,10 +975,14 @@ function logsView(main) {
   async function load() {
     const q = new URLSearchParams({ stream: state.stream, level: state.level, limit: '500' });
     if (state.day) q.set('day', state.day); if (state.q) q.set('q', state.q);
+    const mine = asking = q.toString();
     try {
       const r = await get(`/api/v1/logs?${q}`);
-      if (!dayPick.options.length || dayPick.options.length !== r.days.length) {
-        fill(dayPick, r.days.map((d) => h('option', { value: d, text: d })));
+      if (mine !== asking) return;   // (an answer to what was asked for before: it stood under the level or the day picked since)
+      const days = [...new Set([r.day, ...r.days])].sort().reverse();   // (the one shown, though it has no line yet or any more)
+      if (days.join() !== offered) {   // (by the days, not how many: midnight brings one and takes one away)
+        offered = days.join();
+        fill(dayPick, days.map((d) => h('option', { value: d, text: d })));
       }
       dayPick.value = r.day;
       info.textContent = `${r.matched} line${r.matched === 1 ? '' : 's'}${r.matched > r.lines.length ? `, the newest ${r.lines.length} shown` : ''} · Puck keeps ${r.kept_days} days`;
@@ -817,7 +990,7 @@ function logsView(main) {
       fill(lines, r.lines.length ? r.lines.map((l) => h('div', { class: `line ${l.level}` }, h('span', { class: 'at', text: l.at }), h('span', { class: 'lvl', text: l.level.toLowerCase() }),
         h('span', { class: 'msg' }, h('span', { class: 'from', text: `${l.from.replace(/^puck_server\./, '')} ` }), l.message))) : h('p', { class: 'empty', text: 'No lines like that.' }));
       if (atEnd || !lines.dataset.seen) { lines.scrollTop = lines.scrollHeight; lines.dataset.seen = '1'; }
-    } catch (e) { fail(lines, e); }
+    } catch (e) { if (mine === asking) fail(lines, e); }
   }
   return every(4000, () => { if (follow || !lines.dataset.seen) load(); });
 }
@@ -828,7 +1001,7 @@ function nightlyView(main, [day]) {
   main.append(h('h1', { text: 'Nightly' }), h('div', { class: 'cols' }, h('div', { class: 'stack' }, card('Reports', list)), h('div', { class: 'stack' }, pane, bench)));
   get('/api/v1/reports').then(async (r) => {
     const pick = day || r.days[0];
-    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === pick ? ' here' : ''}`, tabindex: '0', onclick: () => { location.hash = `#/nightly/${d}`; } }, h('div', { class: 'grow', text: d }))) :
+    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === pick ? ' here' : ''}`, tabindex: '0', onclick: () => goTo(`#/nightly/${d}`) }, h('div', { class: 'grow', text: d }))) :
       h('p', { class: 'empty', text: 'No reports yet.' }));
     if (pick) { try { const rep = await get(`/api/v1/reports/${pick}`); fill(pane, h('h2', { text: `What Puck got wrong · ${pick}` }), markdown(rep.markdown)); } catch (e) { fail(pane, e); } }
     else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
@@ -843,6 +1016,11 @@ function nightlyView(main, [day]) {
 const KIND = { dsdna: 'dsDNA', rna: 'RNA', ssdna: 'ssDNA' };
 const SERIES = ['94,242,214', '255,181,71', '235,240,245', '154,92,255'];   // the one shown, then up to three to compare
 const fmtNg = (v) => (v === null || v === undefined ? '—' : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(1));
+// A Qubit's under 10 in three figures, as in the notebook: one decimal made 0.148 ng/µL "0.1" and 0.043 "0.0".
+const fmtQubit = (v) => (typeof v === 'number' && Math.abs(v) < 10 ? String(Number(v.toPrecision(3))) : fmtNg(v));
+// What to do about it, by which way it was out ("Too low" was told to dilute); nothing when it doesn't say which.
+const qubitAdvice = (said) => (/low|</i.test(said) ? ' Too little for this assay: use more of the sample, or a more sensitive kit.' :
+  /high|>/i.test(said) ? ' Too much for this assay: dilute the sample, or use a kit with a higher range.' : '');
 
 // A spectrum, or several, as glowing dots along each line (brighter and whiter the higher, as on the watch), faint
 // dotted marks where nucleic acids are read, and nothing else: no grid. Returns how to read a point back off it.
@@ -894,6 +1072,13 @@ function spectrumChart(canvas, series, marks = [230, 260, 280]) {
   return { at: (px) => x0 + (px - pad.l) / (W - pad.l - pad.r) * (x1 - x0), x0, x1 };
 }
 
+// A file's words: a spreadsheet on Windows saves the µ of "ng/µL" as one byte that isn't UTF-8, and read as UTF-8 the
+// units were gone, and the concentration with them (2026-12-22).
+async function tableText(file) {
+  const bytes = await file.arrayBuffer();
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { return new TextDecoder('windows-1252').decode(bytes); }
+}
+
 function readingsView(main, [machine, day, stem]) {
   const list = h('div', { class: 'days readings' }), chartCard = card(null), info = card(null);
   // The Qubit has no network: its readings come off its USB drive (Data, then the USB icon) as a CSV, taken in here.
@@ -903,7 +1088,7 @@ function readingsView(main, [machine, day, stem]) {
   takeIn.addEventListener('click', async () => {
     const f = file.files && file.files[0]; if (!f) return file.click();
     if (f.size > 900000) { toast('That file is too big to be a Qubit\'s.', 'amber'); return; }
-    const r = await doing(takeIn, async () => post('/api/v1/readings/qubit/import', { csv: await f.text(), name: f.name }));
+    const r = await doing(takeIn, async () => post('/api/v1/readings/qubit/import', { csv: await tableText(f), name: f.name }));
     if (!r) return;
     toast(r.added ? `${r.added} new reading${r.added === 1 ? '' : 's'} from the Qubit${r.already ? ` (${r.already} already here)` : ''}.` : `Nothing new: all ${r.already} were already here.`);
     fill(importSaid, r.problems.map((x) => h('div', { class: 'amber tiny', text: x })));
@@ -948,8 +1133,8 @@ function readingsView(main, [machine, day, stem]) {
       const inCmp = compare.includes(r.id), here = r.id === picked, qubit = r.instrument === 'qubit';
       const add = here || qubit || (got.get(picked) && got.get(picked).instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
         onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id); } }, inCmp ? '−' : '+');
-      const value = r.ng_ul != null ? fmtNg(r.ng_ul) : (r.notes[0] || '—');
-      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0', onclick: () => { location.hash = `#/readings/${r.id}`; } },
+      const value = r.ng_ul != null ? (qubit ? fmtQubit : fmtNg)(r.ng_ul) : (r.notes[0] || '—');
+      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0', onclick: () => goTo(`#/readings/${r.id}`) },
         h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${r.ng_ul != null ? ' ng/µL' : ''} ${KIND[r.kind] || r.kind}` })),
           h('div', { class: 'tiny dim', text: (qubit ? [r.time.slice(0, 5), 'Qubit', r.sample || null] :
             [r.time.slice(0, 5), r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
@@ -963,7 +1148,7 @@ function readingsView(main, [machine, day, stem]) {
       await Promise.all([picked, ...compare].map(one));
       const r = got.get(picked), sm = r.summary || {};
       if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
-      fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip plain', style: { '--c': `rgb(${s.rgb})` } },
+      fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip', style: { '--c': `rgb(${s.rgb})` } },
         `${x.day} ${x.time.slice(0, 5)} · ${fmtNg(x.ng_ul)}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
       fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${fmtNg(r.ng_ul)} `, h('span', { class: 'small dim', text: `ng/µL ${KIND[r.kind] || r.kind}` })),
         h('div', { class: 'tiny dim', text: `${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` })),
@@ -985,10 +1170,10 @@ function readingsView(main, [machine, day, stem]) {
     chart = null;
     const tube = sm.tube || {}, stock = sm.stock || {};
     fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' },
-      h('h2', {}, r.ng_ul != null ? `${fmtNg(r.ng_ul)} ` : `${r.notes[0] || '—'} `, h('span', { class: 'small dim', text: `${r.ng_ul != null ? 'ng/µL ' : ''}${r.kind}` })),
+      h('h2', {}, r.ng_ul != null ? `${fmtQubit(r.ng_ul)} ` : `${r.notes[0] || '—'} `, h('span', { class: 'small dim', text: `${r.ng_ul != null ? 'ng/µL ' : ''}${r.kind}` })),
       h('div', { class: 'tiny dim', text: `${dayName(r.day)}, ${r.time} · Qubit${r.sample ? ` · ${r.sample}` : ''}` })), chip('fluorescence', 'plain')),
-      r.notes.length ? h('p', { class: 'amber small', text: `The Qubit said: ${r.notes[0]}. Out of the assay's range: dilute it, or use the other kit.` }) : null,
-      h('div', { style: { 'margin-top': '12px' } }), kv('in the original sample', stock.value != null ? `${stock.value} ${stock.units || ''}` : (r.ng_ul != null ? `${fmtNg(r.ng_ul)} ng/µL (worked out)` : '—'),
+      r.notes.length ? h('p', { class: 'amber small', text: `The Qubit said: ${r.notes[0]}.${qubitAdvice(r.notes[0])}` }) : null,
+      h('div', { style: { 'margin-top': '12px' } }), kv('in the original sample', stock.value ? `${stock.value} ${stock.units || ''}` : (r.ng_ul != null ? `${fmtQubit(r.ng_ul)} ng/µL (worked out)` : '—'),
         'in the Qubit tube', tube.value != null ? `${tube.value} ${tube.units || ''}` : '—',
         'sample volume', sm.volume_ul != null ? `${sm.volume_ul} µL` : '—', 'dilution', sm.dilution != null ? `${sm.dilution}×` : '—',
         'taken in', sm.imported ? `${sm.imported.replace('T', ' ').slice(0, 16)}${sm.file ? ` · ${sm.file}` : ''}` : '—'));
@@ -1019,11 +1204,11 @@ function conversationsView(main, [day]) {
   let shownDay = day || '', today = '', stopped = false;
   const live = h('span', { class: 'chip plain off', text: day ? 'not today: not live' : 'connecting' });
   const dayChips = h('div', { class: 'legend' }), filterChips = h('div', { class: 'legend' });
-  const list = h('div', { class: 'stack' }), count = h('div', { class: 'tiny dim' });
+  const list = h('div', { class: 'stack' }), count = h('div', { class: 'tiny dim' }), nothing = card(null, h('p', { class: 'empty' }));
   addTo(main, h('div', { class: 'split' }, h('h1', { class: 'grow', text: 'Conversations' }), live),
     card(null, h('div', { class: 'small dim', text: 'Every exchange with Puck as the nightly review sees it: what was heard, the way it took, what was said, the wait for the first word, and its recording. Flag one to put it in that night\'s review.' }),
       dayChips, filterChips, count), list);
-  let turns = [], filter = 'all', es = null;
+  let turns = [], days = [], filter = 'all', es = null, since = '';
   const cards = new Map();
 
   function routeChip(t) {
@@ -1037,25 +1222,31 @@ function conversationsView(main, [day]) {
     if (filter === 'command') return t.route === 'command' || t.route === 'local';
     return true;
   }
-  function turnCard(t) {
+  const flagKey = (t) => `flag ${t.day || shownDay} ${t.id}`;
+  function turnCard(t, open = false) {   // (open: with the box for a flag's note, as when there is a note in it)
     const play = t.audio ? h('button', { class: 'btn quiet small', type: 'button', title: 'what Puck heard' }, '▶ recording') : null;
     const where = h('div');
     if (play) play.addEventListener('click', () => {
       fill(where, h('audio', { controls: true, autoplay: true, preload: 'none', src: `/api/v1/conversations/audio/${t.day || shownDay}/${t.audio}` }));
       play.remove();
     });
-    const noteBox = h('input', { type: 'text', placeholder: 'why (optional)', 'aria-label': 'why it is worth a look', maxlength: '300' });
-    const flagBtn = t.flag ? h('button', { class: 'btn quiet small', type: 'button' }, 'Unflag') : h('button', { class: 'btn small', type: 'button' }, 'Flag');
+    const key = flagKey(t), noteBox = writing(h('input', { type: 'text', placeholder: 'why (optional)', 'aria-label': 'why it is worth a look', maxlength: '300' }), key);
+    if (noteBox.value.trim()) open = true;
+    const flagBtn = t.flag && !open ? h('button', { class: 'btn quiet small', type: 'button' }, 'Unflag') : h('button', { class: 'btn small', type: 'button' }, open ? 'Flag it' : 'Flag');
     flagBtn.addEventListener('click', async (e) => {
-      if (t.flag) {
+      if (t.flag && !open) {
         const r = await doing(flagBtn, () => post('/api/v1/conversations/unflag', { day: t.day || shownDay, turn: t.turn }), 'Flag taken off.');
         if (r) { t.flag = null; place(t); }
         return;
       }
       if (!noteBox.isConnected) { flagBtn.before(noteBox); noteBox.focus(); flagBtn.textContent = 'Flag it'; return; }
       sparks(e.clientX, e.clientY, 'amber');
-      const r = await doing(flagBtn, () => post('/api/v1/conversations/flag', { day: t.day || shownDay, turn: t.turn, note: noteBox.value }), 'Flagged for tonight\'s review.');
-      if (r) { t.flag = { note: noteBox.value.trim() }; place(t); }
+      const note = noteBox.value;
+      const r = await doing(flagBtn, () => post('/api/v1/conversations/flag', { day: t.day || shownDay, turn: t.turn, note }), 'Flagged for tonight\'s review.');
+      if (!r) return;
+      settled(key, note);
+      const now = turns.find((x) => x.id === t.id) || t;   // (it may have gone on meanwhile)
+      now.flag = { note: note.trim() }; place(now, false, false);
     });
     noteBox.addEventListener('keydown', (e) => { if (e.key === 'Enter') flagBtn.click(); });
     const badges = [
@@ -1075,50 +1266,89 @@ function conversationsView(main, [day]) {
         h('p', { class: 'tiny faint', text: t.cut || 'Nothing said back.' }),
       h('div', { class: 'legend' }, badges),
       h('details', { class: 'tiny dim' }, h('summary', { text: 'more' }), detail.map((x) => h('div', { text: x }))),
-      h('div', { class: 'split', style: { 'margin-top': '8px' } }, where, h('div', { class: 'grow' }), play, flagBtn));
+      h('div', { class: 'split', style: { 'margin-top': '8px' } }, where, h('div', { class: 'grow' }), play, open ? noteBox : null, flagBtn));
   }
-  function place(t, fresh = false) {
+  function place(t, fresh = false, open = null) {   // (open: as it is on the page, unless said)
     const i = turns.findIndex((x) => x.id === t.id);
     if (i >= 0) turns[i] = t; else turns.unshift(t);
-    const el = turnCard(t), old = cards.get(t.id);
+    const old = cards.get(t.id);
+    if (open === null) open = !!old && !!$('[data-draft]', old);
+    const el = turnCard(t, open);
     cards.set(t.id, el);
-    if (!show(t)) { if (old) old.remove(); return; }
-    if (old && old.isConnected) old.replaceWith(el); else list.prepend(el);
+    if (!show(t) && !open) { if (old) old.remove(); return counted(); }
+    redrawn(() => { if (old && old.isConnected) old.replaceWith(el); else list.prepend(el); });
     if (fresh) { el.classList.add('fresh'); setTimeout(() => el.classList.remove('fresh'), 1600); }
     counted();
   }
   function counted() {
     const n = turns.filter(show).length;
     count.textContent = `${n} of ${turns.length} exchange${turns.length === 1 ? '' : 's'}${shownDay && shownDay !== today ? ` on ${shownDay}` : ' today'}`;
+    if (n) return nothing.remove();   // ("Nothing said to Puck yet" stayed, under the day's first exchange)
+    nothing.firstChild.textContent = turns.length ? 'None of these.' : 'Nothing said to Puck yet that day.';
+    if (!nothing.isConnected) list.append(nothing);
   }
   function drawAll() {
     cards.clear();
-    fill(list, turns.filter(show).map((t) => { const el = turnCard(t); cards.set(t.id, el); return el; }));
-    if (!turns.filter(show).length) list.append(card(null, h('p', { class: 'empty', text: turns.length ? 'None of these.' : 'Nothing said to Puck yet that day.' })));
+    redrawn(() => fill(list, turns.filter(show).map((t) => { const el = turnCard(t); cards.set(t.id, el); return el; })));
     counted();
+  }
+  function drawDays() {
+    fill(dayChips, days.slice(0, 10).map((d) => h('a', { class: `btn small${d === shownDay ? ' here' : ' quiet'}`, href: `#/conversations/${d}` }, d === today ? 'today' : d)));
+  }
+  // Off the page: deleted for good, or of a day that is over.
+  function drop(away) {
+    for (const t of away) {
+      const el = cards.get(t.id); if (el) el.remove();
+      cards.delete(t.id);
+    }
+    turns = turns.filter((t) => !away.includes(t));
+    counted();
+  }
+  // What the stream says is there: the day, and the ids of its exchanges.
+  function there(d, ids) {
+    if (d !== shownDay) {   // (midnight, or a day that couldn't be asked for before)
+      today = d;
+      if (!days.includes(d)) days.unshift(d);
+      if (day) {   // (the day that is over is in the address: it stays)
+        stopped = true; es.close(); es = null;
+        live.className = 'chip plain off'; live.textContent = 'not today any more: not live';
+        counted(); return drawDays();
+      }
+      shownDay = d;   // (on to the new day, but not away from a note being written)
+      drop(turns.filter((t) => t.day !== d && !(cards.has(t.id) && $('[data-draft]', cards.get(t.id)))));
+      if (!turns.length) drawAll();
+      drawDays();
+    }
+    const away = turns.filter((t) => t.day === d && !ids.includes(t.id));
+    for (const t of away) drafts.delete(flagKey(t));
+    drop(away);
   }
   fill(filterChips, FILTERS.map(([id, name]) => h('button', { class: `btn small${id === filter ? ' here' : ' quiet'}`, type: 'button',
     onclick: (e) => { filter = id; [...filterChips.children].forEach((b) => { b.classList.toggle('here', b === e.currentTarget); b.classList.toggle('quiet', b !== e.currentTarget); }); drawAll(); } }, name)));
   // (no day asked for: the box's today, which it says)
   get(`/api/v1/conversations/turns${day ? `?day=${encodeURIComponent(day)}` : ''}`).then((r) => {
-    shownDay = r.day; today = r.today || r.day;
-    turns = r.turns; drawAll();
-    fill(dayChips, r.days.slice(0, 10).map((d) => h('a', { class: `btn small${d === shownDay ? ' here' : ' quiet'}`, href: `#/conversations/${d}` }, d === today ? 'today' : d)));
+    shownDay = r.day; today = r.today || r.day; days = r.days; since = r.as_of || '';
+    turns = r.turns; drawAll(); drawDays();
     if (shownDay === today) listen(); else live.textContent = 'not today: not live';
-  }).catch((e) => fail(list, e));
+  }).catch((e) => { fail(list, e); if (!day) listen(true); });   // (it is asked for again, and sent whole)
   let wait = 3000;
   function listen(back = false) {
     if (es || stopped || !window.EventSource) return;
-    es = new EventSource(`/api/v1/conversations/live${back ? '?back=1' : ''}`);
-    es.addEventListener('ready', () => { live.className = 'chip live'; live.textContent = 'live'; wait = 3000; });
+    es = new EventSource(`/api/v1/conversations/live?since=${encodeURIComponent(since)}${back ? '&back=1' : ''}`);
+    es.addEventListener('ready', (e) => {
+      live.className = 'chip live'; live.textContent = 'live'; wait = 3000;
+      let is = {};
+      try { is = JSON.parse(e.data) || {}; } catch (err) { /* nothing said about it */ }
+      if (is.day && Array.isArray(is.ids)) there(is.day, is.ids);
+    });
     es.addEventListener('turn', (e) => { try { place(JSON.parse(e.data), true); } catch (err) { /* a broken event: the next one carries the turn whole */ } });
     // (deleted for good meanwhile: off this page too -- it stayed here, words and all, after "nothing of it is left")
     es.addEventListener('gone', (e) => {
       let ids;
       try { ids = new Set(JSON.parse(e.data).ids); } catch (err) { return; }
-      turns = turns.filter((t) => !ids.has(t.id));
-      ids.forEach((id) => { const el = cards.get(id); if (el) el.remove(); cards.delete(id); });
-      if (!turns.filter(show).length) drawAll(); else counted();
+      const away = turns.filter((t) => ids.has(t.id));
+      for (const t of away) drafts.delete(flagKey(t));
+      drop(away);
     });
     // (every live stream was taken, and this one, the oldest of this sign-in's, made way for a newer page; or its sign-in
     // ended -- signed out, a new token: it stays away)
@@ -1136,7 +1366,6 @@ function conversationsView(main, [day]) {
       if (es && es.readyState === EventSource.CLOSED) { es = null; setTimeout(() => listen(true), wait); wait = Math.min(60000, wait * 1.5); }
     };
   }
-  if (!day) listen();   // (at once: what is heard while the day is asked for comes too)
   return () => { stopped = true; if (es) es.close(); };
 }
 

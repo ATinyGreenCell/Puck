@@ -20,6 +20,7 @@ case $name in
     *[!a-z0-9_]*) echo "tools/puck: there is no command called '$name' (python -m puck_server.<name>)" >&2; exit 2;;
 esac
 shift
+if [ -z "${BOX:-}" ] && [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi   # (Puck is on this machine)
 # The dashboard's two run here, on this machine: they reach the box's dashboard over the network (tools/puck-dash).
 if [ "$name" = dash ] || [ "$name" = api ]; then exec python3 "$(dirname "$0")/puck-dash" "$name" "$@"; fi
 if [ -n "${BOX:-}" ]; then
@@ -30,5 +31,4 @@ if [ -n "${BOX:-}" ]; then
     exec ssh -p "${BOX_SSH_PORT:-22}" -o BatchMode=yes ${PUCK_TTY:+-t} "$BOX" \
         "cd $(q "${BOX_DIR:-/data/puck}")/server && set -a && . ../puck.env && set +a && exec .venv/bin/python -m puck_server.$name$args"
 fi
-if [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi
 cd "$(dirname "$0")/../server" && exec .venv/bin/python -m "puck_server.$name" "$@"

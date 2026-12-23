@@ -100,6 +100,17 @@ class Teaching(Notebook):
             self.assertIn(why, routines.teach(trigger, ["flashlight on"], self.reg), trigger)
         self.assertEqual(routines.read(), [])
 
+    def test_an_answer_to_an_offer_can_t_start_a_new_one_but_one_taught_before_still_runs(self):
+        """"All clear" answers "Is the bed clear?" since 2026-12-22. A routine of theirs that starts with it stays."""
+        for trigger in ("all clear", "print it", "not yet", "give me a second"):
+            self.assertIn("already means something", routines.teach(trigger, ["flashlight on"], self.reg), trigger)
+        self.assertEqual(routines.read(), [])
+        with mock.patch.object(routines.commands, "answers_some_offer", lambda text: False):   # (as it was then)
+            routines.teach("all clear", ["flashlight on"], self.reg)
+        self.reg.routines_changed()
+        self.assertEqual(self.reg.routine_trouble, {})
+        self.assertEqual(self.reg.match("all clear").examples[0], "all clear")
+
     def test_what_can_t_be_a_step_keeps_nothing(self):
         for step in ("look up the weather", "set a timer", "start a lab entry", "forget that for good",
                      "remember that my tips are in drawer two", "what time is it"):
@@ -537,12 +548,21 @@ class InTheConversation(unittest.IsolatedAsyncioTestCase):
         s = self.session()
         await self.turn(s, "When I say plates, set a 10 minute timer for the plates.")
         self.assertEqual(s.command_for("Plates.").kind, "skill")
-        s.conversation.add_assistant("Which one should I log first, the gel or the plates?") \
-            if hasattr(s.conversation, "add_assistant") else \
-            s.conversation.messages.append({"role": "assistant", "content": "Which one first, the gel or the plates?"})
-        s.conversation.spoke_at = s._model_answered_at = time.monotonic()
+        s.conversation.spoke_at, s.conversation.last_said = time.monotonic(), "Which one first, the gel or the plates?"
         self.assertIsNone(s.command_for("Plates."))
         self.assertIsNone(s.command_for("The plates."))
+
+    async def test_nor_when_an_answer_was_prepared_while_they_paused(self):
+        """The answer made ready during the pause stood in the conversation by the time the turn was taken, so Puck's
+        own question was forgotten and "The plates." ran the routine (2026-12-22)."""
+        s = self.session()
+        await self.turn(s, "When I say plates, set a 10 minute timer for the plates.")
+        s.conversation.spoke_at, s.conversation.last_said = time.monotonic(), "Which one first, the gel or the plates?"
+        self.assertIsNone(s.command_for("The plates."))
+        s.conversation.messages += [{"role": "user", "content": "The plates."}, {"role": "assistant", "content": "Plates first, then."}]
+        self.assertIsNone(s.command_for("The plates."), "the answer in the making isn't what Puck last said")
+        s.conversation.last_said = "Plates first, then."
+        self.assertEqual(s.command_for("Plates.").kind, "skill")
 
     async def test_forget_that_routine_is_the_one_just_taught_or_puck_asks(self):
         s = self.session()

@@ -10,8 +10,9 @@ from unittest import mock
 
 import numpy as np
 
-from puck_server import card, cohere, commands, health, speech
-from puck_server.cohere import CohereSTT, with_lab_words
+from puck_server import card, cohere, commands, health, labwords, speech
+from puck_server.cohere import CohereSTT
+from puck_server.labwords import with_lab_words
 
 SECOND = np.zeros(16000, np.float32)
 FAKE = """
@@ -28,16 +29,22 @@ READY = 'say({"ready": "a test"})'
 
 
 class Parakeet:
-    def __init__(self, text="what's on parakeet"):
-        self.text = text
+    def __init__(self, text="what's on parakeet", plain=None):
+        self.text, self.plain = text, plain   # plain: what it hears without the list of lab words
+
+    def listening(self, audio):
+        return self.text
+
+    def checked(self, audio, heard):
+        return heard if self.plain is None else self.plain
 
     def transcribe(self, audio, keep_all=False):
-        return speech._filtered(self.text, keep_all)
+        return speech._filtered(self.checked(audio, self.listening(audio)), keep_all)
 
 
 class Hearing(unittest.TestCase):
-    def hear(self, answer, start=READY, parakeet="what parakeet heard", wait=True):
-        stt = CohereSTT(Parakeet(parakeet), [sys.executable, "-c", FAKE % (start, answer)])
+    def hear(self, answer, start=READY, parakeet="what parakeet heard", wait=True, plain=None):
+        stt = CohereSTT(Parakeet(parakeet, plain), [sys.executable, "-c", FAKE % (start, answer)])
         self.addCleanup(stt.close)
         if wait:
             self.until(lambda: stt.worker is not None)
@@ -136,6 +143,17 @@ class Hearing(unittest.TestCase):
         with self.assertLogs("puck_server.cohere", "WARNING"):
             self.assertEqual(stt.transcribe(SECOND), "all good")
 
+    def test_where_parakeet_is_the_answer_its_lab_words_are_checked(self):
+        """It listens for them, and wrote "Salmonella." for "Sure.", "Start." and "Skip.": beside Cohere that is never
+        believed, but the moment Cohere was late or gone it was the answer."""
+        for answer in ("os._exit(3)", 'say({"text": "\ufffd\ufffd"})'):
+            stt = self.hear(answer, parakeet="Salmonella. Salmonella.", plain="Skip.")
+            with self.assertLogs("puck_server", "WARNING"):
+                self.assertEqual(stt.transcribe(SECOND), "Skip.", answer)
+        stt = self.hear('say({"text": ""})', parakeet="Salmonella.", plain="Sure.")
+        self.assertEqual(stt.transcribe(SECOND, keep_all=True), "Sure.")
+        self.assertEqual(stt.transcribe(SECOND), "")
+
     def test_but_english_with_the_marks_a_bench_uses_is(self):
         """A bench writes \u212b, \u221220 \u00b0C, 37\u2103, mg L\u207b\u00b9, 100 \u03a9 and Falcon\u2122, and every one of those was thrown
         away as "not English" by a check that looked at characters instead of alphabets (2026-12-17 audit)."""
@@ -156,7 +174,7 @@ class Hearing(unittest.TestCase):
 
 
 class LabWords(unittest.TestCase):
-    LAB = {cohere._flat(w) for w in speech.lab_words()} - {"puck"}
+    LAB = {labwords.flat(w) for w in speech.lab_words()} - {"puck"}
 
     def mix(self, heard, parakeet):
         return with_lab_words(heard, parakeet, self.LAB)
@@ -183,7 +201,7 @@ class LabWords(unittest.TestCase):
                           ("lysogens", True), ("holins", True), ("lysogeny", True), ("EcoRI-HF", True),
                           ("HEPES-buffered", True), ("kanamycin-resistant", True), ("pipestone", False),
                           ("well-known", False), ("self-calling", False)):
-            self.assertEqual(cohere._is_lab(word, self.LAB), lab, word)
+            self.assertEqual(labwords.is_lab(word, self.LAB), lab, word)
 
     def test_a_lab_word_only_parakeet_heard_is_not_believed(self):
         for heard, parakeet in (("Flashlight off.", "Salmonella."), ("Stop listening.", "Staphylococcus."),
@@ -201,6 +219,51 @@ class LabWords(unittest.TestCase):
                             ("the features of QWEM4", "the features of Qwen 4"), ("Is Quen 4 better?", "Is Qwen 4 better?"),
                             ("the Queen 4 times", "the Queen 4 times"), ("Q4 results", "Q4 results")):
             self.assertEqual(speech.fix_lab_terms(said), right)
+
+
+class ParakeetByItself(unittest.TestCase):
+    """What most people hear with, who have no graphics card. Every pair here is what it really wrote, listening for the
+    lab words and without them, of a sentence spoken by a synthetic voice (2026-12-22)."""
+
+    def heard(self, listening, plain):
+        """What comes of it, and how often the recording was heard."""
+        stt, times = speech.ParakeetSTT.__new__(speech.ParakeetSTT), []
+        stt.listen_for, stt.lab = "Salmonella/kanamycin", LabWords.LAB
+        stt.recognizer = types.SimpleNamespace(
+            create_stream=lambda listen_for="": types.SimpleNamespace(
+                accept_waveform=lambda rate, audio: None,
+                result=types.SimpleNamespace(text=listening if listen_for else plain)),
+            decode_stream=times.append)
+        return stt.transcribe(SECOND), len(times)
+
+    def test_a_lab_word_nobody_said_is_not_heard(self):
+        for listening, plain in (("Salmonella.", "Sure."), ("Salmonella. Salmonella.", "Storative."),
+                                 ("Salmonella. Salmonella. Skip.", "Skip."), ("Streptomycin Staphylococcus.", "Stop."),
+                                 ("Salmonella. Salmonella. Salmonella.", "Smaller."), ("Salmonella.", "Set it."),
+                                 ("Salmonella. Salmonella. Salmonella.", "Sunday."), ("Salmonella.", "Something.")):
+            self.assertEqual(self.heard(listening, plain), (plain, 2))
+
+    def test_but_one_that_was_said_is(self):
+        for listening, plain in (("Add gentamicin to the plates.", "Add gentamison to the plates."),
+                                 ("Do I need rifampicin for this strain?", "Do I need rifimpicin for this strain?"),
+                                 ("Add EDTA to the buffer.", "Add Ed2 to the buffer."),
+                                 ("Add rifampicin to the plates.", "Add riff and piss into the plates."),
+                                 ("Is EcoRI in the freezer?", "Iziko Rai in the freezer."),
+                                 ("How much MOPS is left?", "How much marks is left?"),
+                                 ("Kanamycin.", "Canamicin."),
+                                 ("Salmonella.", "Salmonella.")):
+            self.assertEqual(self.heard(listening, plain), (listening, 2))
+
+    def test_one_said_and_one_not(self):
+        self.assertEqual(self.heard("Salmonella. Add kanamycin to the plates.", "Some. Add canamisin to the plates."),
+                         ("Some. Add kanamycin to the plates.", 2))
+
+    def test_and_without_one_it_is_heard_once(self):
+        self.assertEqual(self.heard("Set a timer for five minutes.", "not asked"), ("Set a timer for five minutes.", 1))
+
+    def test_nor_is_noise_a_lab_word(self):
+        self.assertEqual(self.heard("Streptomyces.", ""), ("", 2))
+        self.assertEqual(self.heard("Salmonella.", "Um."), ("", 2))
 
 
 class AsCohereWritesIt(unittest.TestCase):

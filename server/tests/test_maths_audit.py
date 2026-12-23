@@ -339,10 +339,10 @@ class ExtractionChecks(unittest.TestCase):
     def test_scrambled_roles_are_asked_about(self):
         said = "Make 100 microliters of 1X PCR buffer from 10X; my primers are at 10 micromolar."
         self.assertEqual(check_extraction({"stock": 100, "stock_unit": "X", "final": 10, "final_unit": "X",
-                                           "volume": 1, "volume_unit": "uL"}, said), tiiny_brain.UNITS_ASK)
+                                           "volume": 1, "volume_unit": "uL"}, said), quickparse.ASK["stock"])
         self.assertEqual(check_extraction({"stock": 10, "stock_unit": "uM", "final": 1, "final_unit": "uM",
                                            "volume": 100, "volume_unit": "uL", "volume_is": "stock"}, said),
-                         tiiny_brain.UNITS_ASK)
+                         quickparse.ASK["final"])
         self.assertIsNone(check_extraction({"stock": 10, "stock_unit": "X", "final": 1, "final_unit": "X",
                                             "volume": 100, "volume_unit": "uL"}, said))
 
@@ -449,7 +449,7 @@ class Conversations(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_unlisted_form_takes_the_weight_they_say(self):
         await self.ask("How much tetracycline free base for 10 mL of 10 mM?")
-        self.assertEqual(await self.ask("It's 444.43"), ["Weigh out 44.4 milligrams."])
+        self.assertEqual(await self.ask("It's 444.43"), ["Weigh out 44.4 milligrams, using 444.43 grams per mole."])
 
     async def test_tris_hcl_is_asked(self):
         await self.ask("How many grams of Tris do I need for 1 L of 1 M Tris-HCl pH 8?")
@@ -463,7 +463,11 @@ class Conversations(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_follow_up_the_calculator_cant_read_is_not_guessed(self):
         await self.ask("Make 50 µL of 1 µM from 100 µM")
-        said = await self.ask("What about for 200 microliters?", model="Use 2 microliters of stock, plus 198 microliters.")
+        # (this one it can, since 2026-12-22: what the model would have said isn't asked)
+        said = await self.ask("What about for 200 microliters?", model="Use 3 microliters of stock and 197 of water.")
+        self.assertEqual(said, ["For 200 microliters: use 2 microliters of stock, plus 198 microliters of diluent."])
+        said = await self.ask("And if the stock is only half as strong?",
+                              model="Use 4 microliters of stock and 196 of water.")
         self.assertEqual(said, [CANT_GUESS])
 
     async def test_numbers_they_said_can_be_repeated(self):

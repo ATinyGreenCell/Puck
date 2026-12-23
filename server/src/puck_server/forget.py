@@ -41,8 +41,10 @@ install -- are theirs to delete, and so is what the model server keeps of the pr
 """
 
 import argparse
+import bisect
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -59,7 +61,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import audio_archive, notebook, privlog, record, trace
+from . import audio_archive, notebook, privlog, record, trace, training
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -74,6 +76,8 @@ SPAN_S = 120          # an exchange whose end isn't known: this long after it be
 LOG_BEFORE_S, LOG_AFTER_S = 120, 600   # lines of Puck's own log with its words in them and no id, around it
 UNCHANGED_S = 24 * 3600   # a file not changed since this long before the exchange can't hold any of it (clocks drift)
 DELETED = "[deleted]"
+ENTRY = "My lab entry:"   # how the conversation keeps a dictated entry: session.ENTRY_REMEMBERED (a test holds the two
+# together; loading the session to know it takes the command line a second and a half)
 _busy = threading.Lock()
 # Called once exchanges have been deleted for good, or Puck reset: whatever holds some of them in memory lets go (the
 # dashboard's conversations, dash/exchanges.py, kept the deleted day's words until the day was read again).
@@ -91,6 +95,30 @@ def _let_go() -> None:
 # ── what was said ──
 
 @dataclass
+class Part:
+    """One thing heard in a turn: when, the words, and what Puck answered to it."""
+    at: datetime
+    text: str
+    # "asked": what a turn answers, and the conversation keeps as a message. "half": a sentence said with a pause in it,
+    # as far as the pause (all of it is heard once more after). "piece": of a lab entry being dictated.
+    kind: str = "asked"
+    said: list[str] = field(default_factory=list)
+    taken: str = ""   # as the session took it, where a log says: without a greeting of Puck's leaked in front of it
+    _words: set[str] | None = field(default=None, repr=False, compare=False)
+
+    def forms(self) -> list[str]:
+        """The words as they were heard, as the session took them, and each without the call in front of it: as the
+        parsers, the model and the conversation were given them (session._asked)."""
+        return _as_asked(self.text, self.taken)
+
+    def words(self) -> set[str]:
+        """Its forms, normalised (once: a day's deleting asks for them thousands of times)."""
+        if self._words is None:
+            self._words = {_norm(t) for t in self.forms()}
+        return self._words
+
+
+@dataclass
 class Exchange:
     day: date
     at: datetime                  # when its turn began (or, where that isn't known, when it was heard)
@@ -103,27 +131,124 @@ class Exchange:
     until: datetime | None = None   # when the last of it was written, where that is known
     pairs: list[tuple[str, str]] = field(default_factory=list)   # (question, answer) as the conversation kept them
     learned: list[str] = field(default_factory=list)   # facts the memory learned from it (deleted with it: delete())
+    # Everything its turn heard, and every recording of it: mostly one of each. But a sentence said with a pause in it
+    # is heard twice, and a lab entry piece by piece, and only the first of them was taken for the exchange: the whole
+    # sentence and its recording, and all that was dictated, stayed, couldn't be found by their words, and were said
+    # to be gone (2026-12-22). `heard` is all of it in one.
+    parts: list[Part] = field(default_factory=list)
+    recordings: list[str] = field(default_factory=list)
+    did: set[str] = field(default_factory=set)   # what Puck took it for, as the logs name it: "note", "todo_add"
+    echo: bool = False   # Puck's own greeting, heard back through the microphone: nobody said it
+    only_sound: bool = False   # no log has it: its recording, and the words in the recordings' index, are all there is
+    # What every exchange of its day heard: the words -> when, and by which (exchanges())
+    that_day: dict[str, list[tuple[datetime, "Exchange"]]] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.parts = self.parts or [Part(self.at, self.heard, said=list(self.said))]
+        self.recordings = self.recordings or [self.audio] * bool(self.audio)
+
+    def take_in(self, e: "Exchange") -> None:
+        """The same exchange as another of the logs has it: what either of them has of it."""
+        self.turn, self.audio, self.device = self.turn or e.turn, self.audio or e.audio, self.device or e.device
+        self.said += [s for s in e.said if s not in self.said]
+        self.searched = sorted({*self.searched, *e.searched})
+        self.recordings += [name for name in e.recordings if name not in self.recordings]
+        self.at, self.echo, self.did = min(self.at, e.at), self.echo or e.echo, self.did | e.did
+        ends = [x for x in (self.until, e.until) if x is not None]
+        self.until = max(ends) if ends else None
+        known: set[int] = set()
+        for p in e.parts:
+            self.part(p, known)
+
+    def part(self, p: Part, known: set[int]) -> Part:
+        """A part of it that one of the logs has: the same as one that another log had, or one more. `known`: the ones
+        this log has had already (the same word heard twice in one turn is two)."""
+        near = [q for q in self.parts if id(q) not in known and q.text.strip() == p.text.strip()
+                and abs(q.at - p.at) <= timedelta(seconds=1)]   # (some keep whole seconds: up to one early)
+        if near:
+            q = min(near, key=lambda q: abs(q.at - p.at))
+            q.at, q.said, q.taken, q._words = max(q.at, p.at), q.said or p.said, q.taken or p.taken, None
+        else:
+            self.parts.append(q := p)
+        known.add(id(q))
+        return q
+
+    def in_one(self) -> str:
+        """All of it that was heard, in order, each thing once: not a first half as well as the whole, nor what one of
+        the logs has without the greeting that leaked in front of it."""
+        self.parts.sort(key=lambda p: p.at)
+        kept = [p for p in self.parts if p.kind != "half" and p.text.strip()]
+        return " ".join(p.text.strip() for p in kept if not any(
+            q is not p and len(q.text) > len(p.text) and abs(q.at - p.at) <= timedelta(seconds=1)
+            and f" {_norm(p.text)} " in f" {_norm(q.text)} " for q in kept)) or self.heard
+
+    def dictated(self) -> str:
+        """What it dictated of a lab entry, as the entry has it: without the "end entry" at the end."""
+        from . import commands
+        said = [p.text.strip() for p in self.parts if p.kind == "piece" and p.text.strip()]
+        if said:
+            said[-1] = "" if commands.is_dictation_end(said[-1]) else commands.split_dictation_end(said[-1])[0]
+        return " ".join(said).strip()
+
+    def begun_with(self) -> str:
+        """The first words of a lab entry, where they were said as it was begun ("Start a lab entry. We moved ...") or
+        gone on with ("Yes, and then we moved ...", to "Shall we pick up where we left off?")."""
+        from . import commands
+        took = [c for t in self.asked() if commands._ENTRY_SAID.match(t)   # (quick to see: the rest begin none)
+                for c in commands.taken_as(t) if c.kind == "note_start"]
+        if "note_go_on" in self.did:   # (the same words without that question are anything)
+            took += [c for t in self.asked() for c in commands.parts(commands.answer_to_go_on(t)) if c.kind == "note_go_on"]
+        return next((c.text for c in took if c.text), "")   # (not the gloves of "Yes, and add gloves to my list.")
 
     def asked(self) -> list[str]:
-        """What was heard, and as the parsers, the model and the conversation were given it: without the "Hey Puck"
-        in front (session._asked)."""
-        from . import commands
-        out = [self.heard]
-        for without in (commands.strip_wake, commands.without_the_call):
-            try:
-                t = without(self.heard)
-            except Exception:  # noqa: BLE001 -- the words as heard are still there
-                continue
-            if t and t not in out:
-                out.append(t)
-        return out
+        """What was heard, all of it and each part, in every form it has (Part.forms)."""
+        return _as_asked(self.heard, *(t for p in self.parts if p.kind != "half" for t in (p.text, p.taken)))
+
+    def messages(self) -> set[str]:
+        """What the conversation has of it as whole messages of the user's, normalised. Not the first half of a
+        sentence, nor a piece of an entry: those are never messages, and another exchange's message can be the same
+        word ("Yes", said for itself a minute before "Yes ... and note that")."""
+        entry = self.dictated()
+        return {_norm(t) for t in (*(t for p in self.parts if p.kind == "asked" for t in p.forms()),
+                                   *(q for q, _ in self.pairs), f"{ENTRY} {entry}" if entry else "")} - {""}
 
     def texts(self) -> list[str]:
-        return [t for t in dict.fromkeys([*self.asked(), *self.said, " ".join(self.said), *self.searched,
-                                          *(x for pair in self.pairs for x in pair), *self.learned]) if t.strip()]
+        whole = f" {_norm(self.heard)} "
+        # (a first half in the words of the whole is found with the whole: by itself, "so I was wondering" is anyone's)
+        halves = [p.text for p in self.parts if p.kind == "half" and f" {_norm(p.text)} " not in whole]
+        return [t for t in dict.fromkeys([*self.asked(), *halves, self.dictated(), *self.said, " ".join(self.said),
+                                          *self.searched, *(x.removeprefix(ENTRY) for pair in self.pairs for x in pair),
+                                          *self.learned]) if t.strip()]
+
+    def has_words(self, want: str) -> bool:
+        """Whether these words (normalised) are in what was heard in it, or said."""
+        return any(f" {want} " in f" {_norm(t)} " for t in (*self.asked(), *(p.text for p in self.parts), *self.said))
+
+    def heard_then(self, text: str, when: datetime, within: float = NEAR_S,
+                   kinds: tuple[str, ...] = ("asked", "half", "piece")) -> bool:
+        """Something with these words, written down at this time with no id in it, is this exchange's: it heard them,
+        at most so many seconds before, and no other exchange has heard the same since. ("Yes" twice in a minute:
+        deleting one took the recordings and the messages of both, and that night wrote down neither: 2026-12-22.)"""
+        words, early = _norm(text), timedelta(seconds=1)   # (a time kept in whole seconds is up to one early)
+        since = [at for at, o in self.that_day.get(words, ()) if o is not self and at <= when + early]
+        return any(p.kind in kinds and p.at - early <= when <= p.at + timedelta(seconds=within)
+                   and words in p.words() and not any(at > p.at for at in since) for p in self.parts)
+
+    def woken(self, at: datetime) -> bool:
+        """What was kept at this time of a call to Puck was the call this exchange began with: no other began since."""
+        return self.during(at) and self.last_begun(at)
+
+    def last_begun(self, at: datetime, on_its_device: bool = False) -> bool:
+        begun = (o for heard in self.that_day.values() for _, o in heard if self.at < o.at <= at)
+        return all(on_its_device and o.device and self.device and o.device != self.device for o in begun)
 
     def near(self, at: datetime, s: float = NEAR_S) -> bool:
         return abs((at - self.at).total_seconds()) <= s
+
+    def heard_at(self) -> datetime:
+        """When the first of it was heard: its words are nowhere before that. Its turn began as Puck listened again, and
+        that is the moment it had answered what was said before it."""
+        return min((p.at for p in self.parts), default=self.at)
 
     def end(self) -> datetime:
         return max(self.until, self.at) if self.until is not None else self.at + timedelta(seconds=SPAN_S)
@@ -132,7 +257,21 @@ class Exchange:
         return self.at - timedelta(seconds=slack) <= at <= self.end() + timedelta(seconds=slack)
 
     def label(self) -> str:
-        return f"{self.at:%Y-%m-%d %H:%M:%S}" + (f", {self.device}" if self.device else "")
+        return f"{self.at:%Y-%m-%d %H:%M:%S}" + (f", {self.device}" if self.device else "") + \
+            (", of which only the recording and its words are left" if self.only_sound else "")
+
+
+def _as_asked(*heard: str) -> list[str]:
+    """Each as it was heard, and without the call in front of it."""
+    from . import commands
+    out = [*heard]
+    for text in heard:
+        for without in (commands.strip_wake, commands.without_the_call):
+            try:
+                out.append(without(text))
+            except Exception:  # noqa: BLE001 -- the words as heard are still there
+                continue
+    return [t for t in dict.fromkeys(out) if t]
 
 
 def _parse_at(day: date, text: str) -> datetime | None:
@@ -155,48 +294,196 @@ def exchanges(day: date) -> list[Exchange]:
     Puck's own log (for today, which the record doesn't have yet). One exchange found in several is one: the same id,
     or -- where one of them has none -- the same words at nearly the same time."""
     out: list[Exchange] = []
+    unsure: list[Exchange] = []
+    by_turn: dict[str, Exchange] = {}
 
-    def add(e: Exchange) -> None:
-        for o in out:
-            same = (o.turn == e.turn) if (o.turn and e.turn) else \
-                (o.heard.strip() == e.heard.strip() and (o.near(e.at) or (o.until is not None and o.during(e.at))
-                                                         or (e.until is not None and e.during(o.at))))
-            if same:
-                o.turn, o.audio, o.device = o.turn or e.turn, o.audio or e.audio, o.device or e.device
-                o.said = o.said or e.said
-                o.searched = sorted({*o.searched, *e.searched})
-                o.at = min(o.at, e.at)
-                ends = [x for x in (o.until, e.until) if x is not None]
-                o.until = max(ends) if ends else None
-                return
-        out.append(e)
+    def put(found: Iterable[Exchange]) -> None:
+        """What one of the logs has of the day, with what the ones before it had. (Two in one log are never one for
+        being the same words: "next", twice in ten seconds.)"""
+        before, taken = list(out), set()
+        for e in found:
+            o = by_turn.get(e.turn) if e.turn else None
+            if o is None:
+                near = [o for o in before if id(o) not in taken and not (o.turn and e.turn)
+                        and any(p.text.strip() == e.heard.strip() for p in o.parts)
+                        and (o.near(e.at) or (o.until is not None and o.during(e.at))
+                             or (e.until is not None and e.during(o.at)))]
+                o = min(near, key=lambda o: abs(o.at - e.at), default=None)
+            if o is None:
+                out.append(o := e)
+            else:
+                taken.add(id(o))
+                o.take_in(e)
+            if o.turn:
+                by_turn[o.turn] = o
 
     # (a device only where it is known: the rich log's, Puck's own log's since 1.15 -- never the review's guess, the
     # device that connected last)
-    for r in _rich_records(day):
-        evs = [ev for ev in r.get("events", []) if isinstance(ev, dict)]
-        heard = next((ev.get("text", "") for ev in evs if ev.get("kind") in ("heard", "dictated", "typed")), "")
-        at = _parse_at(day, str(r.get("at", "")))
-        if heard and at:
-            add(Exchange(day, at, heard, [ev["text"] for ev in evs if ev.get("kind") == "say" and ev.get("text")],
-                         str(r.get("device", "")), str(r.get("id", "")),
-                         next((ev.get("file", "") for ev in evs if ev.get("kind") == "audio"), ""),
-                         [ev["query"] for ev in evs if ev.get("kind") in ("search", "notes") and ev.get("query")],
-                         until=_rich_end(r, at)))
-    for e in record.read(day):
-        if (at := _parse_at(day, e.get("at", ""))) is not None:
-            add(Exchange(day, at, e["heard"], [str(s) for s in e.get("said") or []],
-                         str(e.get("device", "")) if e.get("device_known") else "",
-                         turn=str(e.get("turn", "")), audio=str(e.get("audio", "")),
-                         searched=[str(s) for s in e.get("searches") or []]))
+    put(filter(None, (_of_rich(day, r) for r in _rich_records(day))))
+    put(Exchange(day, at, e["heard"], [str(s) for s in e.get("said") or []],
+                 str(e.get("device", "")) if e.get("device_known") else "",
+                 turn=str(e.get("turn", "")), audio=str(e.get("audio", "")),
+                 searched=[str(s) for s in e.get("searches") or []], did={str(e.get("did"))},
+                 parts=[Part(at, e["heard"], _part_kind(e.get("did")), [str(s) for s in e.get("said") or []])])
+        for e in record.read(day) if (at := _parse_at(day, e.get("at", ""))) is not None)
     try:
         from . import review
-        for t in review.assemble(review.read_journal(day), day).turns:
-            add(Exchange(day, t.at, t.heard, list(t.said), t.device if t.device_known else "", t.turn,
-                         Path(t.audio).name if t.audio else "", list(t.searches), until=t.ended))
+        lines = review.read_journal(day)
+        if any(line.turn > f"{day:%Y%m%d}-23" for line in lines):   # (one that went on past midnight, perhaps)
+            lines += [line for entry in privlog.read_lines(day + timedelta(days=1))
+                      if (line := review.parse_entry(entry)) is not None and line.turn.startswith(f"{day:%Y%m%d}-")]
+        put(Exchange(day, t.at, t.heard, list(t.said), t.device if t.device_known else "", t.turn,
+                     Path(t.audio).name if t.audio else "", list(t.searches), until=t.ended, did={t.command},
+                     parts=[Part(t.at, t.heard, _part_kind(t.command), list(t.said))])
+            for t in review.assemble(lines, day).turns)
+        unsure = _whatever_else_was_heard(day, lines, by_turn, out)
     except Exception as e:  # noqa: BLE001 -- the log is only one of the places it is found
         log.info("couldn't read the day's log for exchanges (%s): the record and the rich log are", type(e).__name__)
+    over: list[Exchange] = []   # (begun before midnight: the day before has all of it)
+    if any(e.turn and e.turn < f"{day:%Y%m%d}" for e in out):
+        over = [e for e in exchanges(day - timedelta(days=1)) if any(p.at.date() == day for p in e.parts)]
+        out = [e for e in out if e.turn not in {x.turn for x in over}]
+    that_day: dict[str, list[tuple[datetime, Exchange]]] = {}
+
+    def heard(e: Exchange) -> None:
+        for p in e.parts:
+            for words in p.words():
+                that_day.setdefault(words, []).append((p.at, e))
+    for e in (*over, *out):
+        heard(e)
+    for e in _only_recorded(day, over + out, unsure, that_day):
+        out.append(e)
+        heard(e)
+    for e in out:
+        e.heard, e.that_day = e.in_one(), that_day
     return sorted(out, key=lambda e: e.at)
+
+
+def _index_row(day: date, line: str) -> tuple[datetime, str, float, str, str] | None:
+    """A line of a day's index of recordings: when, the file, how many seconds, the words, which body heard it ("" in
+    one from before that was written down). None for the heading, and a line cut short."""
+    cells = line.rstrip("\r\n").split("\t")
+    at = _parse_at(day, cells[0])
+    if at is None or len(cells) < 6:
+        return None
+    try:
+        seconds = float(cells[2])
+    except ValueError:   # (its words and its file are what matters)
+        seconds = 0.0
+    return at, cells[1], seconds, cells[5], cells[6].strip() if len(cells) > 6 else ""
+
+
+def _only_recorded(day: date, known: list[Exchange], unsure: list[Exchange], that_day: dict) -> list[Exchange]:
+    """What was heard that day and no log knows of, by its line in the index of the recordings: said before Puck kept a
+    log of its own, or left out of the record and its log pruned since. There can be hundreds (2026-12-22): their
+    words were there, and the sound of them, no search for them found anything, and only the archive's cap ever
+    deleted one. `unsure`: heard, by a log that doesn't say on which device (perhaps the simulator's, whose lines here
+    say so, and are nobody's)."""
+    try:
+        lines = (audio_archive.ARCHIVE_DIR / f"{day:%Y-%m-%d}" / "index.tsv").read_text("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    names = {name for e in known for name in e.recordings}
+    asked = sorted((p.at, n) for n, e in enumerate(known) for p in e.parts if p.kind == "asked")
+    out: list[Exchange] = []
+    lengths: dict[str, float] = {}
+    for at, name, seconds, words, device in filter(None, (_index_row(day, line) for line in lines)):
+        said = _norm(words)
+        if not said or device.startswith("sim") or name in names or \
+                any(e.heard_then(words, at, 30) for _, e in that_day.get(said, ())):
+            continue
+        after = itertools.takewhile(lambda x: x[0] - at <= timedelta(seconds=HALF_S),
+                                    itertools.islice(asked, bisect.bisect(asked, (at, len(known))), None))
+        if any(_its_recording(known[n], words, at) for _, n in after):   # (a first half)
+            continue
+        lengths[name] = seconds
+        if (e := next((x for x in unsure if x.heard_then(words, at, 30)), None)) is not None:
+            unsure.remove(e)
+            e.audio, e.recordings = name, [name]
+        else:
+            e = Exchange(day, at, words, audio=name, until=at, only_sound=True)
+        # (heard once more after a pause: the one that begins as the last did, in a recording that had it all in it)
+        last = out[-1] if out else None
+        if last is not None and last.only_sound and e.only_sound and said.startswith(f"{_norm(last.heard)} ") and \
+                abs((at - last.until).total_seconds() - (seconds - lengths[last.audio])) <= 2.5:
+            for p in last.parts:
+                p.kind = "half"
+            e.at, e.parts, e.recordings = last.at, last.parts + e.parts, last.recordings + e.recordings
+            out.pop()
+        out.append(e)
+    return out
+
+
+def _part_kind(command: str | None) -> str:
+    return "piece" if command in ("dictate", "note_end") else "asked"
+
+
+def _of_rich(day: date, r: dict) -> Exchange | None:
+    """An exchange as its line in the rich log has it, with everything it heard and each recording; None for one with no
+    words in it."""
+    at = _parse_at(day, str(r.get("at", "")))
+    if at is None:
+        return None
+    parts: list[Part] = []
+    recordings, searched, did = [], [], set()
+    for ev in r.get("events", []):
+        if not isinstance(ev, dict):
+            continue
+        kind, text = ev.get("kind"), ev.get("text")
+        if kind in ("heard", "dictated", "typed") and isinstance(text, str) and text:
+            t = ev.get("t") if isinstance(ev.get("t"), (int, float)) else 0
+            # (dictated: the "end entry" of an entry, or a timer asked for in the middle of one)
+            parts.append(Part(at + timedelta(seconds=t), text, "asked" if kind != "dictated" or str(
+                ev.get("command", "")).startswith("timer_") else "piece"))
+        elif kind == "understood" and parts and isinstance(ev.get("asked"), str):
+            parts[-1].taken = ev["asked"]
+            did.add(str(c.get("kind") if isinstance(c := ev.get("command"), dict) else c))   # (typed: its name only)
+        elif kind == "say" and text:
+            if parts:
+                parts[-1].said.append(str(text))
+        elif kind == "audio" and ev.get("file"):
+            recordings.append(Path(str(ev["file"])).name)
+        elif kind in ("search", "notes") and ev.get("query"):
+            searched.append(ev["query"])
+    for p, after in zip(parts, parts[1:]):
+        if p.kind == after.kind == "asked" and not p.said:
+            p.kind = "half"   # (heard, and heard again with more behind it: they went on after a pause)
+    if not parts:
+        return None
+    return Exchange(day, at, parts[0].text, [s for p in parts for s in p.said], str(r.get("device", "")),
+                    str(r.get("id", "")), recordings[0] if recordings else "", searched, until=_rich_end(r, at),
+                    did=did, parts=parts, recordings=recordings)
+
+
+def _whatever_else_was_heard(day: date, lines: list, by_turn: dict[str, Exchange],
+                             out: list[Exchange]) -> list[Exchange]:
+    """Every "heard" line of Puck's own log, to the exchange with its id. The night's review leaves out what is no
+    question of its own -- the first half of a sentence said with a pause in it, a greeting of Puck's heard back
+    through the microphone -- and with the rich log off nothing else says that it was heard, and recorded. Returns the
+    ones whose device it doesn't say: they may be a simulator's."""
+    from . import review
+    unsure: list[Exchange] = []
+    latest: dict[str, Part] = {}
+    known: set[int] = set()
+    for line in lines:
+        if not line.turn or line.logger != "puck_server.session" or line.device.startswith("sim:"):
+            continue
+        if m := review._HEARD.match(line.text):
+            p = Part(line.at, review._literal(m[3]))
+            if (o := by_turn.get(line.turn)) is not None:
+                latest[line.turn] = o.part(p, known)
+            elif p.text.strip():
+                by_turn[line.turn] = e = Exchange(day, line.at, p.text, [], line.device, line.turn, parts=[p])
+                (out if line.device else unsure).append(e)
+                latest[line.turn] = p
+                known.add(id(p))
+        elif line.turn in latest and line.text.startswith("they kept talking after a pause"):
+            latest[line.turn].kind = "half"
+        elif line.turn in latest and line.text.startswith("that was our own greeting leaking"):
+            by_turn[line.turn].echo = True
+        elif line.turn in by_turn and "of the lab entry couldn't be" in line.text:
+            by_turn[line.turn].parts.append(Part(line.at, "", "piece"))   # (its recording is kept, without any words)
+    return unsure
 
 
 def _rich_records(day: date, folder: Path | None = None) -> list[dict]:
@@ -225,7 +512,7 @@ def days_kept() -> list[date]:
 def _is_forget_request(text: str) -> bool:
     """Every way of asking to forget what was just said that Puck understands (one list: commands.py's)."""
     from . import commands
-    return commands.parse_forget_last(commands.without_the_call(text)) is not None
+    return commands.parse_forget_last(commands.without_the_call(text), maybe=True) is not None
 
 
 class Unsure(Exception):
@@ -238,34 +525,84 @@ def last(n: int = 1, device: str = "", today: date | None = None, before: dateti
     id of that request (by voice: whatever words it was said in), or -- without one -- the newest exchange if it is
     a way of asking that. Of one device: only an exchange known to be that device's; one whose device isn't known
     (Puck's log before 1.15, a record that doesn't say) raises Unsure rather than be taken, or passed over."""
-    got: list[Exchange] = []
+    return list(itertools.islice(_newest_first(device, today, before, asking), n))
+
+
+def _newest_first(device: str, today: date | None, before: datetime | None, asking: str) -> Iterator[Exchange]:
+    first = True
     skipped = False
     for day in [d for d in days_kept() if d <= (today or date.today())]:
         for e in reversed(exchanges(day)):
-            if before is not None and e.at >= before:
+            if before is not None and e.at >= before or e.echo:   # (Puck's own greeting, heard back: nobody said it)
+                continue
+            if device and e.only_sound:   # (from before the logs there are: all heard since is in those)
                 continue
             if asking and e.turn == asking:
                 skipped = True   # the request itself
                 continue
             if device and e.device and e.device != device:
                 continue   # another device's, as is known
-            if not got and not skipped and _is_forget_request(e.heard):
+            if first and not skipped and not (asking and e.turn) and _is_forget_request(e.heard):
                 skipped = True   # (asked from a computer: the request said just before, not what it meant)
                 continue
             if device and not e.device:
+                if device.startswith("shortcut:"):   # (typed: that always says by whom, so this was said to a body)
+                    continue
                 raise Unsure(e.label())
-            got.append(e)
-            if len(got) >= n:
-                return got
-    return got
+            first = False
+            yield e
+
+
+def _says_something(e: Exchange) -> bool:
+    """Whether "what I just said" could mean this one: not only asking to forget, "Thanks.", "Stop." or the call."""
+    from . import commands
+
+    def only(text: str) -> bool:
+        said = commands.without_the_call(text)
+        cmd = commands.parse(said)
+        return commands.is_backchannel(said) or said in (commands.CALLED, commands.OKAYED) or \
+            (cmd is not None and cmd.kind in ("forget_last", "forget", "stop", "repeat"))
+    return any(p.text.strip() and not only(p.text) for p in e.parts)
+
+
+def meant_before(gone: list[Exchange], device: str) -> Exchange | None:
+    """What asking to forget "what I just said" more likely means, when the last thing said was itself only that, or
+    "Thanks.": the last thing of the day before it that says something, to be asked about. Deleted without a word
+    about which, the first request went for the second, and Puck said that nothing of it was left, of the wrong one
+    (2026-12-22). None: it says something itself, or nothing does."""
+    if not gone or _says_something(gone[0]):
+        return None
+    try:
+        for e in _newest_first(device, None, gone[0].at, ""):
+            if gone[0].at - e.at > timedelta(days=1):
+                return None
+            if _says_something(e):
+                return e
+    except Unsure:
+        pass
+    return None
+
+
+def begun_at(when: str, device: str) -> list[Exchange]:
+    """The exchange of this device that began then (to the second): the one Puck asked about, and they said yes."""
+    at = datetime.fromisoformat(when)
+    return [e for e in exchanges(at.date()) if e.device == device and e.at.replace(microsecond=0) == at][:1]
+
+
+def when_said(e: Exchange, here=None) -> str:
+    """When it was, as Puck says it: "at 2:01 PM", "yesterday at 11:58 PM". `here`: the zone they are in, when it isn't
+    this machine's."""
+    at = next((p.at for p in e.parts if p.text.strip()), e.at).astimezone(here)
+    ago = (datetime.now().astimezone(here).date() - at.date()).days
+    day = "" if ago == 0 else "yesterday " if ago == 1 else f"on {at:%B} {at.day} "
+    return f"{day}at {at.hour % 12 or 12}:{at:%M} {'AM' if at.hour < 12 else 'PM'}"
 
 
 def with_words(words: str, days: Iterable[date] | None = None) -> list[Exchange]:
     want = _norm(words)
     if not want:
         return []
-    return [e for day in (days or days_kept()) for e in exchanges(day)
-            if any(f" {want} " in f" {_norm(t)} " for t in (*e.asked(), *e.said))]
+    return [e for day in (days or days_kept()) for e in exchanges(day) if e.has_words(want)]
 
 
 # ── words, as they are looked for ──
@@ -426,6 +763,18 @@ def _key_id(key: bytes) -> str:
 
 # ── what is looked for: in plain words while deleting, as keyed hashes in a receipt ──
 
+def _is_its(x: str, text: str, day: date | None, days: set[date]) -> bool:
+    """Whether an id found in a text is that of an exchange of these days (none: they aren't known). A turn's is like no
+    other. But a recording is named by the second of the day and its length, and other days have one of the same name
+    now and then. It is told by the day in front of it ("2026-12-19/100001-001.5s.wav"), or by the file's own `day`:
+    without one in front only its own recordings are named there. Of a whole day deleted, other days' were called left
+    behind, and another exchange's entry in a nightly report lost where its recording is (2026-12-22)."""
+    if not days or not x.endswith(".wav"):
+        return True
+    on = [m[1] or day for m in re.finditer(rf"(?:(\d{{4}}-\d\d-\d\d)/)?{re.escape(x)}", text)]
+    return any(d is None or str(d) in map(str, days) for d in on)
+
+
 class Plain:
     """While deleting: each exchange's words, ids and recordings as they are -- searched for as text, fast. Never
     written down."""
@@ -433,7 +782,8 @@ class Plain:
     def __init__(self, gone: list[Exchange], recordings: dict[str, int] | None = None) -> None:
         self.texts = [e.texts() for e in gone]
         self.wins = [{w for t in texts for w in windows(t)} for texts in self.texts]
-        self.ids = [{i for i in (e.turn, e.audio) if i and len(i) >= 12} for e in gone]
+        self.ids = [{i for i in (e.turn, *e.recordings) if i and len(i) >= 12} for e in gone]
+        self.days = [{e.day, *(t.date() for t in (e.at, e.end(), *(p.at for p in e.parts)))} for e in gone]
         self.recordings = recordings or {}     # sha256 of a recording's bytes -> which exchange
         # A run can only be in a text whose lower case holds its longest word: most files are passed over on that.
         self.anchors = {max(w.split(), key=len) for ws in self.wins for w in ws} | \
@@ -446,8 +796,14 @@ class Plain:
         flat = f" {_norm(text)} "
         return {i for i, ws in enumerate(self.wins) if any(f" {w} " in flat for w in ws)}
 
-    def id_hits(self, text: str) -> set[int]:
-        return {i for i, ids in enumerate(self.ids) if any(x in text for x in ids)}
+    def runs(self, text: str) -> set[str]:
+        """Which of the runs of words looked for are in a text."""
+        flat = f" {_norm(text)} "
+        return {w for ws in self.wins for w in ws if f" {w} " in flat}
+
+    def id_hits(self, text: str, day: date | None = None) -> set[int]:
+        return {i for i, ids in enumerate(self.ids)
+                if any(x in text and _is_its(x, text, day, self.days[i]) for x in ids)}
 
     def recording(self, raw: bytes) -> set[int]:
         if not self.recordings:
@@ -485,9 +841,10 @@ class Keyed:
     """A receipt's fingerprints, with forget.key: every run of words in a text hashed and looked up (slower: only
     --verify does it)."""
 
-    def __init__(self, fp: dict, key: bytes) -> None:
+    def __init__(self, fp: dict, key: bytes, days: list[set[date]]) -> None:
         self.key = key
         ex = fp.get("exchanges") or []
+        self.days = days + [set()] * (len(ex) - len(days))
         self.wins = [set(e.get("windows", [])) for e in ex]
         self.ids = [set(e.get("ids", [])) for e in ex]
         self.sizes = {n for e in ex for n in e.get("sizes", ()) if isinstance(n, int) and SHORTEST <= n <= WINDOW}
@@ -496,16 +853,22 @@ class Keyed:
     def maybe(self, low: str) -> bool:
         return True   # (no word of it is kept to tell by: every file is read through)
 
-    def hits(self, text: str) -> set[int]:
+    def _hashed(self, text: str) -> set[str]:
         words = _norm(text).split()
-        if not self.sizes or len(words) < min(self.sizes):
-            return set()
-        hashed = {_h(self.key, " ".join(words[i:i + n])) for n in self.sizes for i in range(len(words) - n + 1)}
+        return {_h(self.key, " ".join(words[i:i + n])) for n in self.sizes for i in range(len(words) - n + 1)}
+
+    def hits(self, text: str) -> set[int]:
+        hashed = self._hashed(text)
         return {i for i, ws in enumerate(self.wins) if ws & hashed}
 
-    def id_hits(self, text: str) -> set[int]:
-        hashed = {_h(self.key, t) for t in set(re.findall(r"[\w.\-]{12,}", text))}
-        return {i for i, ids in enumerate(self.ids) if ids & hashed}
+    def runs(self, text: str) -> set[str]:
+        """Which of the runs of words looked for are in a text (each by its hash)."""
+        return self._hashed(text) & set().union(*self.wins)
+
+    def id_hits(self, text: str, day: date | None = None) -> set[int]:
+        hashed = {_h(self.key, t): t for t in re.findall(r"[\w.\-]{12,}", text)}
+        return {i for i, ids in enumerate(self.ids)
+                if any(_is_its(hashed[h], text, day, self.days[i]) for h in ids & hashed.keys())}
 
     def recording(self, raw: bytes) -> set[int]:
         if not self.recordings:
@@ -518,7 +881,10 @@ class Keyed:
 
 _OWN_LINE = re.compile(r"(?:heard [\d.]+s of speech at -?[\d.]+ dBFS: |typed by .+?: |say: )", re.S)
 _LOG_TEXT = re.compile(r"\d\d:\d\d:\d\d \w+ +[\w.]+: (.*)", re.S)
-_REPORT_ENTRY = re.compile(r"\s*[-*]\s+\*\*(\d\d:\d\d:\d\d)\*\*\s+\"(.*?)\"")
+# An exchange in a nightly report (review.render). One flagged on a later day than its own has its day in front; a slow
+# one how long it took, and one in a voice it didn't know how near that was.
+_REPORT_ENTRY = re.compile(r"\s*[-*]\s+\*\*(?:(?P<day>\d{4}-\d\d-\d\d) )?(?P<time>\d\d:\d\d:\d\d)\*\*\s+"
+                           r"(?:(?:[\d.]+ s,|scored) [^\"]*)?\"(?P<heard>.*?)\"")
 _FACT = re.compile(r"^\s*[-*]\s+(?:\((?P<on>\d{4}-\d{2}-\d{2})\)\s*)?\S")
 
 
@@ -528,6 +894,26 @@ class Rules:
     the same words said earlier, never a copy); or another exchange's own words, heard or said (said again)."""
     spans: list[tuple[datetime, datetime]]
     gone_turn: Callable[[str], bool]
+    _told: set[str] = field(default_factory=set, repr=False)   # the runs looked for that prompts from before it have
+    _older: Iterator[Path] | None = field(default=None, repr=False)   # ...and those not read for them yet
+
+    def in_the_instructions(self, runs: set[str], finder, folder: Path) -> bool:
+        """Whether each of these runs, found in a system prompt, stands in one from before the exchange too. A prompt
+        is Puck's instructions, the day, what it runs on, your bench file: nothing that was said. It is kept as a file
+        of its own, never changed after, and a new one each day, as the day is in it: "to my to-do list" in the new
+        one was called left behind of every to-do that was taken back (2026-12-22)."""
+        if self._older is None:
+            begun, before = min(start for start, _ in self.spans).timestamp(), []
+            for p in folder.glob("*.txt"):
+                try:
+                    if _unchanged(p, st := p.stat(), begun):
+                        before.append((st.st_mtime, p))
+                except OSError:
+                    continue
+            self._older = iter([p for _, p in sorted(before, reverse=True)])
+        while not runs <= self._told and (p := next(self._older, None)) is not None:
+            self._told |= finder.runs("\n".join(_lines_of(p)))
+        return runs <= self._told
 
     def kept(self, hit: set[int], at: datetime | None, own: bool = False, turn: str = "") -> str:
         if not hit:
@@ -543,10 +929,24 @@ class Rules:
                 return f"another exchange's own words, at {at:%Y-%m-%d %H:%M:%S}"
         return ""
 
+    def learned_before(self, hit: set[int], on: str) -> str:
+        """A fact in Puck's memory, by the day it says it was learned on: read out as an answer, and the answer deleted,
+        the old fact itself was called left behind (2026-12-22). The big read runs into the morning, and dates what it
+        learns the day before, that morning's talk in it or not: only a fact dated two days before the exchange, or
+        earlier, is surely no copy of it."""
+        try:
+            learned = date.fromisoformat(on)
+        except ValueError:
+            return ""
+        first = min((self.spans[i][0].date() for i in hit), default=date.min)
+        return f"in a fact learned before it, on {on}" if first - learned > timedelta(days=1) else ""
+
     @classmethod
     def of(cls, gone: list[Exchange]) -> "Rules":
         turns = {e.turn for e in gone if e.turn}
-        return cls([(e.at, e.end()) for e in gone], lambda t: t in turns)
+        # (from when it was heard: of two to-dos in a row the first one's "to my to-do list" was called left behind of
+        # the second, and so was "I'll remember that." of what they had just told it, 2026-12-22)
+        return cls([(e.heard_at(), e.end()) for e in gone], lambda t: t in turns)
 
 
 def _own_event(kind: str, key: str) -> bool:
@@ -750,13 +1150,17 @@ def delete(gone: list[Exchange], stripped: int = 0) -> tuple[Removed, Plain]:
         removed.add("what was learned from it (facts and the words they came from)", n_memory)
         finder = Plain(gone)
         grams = finder.grams()
-        forms = {_norm(t) for e in gone for t in (*e.asked(), *(q for q, _ in e.pairs)) if _norm(t)}
+        forms = set().union(*(e.messages() for e in gone))
         turns = {e.turn for e in gone if e.turn}
         # (from the day before: a turn begun just before midnight has its first lines in that day's files)
         first = min(min(e.day, e.at.date()) for e in gone) - timedelta(days=1)
-        key = _secret()
-        for day in sorted({e.day for e in gone}):
-            _delete_recordings(day, [e for e in gone if e.day == day], gone, removed, key)
+        key, names = _secret(), set()
+        for day in sorted({d for e in gone for d in (e.day, *(p.at.date() for p in e.parts))}):
+            names |= {f"{day:%Y-%m-%d}/{name}" for name in _delete_recordings(day, gone, removed, key)}
+        removed.add("the voiceprint's lists of recordings (names)", _from_voiceprint(names))
+        _from_training(gone, removed, key)
+        _from_the_screen(gone, removed, key)
+        removed.add("the lab entry kept to go on with", _from_left_off(gone, finder))
         for p in sorted(record.RECORD_DIR.glob("*.jsonl")) if record.RECORD_DIR.exists() else []:
             if (d := _day_of(p)) is not None and d >= first:
                 _from_record(p, d, gone, turns, finder, grams, removed)
@@ -774,7 +1178,12 @@ def delete(gone: list[Exchange], stripped: int = 0) -> tuple[Removed, Plain]:
         removed.add("Puck's other notes (lines)", _from_pucks_notes(gone, finder, grams))
         removed.add("the meaning index (entries)", _from_meaning(gone, facts))
         removed.add("flags on the dashboard (entries)", _from_flags(turns, grams))
-        removed.add("what Puck drafted from it and nobody approved (declined)", _from_drafts(gone, finder, forms, removed))
+        heard = {_norm(t) for e in gone for t in e.asked()} - {""}
+        removed.add("what Puck drafted from it and nobody approved (declined)",
+                    _from_drafts(gone, finder, heard, removed))
+        from .fixes import clear_work
+        removed.add("copies of Puck the night tried its fixes in (folders)",
+                    clear_work(_fixes_dir(), lambda text: _holds([text], finder, heard)))
     _let_go()
     finder.recordings = dict(removed.recordings)
     return removed, finder
@@ -836,7 +1245,8 @@ def _from_drafts(gone: list[Exchange], finder: Plain, forms: set[str], removed: 
     and it keeps its state and why it came to it (a pulled one's words are still in the repository's history: the
     receipt says so)."""
     from . import wishes
-    from .skills._draft import is_draft
+    from .skills import drafted_file, file_hash, read_approved
+    from .skills._draft import forget_drafted, is_draft
     n = out_of_code = 0
     spans = [(e.at, e.end()) for e in gone]
     first = min(start for start, _ in spans)
@@ -871,12 +1281,8 @@ def _from_drafts(gone: list[Exchange], finder: Plain, forms: set[str], removed: 
                                        "deleting here doesn't change")
             if DRAFTED_FROM_DELETED not in why:   # (why it came to its state is kept, and this said after it)
                 why = f"{why}; {DRAFTED_FROM_DELETED}" if why else DRAFTED_FROM_DELETED
-            d.update(why=why, heard=DELETED, alternative="")
-            _replace(base / "fix.json", json.dumps(d, indent=1, ensure_ascii=False).encode("utf-8"))
-            for p in (base / "before", base / "after"):
-                shutil.rmtree(p, ignore_errors=True)
-            for p in (base / "patch.diff", base / "notes.txt"):
-                p.unlink(missing_ok=True)
+            d["why"] = why
+            _without_its_words(base, d)
             log.info("fix %s (%s): drafted from words deleted for good, and its copies of them gone", base.name,
                      d["state"])
             if d["state"] in ("failed", "undone"):
@@ -885,16 +1291,17 @@ def _from_drafts(gone: list[Exchange], finder: Plain, forms: set[str], removed: 
                 n += 1
     removed.add("fixes that failed or were undone (their copies)", out_of_code)
     skills_dir, approvals = _skills_dirs()
-    try:
-        approved = json.loads(approvals.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        approved = {}
+    approved = read_approved(approvals)
+
+    def is_approved(p: Path) -> bool:
+        return p.stem in approved and approved[p.stem]["sha256"] == file_hash(p.read_bytes())
     for p in sorted(skills_dir.glob("*.py")) if skills_dir.is_dir() else []:
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if p.stem in approved or not is_draft(text) or not _holds([text], finder, forms):
+        # (approved: this very file, as in _draft.waiting_drafts)
+        if is_approved(p) or not is_draft(text) or not _holds([text], finder, forms):
             continue
         try:   # (written before any of it was said: it can't hold a copy of it)
             if datetime.fromtimestamp(p.stat().st_mtime) < first - DRAFTED_NEAR:
@@ -907,11 +1314,22 @@ def _from_drafts(gone: list[Exchange], finder: Plain, forms: set[str], removed: 
         except OSError as e:
             log.error("couldn't delete the draft %s: %s", p.stem, e)
             continue
+        forget_drafted(p.stem, drafted_file(approvals))   # (its name is made of its words)
         if wish is not None:
-            wishes.note(wish.key, "Declined", DRAFTED_FROM_DELETED)
+            wishes.note(wish.key, "Declined", DRAFTED_FROM_DELETED, draft=p.stem)
         log.info("the draft %s: drafted from words deleted for good, so declined and deleted", p.stem)
         n += 1
     return n
+
+
+def _without_its_words(base: Path, d: dict) -> None:
+    """A fix that isn't in Puck's code: what became of it stays, its copies of what was said go."""
+    d.update(heard=DELETED, alternative="")
+    _replace(base / "fix.json", json.dumps(d, indent=1, ensure_ascii=False).encode("utf-8"))
+    for p in (base / "before", base / "after"):
+        shutil.rmtree(p, ignore_errors=True)
+    for p in (base / "patch.diff", base / "notes.txt"):
+        p.unlink(missing_ok=True)
 
 
 def _from_flags(turns: set[str], grams: dict | None = None) -> int:
@@ -970,8 +1388,10 @@ def _from_log(p: Path, gone: list[Exchange], turns: set[str], finder: Plain, gra
             return None
         at = _log_time(d)
         hit = finder.hits(msg) | finder.id_hits(msg)
+        # (what was heard or said a while before or after it, in the same words, is another exchange's)
+        before, after = (2, 2) if _own_log_message(msg) else (LOG_BEFORE_S, LOG_AFTER_S)
         if not d.get("turn") and at is not None and any(
-                e.at - timedelta(seconds=LOG_BEFORE_S) <= at <= e.end() + timedelta(seconds=LOG_AFTER_S)
+                e.at - timedelta(seconds=before) <= at <= e.end() + timedelta(seconds=after)
                 and (i in hit or _mentions(msg, e)) for i, e in enumerate(gone)):
             return None
         if not hit or (at is not None and at < min(gone[i].at for i in hit) - timedelta(seconds=2)) \
@@ -979,7 +1399,7 @@ def _from_log(p: Path, gone: list[Exchange], turns: set[str], finder: Plain, gra
             return line
         d["MESSAGE"], n = _redact(msg, grams)
         for e in gone:   # (an id or a recording's name, mentioned)
-            for i in (e.turn, e.audio):
+            for i in (e.turn, *e.recordings):
                 if i and len(i) >= 12 and i in d["MESSAGE"]:
                     d["MESSAGE"], n = d["MESSAGE"].replace(i, DELETED), n + 1
         return _dump(d) if n else line
@@ -998,11 +1418,11 @@ def _from_rich(p: Path, day: date, gone: list[Exchange], turns: set[str], finder
             text = line.decode("utf-8", "replace")
             return None if (any(t in text for t in turns) or finder.hits(_unescape(text))) else line
         at = _parse_at(day, str(d.get("at", "")))
-        heard = next((ev.get("text", "") for ev in d.get("events", []) if isinstance(ev, dict)
-                      and ev.get("kind") in ("heard", "dictated", "typed")), "")
-        if d.get("id") in turns or (at is not None and any(
-                e.heard.strip() == str(heard).strip() and (not e.turn or not d.get("id")) and (e.near(at) or e.during(at))
-                for e in gone)):
+        if d.get("id") in turns:
+            return None
+        without = [e for e in gone if not e.turn or not d.get("id")]
+        if without and (own := _of_rich(day, d)) is not None and any(
+                e.heard_then(p.text, p.at) for e in without for p in own.parts):
             return None
         if at is None or _rich_end(d, at) < min(e.at for e in gone) - timedelta(seconds=2):
             return line   # (written before any of it happened: it can't hold a copy)
@@ -1034,8 +1454,7 @@ def _from_record(p: Path, day: date, gone: list[Exchange], turns: set[str], find
             return line
         at = _parse_at(day, str(d.get("at", "")))
         if d.get("turn") in turns or (at is not None and any(
-                e.heard.strip() == str(d.get("heard", "")).strip() and (not e.turn or not d.get("turn"))
-                and (e.near(at) or e.during(at)) for e in gone)):
+                (not e.turn or not d.get("turn")) and e.heard_then(str(d.get("heard", "")), at) for e in gone)):
             return None
         if at is None or at < min(e.at for e in gone) - timedelta(seconds=2) or not finder.hits(line.decode("utf-8", "replace")):
             return line
@@ -1046,69 +1465,207 @@ def _from_record(p: Path, day: date, gone: list[Exchange], turns: set[str], find
     removed.add("the record (later exchanges that mentioned it)", changed)
 
 
-def _delete_recordings(day: date, todays: list[Exchange], gone: list[Exchange], removed: Removed, key: bytes) -> None:
+def _delete_recordings(day: date, gone: list[Exchange], removed: Removed, key: bytes) -> Iterable[str]:
+    """The day's recordings of these exchanges, and their lines in the day's index. Their names."""
     folder = audio_archive.ARCHIVE_DIR / f"{day:%Y-%m-%d}"
     index = folder / "index.tsv"
-    names = {e.audio: gone.index(e) for e in todays if e.audio}
     with audio_archive._lock:
         try:
             rows = index.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         except OSError:
             rows = []
-        for row in rows[1:]:
-            cells = row.rstrip("\n").split("\t")
-            if len(cells) >= 6 and (at := _parse_at(day, cells[0])) is not None:
-                for e in todays:
-                    if (e.near(at, 30) or e.during(at, 30)) and _norm(e.heard) == _norm(cells[5]):
-                        names.setdefault(cells[1], gone.index(e))
+        names = {name: i for i, e in enumerate(gone) for name in e.recordings if _saved_on(e, name) == day}
+        for at, name, _, words, _ in filter(None, (_index_row(day, row) for row in rows)):
+            whose = next((i for i, e in enumerate(gone) if _its_recording(e, words, at)), None)
+            if whose is not None:
+                names.setdefault(name, whose)
+            elif name in names and any(
+                    timedelta(seconds=-1) <= at - heard <= timedelta(seconds=30) and not any(o is e for e in gone)
+                    for heard, o in gone[names[name]].that_day.get(_norm(words), ())):
+                del names[name]   # (another's: a turn with no recording has the one nearest to it in the record)
         for name, i in names.items():
-            p = folder / Path(name).name
-            try:
-                raw = p.read_bytes()
-                p.unlink()
-            except OSError:
-                continue
-            removed.recordings[hashlib.sha256(raw).hexdigest()] = i
-            removed.keyed_recordings[_hb(key, raw)] = i
-            removed.add("recordings", 1)
+            removed.add("recordings", _delete_recording(folder / Path(name).name, i, removed, key))
         if rows and names:
             # (a row that isn't one -- empty, or cut short -- stays as it was)
             kept = [rows[0]] + [r for r in rows[1:] if not (len(r.split("\t")) > 1 and r.split("\t")[1] in names)]
             if len(kept) < len(rows):
                 _replace(index, "".join(kept).encode("utf-8"))
                 removed.add("the recordings' index (lines)", len(rows) - len(kept))
+    return names
 
 
-def _report_time(line: str, day: date | None) -> datetime | None:
-    m = _REPORT_ENTRY.match(line)
-    return datetime.combine(day, datetime.strptime(m[1], "%H:%M:%S").time()) if m and day else None
+def _from_voiceprint(names: set[str]) -> int:
+    """Which recordings the voiceprint was made from and tested on, and which have someone else in them, is kept by name
+    ("day/file"). The check found the deleted ones there: of nearly any long sentence, once a night had gone over it, it
+    said that some was left (2026-12-22). The print itself is numbers of a voice, without words, and stays."""
+    import fcntl
+
+    from .voiceprint import NOT_THEM_NAME
+    if not names:
+        return 0
+    n, _ = _rewrite_lines(DATA_DIR / "voices" / "others" / NOT_THEM_NAME,   # (by hand: with a path, or a remark)
+                          lambda line: None if any(all(part.encode() in line for part in name.split("/"))
+                                                   for name in names) else line)
+    prints = sorted(DATA_DIR.glob("voiceprint*.json"))
+    if not prints:
+        return n
+    with open(DATA_DIR / "voiceprint.json.lock", "a", opener=lambda p, how: os.open(p, how, 0o600)) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)   # (as VoicePrint._save does, in the server or at night)
+        for p in prints:
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                lists = {k: [x for x in d[k] if x not in names] for k in ("from", "tested") if d.get(k)}
+            except (OSError, ValueError, AttributeError, TypeError):   # (damaged: what is in it, the check says)
+                continue
+            if less := sum(len(d[k]) - len(kept) for k, kept in lists.items()):
+                _replace(p, json.dumps(d | lists).encode("utf-8"))
+                n += less
+    return n
+
+
+def _delete_recording(p: Path, whose: int, removed: Removed, key: bytes) -> bool:
+    try:
+        raw = p.read_bytes()
+        removed.recordings[hashlib.sha256(raw).hexdigest()] = whose   # (first: if it can't go, the check finds it)
+        removed.keyed_recordings[_hb(key, raw)] = whose
+        p.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _from_training(gone: list[Exchange], removed: Removed, key: bytes) -> None:
+    """The recordings kept for training Puck (training.py) that are of these exchanges: what was said while it recorded
+    lab words, and the clip of what woke Puck for one, kept when its first words came. They stayed, words and all, and
+    nothing but a reset could delete them (2026-12-22)."""
+    folder = DATA_DIR / "training"
+    with training._lock:
+        try:
+            rows = (folder / "manifest.tsv").read_bytes().splitlines(keepends=True)
+        except OSError:
+            return
+        kept = []
+        for row in rows:
+            cells = row.decode("utf-8", "replace").rstrip("\r\n").split("\t")
+            try:
+                at = datetime.fromisoformat(cells[0])
+                whose = next((i for i, e in enumerate(gone) if e.heard_then(cells[6], at, 30)
+                              or (cells[5] == "said to wake Puck" and e.woken(at))), None)
+            except (IndexError, ValueError):   # (the line with the columns' names, or one cut short)
+                whose = None
+            if whose is None:
+                kept.append(row)
+            else:
+                _delete_recording(folder / Path(cells[2]).parent.name / Path(cells[2]).name, whose, removed, key)
+        if len(kept) < len(rows):
+            _replace(folder / "manifest.tsv", b"".join(kept))
+            removed.add("recordings kept for training", len(rows) - len(kept))
+
+
+def _from_the_screen(gone: list[Exchange], removed: Removed, key: bytes) -> None:
+    """The pictures of the bench puck's screen (app.snapshot_upload) taken as one of these was answered: their words can
+    be on it, and no check can read them there."""
+    for p in sorted((DATA_DIR / "snapshots").glob("snap-*.jpg")):
+        try:
+            at = datetime.strptime(p.stem, "snap-%Y%m%d-%H%M%S")
+        except ValueError:
+            continue
+        # (taken as the answer ends, and there some seconds later. The name doesn't say on which device: another one's
+        # exchange, begun since, is no sign that it shows that one. Where it can't be told, it goes)
+        whose = next((i for i, e in enumerate(gone)
+                      if e.at <= at <= e.end() + timedelta(seconds=SPAN_S) and e.last_begun(at, on_its_device=True)),
+                     None)
+        if whose is not None:
+            removed.add("pictures of the screen", _delete_recording(p, whose, removed, key))
+
+
+def _from_left_off(gone: list[Exchange], finder: Plain) -> int:
+    """The lab entry they were in the middle of, kept beside the notebook to go on with (dictation.Left). The entry
+    itself is in the notebook, and stays."""
+    p = DATA_DIR / "lab-entry.json"
+    try:
+        text = str(json.loads(p.read_text(encoding="utf-8"))["text"])
+        hit = finder.hits(text)
+        if not any(t and (i in hit or f" {_norm(t)} " in f" {_norm(text)} ")
+                   for i, e in enumerate(gone) for t in (e.dictated(), e.begun_with())):
+            return 0
+        p.unlink()
+    except (OSError, ValueError, LookupError, TypeError):   # (there is none; one that can't be read, the check finds)
+        return 0
+    return 1
+
+
+def _saved_on(e: Exchange, name: str) -> date:
+    """The day whose folder a recording of this exchange is in: the next one's, where its turn went on past midnight."""
+    try:
+        at = datetime.combine(e.day, datetime.strptime(name[:6], "%H%M%S").time())
+    except ValueError:
+        return e.day
+    return e.day + timedelta(days=1) if at < e.at - timedelta(seconds=5) else e.day
+
+
+HALF_S = 60   # the first half of a sentence said with a pause in it was heard at most this long before all of it
+
+
+def _its_recording(e: Exchange, words: str, at: datetime) -> bool:
+    """Whether a line of a recordings' index is one of this exchange's: its words, when it heard them. A first half,
+    which only the logs since 1.13 know of (and Puck's own is kept 30 days), is known by its words too: how the whole
+    begins, shortly before it, and nothing that any exchange heard for itself or began with in between."""
+    said = _norm(words)
+    if not said:   # (nothing made out in it: a cough, or a piece of an entry that couldn't be written down)
+        return any(not p.text.strip() and timedelta(seconds=-1) <= at - p.at <= timedelta(seconds=5) for p in e.parts)
+    if e.heard_then(words, at, 30):
+        return True
+    return any(p.kind == "asked" and timedelta(0) < p.at - at <= timedelta(seconds=HALF_S)
+               and any(_norm(t).startswith(f"{said} ") for t in _as_asked(p.text))
+               and not any(abs(t - at) <= timedelta(seconds=2) if heard == said else o is not e and at < t < p.at
+                           for heard, times in e.that_day.items() if heard == said or heard.startswith(f"{said} ")
+                           for t, o in times)
+               for p in e.parts)
+
+
+def _in_report(lines: list[str], day: date | None) -> Iterator[tuple[datetime | None, bool]]:
+    """Of each line of a nightly report: when what it quotes was said, and whether those are the words of the very
+    exchange it is about. So are an entry's first line and Puck's answer under it; not "Said again ...", which quotes
+    another one, nor what was searched for, or a note of theirs."""
+    at = None
+    for line in lines:
+        if m := _REPORT_ENTRY.match(line):
+            at = _parse_at(date.min, f"{m['day'] or day}T{m['time']}")
+            yield at, True
+        elif line.startswith(("  → ", "  Said: ")):
+            yield at, True
+        else:
+            at = at if line.startswith("  ") else None
+            yield None, False
 
 
 def _redact_report(p: Path, gone: list[Exchange], finder: Plain, rules: Rules) -> int:
     """The night's report quotes what was heard: its entry goes, with the lines that belong to it, and any other line
-    with its words in it -- but another exchange's entry, quoting what that one heard, stays."""
-    try:
-        lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+    with its words in it -- but another exchange's entry, quoting what that one heard or was told, stays. (Whatever line
+    went, all below it went too, up to the next entry: of the cases for the night to draft fixes from, every one behind
+    it. And an entry with a day in front was nobody's: another exchange's flag, with the note to it, went for the same
+    words said days later. 2026-12-22.)"""
+    try:   # (saved in another encoding by an editor: its other lines go back byte for byte)
+        lines = p.read_bytes().decode("utf-8", "surrogateescape").splitlines(keepends=True)
     except OSError:
         return 0
-    day = _day_of(p)
-    out, dropping, n = [], False, 0
-    for line in lines:
-        at = _report_time(line, day)
-        hit = finder.hits(line) | finder.id_hits(line)
-        quote = _REPORT_ENTRY.match(line)
-        theirs = at is not None and quote is not None and any(
-            e.during(at, 60) and _norm(quote[2]) in {_norm(t) for t in e.asked()} for e in gone)
-        drop = theirs or (bool(hit) and not rules.kept(hit, at, own=quote is not None))
-        if drop or (dropping and line.startswith("  ") and line.strip()):
-            dropping = True
-            n += 1
-            continue
-        dropping = False
-        out.append(line)
-    if n:
-        _replace(p, "".join(out).encode("utf-8"))
-    return n
+    out, entry_goes = [], False
+    for line, (at, own) in zip(lines, _in_report(lines, _day_of(p)), strict=True):
+        hit, entry = finder.hits(line), _REPORT_ENTRY.match(line)
+        goes = bool(finder.id_hits(line)) or bool(hit) and not rules.kept(hit, at, own=own) or \
+            entry is not None and at is not None and any(e.heard_then(entry["heard"], at, 60) for e in gone)
+        if entry is not None:
+            entry_goes = goes
+        elif not line.startswith("  "):
+            entry_goes = False
+        elif line.strip() and not line.startswith("    "):   # (four spaces: a case to draft a fix from, each by itself)
+            goes = goes or entry_goes
+        if not goes:
+            out.append(line)
+    if len(out) < len(lines):
+        _replace(p, "".join(out).encode("utf-8", "surrogateescape"))
+    return len(lines) - len(out)
 
 
 _TEXT_FILES = (".md", ".txt", ".json", ".jsonl", ".tsv", ".csv")
@@ -1116,67 +1673,133 @@ _TEXT_FILES = (".md", ".txt", ".json", ".jsonl", ".tsv", ".csv")
 
 def _from_pucks_notes(gone: list[Exchange], finder: Plain, grams: dict) -> int:
     """The other notes Puck writes into the notebook itself (_PUCKS_NOTEBOOK, but for the memory and the reports): a
-    paper asked for in its words leaves the reading list, entry and all; any other run of its words in the papers'
-    notes, the room's and the hearing checks' reports is taken out."""
-    own = set().union(*(_own_texts(e) for e in gone)) if gone else set()
-    n = 0
-    for folder in ("papers", "puck-room", "puck-hearing"):
+    paper asked for in its words leaves the reading list, entry and all; any other run of its words in the room's and
+    the hearing checks' reports is taken out. Never a word of a paper, nor of an entry another exchange asked for:
+    the sentence a question was answered with was cut out of the paper itself, there for weeks (2026-12-22)."""
+    n = _from_reading_list(gone)
+    for folder in ("puck-room", "puck-hearing"):
         root = notebook.NOTEBOOK_DIR / folder
         for p in sorted(root.rglob("*")) if root.is_dir() else []:
             if not p.is_file() or p.suffix.lower() not in _TEXT_FILES:
                 continue
             try:
-                text = p.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                text = p.read_bytes().decode("utf-8", "surrogateescape")
+            except OSError:
                 continue
             k = 0
-            if p.name == "reading-list.md":
-                blocks = re.split(r"(?m)^(?=## )", text)
-                left = [b for b in blocks if not (b.startswith("## ") and (m := re.search(r'^- Asked for: "(.*)"\s*$', b, re.M))
-                                                  and (_norm(m[1]) in own or finder.hits(m[1])))]
-                k, text = len(blocks) - len(left), "".join(left)
             lines = []
             for line in text.splitlines(keepends=True):
                 line, m = _redact(line, grams)
                 k += m
                 lines.append(line)
             if k:
-                _replace(p, "".join(lines).encode("utf-8"))
+                _replace(p, "".join(lines).encode("utf-8", "surrogateescape"))
                 n += k
+    return n
+
+
+_ASKED_FOR = re.compile(r'^- Asked for: "(.*)"\s*$', re.M)
+_FOUND_ON = re.compile(r"^- Found: (\d{4}-\d{2}-\d{2})\s*$", re.M)
+
+
+def _from_reading_list(gone: list[Exchange]) -> int:
+    """The papers these exchanges had Puck look for, off the reading list: for each exchange the entry of its day that
+    was asked for in its words, or that it said it was looking for ("Send me that paper")."""
+    p = notebook.NOTEBOOK_DIR / "papers" / "reading-list.md"
+    try:
+        entries = re.split(r"(?m)^(?=## )", p.read_bytes().decode("utf-8", "surrogateescape"))
+    except OSError:
+        return 0
+    n = 0
+    for e in gone:
+        own, days = _own_texts(e), {f"{e.at:%Y-%m-%d}", f"{e.end():%Y-%m-%d}"}
+        for i, entry in enumerate(entries[1:], 1):
+            asked, on = _ASKED_FOR.search(entry), _FOUND_ON.search(entry)
+            if asked is None or on is not None and on[1] not in days:
+                continue
+            whole = _norm(asked[1])
+            if any(t in (whole, f"looking for {whole}") or len(asked[1]) == 200 and   # (cut there: papers.note)
+                   t.removeprefix("looking for ").startswith(whole) for t in own):
+                del entries[i]
+                n += 1
+                break
+    if n:
+        _replace(p, "".join(entries).encode("utf-8", "surrogateescape"))
     return n
 
 
 def _strip(messages: list[dict], gone: list[Exchange], grams: dict | None = None) -> int:
     """The user's message and Puck's answers after it, out of one conversation's messages: a message that is the
     whole of what was heard (or of what was asked, the "Hey Puck" taken off), at its time where that is known -- never
-    a message that only has those letters inside it. What went is kept on the exchange (its meaning-index keys)."""
-    n, i = 0, 0
+    a message that only has those letters inside it, nor one another exchange heard since. A dictated entry is one
+    message, whichever turns it was dictated in: what these dictated of it goes (_out_of_entry). What went is kept on
+    the exchange (its meaning-index keys)."""
+    n, i, begun = 0, 0, set()
     while i < len(messages):
         m = messages[i]
-        content = _norm(m.get("content") if isinstance(m.get("content"), str) else "")
+        content = m.get("content") if isinstance(m.get("content"), str) else ""
         at = m.get("at")
         when = datetime.fromtimestamp(at) if isinstance(at, (int, float)) else None
-        match = next((e for e in gone if content and content in {_norm(t) for t in e.asked()}
-                      and (when is None or e.near(when, 120) or e.during(when, 120))), None) \
-            if m.get("role") == "user" else None
+        match = left = None
+        if m.get("role") == "user" and _norm(content):
+            match = next((e for e in gone if (
+                _norm(content) in e.messages() if when is None else
+                e.heard_then(content, when, (e.end() - e.at).total_seconds() + 120, ("asked",)))), None)
+            if match is None and content.startswith(ENTRY):
+                match, left = _out_of_entry(content, when, gone, begun)
         if match is not None:
             j = i + 1
             while j < len(messages) and messages[j].get("role") != "user":
                 j += 1
             answer = " ".join(str(x.get("content")) for x in messages[i + 1:j] if isinstance(x.get("content"), str))
-            match.pairs.append((str(m.get("content")), answer))
+            match.pairs.append((content, answer))
+            if left:
+                m["content"] = left
+                n, i = n + 1, j
+                continue
             n += j - i
             del messages[i:j]
             continue
         if grams and isinstance(m.get("query"), str):
             m["query"], _ = _redact(m["query"], grams)
         i += 1
+    for m in messages if n else ():
+        m.pop("weighed", None)   # (a question kept for "And for a liter?": it may be one of those)
     return n
+
+
+# What stands in an entry that nobody said: where a piece couldn't be written down (dictation.Dictation.gap), and where
+# the conversation's copy of a long one stops, in the middle of a word (session.save_dictation)
+_NOT_SAID = re.compile(r"\[\d+ s here could not be written down: [^\]]*\]|"
+                       r"(?<!\S)\S*\.\.\. \(the rest is in the notebook\)$")
+
+
+def _out_of_entry(content: str, when: datetime | None, gone: list[Exchange],
+                  begun: set[int]) -> tuple[Exchange | None, str]:
+    """A dictated entry as the conversation keeps it, without what one of these exchanges dictated of it: which one,
+    and what is left of the entry ("": nothing that anybody said). (None, "") when none of them did. An entry is kept
+    when it is over: at the end of the exchange its pieces were in; and where its first words were said with "start a
+    lab entry", some time after that -- the first entry since (`begun`: the exchanges that have had theirs)."""
+    body = content.removeprefix(ENTRY)
+    for i, e in enumerate(gone):
+        since = (when - e.at).total_seconds() if when is not None else 0
+        its = [e.dictated(), *(p.text for p in e.parts if p.kind == "piece")] \
+            if -1 <= since <= (e.end() - e.at).total_seconds() + 120 else []
+        if i not in begun and 0 <= since <= 3 * 3600 and (first := e.begun_with()):
+            begun.add(i)
+            its += [first] * _norm(body).startswith(_norm(first))
+        left, k = _redact(body, _grams({w for t in its for w in (_norm(t), *windows(t))} - {""}))
+        if k:
+            return e, f"{ENTRY}{left}" if _norm(_NOT_SAID.sub("", left).replace(DELETED, "")) else ""
+    return None, ""
 
 
 def strip_conversations(gone: list[Exchange], live) -> int:
     """For the running server, on its own thread: out of its conversations in memory, which it writes down at once
-    (live.write_conversations_now), so the file never has them again."""
+    (live.write_conversations_now), so the file never has them again; and out of what the turns going on now will
+    write down as shown to the model."""
+    if gone:
+        trace.only_own_words()
     n = sum(_strip(convo.messages, gone) for convo in getattr(live, "_conversations", {}).values())
     if n and hasattr(live, "write_conversations_now"):
         live.write_conversations_now()
@@ -1213,10 +1836,9 @@ def _meaning_keys(gone: list[Exchange], facts: list[str]) -> set[str]:
     from . import meaning, memory
     keys = {meaning._key(f) for f in facts}
     for e in gone:
-        for heard in e.asked():
-            keys.add(meaning._key(heard))
-            for said in (e.said, [" ".join(e.said)]):
-                keys.add(meaning._key(memory.as_searched({"heard": heard, "said": said})))
+        for heard, said in ((t, s) for texts, said in ((e.asked(), e.said), *((p.forms(), p.said) for p in e.parts))
+                            for t in texts for s in (said, [" ".join(said)], [])):
+            keys |= {meaning._key(heard), meaning._key(memory.as_searched({"heard": heard, "said": said}))}
         for q, a in e.pairs:
             keys.add(meaning._key(memory.as_searched({"heard": q, "said": [a]})))
             keys.add(meaning._key(q))
@@ -1250,20 +1872,29 @@ def norm(text: str) -> str:
     return _norm(text)
 
 
+def _as_source(text: str) -> set[str]:
+    """A text as a fact learned from it names its source, normalised: whole, or as far as the big read keeps one. (The
+    first 400 characters of a long note stayed in the memory when it was deleted, and nothing could find them any more
+    to delete them: 2026-12-22.)"""
+    from . import bigread
+    return {_norm(text), _norm(text[:bigread.HEARD_CHARS]), _norm(text[:bigread.NOTE_CHARS])}
+
+
 def users_own_texts(e: Exchange) -> set[str]:
     """What the user said in an exchange, normalised, as a fact learned from it names its source: as heard, as asked,
     as a command took it. Never what Puck said back: the dashboard's "delete for good" matched those too, and a fact
     whose source was "yes" took every exchange Puck had answered "Yes." in (the review, 2026-12-21)."""
     from . import commands
-    out = set()
+    out = _as_source(e.dictated())
     for t in e.asked():
-        out.add(_norm(t))
+        out |= _as_source(t)
         try:
-            cmd = commands.parse(t)
+            cmds = commands.taken_as(t)
         except Exception:  # noqa: BLE001 -- the words themselves are still theirs
-            cmd = None
-        if cmd is not None and isinstance(getattr(cmd, "text", ""), str) and cmd.text:
-            out.add(_norm(cmd.text))
+            cmds = []
+        for cmd in cmds:
+            if isinstance(getattr(cmd, "text", ""), str) and cmd.text:
+                out |= _as_source(cmd.text)
     out.discard("")
     return out
 
@@ -1272,21 +1903,104 @@ def _own_texts(e: Exchange) -> set[str]:
     """An exchange's own words, normalised, as a fact learned from it names its source: as heard, as asked, as a
     command took them ("remember that the tips are in drawer two": "the tips are in drawer two"), and what was said
     back (whole, and as a correction quotes it: its first 200 characters)."""
-    from . import commands
-    out = set()
-    for t in e.asked():
-        out.add(_norm(t))
-        try:
-            cmd = commands.parse(t)
-        except Exception:  # noqa: BLE001 -- the words themselves are still its own
-            cmd = None
-        if cmd is not None and isinstance(getattr(cmd, "text", ""), str) and cmd.text:
-            out.add(_norm(cmd.text))
+    out = users_own_texts(e)
     said = " ".join(e.said)
     out |= {_norm(said), _norm(said[:200]), *(_norm(x) for x in e.said)}
     for q, a in e.pairs:
         out |= {_norm(q), _norm(a), _norm(a[:200])}
     return {x for x in out if x}
+
+
+def _then(when: str, start: datetime, end: datetime, near: float = 60) -> bool:
+    """Whether words a fact is from, said `when` (memory.said_when: a time, or a day), can be of an exchange from
+    `start` to `end`: up to so many seconds beside it, for the logs' times are not all of the same moment of it."""
+    if len(when) == 10:
+        return f"{start:%Y-%m-%d}" <= when <= f"{end:%Y-%m-%d}"
+    at, near = _parse_at(start.date(), when), timedelta(seconds=near)
+    return at is None or start - near <= at <= end + near
+
+
+class Sources:
+    """Whose words a fact is from: which of these exchanges said them (`texts`: each one's own, normalised), then."""
+
+    def __init__(self, said: list[Exchange], texts: list[set[str]]):
+        self.said, self.whose = said, {}
+        for i, own in enumerate(texts):
+            for t in own:
+                self.whose.setdefault(t, []).append(i)
+        self.dictated = [(i, f" {t} ") for i, e in enumerate(said) if len((t := _norm(e.dictated())).split()) >= WINDOW]
+        # From when each was heard to its end (its times are in whole seconds: it may have ended up to one later)
+        self.spans = [(e.heard_at().replace(microsecond=0), e.end() + timedelta(seconds=1)) for e in said]
+
+    def told_then(self, when: str) -> set[int]:
+        """The exchange that asked for something to be remembered at that very moment, whatever its words. "Remember
+        that." says nothing of what "that" was, and what Puck answered isn't always what the memory has of it: of a long
+        one it says that it keeps the first part, "5 µM" is said in words, and a timer asked for in the same breath is
+        said with it. Such a fact stayed, and "nothing of it is left" was said of it (2026-12-22)."""
+        at = _parse_at(date.min, when)
+        return {i for i, (heard, end) in enumerate(self.spans) if at is not None and heard <= at <= end
+                and (e := self.said[i]).last_begun(at, on_its_device=True)
+                and not {"remember", "remember_that"}.isdisjoint(_asked_for(e))}
+
+    def of(self, link: dict, by: datetime | None = None) -> set[int]:
+        """`link`: what the memory has on a fact, in links.json or its log. The same words said at another time are
+        another exchange's: a question asked again and deleted took what had been learned from it the first time
+        (2026-12-22). Where the times weren't kept: any exchange up to `by`, when it had been learned."""
+        from . import memory
+        out = set()
+        for words, when in memory.said_when(link):
+            w = _norm(words)
+            whose = set(self.whose.get(w, ()))
+            if len(when) <= 10 and len(w.split()) >= WINDOW:   # a line of the notebook, of an entry they dictated?
+                whose |= {i for i, t in self.dictated if f" {w} " in t or t in f" {w} "}
+            out |= {i for i in whose if (_then(when, (e := self.said[i]).at, e.end()) if when else
+                                         by is None or self.said[i].at <= by)}
+            if len(when) > 10:
+                out |= self.told_then(when)
+        return out
+
+
+def learned_by(on: str) -> datetime | None:
+    """When a fact dated `on` had been learned at the latest: the morning after."""
+    try:
+        return datetime.combine(date.fromisoformat(on) + timedelta(days=1), datetime.max.time())
+    except (ValueError, OverflowError):
+        return None
+
+
+def _memory_log() -> list[bytes]:
+    from . import memory
+    try:   # (as bytes: a line cut in the middle of a "µ" -- a full disk -- stopped every deletion: 2026-12-22)
+        return (memory.STATE_DIR / "log.jsonl").read_bytes().splitlines(keepends=True)
+    except OSError:
+        return []
+
+
+def _learned(sources: Sources, facts: list, known: dict, entries: list[bytes]) -> dict[str, set[int]]:
+    """Each fact learned from one of these exchanges, and from which: those there are, and those the log has."""
+    doomed: dict[str, set[int]] = {}
+    for f in facts:
+        if hit := sources.of(known.get(f.text, {}), learned_by(f.on)):
+            doomed[f.text] = hit
+    for line in entries:
+        d = _json_line(line)
+        if d and isinstance(d.get("added"), str) and (hit := sources.of(d, _parse_at(date.min, str(d.get("at"))))):
+            fact = fact_text(d["added"])
+            doomed[fact] = doomed.get(fact, set()) | hit
+    return doomed
+
+
+def fact_text(line: str) -> str:
+    """A fact, without the dash and the day in front of it."""
+    return re.sub(r"^\s*[-*]\s+(?:\(\d{4}-\d{2}-\d{2}\)\s*)?", "", line).strip()
+
+
+def facts_from(gone: list[Exchange]) -> list[str]:
+    """The facts in Puck's memory that go when these exchanges are deleted: each learned from one of them."""
+    from . import memory
+    facts = memory.read()
+    doomed = _learned(Sources(gone, [_own_texts(e) for e in gone]), facts, memory.links(), _memory_log())
+    return [f.text for f in facts if f.text in doomed]
 
 
 def _from_memory(gone: list[Exchange]) -> tuple[list[str], int]:
@@ -1298,37 +2012,17 @@ def _from_memory(gone: list[Exchange]) -> tuple[list[str], int]:
     from . import memory
     if not memory.STATE_DIR.exists() and not memory.file().exists():
         return [], 0
-    own = [_own_texts(e) for e in gone]
-
-    def sources(words) -> set[int]:
-        if not isinstance(words, list):
-            return set()
-        said = {_norm(w) for w in words if isinstance(w, str)}
-        return {i for i, texts in enumerate(own) if said & texts}
-    n = 0
+    sources, finder, n = Sources(gone, [_own_texts(e) for e in gone]), Plain(gone), 0
     with memory._locked():
-        facts, known = memory.read(), memory.links()
-        log_path = memory.STATE_DIR / "log.jsonl"
-        try:
-            entries = log_path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            entries = []
-        doomed: dict[str, set[int]] = {}
-        for f in facts:
-            if hit := sources(known.get(f.text, {}).get("from")):
-                doomed[f.text] = hit
-        for line in entries:
-            d = _json_line(line)
-            if d and isinstance(d.get("added"), str) and (hit := sources(d.get("from"))):
-                fact = re.sub(r"^\s*-\s+(?:\(\d{4}-\d{2}-\d{2}\)\s*)?", "", d["added"]).strip()
-                doomed[fact] = doomed.get(fact, set()) | hit
+        facts, known, entries = memory.read(), memory.links(), _memory_log()
+        doomed = _learned(sources, facts, known, entries)
         if gone_facts := [f for f in facts if f.text in doomed]:
             facts = [f for f in facts if f.text not in doomed]
             memory._write(facts)
             memory._save_links({t: link for t, link in known.items() if t not in doomed}, facts)
             n += len(gone_facts)
-        elif any(sources(link.get("from")) for link in known.values()):
-            memory._save_links({t: link for t, link in known.items() if not sources(link.get("from"))}, facts)
+        elif any(sources.of(link) for link in known.values()):
+            memory._save_links({t: link for t, link in known.items() if not sources.of(link)}, facts)
             n += 1
         for fact, hit in doomed.items():
             for i in hit:
@@ -1336,13 +2030,18 @@ def _from_memory(gone: list[Exchange]) -> tuple[list[str], int]:
 
         def about_it(d: dict) -> bool:
             texts = [str(v) for k, v in d.items() if k in ("added", "dropped", "forgotten", "instead_of")]
-            return bool(sources(d.get("from"))) or any(t and t in s for t in doomed for s in texts)
-        kept = [line for line in entries if not ((d := _json_line(line)) and about_it(d))]
+            return bool(sources.of(d, _parse_at(date.min, str(d.get("at"))))) or \
+                any(t and t in s for t in doomed for s in texts)
+
+        def has_it(line: bytes) -> bool:
+            """A damaged line, by the words in it."""
+            text = line.decode("utf-8", "replace")
+            return bool(finder.hits(text)) or any(t and t in text for t in doomed)
+        kept = [line for line in entries if not (about_it(d) if (d := _json_line(line)) else has_it(line))]
         if len(kept) < len(entries):
-            record.write_private(log_path, "".join(f"{line}\n" for line in kept))
+            _replace(memory.STATE_DIR / "log.jsonl", b"".join(kept))
             n += len(entries) - len(kept)
         # What they said to forget ("forget that ..."), never undone: kept, as a keyed hash where it holds the words
-        finder = Plain(gone)
         state, key, changed = memory._state(), _secret(), 0
         for f in state["forgotten"]:
             text = f.get("text") if isinstance(f, dict) else None
@@ -1359,33 +2058,42 @@ def _from_memory(gone: list[Exchange]) -> tuple[list[str], int]:
 def _tombstone(gone: list[Exchange]) -> None:
     key = _secret()
     TOMBSTONES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(TOMBSTONES, "a", encoding="utf-8", opener=audio_archive.only_mine) as f:
+    with open(TOMBSTONES, "ab+", opener=audio_archive.only_mine) as f:
         for e in gone:
-            f.write(json.dumps({"day": f"{e.day:%Y-%m-%d}", "at": e.at.isoformat(timespec="seconds"),
-                                "until": e.end().isoformat(timespec="seconds"),
-                                "key": _h(key, f"{e.day:%Y-%m-%d}|{_norm(e.heard)}"),
-                                **({"turn": _h(key, e.turn)} if e.turn else {})}) + "\n")
+            # (each thing it heard, when: a log with no ids in it is read a line at a time)
+            heard = [(e.heard, e.at, e.end())] + [(p.text, p.at, p.at) for p in e.parts
+                                                  if len(e.parts) > 1 and _norm(p.text) not in ("", _norm(e.heard))]
+            for text, at, until in heard:
+                line = json.dumps({"day": f"{e.day:%Y-%m-%d}", "at": at.isoformat(timespec="seconds"),
+                                   "until": until.isoformat(timespec="seconds"),
+                                   "key": _h(key, f"{e.day:%Y-%m-%d}|{_norm(text)}"),
+                                   **({"turn": _h(key, e.turn)} if e.turn else {})}) + "\n"
+                privlog.append_line(f.fileno(), line.encode())   # (never glued onto one a full disk cut short)
 
 
-def forgotten(day: date, heard: str, at: datetime | None = None, turn: str = "") -> bool:
+def forgotten(day: date, heard: str | None, at: datetime | None = None, turn: str = "") -> bool:
     """Was this exchange deleted? For the nightly jobs: a night that read the log before it went must not write it
-    down again. By its id, or its words at its time."""
+    down again. By its id; where one of the two has none, by its words at its time -- or by its time alone, for one that
+    knows no more (heard=None). (With an id of its own it is another exchange, however alike: "yes", a minute after a
+    "yes" that was deleted, was never written down.)"""
     try:
-        lines = TOMBSTONES.read_text(encoding="utf-8").splitlines()
+        lines = TOMBSTONES.read_bytes().splitlines()   # (a damaged line hides none of the others)
     except OSError:
         return False
     key = _secret(create=False)
     if key is None:
         return False
-    words = _h(key, f"{day:%Y-%m-%d}|{_norm(heard)}")
+    words = None if heard is None else _h(key, f"{day:%Y-%m-%d}|{_norm(heard)}")
     hturn = _h(key, turn) if turn else None
     for line in lines:
         t = _json_line(line)
         if not t:
             continue
-        if hturn is not None and t.get("turn") == hturn:
-            return True
-        if t.get("day") != f"{day:%Y-%m-%d}" or t.get("key") != words:
+        if hturn is not None and t.get("turn"):
+            if t["turn"] == hturn:
+                return True
+            continue
+        if words is not None and (t.get("day") != f"{day:%Y-%m-%d}" or t.get("key") != words):
             continue
         if at is None:
             return True
@@ -1451,6 +2159,9 @@ def _is_audio(head: bytes) -> bool:
 _PUCKS_NOTEBOOK = ("memory.md", "memory-map.md", "puck-review", "puck-room", "puck-hearing", "papers")
 
 
+UNSAVED = "unsaved-notes.md"   # (session.UNSAVED_NOTES: a full disk, or a notebook that couldn't be written)
+
+
 def _yours(p: Path) -> bool:
     """A file of your own notebook (not one Puck writes into it)."""
     try:
@@ -1460,7 +2171,7 @@ def _yours(p: Path) -> bool:
     return not rel.parts or rel.parts[0] not in _PUCKS_NOTEBOOK
 
 
-def _why_yours(p: Path, rules: "Rules | None" = None) -> str:
+def _why_yours(p: Path, rules: "Rules | None" = None, finder=None) -> str:
     """Why a file is yours to keep, as the receipt says it, or '' for one of Puck's: your own notebook (your routines and
     your wish list among it), or your skills -- code you approved by its hash, which a deletion must never edit, and
     the drafts that quote a wish of yours in their heading (skills/_draft.py) -- or Puck's own code, as the fixes keep
@@ -1473,10 +2184,17 @@ def _why_yours(p: Path, rules: "Rules | None" = None) -> str:
     skill's own store of words is found, and left behind."""
     if _yours(p):
         return "in your notebook, which you keep"
+    if p == DATA_DIR / UNSAVED:
+        return "a note of yours, which couldn't be written into your notebook"
     try:   # (a fix: what one you approved taught is Puck's own code, and its copies are for undoing it; before/,
         # after/ and the patch between them are copies of Puck's code, which holds what earlier fixes taught -- unless
         # this fix came from the words, and they went with it: _from_drafts)
         rel = p.resolve().relative_to(_fixes_dir().resolve())
+        if rel.parts[0].startswith(".work-"):   # (the night at work: all of Puck's code and tests, and a new case)
+            from .fixes import new_cases
+            tried = rel.name == "test_learned.py" and finder is not None and finder.hits(
+                _unescape(new_cases(p.read_text(encoding="utf-8", errors="replace"))))
+            return "" if tried else "in a copy of Puck's own code that a fix is being tried in"
         fix = json.loads((_fixes_dir() / rel.parts[0] / "fix.json").read_text(encoding="utf-8"))
         if fix.get("state") in _IN_CODE:
             return f"kept with fix {rel.parts[0]}, which you approved: Puck's own code holds the words it taught"
@@ -1604,20 +2322,36 @@ def _scan(p: Path, rel: str, text: str, finder, rules: Rules) -> list[Found]:
     out: list[Found] = []
     if p.name == "conversations.json":
         return _scan_conversations(rel, text, finder, rules)
+    if rel == "data/memory/links.json":
+        return _scan_links(rel, text, finder, rules)
+    if rel.startswith("notebook/papers/") and (p.suffix.lower() == ".pdf" or _READ_OUT.search(text[:3000])):
+        # (its own words: Puck adds the title and where it is from to what the PDF says, nothing that was said)
+        return [Found(rel, 0, "words", "in a paper's own text")] if finder.hits(_unescape(text)) else []
+    if rel.startswith("data/rich/prompts/") and not finder.id_hits(text):
+        runs = finder.runs(text)
+        return [Found(rel, 0, "words", "in Puck's own instructions, as they were before it"
+                      if rules.in_the_instructions(runs, finder, p.parent) else "")] if runs else []
     covered: set[int] = set()
-    yours = _why_yours(p, rules)
+    yours = _why_yours(p, rules, finder)
     archive = (DATA_DIR / "archive") in p.parents   # (older installs' and benchmarks' material: Puck's, never kept by right)
     structured = p.suffix == ".jsonl" or p.suffix == ".tsv" or p.parent.name == "puck-review" or p.name == "memory.md"
     day = _day_of(p) or _day_of(p.parent)
+    fact = None   # (in memory.md and its map: the fact on this line, or the one the words on it are given under)
+    link, known = {}, _links() if p.name in ("memory.md", "memory-map.md") else {}   # (...and what it is from)
+    listed = _listed_on(text) if rel == "notebook/papers/reading-list.md" else {}
+    report = [*_in_report(text.splitlines(), day)] if p.parent.name == "puck-review" else []
     for n, line in enumerate(text.splitlines() or [text], 1):
+        if p.name in ("memory.md", "memory-map.md") and not line.startswith("  > "):
+            fact, on_it = _FACT.match(line), fact_text(line)
+            link = known.get(on_it) or known.get(_KIND.sub("", on_it), {})
         d = _json_line(line) if p.suffix in (".jsonl", ".json") else None
         if d is not None:
             strings = [_unescape(s) for _, s in _strings(d)]
-            ids = set().union(*(finder.id_hits(s) for s in strings))
+            ids = set().union(*(finder.id_hits(s, day) for s in strings))
             hit = set().union(*(finder.hits(s) for s in strings))
         else:
             plain = _unescape(line)
-            ids, hit = finder.id_hits(plain), finder.hits(plain)
+            ids, hit = finder.id_hits(plain, day), finder.hits(plain)
         if not ids and not hit:
             continue
         covered |= ids | hit
@@ -1633,10 +2367,14 @@ def _scan(p: Path, rel: str, text: str, finder, rules: Rules) -> list[Found]:
             own = len(cells) > 5 and bool(finder.hits(cells[5])) and not any(
                 finder.hits(c) for i, c in enumerate(cells) if i != 5)
             kept = rules.kept(hit, at, own=own)
-        elif p.parent.name == "puck-review":
-            kept = rules.kept(hit, _report_time(line, day), own=_REPORT_ENTRY.match(line) is not None)
-        elif p.name == "memory.md" and (m := _FACT.match(line)) and not m["on"]:
-            kept = "written by you in memory.md"
+        elif report:
+            kept = rules.kept(hit, report[n - 1][0], own=report[n - 1][1])
+        elif n in listed:   # (the title and the rest are the paper's; an entry it was asked for with has gone)
+            kept = rules.kept(hit, datetime.combine(listed[n], datetime.max.time())) \
+                if line.startswith("- Asked for:") else "in a paper's own title"
+        elif p.name in ("memory.md", "memory-map.md") and fact is not None:
+            kept = _why_in_memory([plain], fact["on"], link, finder, rules, hit) if fact["on"] else \
+                "written by you in memory.md" if p.name == "memory.md" or _is_their_line(line) else ""
         else:
             kept = ""
         out.append(Found(rel, n, "id" if ids else "words", kept))
@@ -1665,7 +2403,77 @@ def _kept_in_json(d: dict, day: date | None, finder, rules: Rules, hit: set[int]
         reasons = [rules.kept(h, at, own=_record_own(path), turn=str(d.get("turn") or ""))
                    for path, s in _strings(d) if (h := finder.hits(_unescape(s)))]
         return reasons[0] if reasons and all(reasons) else ""
+    if "at" in d and d.keys() & {"added", "dropped", "forgotten"}:   # the memory's own log
+        at = _parse_at(day or date.min, str(d["at"]))
+        # (an old fact taken out since: written now, and the fact is as old as it says)
+        reasons = [rules.kept(h, at) or _why_in_memory([_unescape(s)], m["on"] or "" if (m := _FACT.match(s)) else "",
+                                                       d, finder, rules, h)
+                   for _, s in _strings(d) if (h := finder.hits(_unescape(s)))]
+        return reasons[0] if reasons and all(reasons) else ""
     return ""
+
+
+_READ_OUT = re.compile(r"^Read out of .{1,300} on \d{4}-\d{2}-\d{2}\.$", re.M)   # (a paper's text: papers.read_out)
+
+
+def _listed_on(text: str) -> dict[int, date]:
+    """The reading list: each line of an entry that says what it was asked for and when, by that day."""
+    out, n = {}, 0
+    for entry in re.split(r"(?m)^(?=## )", text):
+        lines = len(entry.splitlines())
+        if _ASKED_FOR.search(entry) and (m := _FOUND_ON.search(entry)):
+            out |= dict.fromkeys(range(n + 1, n + lines + 1), _day_of(Path(m[1])) or date.max)
+        n += lines
+    return out
+
+
+_KIND = re.compile(r"\s\[[a-z ]{1,20}\]$")   # (what the map says after a fact: "[looking into]")
+
+
+def _is_their_line(line: str) -> bool:
+    """A fact in the map that has no day in front of it: theirs if memory.md, which the map is made from, has it so."""
+    from . import memory
+    text = _KIND.sub("", line.strip()).lstrip("-* ")
+    return any(f.text == text and not f.on for f in memory.read())
+
+
+def _links() -> dict[str, dict]:
+    from . import memory
+    return memory.links()
+
+
+def _why_in_memory(texts: list[str], on: str, link: dict, finder, rules: Rules, hit: set[int]) -> str:
+    """Why some of its words may be in Puck's memory: in `texts`, of a fact dated `on` and learned from `link`. Either
+    all that it was learned from was said at other times, which is known since 2026-12-22, and none of these words is
+    in it from anywhere else; or it was learned long before."""
+    from . import memory
+    said = memory.said_when(link)
+    # (a fact told half a minute before the question it was read out to isn't from that question)
+    if said and not any(when == "" or _then(when, *rules.spans[i], near=2) for _, when in said for i in hit) and \
+            set().union(*map(finder.runs, texts)) <= set().union(*(finder.runs(w) for w, _ in said)):
+        return f"in a fact learned from what was said on {', '.join(sorted({when[:10] for _, when in said}))}"
+    return rules.learned_before(hit, on)
+
+
+def _scan_links(rel: str, text: str, finder, rules: Rules) -> list[Found]:
+    """links.json: each fact with the words it came from."""
+    from . import memory
+    try:
+        known = json.loads(text)
+        items = list(known.items())
+    except (ValueError, AttributeError):   # (not to be read: any of it in there is left behind)
+        return [Found(rel, 0, "words", "")] if finder.hits(_unescape(text)) or finder.id_hits(text) else []
+    on = {f.text: f.on for f in memory.read()}
+    out = []
+    for n, (fact, link) in enumerate(items, 1):
+        strings = [_unescape(s) for s in (fact, *(s for _, s in _strings(link)))]
+        ids = set().union(*(finder.id_hits(s) for s in strings))
+        hit = set().union(*(finder.hits(s) for s in strings))
+        if ids:
+            out.append(Found(rel, n, "id"))
+        elif hit:
+            out.append(Found(rel, n, "words", _why_in_memory(strings, on.get(fact, ""), link, finder, rules, hit)))
+    return out
 
 
 def _scan_conversations(rel: str, text: str, finder, rules: Rules) -> list[Found]:
@@ -1736,6 +2544,119 @@ def _journal_entries(since: datetime | None = None) -> list[tuple[datetime | Non
     return entries
 
 
+# ── what stays, because it is yours ──
+
+# What an exchange can have put on a list of yours: what Puck took it for, the list, and the word in front of the day on
+# the line it wrote.
+_ON_A_LIST = {"todo_add": ("to-do", "todo.md", "added"), "wish_add": ("wish", "wishes.md", "wished"),
+              "routine_teach": ("routine", "routines.md", "taught")}
+# ...and how the answer names each, with the way to take it out that there is.
+_STAYS = {
+    "note": "It's still in your notebook, as the note you made. The dashboard's Notebook page can take it out.",
+    "lab entry": "It's still in your notebook, as the lab entry you dictated. The dashboard's Notebook page can take "
+                 "it out.",
+    # (it goes in by itself as soon as the notebook can be written: notebook.add_kept)
+    "unsaved note": "It's still waiting to go into your notebook, as the note you made. Once it's there, the "
+                    "dashboard's Notebook page can take it out.",
+    "earlier version": "It's still in your notebook, among that day's earlier versions. The dashboard's Notebook page "
+                       "can delete it for good.",
+    "to-do": "It's still on your to-do list. To take it off, say \"remove\", what it is, and \"from my to-do list\".",
+    "wish": "It's still on your wish list. To take it off, say \"take\", what it is, and \"off my wish list\".",
+    "routine": "The routine you taught me is still there. To have it gone, say \"forget the\", its name, and "
+               "\"routine\".",
+}
+
+
+# A note made of an answer ("Make a note of that.") has no word of what was heard, but of what Puck read back of it when
+# it was written down: session._kept_as (a test holds the two together). Of a long one that is only the first sentence,
+# and something else may have been asked for in the same breath: so its first words count.
+_READ_BACK = re.compile(r"\bNoted(?:, with your question)?: (.+)", re.S)
+_MAYBE_CUT = "(maybe cut off)"   # session.MAYBE_CUT: behind what was written as the connection went
+
+
+def _asked_for(e: Exchange) -> set[str]:
+    """Every kind of thing that was asked for in it. The logs name only the first of several said in one breath, and
+    none where it was only written down, as the connection had gone (session._write_what_was_said)."""
+    from . import commands
+    return e.did | {c.kind for t in e.asked() for c in commands.taken_as(t)}
+
+
+def _mostly_in(text: str, among: Iterable[str]) -> bool:
+    """Whether most of these words are in those texts, three in a row (Puck writes a note without the "um" in it)."""
+    words, among = _norm(text.replace(_MAYBE_CUT, "")).split(), [f" {_norm(t)} " for t in among]
+    runs = [f" {' '.join(words[i:i + SHORTEST])} " for i in range(max(1, len(words) - SHORTEST + 1))]
+    return bool(words) and 2 * sum(any(run in t for t in among) for run in runs) >= len(runs)
+
+
+def _still_yours(gone: list[Exchange]) -> list[dict]:
+    """What these exchanges wrote into your notebook and is there now: {"as": "note", "where": "notebook/..."}. It is
+    yours and stays, so the answer has to name it: "nothing of it is left" was said with the note in the day's page
+    (2026-12-22). Looked for by itself: the check goes by five words in a row, and "Order milk" has two."""
+    from .text import speakable
+    out: list[dict] = []
+
+    def there(what: str, p: Path) -> None:
+        if (found := {"as": what, "where": _shown(p)}) not in out:
+            out.append(found)
+    unsaved = [x for x in "\n".join(_lines_of(DATA_DIR / UNSAVED)).split("\n\n") if x[:3] != "## "]
+    lists = {name: _lines_of(notebook.NOTEBOOK_DIR / name) for _, name, _ in _ON_A_LIST.values()}
+    pages: dict[date, tuple[Path, list, list]] = {}   # each day's page: its entries, and the earlier versions of some
+    for e in gone:
+        heard = {e.heard, *(w for p in e.parts for w in p.words())}
+        answers = [speakable(t) for t in (" ".join(e.said), *(a for _, a in e.pairs))]   # ("5 µM" is said in words)
+        read_back = [" ".join(_norm(m[1]).split()[:WINDOW]) for t in (*e.said, *answers) if (m := _READ_BACK.search(t))]
+        dictated = " ".join(filter(None, (e.begun_with(), e.dictated())))
+
+        def noted_in_it(text: str) -> bool:
+            """A note of its own: of what they said, of what Puck answered ("What time is it? Make a note of that."), or
+            of the answer before it."""
+            as_said = speakable(text)
+            return (_mostly_in(text, heard) or _mostly_in(as_said, answers) or
+                    any(f" {w} " in f" {_norm(as_said)} " for w in read_back)) and \
+                not {"note", "note_that"}.isdisjoint(_asked_for(e))
+
+        def entered_in_it(text: str) -> bool:
+            """A lab entry with what it dictated in it, all of the entry or a part. (One that was cut off goes on as the
+            next paragraph of the one begun before.)"""
+            return bool(dictated) and (_mostly_in(dictated, [text]) or
+                                       any(_mostly_in(x, heard) for x in text.split("\n\n")))
+        days = {e.at.date(), e.end().date()}
+        if dictated and e.at.hour == 0:
+            # What is dictated goes into the page of the entry it goes on with, which may be yesterday's: one begun
+            # before midnight and gone on with after it was said to be gone while it sat in the notebook (2026-12-23).
+            days.add(e.at.date() - timedelta(days=1))
+        if any(_mostly_in(x, heard) or noted_in_it(x) or entered_in_it(x) for x in unsaved):
+            there("unsaved note", DATA_DIR / UNSAVED)
+        for kind, (what, name, word) in _ON_A_LIST.items():
+            if any(_mostly_in(line.rpartition("(")[0], heard) for line in lists[name]
+                   if any(f"({word} {day}" in line for day in days)) and kind in _asked_for(e):
+                there(what, notebook.NOTEBOOK_DIR / name)
+        for day in days:
+            if day not in pages:
+                page = notebook.day_of(day)
+                entries = [(x.partition("\n")[0], x.partition("\n")[2]) for x in
+                           notebook._ENTRY.split("\n".join(_lines_of(page)))[1:]]
+                pages[day] = page, entries, [(v["heading"], v["text"]) for v in notebook.history(f"{day:%Y-%m-%d}")]
+            p, entries, old = pages[day]
+            begun = e.at.replace(second=0, microsecond=0)
+            for heading, text in [*entries, *old]:
+                at = _parse_at(day, f"{heading.strip()}:00")
+                if entered_in_it(text) if dictated else (
+                        at is not None and begun <= at <= e.end() and noted_in_it(text)):
+                    if (heading, text) in entries:
+                        there("lab entry" if dictated else "note", p)
+                    elif not any(x["where"] == _shown(p) for x in out):
+                        there("earlier version", notebook.NOTEBOOK_DIR / notebook.HISTORY / f"{day:%Y-%m-%d}")
+    return out
+
+
+def _lines_of(p: Path) -> list[str]:
+    try:
+        return p.read_text(encoding="utf-8-sig", errors=notebook.AS_SAVED).splitlines()
+    except OSError:
+        return []
+
+
 # ── the receipt ──
 
 def _limits(f: Plain, gone: list[Exchange]) -> list[str]:
@@ -1758,14 +2679,15 @@ def receipt(gone: list[Exchange], removed: Removed, f: Plain, found: list[Found]
         "receipt": "puck-forget/2",
         "made": datetime.now().isoformat(timespec="seconds"),
         "deleted": {"kind": kind, "count": len(gone),
-                    "which": [{"when": f"{e.at:%Y-%m-%d %H:%M:%S}", "until": f"{e.end():%Y-%m-%d %H:%M:%S}",
-                               "device": e.device} for e in gone]},
+                    "which": [{"when": f"{e.at:%Y-%m-%d %H:%M:%S}", "heard": f"{e.heard_at():%Y-%m-%d %H:%M:%S}",
+                               "until": f"{e.end():%Y-%m-%d %H:%M:%S}", "device": e.device} for e in gone]},
         "removed": removed.counts,
         "checked": {"places": [str(p) for p in places()], **read},
         "too_short": short,
         "fingerprints": f.keyed(key, removed.keyed_recordings),
         "left_behind": [x.__dict__ for x in left],
         "kept_elsewhere": [x.__dict__ for x in found if x.kept],
+        "still_yours": _still_yours(gone),
         "verdict": verdict,
         "limits": _limits(f, gone) + removed.in_code,
         "about": ("Every file Puck keeps was read for these exchanges' ids, recordings and every five words in a row "
@@ -1865,11 +2787,12 @@ def verify(path: Path, journal: bool = True) -> dict:
     key = _secret(create=False)
     if key is None or fp.get("key_id") != _key_id(key):
         return _cant_check(path, "the key it was made with (data/forget.key) has gone since: a factory reset")
-    finder = Keyed(fp, key)
-    spans = []
+    spans, days = [], []
     for w in r.get("deleted", {}).get("which", []):
-        start = datetime.strptime(w["when"], "%Y-%m-%d %H:%M:%S")
-        spans.append((start, datetime.strptime(w.get("until") or w["when"], "%Y-%m-%d %H:%M:%S")))
+        begun, heard, until = (datetime.fromisoformat(w.get(k) or w["when"]) for k in ("when", "heard", "until"))
+        spans.append((heard, until))   # (only "when", in a receipt from before 2026-12-22)
+        days.append({begun.date(), (until + timedelta(seconds=SPAN_S)).date()})
+    finder = Keyed(fp, key, days)
     ids = {h for e in fp.get("exchanges", []) for h in e.get("ids", [])}
     rules = Rules(spans, lambda t: _h(key, t) in ids)
     found, read = check(finder, rules, journal, since=min((s for s, _ in spans), default=None))
@@ -1908,18 +2831,25 @@ def _verify_reset(path: Path, r: dict, fp: dict) -> dict:
 
 
 def spoken(r: dict) -> str:
-    """The answer to "forget what I just said"."""
+    """The answer to "forget what I just said": what was deleted, what the check found, and what stays because it is
+    yours, with how to take that out."""
+    stays = [_STAYS[what] for what in dict.fromkeys(x["as"] for x in r.get("still_yours") or []) if what in _STAYS]
+    return " ".join([_spoken(r, bool(stays)), *stays])
+
+
+def _spoken(r: dict, stays: bool) -> str:
     n = sum(r["removed"].values()) and len(r["removed"])
     places_ = f"{n} place{'s' if n != 1 else ''}"
     short = r.get("too_short", 0)
     count = r.get("deleted", {}).get("count", 1)
     if r["verdict"] == "gone":
         if not n:
-            return "There was nothing of it to delete, and nothing of it is left."
+            return "There was nothing of it to delete" + ("." if stays else ", and nothing of it is left.")
         if short and short >= count:
             return (f"Deleted from {places_}. It was too short to look for by its words, so I looked for its "
                     "recording and its id instead, in every file I keep: neither is left.")
-        return f"Deleted from {places_}, and I checked every file I keep: nothing of it is left."
+        return f"Deleted from {places_}, and I checked every file I keep" + ("." if stays else
+                                                                            ": nothing of it is left.")
     if r["verdict"].startswith(UNREAD):
         k = len((r.get("checked") or {}).get("unreadable") or [])
         journal = (" And the system's own log still has it from before; the receipt says how to clear that."
@@ -1942,6 +2872,70 @@ BRAIN = {   # what Puck heard, worked out and learned; the rest of the data fold
              "voiceprint_history.jsonl", "voiceprint.learned-*.json", "server.log"],
     "notebook": ["memory.md", "memory-map.md", "puck-review", "puck-room", "puck-hearing"],
 }
+
+
+DRAFTED_FROM_ALL = "everything Puck had heard and learned was deleted"
+
+
+@dataclass
+class _Drafts:
+    """What the nights drafted from what was heard, for a brain reset: it all stayed, sentences and all, and the watch
+    went on showing the one that waited (2026-12-22).
+
+    go: what isn't Puck's: fixes that are not in its code, skills waiting for your yes, and what a night that was
+    stopped left half-made. (skills: those skills, by name: their wishes are told.)
+    undone: fixes out of Puck's code again, which the repository that took them in has yet to hear (fixes.export): they
+    stay, without the words.
+    code: fixes you approved, which are Puck's own code now: they stay with the copies for undoing them. stays: the
+    same, as the receipt says it."""
+    go: list[Path] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    undone: list[tuple[Path, dict]] = field(default_factory=list)
+    code: list[Path] = field(default_factory=list)
+    stays: list[str] = field(default_factory=list)
+
+    @classmethod
+    def now(cls) -> "_Drafts":
+        from .skills._draft import is_draft
+        out, folder, (skills, approvals) = cls(), _fixes_dir(), _skills_dirs()
+        for base in sorted(folder.iterdir()) if folder.is_dir() else []:
+            if not base.is_dir():
+                out.go += [base] if base.name == "told-skills.json" else []
+                continue
+            try:
+                d = json.loads((base / "fix.json").read_text(encoding="utf-8"))
+                state = d["state"]
+            except (FileNotFoundError, ValueError, TypeError, KeyError):   # (a night's work; one nothing can undo)
+                out.go.append(base)
+                continue
+            except OSError:   # (it may be one you approved: the check names it, as it does all it can't read)
+                continue
+            if state in _IN_CODE:
+                out.code.append(base)
+                out.stays.append(f"fix {base.name}, which you approved ({state}), is Puck's own code now, and stays: "
+                                 "the sentence it was drafted from is in tests/test_learned.py, and in the copies kept "
+                                 "for undoing it")
+            elif d.get("pulled") and not d.get("undo_pulled"):
+                out.undone.append((base, d))
+            else:
+                out.go.append(base)
+        try:
+            approved = json.loads(approvals.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            approved = {}
+        for p in sorted(skills.iterdir()) if skills.is_dir() else []:
+            if p.name.startswith(".") and p.suffix == ".draft":   # (half-written: skills/_draft.save)
+                out.go.append(p)
+                continue
+            try:
+                waits = p.suffix == ".py" and p.stem not in approved and p.is_file() and \
+                    is_draft(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:   # (no reason to delete nothing at all: the check names it)
+                continue
+            if waits:
+                out.go.append(p)
+                out.skills.append(p.stem)
+        return out
 
 
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
@@ -2019,10 +3013,11 @@ def _journal_with_words() -> int | None:
 
 
 def reset(level: str, journal: bool = True) -> dict:
-    """"brain": everything in BRAIN; "factory": everything in the data folder and the notebook. The server must not
-    be running (it would write its memory back). Receipts stay: they are the proof, and hold no words. Afterwards a
-    reset mark (privlog.RESET_FILE, no words): the nightly jobs read nothing from before it -- else they would write
-    the record back from a journal that still holds old lines."""
+    """"brain": everything in BRAIN, and what was drafted from it that you haven't approved (_Drafts); "factory":
+    everything in the data folder and the notebook. The server must not be running (it would write its memory back).
+    Receipts stay: they are the proof, and hold no words. Afterwards a reset mark (privlog.RESET_FILE, no words): the
+    nightly jobs read nothing from before it -- else they would write the record back from a journal that still holds
+    old lines."""
     if level not in ("brain", "factory"):
         raise ValueError(level)
     if _nightly_job_running():
@@ -2036,28 +3031,45 @@ def reset(level: str, journal: bool = True) -> dict:
     key = _secret() if level == "brain" else secrets.token_bytes(32)
     if level == "factory":
         targets = [p for root in places() for p in sorted(root.iterdir()) if p.resolve() != RECEIPTS_DIR.resolve()]
+        drafts = _Drafts()
     else:
-        targets = _expand(DATA_DIR, BRAIN["data"]) + _expand(notebook.NOTEBOOK_DIR, BRAIN["notebook"])
+        drafts = _Drafts.now()
+        targets = _expand(DATA_DIR, BRAIN["data"]) + _expand(notebook.NOTEBOOK_DIR, BRAIN["notebook"]) + drafts.go
     outside = _links_out(targets)
     if outside:
         return {"verdict": "not done", "links_out": outside,
                 "why": "these lead out of Puck's folders, and a reset deletes nothing outside them: move what they "
                        "point to into the data folder (or delete it yourself), then reset again. Nothing was deleted."}
-    before: dict[str, str] = {}
-    for t in targets:
-        for p in _all_files(t):
-            try:
-                raw = p.read_bytes()
-            except OSError:
-                continue
-            if raw:   # (an empty file is no copy of anything: every empty file is the same)
-                before[_shown(p)] = _hb(key, raw)
+
+    def prints(those: Iterable[Path]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for t in those:
+            for p in _all_files(t):
+                try:
+                    raw = p.read_bytes()
+                except OSError:
+                    continue
+                if raw:   # (an empty file is no copy of anything: every empty file is the same)
+                    out[_shown(p)] = _hb(key, raw)
+        return out
+    before = prints([*targets, *(base for base, _ in drafts.undone)])
     for t in targets:
         _remove(t)
+    for base, d in drafts.undone:
+        _without_its_words(base, d)
+    if drafts.skills:
+        from . import wishes
+        for name in drafts.skills:
+            try:
+                if (wish := wishes.draft_of(name)) is not None:
+                    wishes.note(wish.key, "Declined", DRAFTED_FROM_ALL)
+            except OSError as e:   # (all of it is deleted by now: the check and the receipt come all the same)
+                log.warning("the wish list doesn't say that the draft %s is gone: %s", name, e)
     _let_go()
     if level == "factory":
         _write_key(key)
-    gone_hashes = set(before.values())
+    # (Puck's code, as a fix you approved keeps it: the same file among a waiting one's was no copy of what was said)
+    gone_hashes = set(before.values()) - set(prints(drafts.code).values())
     left, kept, unreadable = [], [], []
     for p in _files(unreadable):
         try:
@@ -2083,6 +3095,7 @@ def reset(level: str, journal: bool = True) -> dict:
         "fingerprints": {"key_id": _key_id(key), "files": sorted(gone_hashes)},
         "left_behind": left,
         "kept": sorted(kept),
+        **({"limits": drafts.stays} if drafts.stays else {}),
         "verdict": _unread_verdict("gone" if not left else "NOT all gone", {"unreadable": unreadable}),
         "about": ("Every file deleted was fingerprinted first (keyed with data/forget.key); afterwards every file left in "
                   "Puck's folders was read and none is one of them, under any name. 'kept' is everything still there. "

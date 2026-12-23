@@ -12,7 +12,8 @@ from unittest import mock
 
 from test_session import FakeCtx
 
-from puck_server import ask, review
+from puck_server import ask, commands, memory, notebook, protocols, review, todo
+from puck_server import session as session_mod
 
 
 class Tokens(unittest.TestCase):
@@ -291,7 +292,7 @@ class OneAnswerAtATime(unittest.IsolatedAsyncioTestCase):
                                {"role": "assistant", "content": "Noted, PX-17."}]
         got = await ask.answer(ctx, "new conversation", "My iPhone")   # (nobody answering: joined before it returns)
         self.assertTrue(got["say"].startswith("Okay, fresh start."))
-        self.assertEqual([c for _, c in self.pairs(ctx)], ["new conversation", got["say"]])
+        self.assertEqual(self.pairs(ctx), [], "nothing left of it, the asking for it included: as when it is spoken")
 
     async def test_a_shortcut_that_went_away_is_not_answered_and_nothing_joins(self):
         ctx = FakeCtx(replies=("Part one.", "Part two."), delay=0.05)
@@ -426,6 +427,93 @@ class TheBodyItNeeds(unittest.IsolatedAsyncioTestCase):
         for asked in ("test my voiceprint with a friend", "how loud is it in here", "send me the paper on phage lambda"):
             got = await ask.answer(ctx, asked, "My iPhone")
             self.assertEqual(got["say"], ask.NEEDS_A_BODY_SAID, asked)
+
+
+class WhatPuckAskedThem(unittest.IsolatedAsyncioTestCase):
+    """"Do you mean: My tomatoes are Moneymaker? Say yes, and I'll forget it." -- "Yes" -- "Forgotten.", said the model, and
+    it was still kept: each typed request is a conversation of its own, and no question outlived it (2026-12-22)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for p in (mock.patch.object(notebook, "NOTEBOOK_DIR", Path(tmp.name)), mock.patch.dict(ask._ASKED, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        memory.add("My tomatoes are Moneymaker")
+        self.asked = []
+        self.ctx = FakeCtx(replies=("Forgotten.",))
+        reply = self.ctx.brain.reply
+        self.ctx.brain.reply = lambda convo, text: self.asked.append(text) or reply(convo, text)
+
+    async def typed(self, text: str, name: str = "My iPhone") -> str:
+        said = (await ask.answer(self.ctx, text, name))["say"]
+        await ask.settled()
+        return said
+
+    def kept(self) -> list[str]:
+        return [f.text for f in memory.read()]
+
+    async def test_their_yes_is_the_answer_to_it(self):
+        self.assertIn("Say yes, and I'll forget it.", await self.typed("Forget what I told you about tomatoes"))
+        self.assertIn("Forgotten", await self.typed("Yes, please"))
+        self.assertEqual((self.kept(), self.asked), ([], []))
+
+    async def test_no_other_phone_s_yes_and_none_said_at_the_bench(self):
+        offer = "Forget what I told you about tomatoes"
+        await self.typed(offer)
+        self.assertEqual(await self.typed("Yes", "Lab iPad"), "Forgotten.")   # (the stand-in model's)
+        watch = session_mod.Session(mock.Mock(), self.ctx, "watch", own_key=True)
+        self.assertIsNone(watch.command_for("Yes."))
+        self.assertEqual(self.kept(), ["My tomatoes are Moneymaker"])
+        self.assertIn("Forgotten: ", await self.typed("Yes"), "and it is still theirs to answer")
+        watch._meant = (commands.Command("volume", level=15, change=True), 0.0, "louder")
+        self.assertEqual(await self.typed("Yes"), "Forgotten.", "nor theirs an offer made on the watch")
+
+    async def test_anything_else_ends_it_and_so_do_two_minutes(self):
+        offer = "Forget what I told you about tomatoes"
+        for between in ("What's on my to-do list?", "How do I store competent cells?", "Set a timer for ten minutes"):
+            await self.typed(offer)
+            await self.typed(between)
+            await self.typed("Yes")
+        await self.typed(offer)
+        with mock.patch.object(ask, "TYPED_ANSWER_S", 0.0):
+            await self.typed("Yes")
+        self.assertEqual(self.kept(), ["My tomatoes are Moneymaker"])
+
+    async def test_a_no_a_not_quite_yes_and_what_needs_the_watch(self):
+        offer = "Forget what I told you about tomatoes"
+        await self.typed(offer)
+        self.assertEqual(await self.typed("okay"), "Say yes, and I'll forget it.")
+        self.assertEqual(await self.typed("okay"), "Say yes, and I'll forget it.")
+        self.assertEqual(await self.typed("okay"), "Okay, I'll keep it.", "asked twice more, then it is a no")
+        await self.typed(offer)
+        self.assertEqual(await self.typed("What did you say?"), ask.NEEDS_A_BODY_SAID)   # (it is on their screen)
+        self.assertEqual(await self.typed("No"), "Okay, I'll keep it.")
+        await self.typed("Yes")
+        self.assertEqual(self.kept(), ["My tomatoes are Moneymaker"])
+        self.assertEqual(self.asked, ["Yes"])
+
+    async def test_the_to_do_it_asked_for(self):
+        self.assertEqual(await self.typed("Add something to my to-do list"), "What should I add?")
+        self.assertEqual(await self.typed("Buy agarose"), "Added: Buy agarose.")
+        self.assertEqual(todo.open_items(), ["Buy agarose"])
+
+    async def test_one_gone_before_the_question_was_not_asked_it(self):
+        there = iter((True, True))
+        with self.assertRaises(ask.Gone):
+            await ask.answer(self.ctx, "Forget what I told you about tomatoes", "My iPhone", lambda: next(there, False))
+        await self.typed("Yes")
+        self.assertEqual(self.kept(), ["My tomatoes are Moneymaker"])
+
+    async def test_a_protocol_is_described_but_not_offered_where_it_cannot_run(self):
+        folder = notebook.NOTEBOOK_DIR / "protocols"
+        folder.mkdir()
+        (folder / "miniprep.md").write_text("# Miniprep\n\n## Steps\n\n### Spin\nSpin down.\n\n### Mix\nResuspend.\n")
+        with mock.patch.object(protocols, "PROTOCOLS_DIR", folder):
+            self.assertEqual(await self.typed("What's the protocol for a miniprep?"), "Miniprep: 2 steps.")
+            await self.typed("Yes")
+            self.assertEqual(self.asked, ["Yes"])
+            self.assertEqual(await self.typed("What protocols do you have?"), "I have 1: Miniprep.")
 
 
 class TheRecordWithAnyName(unittest.TestCase):

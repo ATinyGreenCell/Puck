@@ -35,18 +35,20 @@ Nothing here reaches a language model. Cues are written once, when a protocol is
 step is the same words every time and arrives as fast as the file can be read.
 """
 
+import difflib
+import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import DATA_DIR
-from .notebook import NOTEBOOK_DIR
+from .notebook import AS_SAVED, NOTEBOOK_DIR
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +118,11 @@ class Protocol:
     @property
     def timers(self) -> int:
         return sum(1 for s in self.steps if s.seconds)
+
+    @property
+    def marks(self) -> list[str]:
+        """To know each step by when the file has been edited (now_at): of its cue, and none of its words."""
+        return [hashlib.sha256(s.cue.encode()).hexdigest()[:12] for s in self.steps]
 
 
 def _plain(text: str) -> str:
@@ -208,7 +215,7 @@ def parse(text: str, slug: str = "", path: Path | None = None) -> Protocol | Non
 
 def load(path: Path) -> Protocol | None:
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors=AS_SAVED)
     except OSError:
         return None
     return parse(text, slug=path.stem, path=path)
@@ -296,6 +303,8 @@ class Run:
     started: str = ""             # ISO, when the protocol was opened
     touched: str = ""             # ISO, when a step last moved
     timer_at: int = 0             # the step whose timer has been started, 0 for none
+    marks: list[str] = field(default_factory=list)   # the file's steps, as those numbers mean them (Protocol.marks)
+    lost: bool = False            # the step they were on isn't in the file any more as it was, and nobody has said so
 
     @property
     def stale(self) -> bool:
@@ -331,6 +340,19 @@ def said_when(stamp: str) -> str:
     except (TypeError, ValueError):
         days = max(1, age.days)
     return "yesterday" if days <= 1 else f"{days} days ago"
+
+
+def now_at(was: list[str], now: list[str], step: int) -> tuple[int, bool]:
+    """Where step number `step` of the file as it `was` is in it now, and True. When it isn't there as it was: the
+    first that comes after what was done before it, and False. (Without `was`, from an older Puck, there is only the
+    number to go by.)"""
+    if not was or was == now:
+        return min(step, len(now)), True
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, was, now, autojunk=False).get_opcodes():
+        if i1 < step <= i2:
+            in_place = tag == "equal" or i2 - i1 == j2 - j1   # (as many steps there as before: reworded, most likely)
+            return j1 + step - i1 if in_place else min(j1 + 1, len(now)), tag == "equal"
+    return len(now), False
 
 
 class Runs:
@@ -388,41 +410,75 @@ class Runs:
         for when in ("started", "touched"):
             if not isinstance(getattr(run, when), str):
                 setattr(run, when, "")
+        run.marks, run.lost = _marks(run.marks), run.lost is True
         return run
 
-    def start(self, device: str, slug: str, step: int = 1) -> Run:
+    def start(self, device: str, slug: str, step: int = 1, marks: list[str] | None = None) -> Run:
         now = datetime.now().isoformat(timespec="seconds")
-        run = Run(slug=slug, step=step, started=now, touched=now)
+        run = Run(slug=slug, step=step, started=now, touched=now, marks=marks or [])
         self._state["open"][device] = asdict(run)
         self._save()
         return run
 
-    def put(self, device: str, run: Run) -> None:
-        run.touch()
+    def put(self, device: str, run: Run, touch: bool = True) -> None:
+        if touch:
+            run.touch()
         self._state["open"][device] = asdict(run)
         self._save()
+
+    def follow(self, device: str, run: Run, protocol: Protocol) -> bool:
+        """The file may have been edited by hand since the step last moved: whether it was. The run is then at that same
+        step wherever it is now. Its number alone went on to mean another one: with a step above it taken out, "next"
+        passed over one that nobody had heard (2026-12-22)."""
+        now = protocol.marks
+        if run.marks == now and run.step <= len(now):
+            return False
+        edited = bool(run.marks) or run.step > len(now)
+        step, known = now_at(run.marks, now, run.step)
+        timer_at, there = now_at(run.marks, now, run.timer_at) if run.timer_at else (0, True)
+        if edited:
+            log.info("%r was edited: step %d of %d is now %d of %d%s", run.slug, run.step, len(run.marks), step,
+                     len(now), "" if known else ", or isn't there as it was")
+        run.step, run.lost, run.timer_at, run.marks = step, run.lost or not known, timer_at if there else 0, now
+        self.put(device, run, touch=False)
+        return edited
 
     def close(self, device: str, bookmark: bool = True) -> Run | None:
         """Stopping remembers the step, so starting the same protocol again offers it back.
 
         `bookmark=False` for a protocol that was *finished*: bookmarking the last step there had
         the next run open on the last step and skip the whole protocol, while saying they had
-        "stopped" at something they had in fact completed."""
+        "stopped" at something they had in fact completed. And where it was stopped once, before it was
+        picked up and finished, is forgotten then: every later run began there (2026-12-22)."""
         run = self.open(device)
         if run is not None:
+            where = self._state["last"].get(device)
+            if not isinstance(where, dict):
+                where = self._state["last"][device] = {}
             if bookmark:
-                where = self._state["last"].get(device)
-                if not isinstance(where, dict):
-                    where = self._state["last"][device] = {}
-                where[run.slug] = run.step
+                where[run.slug] = {"step": run.step, "marks": run.marks}
+            else:
+                where.pop(run.slug, None)
             self._state["open"].pop(device, None)
             self._save()
         return run
 
-    def last_step(self, device: str, slug: str) -> int:
+    def _left(self, device: str, slug: str) -> dict:
         where = self._state["last"].get(device)
-        step = where.get(slug) if isinstance(where, dict) else None
+        left = where.get(slug) if isinstance(where, dict) else None
+        return left if isinstance(left, dict) else {"step": left}   # (a number alone, from an older Puck)
+
+    def last_step(self, device: str, slug: str) -> int:
+        step = self._left(device, slug).get("step")
         return step if isinstance(step, int) and not isinstance(step, bool) and step > 1 else 0
+
+    def last_marks(self, device: str, slug: str) -> list[str]:
+        """The file's steps as they were then, which last_step's number is one of."""
+        return _marks(self._left(device, slug).get("marks"))
+
+
+def _marks(kept) -> list[str]:
+    return kept if isinstance(kept, list) and all(isinstance(m, str) for m in kept) else []
 
 
 def timer_name(title: str, step: int, limit: int) -> str:

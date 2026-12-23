@@ -31,20 +31,19 @@ if [ -z "${BOX:-}" ]; then   # here
         [ -n "$yes" ] || { read -rp "Type yes: " ok; [ "$ok" = yes ] || exit 1; }
         exec sudo sh -c "$clear"
     fi
-    units="puck-server.service puck-review.timer puck-memory.timer puck-voice.timer"
     if [ -n "$reset" ] && systemctl --user cat puck-server.service >/dev/null 2>&1; then
         echo "Stopping Puck and its nightly jobs for the reset..."
-        # shellcheck disable=SC2086
-        systemctl --user stop $units puck-review.service puck-memory.service puck-voice.service
-        # (the wishes' job on its own: a machine installed before it has no such unit, and one unknown unit stops
-        # systemctl from starting any of the others)
-        systemctl --user stop puck-wishes.timer puck-wishes.service 2>/dev/null || true
+        # (whichever nightly jobs are installed here, as systemd lists them. Named one by one, the one that drafts fixes
+        # was left out: with it at work a reset refused, and said that this tool stops them: 2026-12-22)
+        timers=$(systemctl --user list-unit-files --plain --no-legend 'puck-*.timer' | awk '{print $1}')
+        # shellcheck disable=SC2046,SC2086
+        systemctl --user stop puck-server.service $timers $(printf '%s\n' $timers | sed 's/timer$/service/')
         status=0
         .venv/bin/python -m puck_server.forget "$@" || status=$?
         echo "Starting Puck again..."
+        on=$(systemctl --user list-unit-files --plain --no-legend --state=enabled 'puck-*.timer' | awk '{print $1}')
         # shellcheck disable=SC2086
-        systemctl --user start $units
-        systemctl --user start puck-wishes.timer 2>/dev/null || true
+        systemctl --user start puck-server.service $on
         exit $status
     fi
     exec .venv/bin/python -m puck_server.forget "$@"   # (a reset with Puck running elsewhere: it says to stop it first)
@@ -78,14 +77,14 @@ if [ -n "$journal" ]; then
 fi
 echo "Stopping Puck and its nightly jobs on $BOX for the reset..."
 as_root <<'ROOT'
-systemctl stop puck.service puck-review.timer puck-memory.timer puck-voice.timer puck-review.service puck-memory.service puck-voice.service
-systemctl stop puck-wishes.timer puck-wishes.service 2>/dev/null || true
+timers=$(systemctl list-unit-files --plain --no-legend 'puck-*.timer' | awk '{print $1}')
+systemctl stop puck.service $timers $(printf '%s\n' $timers | sed 's/timer$/service/')
 ROOT
 status=0
 ssh -p "$PORT" -o BatchMode=yes -t "$BOX" "$run" || status=$?
 echo "Starting Puck again..."
 as_root <<'ROOT'
-systemctl start puck-wishes.timer 2>/dev/null || true
-systemctl start puck-review.timer puck-memory.timer puck-voice.timer puck.service && systemctl is-active puck.service
+systemctl start puck.service $(systemctl list-unit-files --plain --no-legend --state=enabled 'puck-*.timer' | awk '{print $1}')
+systemctl is-active puck.service
 ROOT
 exit $status

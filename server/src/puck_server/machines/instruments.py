@@ -19,8 +19,15 @@ queue. What is sent is fixed here: no part of what was said is ever passed on to
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import http.client
 import json
+import logging
+import re
+import selectors
+import socket
+import struct
 import time
 import urllib.error
 import urllib.parse
@@ -28,7 +35,9 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-from . import Machine, Reading
+from . import KIND_NAMES, Machine, Reading, called_off
+
+log = logging.getLogger(__name__)
 
 HTTP_S = 5.0
 
@@ -252,7 +261,10 @@ class _Prusa:
         if printer.get("temp_nozzle") is not None:
             lines.append(f"Nozzle {round(printer['temp_nozzle'])} degrees, bed {round(printer.get('temp_bed') or 0)}.")
         trouble = lines[0] if state in ("ERROR", "ATTENTION") else ""
-        return Reading(lines, busy=busy, printing=state == "PRINTING" and bool(job.get("id")), trouble=trouble,
+        # (BUSY with a job: it heats and levels for the print it has begun, for minutes. "Nothing is printing, so
+        # there's nothing to pause", said of the one Puck had just started: a review, 2026-12-22)
+        printing = state in ("PRINTING", "BUSY") and bool(job.get("id"))
+        return Reading(lines, busy=busy, printing=printing, trouble=trouble,
                        state=self._SHARED.get(state, state.lower()), job=name,
                        percent=int(job["progress"]) if isinstance(job.get("progress"), (int, float)) else None)
 
@@ -262,16 +274,52 @@ class _Prusa:
     def _pause(self, m: Machine, secret: dict) -> Reading:
         opener = self._opener(m, secret)   # (asked again here: what it was doing when the pause was decided may be over)
         _, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
-        job = (st or {}).get("job") or {}
-        if ((st or {}).get("printer") or {}).get("state") != "PRINTING" or not job.get("id"):
+        job, doing = (st or {}).get("job") or {}, ((st or {}).get("printer") or {}).get("state")
+        if doing not in ("PRINTING", "BUSY") or not job.get("id"):
             return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
-        status, _ = _get_json(f"http://{m.address}/api/v1/job/{int(job['id'])}/pause", opener=opener, method="PUT")
+        paused = Reading(["Paused. Resume it on the printer, or with prusalink resume."])
+        try:
+            status, _ = _get_json(f"http://{m.address}/api/v1/job/{int(job['id'])}/pause", opener=opener, method="PUT")
+        except (OSError, http.client.HTTPException):
+            # Sent, perhaps, and the answer lost: what the printer does now says whether it paused. ("I couldn't reach
+            # the Prusa, so it didn't happen", said of a print that stood still from then on: a review, 2026-12-22.)
+            state = self._see(m, secret, self.PAUSE_SEEN_S, until=("PAUSED",))
+            return paused if state == "PAUSED" else _pause_unanswered(m, still_printing=state == "PRINTING")
         if status == 204:
-            return Reading([f"Paused. Resume it on the printer, or with prusalink resume."])
+            return paused
+        if doing == "BUSY":
+            return Reading([f"{m.said} is still getting ready, and wouldn't pause. Stop it at its screen, or ask me "
+                            "again once it prints."], ok=False)
         return Reading([f"{m.said} didn't pause: it answered {status}."], ok=False)
+
+    ACT_S = 30.0          # (its answer lost, it is asked what it is doing: PAUSE_SEEN_S)
+    PAUSE_SEEN_S = 8.0
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         return await asyncio.to_thread(self._pause, m, secret)
+
+    def _see(self, m: Machine, secret: dict, for_s: float, until: tuple[str, ...] = ()) -> str:
+        """What the printer says it is doing after it was sent something, asked every WATCH_EVERY_S for up to for_s: its
+        state as soon as that is one of `until` ("started": a print is on), else the last one it gave; "" if its last
+        answer didn't come, or can't be read (busy taking in the file and starting it: asked again)."""
+        opener = self._opener(m, secret)
+        deadline = time.monotonic() + for_s
+        state = ""
+        while time.monotonic() < deadline:
+            time.sleep(self.WATCH_EVERY_S)
+            try:
+                _, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
+            except Exception:  # noqa: BLE001
+                state = ""
+                continue
+            printer = st.get("printer") if isinstance(st, dict) else None
+            job = st.get("job") if isinstance(st, dict) else None
+            state = str(printer.get("state") or "") if isinstance(printer, dict) else ""
+            if state in until:
+                break
+            if "started" in until and state in ("PRINTING", "BUSY") and isinstance(job, dict) and job.get("id"):
+                return "started"
+        return state
 
     # ---- starting a print (the "start" scope; machines._start says it, asks, and calls these) ----
 
@@ -311,20 +359,43 @@ class _Prusa:
         _, legacy = _get_json(f"http://{m.address}/api/printer", opener=opener)
         loaded = str(((legacy or {}).get("telemetry") or {}).get("material") or "").strip() \
             if isinstance(legacy, dict) else ""
-        if job.material and loaded.upper() not in self.UNKNOWN_MATERIAL and loaded.upper() != job.material.upper():
+        one = job.material if job.filaments == 1 else ""   # (the printer tells of one: which of several, nobody knows)
+        if one and loaded.upper() not in self.UNKNOWN_MATERIAL and loaded.upper() != one.upper():
             return False, (f"{m.said} has {loaded} loaded, and {job.called} was sliced for {job.material}. Load "
                            f"{job.material}, then ask me again."), ""
         _, info = _get_json(f"http://{m.address}/api/v1/info", opener=opener)
-        nozzle = (info or {}).get("nozzle_diameter") if isinstance(info, dict) else None
+        info = info if isinstance(info, dict) else {}
+        nozzle = info.get("nozzle_diameter")
         if job.nozzle and isinstance(nozzle, (int, float)) and abs(float(nozzle) - job.nozzle) > 0.01:
             return False, (f"{m.said} has a {nozzle:g} millimetre nozzle, and {job.called} was sliced for "
                            f"{job.nozzle:g}."), ""
         notes = []
         if state in ("FINISHED", "STOPPED"):
             notes.append("Its last print may still be on the bed.")
-        if job.material and loaded.upper() in self.UNKNOWN_MATERIAL:
-            notes.append(f"I can't tell what filament it has loaded: this one wants {job.material}.")
+        # (What can't be checked is said, before "Is the bed clear?". For the filament it was; for a printer that
+        # doesn't tell its nozzle, a file that says nothing of itself, or one for another printer, the question came as
+        # if all had been: a review, 2026-12-22.)
+        missing = " or ".join(what for what, given in (("filament", job.material), ("nozzle", job.nozzle)) if not given)
+        if job.filaments > 1:
+            notes.append(f"It takes {job.filaments} filaments, {job.material}: I can't check that they are loaded"
+                         + ("." if job.nozzle else ", nor the nozzles."))
+        elif missing:
+            notes.append(f"The file doesn't say what {missing} it was sliced for.")
+        if one and loaded.upper() in self.UNKNOWN_MATERIAL:
+            notes.append(f"I can't tell what filament it has loaded: this one wants {one}.")
+        if job.nozzle and not isinstance(nozzle, (int, float)):
+            notes.append(f"I can't tell what nozzle it has: this one wants {job.nozzle:g} millimetres.")
+        names = " ".join((m.called, *m.aliases, str(info.get("hostname") or "")))
+        its = self._models(names) or self._models(" ".join(KIND_NAMES[m.kind]))   # (an MK4, if they don't say)
+        if (wants := self._models(job.model)) and not wants & its:
+            notes.append(f"It was sliced for another model, {job.model}, as far as I can tell.")
         return True, "", " ".join(notes)
+
+    def _models(self, text: str) -> set[str]:
+        """The Prusa models named in a text. PrusaSlicer's names say more than the model: "MK4IS" and "MK4SMMU3" are for
+        an MK4, "XL5" is for an XL."""
+        return {re.sub(r"\W", "", hit) for hit in re.findall(r"(?<![a-z])(?:mk ?\d(?:\.\d)?|mini|xl|core[ -]?one)",
+                                                             text.lower())}
 
     def _challenge(self, m: Machine) -> str:
         """The printer's Digest challenge, from a request with no credentials (it answers 401 with it)."""
@@ -346,23 +417,65 @@ class _Prusa:
             if not challenge.lower().startswith("digest "):
                 raise ConnectionError("the printer asked for no Digest sign-in")
             auth = digest_header("PUT", path, secret.get("user", "maker"), secret.get("password", ""), challenge)
-            req = urllib.request.Request(f"http://{m.address}{path}", data=data, method="PUT",
-                                         headers={**headers, "Authorization": auth,
-                                                  "Content-Type": "application/octet-stream"})
-            try:
-                with _PLAIN.open(req, timeout=self.UPLOAD_S) as r:
-                    r.read(10_000)
-                    return r.status
-            except urllib.error.HTTPError as e:
-                e.read(10_000)
-                if e.code != 401:
-                    return e.code
-                challenge = str(e.headers.get("WWW-Authenticate") or "")
-                # Sent again only for a nonce that went stale on the way, and only once: any other 401 is the password,
-                # and the whole file went up a second time for it (the decision, 2026-12-21).
-                if tried or not _stale(challenge):
-                    return 401
+            status, challenge = self._send(m, path, data, {**headers, "Authorization": auth,
+                                                           "Content-Type": "application/octet-stream"})
+            # Sent again only for a nonce that went stale on the way, and only once: any other 401 is the password,
+            # and the whole file went up a second time for it (the decision, 2026-12-21).
+            if status != 401 or tried or not _stale(challenge):
+                return status
         return 401
+
+    BLOCK = 64 * 1024   # of a file going up: between two of them Puck looks whether the printer has answered already
+
+    def _send(self, m: Machine, path: str, data: bytes, headers: dict) -> tuple[int, str]:
+        """One PUT, its body block by block: (the status, a 401's challenge). A printer may answer before it has all of
+        it, and hang up: no room for the file, a password it won't have. What it said is read then, not the broken
+        connection that comes with it: "507, no room" was "I couldn't reach the Prusa" (a review, 2026-12-22). And they
+        may want it stopped (called_off).
+
+        Raises what the network raised while nothing of the file had gone, and _Cut once some of it had, or if it was
+        stopped."""
+        conn = http.client.HTTPConnection(m.address, timeout=HTTP_S)
+        sent = 0
+        try:
+            conn.connect()
+            # (what has gone is what the printer has, nearly: not megabytes still waiting in here to be sent)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * self.BLOCK)
+            conn.putrequest("PUT", path, skip_accept_encoding=True)
+            for k, v in {**headers, "Content-Length": str(len(data)), "Connection": "close"}.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            body, moved = memoryview(data), time.monotonic()
+            with selectors.DefaultSelector() as ready:
+                ready.register(conn.sock, selectors.EVENT_READ | selectors.EVENT_WRITE)
+                while True:
+                    if called_off(m.id):   # (closed with a reset: what is still on its way is dropped, not delivered)
+                        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        raise _Cut(sent == len(data), "stopped")
+                    can = next((events for _, events in ready.select(0.25)), 0)
+                    if can & selectors.EVENT_READ:   # (it has answered, or hung up: getresponse says which)
+                        break
+                    if can:
+                        try:
+                            sent += conn.sock.send(body[sent:sent + self.BLOCK])
+                        except OSError:   # (hung up as this block went: its answer may have come just before)
+                            break
+                        moved = time.monotonic()
+                        if sent == len(data):
+                            ready.modify(conn.sock, selectors.EVENT_READ)
+                    elif time.monotonic() - moved > self.UPLOAD_S:
+                        raise TimeoutError(f"nothing went, or came, for {self.UPLOAD_S:g} s")
+            answer = conn.getresponse()
+            answer.read(10_000)
+            return answer.status, str(answer.getheader("WWW-Authenticate") or "")
+        except _Cut:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            if not sent:
+                raise
+            raise _Cut(sent == len(data), f"{type(e).__name__}: {e}") from e
+        finally:
+            conn.close()
 
     def start(self, m: Machine, secret: dict, job) -> Reading:
         """Send the waiting print to the printer's USB drive and start it, in one request, then watch until it is under
@@ -374,48 +487,87 @@ class _Prusa:
         if hashlib.sha256(data).hexdigest()[:16] != job.sha:
             return Reading([f"{job.said} changed since I described it, so I didn't start it. Ask me again."], ok=False)
         path = "/api/v1/files/usb/" + urllib.parse.quote(job.path.name)
-        status = self._put(m, secret, path, data, {"Overwrite": "?1", "Print-After-Upload": "?1"})
+        if called_off(m.id):
+            return Reading(["Okay, I didn't."], ok=False)
+        try:
+            status = self._put(m, secret, path, data, {"Overwrite": "?1", "Print-After-Upload": "?1"})
+        except _Cut as e:
+            log.warning("the connection to %s broke with %s of %s sent: %s", m.id, "all" if e.whole else "part",
+                        job.name, e)
+            return self._came_of_it(m, secret, job, cut=e)
         if status == 401:
             return Reading([f"{m.said} turned my password away, so nothing was sent."], ok=False)
         if status == 409:
             return Reading([f"{m.said} wouldn't take it: it's busy with something else."], ok=False)
+        if status in (413, 507):
+            return Reading([f"{m.said} has no room for {job.called}: make some on its USB drive, then ask me again."],
+                           ok=False)
         if status not in (200, 201, 204):
             return Reading([f"{m.said} didn't take the file: it answered {status}."], ok=False)
-        # From here the file is on the printer, to be printed: whatever the watching below meets, it never says "it
-        # didn't start" -- a status that timed out, or answered garbage, once the file was up had it said "I couldn't
-        # reach the Prusa, so it didn't start" while it heated up for the print, which stayed in the queue (the
-        # review, 2026-12-21). Every way out from here is "sent" (ok, or trouble): out of the queue (machines).
-        opener = self._opener(m, secret)
-        deadline = time.monotonic() + self.WATCH_S
-        state = ""
-        while time.monotonic() < deadline:
-            time.sleep(self.WATCH_EVERY_S)
-            try:
-                _, st = _get_json(f"http://{m.address}/api/v1/status", opener=opener)
-            except Exception:  # noqa: BLE001 -- busy taking in the file and starting it: asked again
-                continue
-            printer = st.get("printer") if isinstance(st, dict) else None
-            now = st.get("job") if isinstance(st, dict) else None
-            printer, now = (printer if isinstance(printer, dict) else {}), (now if isinstance(now, dict) else {})
-            state = str(printer.get("state") or "")
-            if state in ("PRINTING", "BUSY") and now.get("id"):
-                return Reading([f"It's under way: {m.called} is heating up for {job.called}."], printing=True,
-                               busy=True)
-            if state == "ATTENTION":
-                return Reading([f"{m.said} has {job.called}, but wants you at its screen before it starts."],
-                               ok=False, trouble=f"{m.said} needs your attention.")
-            if state == "ERROR":
-                return Reading([f"{m.said} took the file, then showed an error."], ok=False,
-                               trouble=f"{m.said} has an error.")
-        said = f"hasn't started it (it says {state.lower()})" if state else "didn't tell me whether it started it"
-        return Reading([f"{m.said} has the file, but {said}: look at its screen."], ok=False,
-                       trouble=f"{m.said} has the file, but {said}.")
+        return self._came_of_it(m, secret, job)
+
+    def _came_of_it(self, m: Machine, secret: dict, job, cut: "_Cut | None" = None) -> Reading:
+        """What the printer did with the file it was sent. cut: it never said that it has it.
+
+        From here the file is on the printer, or may be, to be printed: whatever the watching meets, it never says "it
+        didn't start" without having seen so -- a status that timed out, or answered garbage, once the file was up had
+        it said "I couldn't reach the Prusa, so it didn't start" while it heated up for the print, which stayed in the
+        queue (the review, 2026-12-21); so did an answer lost on the way (another, 2026-12-22). What can't be told is
+        said so (Reading.unsure), and the print is neither waiting nor lost (prints.doubt)."""
+        until = ("started", "ATTENTION", "ERROR")
+        if cut is not None and not cut.whole:   # (it can't have all of it: seen once to be doing nothing, that is that)
+            time.sleep(2 * self.WATCH_EVERY_S)
+            until += self.STARTABLE
+        state = self._see(m, secret, self.WATCH_S, until=until)
+        stopped = called_off(m.id)
+        if state == "started":
+            return Reading([f"It's too late: {m.called} has {job.called}, and is heating up for it. Stop it at its "
+                            "screen." if stopped else f"It's under way: {m.called} is heating up for {job.called}."],
+                           printing=True, busy=True)
+        if state == "ATTENTION":
+            return Reading([f"{m.said} has {job.called}, but wants you at its screen before it starts."],
+                           ok=False, trouble=f"{m.said} needs your attention.")
+        if cut is None:
+            said = ("took the file, then showed an error" if state == "ERROR" else
+                    f"has the file, but hasn't started it (it says {state.lower()}): look at its screen" if state else
+                    "has the file, but didn't tell me whether it started it: look at its screen")
+            return Reading([f"{m.said} {said}."], ok=False, unsure=True)
+        # (as it was before it was sent anything -- but one that has all of the file, and was told to print it, may
+        # still be checking it, or asking something at its screen: only a file it can't have whole is known not to have
+        # started)
+        if state in self.STARTABLE and not cut.whole:
+            return Reading([f"I stopped sending it: {job.called} won't print." if stopped else
+                            f"The connection to {m.called} broke while {job.called} went up, and it didn't start. "
+                            "Ask me again."], ok=False)
+        now = f" (it says {state.lower()})" if state else ""
+        return Reading([(f"I stopped sending {job.called} to {m.called}, but I" if stopped else
+                         f"The connection to {m.called} broke while {job.called} went up, so I") +
+                        f" can't say whether it started{now}. Look at its screen."], ok=False, unsure=True)
+
+
+class _Cut(ConnectionError):
+    """The connection ended with a file on its way, and the printer said nothing: it broke, or was closed because they
+    wanted it stopped. whole: all of the file had gone."""
+
+    def __init__(self, whole: bool, why: str) -> None:
+        super().__init__(why)
+        self.whole = whole
+
+
+def _pause_unanswered(m: Machine, still_printing: bool) -> Reading:
+    """The answer to a pause was lost, and the printer wasn't seen to be paused since."""
+    if still_printing:
+        return Reading([f"The connection to {m.called} broke as I paused it, and it's still printing."], ok=False)
+    return Reading([f"The connection to {m.called} broke as I paused it, so I can't say whether it did. Look at its "
+                    "screen."], ok=False, unsure=True)
 
 
 # ---- Elegoo resin printer (SDCP 3) ----
 
 class _Elegoo:
     ACTS = {"pause"}
+    ACT_S = 30.0       # (its answer to a pause lost, it is asked what it is doing, PAUSE_LOOKS times)
+    PAUSE_LOOKS = 5
     _PRINT = {1: "homing", 2: "going down", 3: "exposing", 4: "lifting", 5: "pausing", 6: "paused", 7: "stopping",
               8: "stopped", 9: "finished", 10: "checking its file"}
     _MACHINE = {0: "is idle", 1: "is printing", 2: "is receiving a file", 3: "is running an exposure test",
@@ -487,10 +639,22 @@ class _Elegoo:
         reading = await self.status(m, secret)
         if not reading.printing:
             return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
-        data = await self._ask(m, 129, "response")
+        paused = Reading(["Paused. Resume it on the printer's screen."])
+        try:
+            data = await self._ask(m, 129, "response")
+        except Exception:  # noqa: BLE001 -- sent, perhaps, and the answer lost: what it does now says whether it paused
+            seen = None
+            for _ in range(self.PAUSE_LOOKS):
+                await asyncio.sleep(1.0)
+                seen = None
+                with contextlib.suppress(Exception):
+                    seen = await self.status(m, secret)
+                    if seen.state == "paused":
+                        return paused
+            return _pause_unanswered(m, still_printing=seen is not None and seen.printing)
         ack = ((data.get("Data") or {}).get("Data") or {}).get("Ack")
         if ack == 0:
-            return Reading(["Paused. Resume it on the printer's screen."])
+            return paused
         return Reading([f"{m.said} didn't pause: it answered {ack}."], ok=False)
 
 

@@ -12,7 +12,9 @@ stopped at once, whatever it is doing, and Puck does stop it the moment it stops
 its memory are its own: it runs at a lower priority than Puck, under a ceiling on its memory (PUCK_SKILL_MEMORY_GB,
 4 by default), and it is the first thing the machine lets go of if memory runs out. And nothing of Puck is in it --
 not the conversation, not its settings beyond where its folders are, not its keys -- so there is nothing to reach
-past the doors for. Your approval is still what decides that a skill runs: it is code, on your machine, as you.
+past the doors for. Your approval is still what decides that a skill runs: it is code, on your machine, as you -- but
+one that a spoken yes turned on, which nobody has read, is shut in before any of it runs (_confine.py): no files, no
+network, no other program or process.
 
 What a skill prints goes to Puck's log, never into these lines.
 """
@@ -30,9 +32,13 @@ import traceback
 import types
 from dataclasses import fields
 
+from . import _confine
+
 MOST_LINES = 6           # lines one run may send: as many as Puck says (skills.MOST_LINES), then it is done
-LONGEST_LINE = 800       # characters of a line sent (Puck cuts them shorter)
-LONGEST_ASKED = 600      # characters of what a skill asks Puck to do
+# Both more than Puck takes, so that Puck sees there was more: it says so of an answer, and refuses to do half of what
+# it is asked. A long note was cut here to what Puck allows, and "Noted." said of it (an audit, 2026-12-22).
+LONGEST_LINE = 4000      # characters of a line sent
+LONGEST_ASKED = 4000     # characters of what a skill asks Puck to do
 
 
 class _Quiet(str):
@@ -199,6 +205,12 @@ class _Here:
             self.lines.send({"op": "failed", "kind": "broke", "said": "this process has a skill already"})
             return
         name, text, path = str(msg.get("name", "")), str(msg.get("text", "")), str(msg.get("path", ""))
+        if msg.get("confined") is not False:   # (before any of its code runs)
+            try:
+                _confine.shut(text, path)
+            except Exception as e:  # noqa: BLE001 -- whatever keeps the door from shutting, the skill doesn't run
+                self.lines.send({"op": "failed", "kind": "open", "said": _short(e) or type(e).__name__})
+                return
         module_name = f"puck_skill_{name}_{hashlib.sha256(text.encode()).hexdigest()[:8]}"
         module = types.ModuleType(module_name)
         module.__file__ = path
@@ -236,7 +248,7 @@ class _Here:
         if value is None:
             return
         for line in [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else [value]:
-            if sent[0] >= MOST_LINES:
+            if sent[0] > MOST_LINES:   # (one more than Puck says, if there is one: then it knows there was more)
                 return
             if isinstance(line, str):
                 self.lines.send({"op": "say", "id": rid, "line": line[:LONGEST_LINE], "quiet": isinstance(line, _Quiet)})

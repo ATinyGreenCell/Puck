@@ -20,6 +20,7 @@ import tempfile
 import time
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -242,7 +243,6 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
         p = mock.patch.object(nanodrop.NANODROP, "_link", lambda m: self.fake)
         p.start()
         self.addCleanup(p.stop)
-        nanodrop.NANODROP._coeffs.clear()
 
     async def test_blank_then_measure_is_said_shown_written_and_kept(self):
         shown = []
@@ -277,6 +277,30 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.fake.reset_called, 2)
         self.assertFalse(self.fake.lamp)
 
+    async def test_no_light_on_the_sample_is_no_reading(self):
+        """The arm still up, or the lamp not firing, after a good blank: noise over noise was said as a concentration,
+        and written in the notebook. The blank had a check for it; the sample hadn't."""
+        shown = []
+
+        async def show(card):
+            shown.append(card)
+
+        with mock.patch.object(machines, "ACT_GRACE_S", 0):
+            said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="blank"))]
+            self.assertIn("Blanked", said[1])
+            self.fake.on_sample, self.fake.lamp_scale = True, 0.0
+            for action in ("measure", "measure_rna", "measure_ssdna", "measure"):
+                said = [x async for x in machines.speak(
+                    commands.Command("machine_act", label="nanodrop", text=action), show=show)]
+                self.assertEqual(said[1:], ["The NanoDrop: there was almost no light. Is the arm down on the sample?"])
+            self.assertEqual(shown, [])
+            self.assertIsNone(notebook.last_entry())
+            folder = machines.machines_file().with_name("instruments") / "nanodrop"
+            self.assertEqual([f.name for f in folder.rglob("*.*")], ["blank.npz"])
+            self.fake.lamp_scale = 1.0          # the arm down now: the same blank still holds
+            said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="measure"))]
+        self.assertRegex(said[1], r"^(9[7-9]|10[0-3]) nanograms per microliter")
+
     async def test_no_reading_without_a_fresh_blank(self):
         with mock.patch.object(machines, "ACT_GRACE_S", 0):
             said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="measure"))]
@@ -288,6 +312,103 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
             old.save(path)
             said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="measure"))]
         self.assertIn("Blank the NanoDrop first", said[1])
+
+    async def test_asked_how_it_is_it_says_whether_the_blank_still_counts(self):
+        """"It was blanked 45 minutes ago.", and "measure" then asked for a blank: they count for half an hour."""
+        machines.save(replace(self.m, address="local"))      # (no stick to look for)
+
+        async def asked(what):
+            return " ".join([x async for x in machines.speak(what)])
+
+        measure = commands.Command("machine_act", label="nanodrop", text="measure")
+        with mock.patch.object(machines, "ACT_GRACE_S", 0), mock.patch.object(nanodrop, "plugged_in", self.found("")):
+            await asked(commands.Command("machine_act", label="nanodrop", text="blank"))
+            path = nanodrop.NANODROP.blank_file(self.m)
+            for minutes, how in ((0, "It was blanked 0 minutes ago."), (29, "It was blanked 29 minutes ago."),
+                                 (31, "too old to measure with"), (45, "too old to measure with"),
+                                 (600, "too old to measure with")):
+                with self.subTest(minutes=minutes):
+                    b = nanodrop.Blanks.load(path)
+                    b.released.at = b.magnet.at = time.time() - minutes * 60
+                    b.save(path)
+                    self.assertIn(how, await asked(commands.Command("machine_status", label="nanodrop")))
+                    self.assertEqual("Blank the NanoDrop first" in await asked(measure), minutes > 30)
+
+    async def act(self, what):
+        with mock.patch.object(machines, "ACT_GRACE_S", 0), mock.patch.object(nanodrop, "SETTLE_S", 0):
+            return [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text=what))][1:]
+
+    async def test_another_instrument_in_its_place_is_read_by_its_own_calibration(self):
+        """...once it is blanked, not once Puck restarts: its wavelengths were the first one's until then."""
+        await self.act("blank")
+        with mock.patch(f"{__name__}.COEFFS", (190.0, *COEFFS[1:])):   # (every pixel 10 nm further along)
+            self.fake = FakeND(ng_ul=100.0)
+            await self.act("blank")
+            self.fake.on_sample = True
+            self.assertRegex((await self.act("measure"))[0], r"^(9[7-9]|10[0-3]) nanograms")
+
+    async def test_a_reading_that_isn_t_written_down_says_so(self):
+        """A review, 2026-12-22: with a full disk the reading was said as ever, and wasn't in the notebook. After what
+        there is to say of the reading itself, not in its place."""
+        await self.act("blank")
+        self.fake.on_sample, self.fake.absorb = True, lambda nm: 0.3 * np.exp(-((nm - 245) / 30) ** 2)   # (not DNA)
+        whole = await self.act("measure")
+        self.assertEqual(len(whole), 3)
+        self.assertIn("salt or guanidine", whole[2])
+        with mock.patch.object(notebook, "add_entry", side_effect=OSError(28, "No space left on device")):
+            said = await self.act("measure")
+        self.assertEqual(said[2:], [whole[2], "I couldn't write that in your notebook, so note it down yourself."])
+
+    async def test_a_blank_the_disk_won_t_take_is_the_blank_all_the_same(self):
+        """...and not the one before it, of another buffer maybe, which is still on the disk. "I couldn't reach the
+        NanoDrop, so it didn't happen", Puck said."""
+        self.addCleanup(nanodrop.NANODROP._unsaved.clear)
+        await self.act("blank")
+        before = nanodrop.NANODROP._blank(self.m).at
+        with mock.patch.object(nanodrop.Blanks, "save", side_effect=OSError(28, "No space left on device")):
+            self.assertIn("Blanked, at both paths", (await self.act("blank"))[0])
+        self.assertGreater(nanodrop.NANODROP._blank(self.m).at, before)
+        self.fake.on_sample = True
+        self.assertIn("nanograms per microliter", (await self.act("measure"))[0])
+        await self.act("blank")
+        self.assertEqual(nanodrop.NANODROP._unsaved, {}, "the disk takes them again: a restart loses nothing")
+
+    async def test_a_blank_too_old_to_use_isn_t_told_as_one_that_would_do(self):
+        """ "It was blanked 45 minutes ago", and then "Blank the NanoDrop first"."""
+        from dataclasses import replace
+        await self.act("blank")
+        path = nanodrop.NANODROP.blank_file(self.m)
+        b = nanodrop.Blanks.load(path)
+        for ago, said in ((29, "It was blanked 29 minutes ago."), (31, "too old to measure with, so blank it again"),
+                          (90, "too old to measure with"), (-90, "too old to measure with")):
+            b.released.at = b.magnet.at = time.time() - ago * 60 - 5
+            b.save(path)
+            with self.subTest(ago=ago), mock.patch.object(nanodrop, "plugged_in", self.found("")):
+                self.assertIn(said, " ".join((await machines.status(replace(self.m, address="local"))).lines))
+                self.assertEqual(nanodrop.NANODROP._blank(self.m) is not None, ago == 29)
+
+    @staticmethod
+    def found(*serials):
+        return lambda allowed: [{"dev": f"{v:04x}:{p:04x}", "serial": s, "product": ""}
+                                for v, p in allowed for s in serials]
+
+    async def test_one_on_puck_s_own_usb_is_looked_for_there(self):
+        """ "How's the NanoDrop?", with its cable lying on the bench: "is plugged in through the box" (a review,
+        2026-12-22). One on a stick was asked for all along."""
+        from dataclasses import replace
+        here = replace(self.m, address="local")
+        for m, serials, said in ((here, (), "The NanoDrop isn't plugged into the box."),
+                                 (here, ("A1",), "The NanoDrop is plugged in through the box."),
+                                 (replace(here, extra={"serial": "B2"}), ("A1", "B2"), "is plugged in through the"),
+                                 (replace(here, extra={"serial": "B2"}), ("A1",), "isn't plugged into the box.")):
+            with self.subTest(serials=serials, its=m.extra), \
+                    mock.patch.object(nanodrop, "plugged_in", self.found(*serials)):
+                reading = await machines.status(m)
+                self.assertIn(said, reading.lines[0])
+                self.assertEqual(reading.ok, "isn't" not in said)
+        with mock.patch.object(nanodrop, "plugged_in", side_effect=nanodrop.UsbError("pyusb isn't installed here")):
+            self.assertEqual((await machines.status(here)).lines,
+                             ["I can't look at the NanoDrop: pyusb isn't installed here."])
 
     async def test_a_damaged_blank_is_no_blank_not_an_unreachable_nanodrop(self):
         """The review, 2026-12-21: a blank file cut short (the box losing power as it was written) raised from its
@@ -350,7 +471,6 @@ class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
         p = mock.patch.object(machines, "ACT_GRACE_S", 0)
         p.start()
         self.addCleanup(p.stop)
-        nanodrop.NANODROP._coeffs.clear()
 
     async def act(self, action):
         return [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text=action))]
@@ -389,6 +509,18 @@ class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(after["ratio_used"], 4.4, delta=0.1)
         self.assertAlmostEqual(after["ng_ul"], 1500.0, delta=40.0)
         self.assertEqual(len(nanodrop.NANODROP.ratios(self.m)), 3)
+
+    async def test_a_sample_that_lets_little_light_through_is_still_read(self):
+        """Not taken for an arm that is up: 5,000 ng/µL leaves half a percent of the light at 260 nm but all of it at
+        340, and a very cloudy one leaves a tenth everywhere."""
+        await self.act("blank")
+        said, kept = await self.measure(5000.0)
+        self.assertIn("dilute it ten times", " ".join(said))
+        self.assertGreater(kept["ng_ul"], 3000)
+        self.fake.offset = 1.0
+        for ng, off_by in ((50.0, 3.0), (300.0, 45.0)):   # (300: at the short path, whose length isn't measured yet)
+            said, kept = await self.measure(ng)
+            self.assertAlmostEqual(kept["ng_ul"], ng, delta=off_by)
 
     async def test_a_blank_from_before_both_paths_isnt_used(self):
         path = nanodrop.NANODROP.blank_file(self.m)
@@ -502,6 +634,38 @@ class Sticks(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(served.asked, ["open", "write", "read", "reset", "close"])
         task.cancel()
 
+    async def _cut_off(self, link):
+        """A device on a stick, in use, as the connection ends: the network, or Puck restarting."""
+        fake = FakeND()
+        with mock.patch.object(softstick, "LocalUsb", lambda vid, pid, serial="": fake), \
+                mock.patch.object(sticks, "HUB", self.hub):
+            task = await self._connected(softstick.Served([(0x2457, 0x1002)]))
+            nd = ND1000(await asyncio.to_thread(link))
+            for data in ((0x03, 0xFF), (0x0F, 0xFF)):
+                await asyncio.to_thread(nd._cmd, *data)
+            self.assertTrue(fake.lamp and fake.magnet)
+            await self.hub.conns["bench"].ws.close()
+            await asyncio.wait_for(task, 5)
+        return fake
+
+    async def test_a_lost_connection_leaves_the_lamp_off_and_the_arm_up(self):
+        """A review, 2026-12-22: the stick only let go of the device, and the lamp burned until somebody measured
+        again."""
+        fake = await self._cut_off(lambda: nanodrop.NANODROP._link(self.m))
+        self.assertEqual((fake.lamp, fake.magnet, fake.reset_called), (False, False, 1))
+
+    async def test_a_device_whose_driver_asks_for_nothing_is_only_let_go(self):
+        """...one a reset would harm; and every device, with a Puck from before."""
+        fake = await self._cut_off(lambda: sticks.StickUsb("bench", "2457:1002"))
+        self.assertEqual((fake.lamp, fake.magnet, fake.reset_called), (True, True, 0))
+
+    async def test_a_stick_from_before_serves_as_it_did(self):
+        with mock.patch.object(sticks, "HUB", self.hub):
+            task = await self._connected(served := EchoServed())
+            await asyncio.to_thread(lambda: nanodrop.NANODROP._link(self.m).write(2, b"\x08"))
+        self.assertEqual(served.asked, ["open", "write"])
+        task.cancel()
+
     async def test_a_stick_without_the_key_is_refused(self):
         task = await self._connected(EchoServed(), key=os.urandom(32))
         with self.assertRaises(sticks.Broken):
@@ -530,6 +694,27 @@ class Sticks(Folder, unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 5)   # (and its connection is closed)
                 self.assertNotIn("bench", self.hub.conns)
 
+    async def test_letting_a_stick_go_is_seen_through(self):
+        """Nobody held the task that closes its connection, and Python may drop such a one half way."""
+        import gc
+        import weakref
+        task, closed = await self._connected(EchoServed()), asyncio.Event()
+
+        async def close(**_):   # (waiting for the stick's own goodbye, as the real one does: here nobody else holds it)
+            goodbye = asyncio.get_running_loop().create_future()
+            theirs = weakref.ref(goodbye)
+            asyncio.get_running_loop().call_later(0.05, lambda: (f := theirs()) is not None and f.set_result(None))
+            await goodbye
+            closed.set()
+
+        with mock.patch.object(self.hub.conns["bench"].ws, "close", close):
+            sticks.set_stick_key("bench", None)
+            self.assertIsNone(self.hub.live("bench"))
+            await asyncio.sleep(0.01)
+            gc.collect()
+            await asyncio.wait_for(closed.wait(), 2)
+        task.cancel()
+
     async def test_a_hello_that_is_nothing_but_nesting_is_turned_away_like_any_other(self):
         """The review, 2026-12-21: "[[[[..." from anyone on the network raised from the hello's parsing -- an error in
         the log, and a dropped connection -- where a stick that proves nothing is turned away."""
@@ -540,6 +725,20 @@ class Sticks(Folder, unittest.IsolatedAsyncioTestCase):
                 await ws.send_str("[" * 100_000)
                 await ws.receive(timeout=5)
             self.assertEqual(ws.close_code, 4401)
+
+    async def test_nor_does_one_that_is_no_hello_at_all_go_up_as_an_error(self):
+        """(an audit, 2026-12-22: a string, a number, a list; and a known stick's name with a proof that isn't text)"""
+        import aiohttp
+        named = {"type": "hello", "stick": "bench", "cnonce": "ab" * 32}
+        async with aiohttp.ClientSession() as http:
+            for said in ("hello", 5, True, [1, 2], {**named, "mac": "é" * 64}, {**named, "mac": int("1" * 64)}, named):
+                with self.subTest(said=said), self.assertNoLogs("aiohttp.server", "ERROR"):
+                    async with http.ws_connect(self.url) as ws:
+                        await ws.receive()   # (the challenge)
+                        await ws.send_str(json.dumps(said))
+                        await ws.receive(timeout=5)
+                        self.assertEqual(ws.close_code, 4401)
+        self.assertEqual(self.hub.conns, {})
 
     def test_keys_are_puck_users_only(self):
         self.assertEqual(sticks.keys_file().stat().st_mode & 0o777, 0o600)

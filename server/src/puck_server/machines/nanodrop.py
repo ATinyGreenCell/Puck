@@ -34,6 +34,7 @@ three, and over 5 until then. The 1 mm path is the reference, as Thermo calibrat
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -46,7 +47,7 @@ from pathlib import Path
 import numpy as np
 
 from . import Machine, Reading
-from .usb import Gone, Timeout, Transport, UsbError, device_id
+from .usb import Gone, Timeout, Transport, UsbError, device_id, plugged_in
 
 log = logging.getLogger(__name__)
 
@@ -73,12 +74,17 @@ RELEASED_PATH_MM = 1.0    # the magnet released, the arm on its stop: Thermo's 1
 NOMINAL_RATIO = 5.0       # 1 mm over the short path as Thermo gives them (0.2 mm): until three ratios are measured
 USE_1MM_UP_TO = 1.0       # A260 at 1 mm, baseline off, above this (~500 ng/µL dsDNA): read at the short path
 MIN_LIGHT_SHARE = 0.05    # at 1 mm, less of the blank's light than this left at 260 nm: too dark to trust
+NO_LIGHT_SHARE = 0.03     # less than this left at 340 nm, where no nucleic acid takes any: the arm is up, or no flash
 CALIBRATE_FROM = 0.3      # A260 at 1 mm from this up to USE_1MM_UP_TO: read at both paths, their ratio kept
 RATIO_RANGE = (3.0, 7.0)  # a ratio outside this is a bad pair of readings, not the paths
 RATIOS_KEPT = 25
 RATIOS_TRUSTED = 3        # measured ratios before their median replaces the nominal one
 TOO_STRONG_A = 1.5        # A260 at the short path above this: past what it reads well (dilute)
 TOO_WEAK_NG = 2.0         # dsDNA ng/µL below this is noise on an ND-1000
+# What ends an act: lamp off, magnet up, and then a USB reset, for the lamp-off command alone has left the lamp on. A
+# stick does it by itself (sticks.py, "lost") if its connection ends in the middle of one.
+OFF = (b"\x03\x00", b"\x0f\x00")
+LOST = {"write": [[EP_CMD, base64.b64encode(data).decode()] for data in OFF], "reset": True}
 
 
 class NanoDropError(Exception):
@@ -226,8 +232,8 @@ class ND1000:
         return self.exposure(SCANS, blank.magnet)
 
     def close(self) -> None:
-        """Lamp off, magnet up, and a USB reset: the lamp-off command alone has left the lamp on."""
-        for data in ((0x03, 0x00), (0x0F, 0x00)):
+        """See OFF."""
+        for data in OFF:
             try:
                 self._cmd(*data)
             except UsbError:
@@ -258,6 +264,11 @@ class Blanks:
     @property
     def at(self) -> float:
         return min(self.released.at, self.magnet.at)
+
+    @property
+    def fresh(self) -> bool:
+        """Good to measure against. (One from the future: the clock was set back, and its age isn't known.)"""
+        return 0 <= time.time() - self.at <= BLANK_FOR_S
 
     @property
     def coeffs(self) -> list[float]:
@@ -446,14 +457,14 @@ class _NanoDrop:
 
     def __init__(self) -> None:
         self._locks: dict[str, threading.Lock] = {}
-        self._coeffs: dict[str, list[float]] = {}
+        self._unsaved: dict[str, Blanks] = {}   # the last blank, where the disk wouldn't take it
 
     def _link(self, m: Machine) -> Transport:
         vid, pid = device_id(str(m.extra.get("usb") or f"{VID:04x}:{PID:04x}"))
         serial = str(m.extra.get("serial") or "")
         if m.address.startswith("stick:"):
             from .sticks import StickUsb
-            return StickUsb(m.address.split(":", 1)[1], f"{vid:04x}:{pid:04x}", serial)
+            return StickUsb(m.address.split(":", 1)[1], f"{vid:04x}:{pid:04x}", serial, lost=LOST)
         from .usb import LocalUsb
         return LocalUsb(vid, pid, serial)
 
@@ -465,11 +476,12 @@ class _NanoDrop:
     def blank_file(self, m: Machine) -> Path:
         return _instrument_dir(m) / "blank.npz"
 
+    def _last_blank(self, m: Machine) -> Blanks | None:
+        return self._unsaved.get(m.id) or Blanks.load(self.blank_file(m))
+
     def _blank(self, m: Machine) -> Blanks | None:
-        b = Blanks.load(self.blank_file(m))
-        if b is None or time.time() - b.at > BLANK_FOR_S or time.time() < b.at:
-            return None
-        return b
+        b = self._last_blank(m)
+        return b if b is not None and b.fresh else None
 
     def ratios_file(self, m: Machine) -> Path:
         return _instrument_dir(m) / "paths.json"
@@ -502,6 +514,7 @@ class _NanoDrop:
 
     def _status(self, m: Machine) -> Reading:
         from .sticks import HUB
+        want = str(m.extra.get("usb") or f"{VID:04x}:{PID:04x}")
         if m.address.startswith("stick:"):
             stick = m.address.split(":", 1)[1]
             conn = HUB.live(stick)   # (connected, and still holding its key)
@@ -510,17 +523,23 @@ class _NanoDrop:
                                 "how it is."], ok=False)
             if conn is None:
                 return Reading([f"I can't see {m.called}: {self._where(m)} isn't connected."], ok=False)
-            want = str(m.extra.get("usb") or f"{VID:04x}:{PID:04x}")
             if not any(d.get("dev") == want for d in conn.devices):
                 return Reading([f"{self._where(m)[:1].upper() + self._where(m)[1:]} is connected, but {m.called} "
                                 "isn't plugged into it."], ok=False)
-        b = Blanks.load(self.blank_file(m))
+        else:   # (nothing looked, and one lying unplugged on the bench "is plugged in": a review, 2026-12-22)
+            try:
+                there = plugged_in([device_id(want)])
+            except UsbError as e:   # (no USB library, say)
+                return Reading([f"I can't look at {m.called}: {e}."], ok=False)
+            if not any(str(m.extra.get("serial") or "") in ("", d["serial"]) for d in there):
+                return Reading([f"{m.said} isn't plugged into {self._where(m)}."], ok=False)
+        b = self._last_blank(m)
         if b is None:
             blanked = "It hasn't been blanked at both paths yet."
-        else:
-            ago = max(0, int(time.time() - b.at))
-            blanked = (f"It was blanked {ago // 60} minutes ago." if ago < 3600 else
-                       "Its last blank is over an hour old, so blank it again before measuring.")
+        elif b.fresh:
+            blanked = f"It was blanked {int(time.time() - b.at) // 60} minutes ago."
+        else:   # ("blanked 45 minutes ago" sounded like one that would do, and measuring refuses it)
+            blanked = "Its last blank is too old to measure with, so blank it again first."
         return Reading([f"{m.said} is plugged in through {self._where(m)}. {blanked}"])
 
     async def status(self, m: Machine, secret: dict) -> Reading:
@@ -552,11 +571,18 @@ class _NanoDrop:
             return Reading([f"I couldn't open {m.called}: {e}."], ok=False)
         nd = ND1000(link)
         try:
-            nd.setup(self._coeffs.get(m.id))
-            self._coeffs[m.id] = list(nd.coeffs or ())
+            # (its calibration is asked for every time, which takes half a second: it may be another instrument in the
+            # same place. Kept from the blank until the sample, it said nothing about the one that measured the sample,
+            # and a wrong concentration was given without a word: a review, 2026-12-22)
+            nd.setup()
             if action == "blank":
                 b = Blanks(released=nd.blank(magnet=False), magnet=nd.blank(magnet=True))
-                b.save(self.blank_file(m))
+                self._unsaved.pop(m.id, None)
+                try:
+                    b.save(self.blank_file(m))
+                except OSError as e:   # (the file is for a restart: until then this one does. A full disk was said as
+                    self._unsaved[m.id] = b      # "I couldn't reach the NanoDrop": a review, 2026-12-22)
+                    log.warning("nanodrop %s: the blank wasn't kept on disk: %s", m.id, e)
                 log.info("nanodrop %s: blanked (1 mm: %d ms, short path: %d ms)", m.id, b.released.integration_ms,
                          b.magnet.integration_ms)
                 return Reading([f"Blanked, at both paths. Now the sample: lower the arm on it and say measure."])
@@ -567,6 +593,9 @@ class _NanoDrop:
             kind = ACT_KINDS[action]
             how = self._read_ranged(m, nd, blanks, nm)
             blank, dark, lit = how["blank"], how["dark"], how["lit"]
+            if light_share(blank, dark, lit, nm, BASELINE_NM) < NO_LIGHT_SHARE:
+                # (noise over noise was hundreds of nanograms per microliter, for the notebook too: an audit, 2026-12-22)
+                raise NanoDropError("there was almost no light. Is the arm down on the sample?")
             result = analyse(nm, how["a"], kind, how["path_mm"], lit)
             result.short = how["short"]
         except NanoDropError as e:
@@ -584,16 +613,18 @@ class _NanoDrop:
             log.info("nanodrop %s: the paths' ratio, measured on this sample: %.3f (now %.3f)", m.id,
                      how["ratio_measured"], self.ratio(m))
         spectrum = self._keep(m, nm, blank, dark, lit, result, how)
+        lines = said(result)
         try:
             from .. import notebook
             notebook.add_entry(notebook_text(result, m.called, blanks.at, spectrum))
         except (OSError, ValueError) as e:
             log.warning("nanodrop %s: the reading wasn't written to the notebook: %s", m.id, e)
+            lines.append("I couldn't write that in your notebook, so note it down yourself.")
         log.info("nanodrop %s: %s %.1f ng/ul at %s (260/280 %s, 260/230 %s)", m.id, result.kind, result.ng_ul,
                  path_said(result),
                  f"{result.r280:.2f}" if result.r280 is not None else "-",
                  f"{result.r230:.2f}" if result.r230 is not None else "-")
-        reading = Reading(said(result))
+        reading = Reading(lines)
         reading.card = card(result, m.called.removeprefix("the ").strip() or "NanoDrop")
         return reading
 

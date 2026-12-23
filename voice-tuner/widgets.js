@@ -123,6 +123,10 @@
 
   // ---- controls -----------------------------------------------------------------------------------------------
 
+  /* Which way the wheel was turned: below 0 up, above it down, 0 neither. (With Shift a browser gives the turn as one to
+     the side, and it always counted as down.) */
+  const turned = (e) => e.deltaY || (e.shiftKey ? e.deltaX : 0);
+
   /* What a dial and a slider share: a value between two ends, steps, a neutral place to go back to, and the same
      ways of moving it (drag, wheel, arrow keys, Home or a double click for neutral). o: {label, min, max, step,
      value, neutral, unit, format(value) -> text, hint, onInput(value), onChange(value)}. onInput: while it moves;
@@ -200,14 +204,15 @@
       el.addEventListener("dblclick", () => { if (this.set(o.neutral)) this.done(); this.pulse(); });
       el.addEventListener("wheel", (e) => {
         e.preventDefault();
-        if (this.set(this.value + (e.deltaY < 0 ? 1 : -1) * o.step * (e.shiftKey ? 1 : (o.wheel || 1)))) {
+        if (!turned(e)) return;
+        if (this.set(this.value + (turned(e) < 0 ? 1 : -1) * o.step * (e.shiftKey ? 1 : (o.wheel || 1)))) {
           this.pulse(); clearTimeout(wheelDone); wheelDone = setTimeout(() => this.done(), 350);
         }
       }, { passive: false });
       el.addEventListener("keydown", (e) => {
         const big = (o.max - o.min) / 10;
         const by = { ArrowUp: o.step, ArrowRight: o.step, ArrowDown: -o.step, ArrowLeft: -o.step, PageUp: big, PageDown: -big }[e.key];
-        if (by !== undefined) { e.preventDefault(); if (this.set(this.value + by * (e.shiftKey ? 5 : 1))) { this.pulse(); this.done(); } }
+        if (by !== undefined) { e.preventDefault(); if (this.set(this.value + by)) { this.pulse(); this.done(); } }
         else if (e.key === "Home" || e.key === "0") { e.preventDefault(); if (this.set(o.neutral)) this.done(); this.pulse(); }
       });
       el.addEventListener("focus", () => this.draw()); el.addEventListener("blur", () => this.draw());
@@ -323,8 +328,10 @@
         const [x, y, w, h] = at(e), k = near(x, y, w, h);
         if (k < 0) return;
         e.preventDefault();
+        if (!turned(e)) return;
         const band = this.o.bands()[k];
-        band.w = Math.round(clamp(band.w * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 0.1, 4) * 100) / 100;
+        if (this.o.onChoose) this.o.onChoose(k);     // (or "Remove it" takes out the one chosen before)
+        band.w = Math.round(clamp(band.w * (turned(e) < 0 ? 1.15 : 1 / 1.15), 0.1, 4) * 100) / 100;
         this.chosen = k; this.draw(); this.o.onInput();
         clearTimeout(wheelDone); wheelDone = setTimeout(() => this.o.onChange(), 350);
       }, { passive: false });

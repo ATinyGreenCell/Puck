@@ -12,9 +12,9 @@
   puck-net wifi home SSID [--off]  the puck looks for the server on the LAN first there (or not)
   puck-net wifi remove SSID        forget it, here and on the puck (even one given on its hotspot)
 
-The server (puck-server on $PUCK_SERVER: by default this machine, otherwise reached over ssh) keeps
-the list. The puck gets changes at its next check-in, sealed with its own key: once it is paired,
-from any network.
+The server keeps the list. Where it is: this machine, or over ssh the one ~/.config/puck/box names (BOX=user@host,
+BOX_SSH_PORT, as tools/puck and tools/puck-voice read it), or $PUCK_SERVER (an ssh host) if that is set. The puck
+gets changes at its next check-in, sealed with its own key: once it is paired, from any network.
 Passwords travel over ssh on stdin, never on a command line."""
 
 import argparse
@@ -27,13 +27,38 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-SERVER = os.environ.get("PUCK_SERVER", "localhost")
 PORT = int(os.environ.get("PUCK_PORT", "8000"))
+CONFIG = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck")
 
 
 class Trouble(Exception):
     pass
+
+
+def box() -> dict:
+    """BOX and BOX_SSH_PORT from ~/.config/puck/box (lines of NAME=value, as a shell would read them)."""
+    try:
+        lines = (CONFIG / "box").read_text().splitlines()
+    except OSError:
+        return {}
+    pairs = (line.strip().partition("=") for line in lines if not line.lstrip().startswith("#"))
+    return {name.strip(): value.strip().strip("'\"") for name, eq, value in pairs if eq}
+
+
+def server() -> list[str] | None:
+    """The ssh command that reaches the machine Puck's server is on, or None when it is this one. (It was always the
+    machine Puck first ran on: after the move to the box, nothing could be paired, and a lost watch not unpaired:
+    2026-12-22.)"""
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    named = os.environ.get("PUCK_SERVER", "")
+    if named:
+        return None if named in ("localhost", "127.0.0.1") or named.lower() == socket.gethostname().lower() else [*ssh, named]
+    there = os.environ.get("BOX") or box().get("BOX")
+    if not there:
+        return None
+    return [*ssh, "-p", os.environ.get("BOX_SSH_PORT") or box().get("BOX_SSH_PORT") or "22", there]
 
 
 def call(path: str, body: dict | None = None) -> dict:
@@ -42,7 +67,8 @@ def call(path: str, body: dict | None = None) -> dict:
     data = json.dumps(body or {}).encode()
     url = f"http://127.0.0.1:{PORT}{path}"
     headers = {"X-Puck-Debug": "1", "Content-Type": "application/json"}
-    if SERVER in ("localhost", "127.0.0.1") or SERVER.lower() == socket.gethostname().lower():
+    over = server()
+    if over is None:
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=15) as r:
                 return json.loads(r.read())
@@ -53,12 +79,11 @@ def call(path: str, body: dict | None = None) -> dict:
     remote = ("curl -sS -m 15 -X POST -H 'X-Puck-Debug: 1' -H 'Content-Type: application/json' "
               f"--data-binary @- -w '\\n%{{http_code}}' {url}")
     try:
-        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SERVER, remote],
-                              input=data, capture_output=True, timeout=40)
+        done = subprocess.run([*over, remote], input=data, capture_output=True, timeout=40)
     except subprocess.TimeoutExpired:
-        raise Trouble(f"{SERVER} didn't answer in time") from None
+        raise Trouble(f"{over[-1]} didn't answer in time") from None
     if done.returncode != 0:
-        raise Trouble(f"couldn't reach the server on {SERVER}: "
+        raise Trouble(f"couldn't reach the server on {over[-1]}: "
                       f"{done.stderr.decode(errors='replace').strip() or done.returncode}")
     text, _, status = done.stdout.decode(errors="replace").rpartition("\n")
     if status != "200":

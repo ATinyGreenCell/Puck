@@ -32,15 +32,18 @@ ssh_from() { ssh -o BatchMode=yes "$FROM" "$@"; }
 ROOT_SH='IFS= read -r p && s=$(cat) && printf "%s\n" "$p" | sudo -S -p "" sh -c "exec </dev/null; eval \"\$1\"" sh "$s"'
 box_root() { printf '%s\n%s\n' "$SUDO_PASS" "$1" | ssh_box "$ROOT_SH"; }   # (the command, as the script)
 TS="/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock"
+# Whichever nightly jobs are installed, as systemd over there lists them: named one by one, the one that drafts fixes was
+# left out, and it went on by itself beside the other machine's Puck (2026-12-22).
+timers() { printf '%s' "\$(systemctl $1 list-unit-files --plain --no-legend 'puck-*.timer' | awk '{print \$1}')"; }
 
 if [ "${1:-}" = --back ]; then
     # The box's Puck off for good (left enabled, it came back at the next unlock, and its nightly jobs ran on beside
     # the old machine's), and what it learned since the move copied back first, so it goes on from today, not from then.
     ssh_box "$TS funnel --https=443 off" || true
-    box_root 'systemctl disable --now puck.service puck-bridge.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl disable --now puck-wishes.timer 2>/dev/null || true'
+    box_root "systemctl disable --now puck.service puck-bridge.service $(timers)"
     ssh_box 'tar -C /data/puck/server/data --exclude=./asr --exclude=./release -cf - .' | ssh_from 'umask 077; tar -C ~/puck/server/data -xf -'
     ssh_box 'tar -C /data/puck/notebook -cf - .' | ssh_from 'tar -C ~/puck/notebook -xf -'
-    ssh_from 'systemctl --user enable --now puck-server.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl --user enable --now puck-wishes.timer 2>/dev/null || true'
+    ssh_from "systemctl --user enable --now puck-server.service $(timers --user)"
     ssh_from 'tailscale funnel --bg 8443' || echo "Funnel on $FROM needs root there: sudo tailscale funnel --bg 8443"
     echo "back on $FROM: build the watch with its addresses (watch/gradle.properties) and install it"
     exit 0
@@ -55,7 +58,7 @@ fi
 name=$(ssh_box "$TS status --json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 [ -n "$name" ] || { echo "the box isn't signed in to Tailscale"; exit 1; }
 echo "== stopping Puck on $FROM (nothing writes its data while it is copied)"
-ssh_from 'systemctl --user disable --now puck-server.service puck-review.timer puck-memory.timer puck-voice.timer; systemctl --user disable --now puck-wishes.timer 2>/dev/null || true'
+ssh_from "systemctl --user disable --now puck-server.service $(timers --user)"
 box_root 'systemctl stop puck.service'
 
 echo "== copying its data and the notebook ($FROM -> the box)"

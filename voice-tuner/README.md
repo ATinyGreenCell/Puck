@@ -37,8 +37,9 @@ kept by the browser, so later visits start by themselves.
 - **Hear it plain** says the same sentence in the same blend at the same pace with the shaping left off, to hear
   what the dials have done.
 
-Every control answers to dragging, the wheel and the arrow keys; Shift moves it finely; a double click or Home puts
-it back to neutral.
+Every control answers to dragging, the wheel and the arrow keys; Shift makes dragging and the wheel finer; an arrow key
+moves it by its smallest step, Page Up and Page Down by a tenth of its range; a double click or Home puts it back to
+neutral.
 
 ## Giving the voice to Puck
 
@@ -171,8 +172,9 @@ reaches no other host:
 
 With a host, the page offers only the models the host has, fetches them from it with the page's own sign-in, and
 lists Puck's own voices to start from, yours among them, with the one it speaks with marked. "Give it to Puck"
-keeps the voice and switches Puck to it, as `tools/puck-voice apply` does. Without a host, which is the public page,
-none of that is there.
+keeps the voice and switches Puck to it, as `tools/puck-voice apply` does. One of yours that you started from comes
+with its name, and is given back in its own place; over any other of yours the button asks for a second press.
+Without a host, which is the public page, none of that is there.
 
 ## Adding a model
 
@@ -201,7 +203,8 @@ An engine is an object pushed onto `VoiceTuner.engines`:
   // What the model itself can be asked for. The page offers a control for each, and greys out what is missing.
   native: { blend: 1, speed: [0.5, 2], pitch: false, inflection: false },
 
-  // Get ready to speak with models[i].id. report("the model") or report({label, done, of}) says how far it is.
+  // Get ready to speak with models[i].id. report("the model") or report({label, done, of}) says how far it is; it
+  // throws when another model was chosen meanwhile: let that end the load, and the other is asked for next.
   async load(io, modelId, report) { /* ... */ return { threads: 1 }; },
 
   // text -> sound. want: { mix: {voiceId: share}, speed, pitch, inflection }; pitch is a factor (1: the voice's own).

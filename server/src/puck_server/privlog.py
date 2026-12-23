@@ -15,12 +15,14 @@ so one exchange's lines can be found, and taken out, by its id.
 
 import contextvars
 import fcntl
+import functools
 import json
 import logging
 import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -30,6 +32,22 @@ LOG_DIR = DATA_DIR / "log"
 RESET_FILE = DATA_DIR / "reset.json"   # when Puck's memory was last reset (forget.py), no words: reset_at()
 TURN: contextvars.ContextVar[str | None] = contextvars.ContextVar("puck_turn", default=None)
 DEVICE: contextvars.ContextVar[str | None] = contextvars.ContextVar("puck_device", default=None)   # whose turn it is
+# The address of whoever is being answered, until they show that they are a paired device (app._strangers sets it).
+# Anybody at home can have Puck write lines, of any length and as often as they like -- a config check, an odd message
+# in a voice channel -- and filled its disk in minutes (2026-12-22). So each address has so many a minute (a question
+# and its answer are about ten), and nobody's take the place of those of a device that is really there.
+STRANGER: contextvars.ContextVar[str | None] = contextvars.ContextVar("puck_stranger", default=None)
+MOST_LINES = 200
+MOST_CHARS = 4000   # of one of them
+
+
+def carried(fn: Callable) -> Callable:
+    """`fn`, to be called once on another thread, with the turn it is called for: a thread knows of none, so what the
+    recognizers write in the log, words and all, didn't say whose it was, and when that exchange was deleted it could
+    only be looked for by its words (2026-12-22)."""
+    return functools.partial(contextvars.copy_context().run, fn)
+
+
 # Held (shared) by each nightly job while it runs: a reset waits for none. None: beside the log folder, so whatever
 # moves the log moves it too (a test's temporary folder: the suite had made it in the real data folder).
 NIGHTLY_LOCK: Path | None = None
@@ -63,6 +81,7 @@ def setup(console: logging.Formatter, stream: str = "server", level: int = loggi
     under systemd) the lines without their words, unless PUCK_JOURNAL_DETAIL=full."""
     to_console = logging.StreamHandler()
     to_console.setFormatter(console if journal_detail() == "full" else WordsFree())
+    to_console.addFilter(not_too_many)
     mine = PrivateLog(stream=stream)
     mine.setFormatter(_Whole("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"))
     logging.basicConfig(level=level, handlers=[to_console, mine], force=True)
@@ -93,6 +112,28 @@ def uncaught_through_here() -> None:
         log.error("%s %r", u.err_msg or "an exception that couldn't be raised", u.object,
                   exc_info=(u.exc_type, u.exc_value, u.exc_traceback) if u.exc_type is not None else None)
     threading.excepthook, sys.excepthook, sys.unraisablehook = in_a_thread, in_the_main_thread, unraisable
+
+
+_lines: dict[str, int] = {}   # a stranger's address -> how many this minute, which began at:
+_minute = 0.0
+
+
+def not_too_many(record: logging.LogRecord) -> bool:
+    """A handler's filter: not a stranger's line beyond MOST_LINES a minute. (Each line is counted once, for both.)"""
+    global _minute
+    if (who := STRANGER.get()) is None:
+        return True
+    if not hasattr(record, "kept"):
+        if (now := time.monotonic()) - _minute >= 60:
+            _minute = now
+            _lines.clear()
+        n = _lines[who] = _lines.get(who, 0) + 1
+        record.kept = n <= MOST_LINES
+        if n == MOST_LINES + 1:
+            logging.getLogger(__name__).warning(
+                "over %d lines in a minute from %s, which hasn't shown that it is a paired device: no more of them "
+                "are written until the next", MOST_LINES, who, extra={"kept": True})
+    return record.kept
 
 
 _nightly: int | None = None
@@ -150,6 +191,7 @@ class PrivateLog(logging.Handler):
 
     def __init__(self, folder: Path | None = None, stream: str = "server") -> None:
         super().__init__()
+        self.addFilter(not_too_many)
         self.folder = folder or LOG_DIR
         self.stream = stream
         self._out: tuple[date, int, int] | None = None   # (day, fd, inode)
@@ -158,8 +200,9 @@ class PrivateLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            text = self.format(record)
             entry = {"__REALTIME_TIMESTAMP": str(int(record.created * 1_000_000)), "_PID": str(record.process),
-                     "MESSAGE": self.format(record)}
+                     "MESSAGE": text if STRANGER.get() is None else text[:MOST_CHARS]}
             turn = getattr(record, "turn", None) or TURN.get()
             if turn:
                 entry["turn"] = turn
@@ -229,18 +272,28 @@ def append_line(fd: int, line: bytes) -> None:
         view = view[os.write(fd, view):]
 
 
-def prune(folder: Path | None = None, today: date | None = None) -> list[Path]:
-    """Days older than PUCK_LOG_DAYS are deleted (the record and the review have read them long before)."""
-    folder = folder or LOG_DIR
-    oldest = (today or date.today()) - timedelta(days=keep_days())
-    gone = []
-    for p in sorted(folder.glob("*.jsonl")):
+def older(days: int, folder: Path | None = None, today: date | None = None) -> list[Path]:
+    """The files that go when the log is kept for so many days."""
+    oldest = (today or date.today()) - timedelta(days=days)
+    out = []
+    for p in sorted((folder or LOG_DIR).glob("*.jsonl")):
         try:
             if date.fromisoformat(p.stem[-10:]) < oldest:
-                p.unlink()
-                gone.append(p)
-        except (ValueError, OSError):
+                out.append(p)
+        except ValueError:
             continue
+    return out
+
+
+def prune(folder: Path | None = None, today: date | None = None) -> list[Path]:
+    """Days older than PUCK_LOG_DAYS are deleted (the record and the review have read them long before)."""
+    gone = []
+    for p in older(keep_days(), folder, today):
+        try:
+            p.unlink()
+        except OSError:
+            continue
+        gone.append(p)
     return gone
 
 
@@ -333,17 +386,20 @@ def main(argv: list[str] | None = None) -> int:
         seen = p.stat().st_size if p.exists() else 0
         while True:
             time.sleep(0.5)
-            if not p.exists() or p.stat().st_size < seen:   # rewritten (forget.py) or a new day: start again at its end
-                p, seen = path(date.today(), stream=stream), 0
-                continue
-            with open(p, "rb") as f:
-                f.seek(seen)
-                for line in f.read().splitlines():
-                    try:
-                        show(json.loads(line))
-                    except (ValueError, KeyError):
-                        pass
-                seen = f.tell()
+            if p.exists() and p.stat().st_size < seen:   # rewritten (forget.py): go on from its end
+                seen = p.stat().st_size
+            elif p.exists():
+                with open(p, "rb") as f:
+                    f.seek(seen)
+                    for line in f.read().splitlines():
+                        try:
+                            show(json.loads(line))
+                        except (ValueError, KeyError):
+                            pass
+                    seen = f.tell()
+            # Past midnight there is a new file. Yesterday's stays as it is, and was watched for ever (2026-12-22).
+            if not args.day and (today := path(date.today(), stream=stream)) != p and today.exists():
+                p, seen = today, 0
     return 0
 
 

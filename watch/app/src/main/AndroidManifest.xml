@@ -121,7 +121,7 @@
             android:exported="true"
             android:permission="com.google.android.wearable.healthservices.permission.PASSIVE_DATA_BINDING" />
         <receiver android:name=".TimerStopReceiver" android:exported="false" />
-        <!-- The printer alerts' check, woken by an alarm while a print is on (PrinterWake): also in doze. -->
+        <!-- The printer alerts' check, woken by an alarm (PrinterWake): also in doze. -->
         <receiver android:name=".PrinterCheck" android:exported="false" />
         <!-- A printer alert's notification swiped away: its alerts forgotten (PrinterAlert.dismissed). -->
         <receiver android:name=".PrinterAlertDismissed" android:exported="false" />

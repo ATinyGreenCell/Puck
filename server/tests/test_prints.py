@@ -564,6 +564,110 @@ class OnYourOwnWatch(Folder, unittest.IsolatedAsyncioTestCase):
         await self.turn(self.mine, "Yes.")
         self.assertEqual(self.printer.started, [])
 
+    async def answered(self, *answers: str) -> tuple[list[str], list[str]]:
+        """What Puck says to these after "Is the bed clear?", and what the model was asked (nothing, it had better)."""
+        self.printer.started.clear()
+        prints.stage(sliced(Path(self.tmp.name)), "the P4 case")
+        ctx = self.FakeCtx(replies=("Okay, starting the P4 case now.",))
+        s = self.Session(self.FakeWS(), ctx, "watch", own_key=True)
+        asked, reply = [], s.ctx.brain.reply
+        s.ctx.brain.reply = lambda convo, text: asked.append(text) or reply(convo, text)
+        await self.turn(s, "Print the P4 case on the Prusa.")
+        said = [" ".join(await self.turn(s, answer)) for answer in answers]
+        return said, asked
+
+    async def test_a_yes_as_people_say_it_starts_it(self):
+        """"Yes, please." went to the model, which had just read "Say yes to start it" and could say the print was
+        starting; nothing started (2026-12-22)."""
+        for yes in ("Yes please.", "Yes, it is.", "Yup.", "Yes, it's clear, go ahead.", "Yes, print it.", "Print it.",
+                    "The bed is clear, start the print.", "That's right.", "Yes?"):
+            with self.subTest(yes):
+                said, asked = await self.answered(yes)
+                self.assertIn("Starting the P4 case on the Prusa.", said[0])
+                self.assertEqual((len(self.printer.started), asked), (1, []))
+
+    async def test_what_isn_t_clearly_a_yes_is_asked_about_once_more_never_left_to_the_model(self):
+        for unclear in ("Okay.", "Yes, but the last one is still cooling.", "The bed's clear?", "I think it's clear."):
+            with self.subTest(unclear):
+                said, asked = await self.answered(unclear)
+                self.assertEqual(said, ["Is the bed clear? Say yes to start it."])
+                self.assertEqual((self.printer.started, asked), ([], []))
+        said, asked = await self.answered("Okay.", "Yes.")
+        self.assertIn("Starting the P4 case", said[1])
+        said, asked = await self.answered("Okay.", "Right.", "Okay.", "Yes, but.")   # (somebody else's talk, by now)
+        self.assertEqual(said[2], "Okay, I haven't started it.")
+        self.assertEqual(self.printer.started, [])
+
+    async def test_a_no_is_answered_by_puck_itself(self):
+        for no in ("No.", "No thanks.", "Not now.", "Never mind.", "No, don't start it."):
+            with self.subTest(no):
+                said, asked = await self.answered(no, "Yes.")
+                self.assertEqual((said[0], asked[:-1]), ("Okay, I haven't started it.", []))
+                self.assertEqual(self.printer.started, [], "and it is over")
+
+    async def test_not_yet_keeps_it_waiting(self):
+        """"Not yet." -- "Okay, now it's clear." was two questions for the model."""
+        for later in ("Not yet.", "Give me a second.", "Yes, in a minute.", "The bed isn't clear yet.", "No, wait."):
+            with self.subTest(later):
+                said, asked = await self.answered(later, "Okay, now it's clear.")
+                self.assertEqual((said[0], asked), ("Okay. Say yes when the bed is clear.", []))
+                self.assertIn("Starting the P4 case", said[1])
+
+    async def test_asked_again_what_it_said_it_still_waits_and_from_then_on(self):
+        """"What did you say?" had the question asked again, and took it away: the yes went to the model."""
+        s = self.mine
+        await self.turn(s, "Print the P4 case on the Prusa.")
+        self.asked_ago(s, 85)
+        self.assertIn("Say yes to start it.", " ".join(await self.turn(s, "What did you say?")))
+        self.asked_ago(s, 60)
+        self.assertIn("Starting the P4 case", " ".join(await self.turn(s, "Yes.")))
+        self.assertEqual(len(self.printer.started), 1)
+
+    async def test_but_not_when_what_is_said_again_is_another_answer(self):
+        """The one conversation: a question typed on the phone was answered since."""
+        s = self.mine
+        await self.turn(s, "Print the P4 case on the Prusa.")
+        s.conversation.messages += [{"role": "user", "content": "15 times 4?"}, {"role": "assistant", "content": "60."}]
+        self.assertEqual(await self.turn(s, "What did you say?"), ["60."])
+        await self.turn(s, "Yes.")
+        self.assertEqual(self.printer.started, [])
+
+    async def test_said_again_in_one_conversation_a_print_started_from_another_isn_t_offered_again(self):
+        old = self.mine
+        await self.turn(old, "Print the P4 case on the Prusa.")
+        new = self.Session(self.FakeWS(), self.FakeCtx(), "watch", own_key=True)   # (the watch, on a new connection)
+        await self.turn(new, "Yes.")
+        await self.turn(old, "What did you say?")
+        await self.turn(old, "Yes.")
+        await self.turn(new, "Yes.")
+        self.assertEqual(len(self.printer.started), 1)
+
+    async def test_something_done_without_a_word_in_between_leaves_it_open(self):
+        """The flashlight, to look at the bed."""
+        s = self.mine
+        await self.turn(s, "Print the P4 case on the Prusa.")
+
+        async def device_tool(name, arguments, wait_s=None):
+            return "ok", {"on": True}
+        s.device_tool = device_tool
+        self.assertEqual(await self.turn(s, "Turn on the flashlight."), [])
+        self.assertIn("Starting the P4 case", " ".join(await self.turn(s, "Yes, it's clear.")))
+
+    async def test_a_lone_okay_is_an_answer_once(self):
+        """The ear drops a lone "okay" as noise. To an offer it is an answer -- once: a fan would be asked for ever."""
+        s = self.mine
+        await self.turn(s, "Print the P4 case on the Prusa.")
+        s.ctx.stt = types.SimpleNamespace(transcribe=lambda audio, keep_all=False: "Okay." if keep_all else "")
+        heard = []
+        for _ in range(2):
+            before = len(s.ws.sent)
+            s.start(s.reply_to_audio(self.np.zeros(16000, self.np.float32), endpoint_s=0.55))
+            await asyncio.wait_for(s.task, 20)
+            heard.append([o["text"] for _, kind, o in s.ws.sent[before:]
+                          if kind == "json" and o.get("state") == "sentence_start"])
+        self.assertEqual(heard, [["Is the bed clear? Say yes to start it."], []])
+        self.assertIn("Starting the P4 case", " ".join(await self.turn(s, "Yes.")))
+
     async def test_an_alert_between_the_question_and_the_yes_lets_the_offer_lapse(self):
         """The review, 2026-12-21: "Is the bed clear?", then an alert about another printer said over everything, then
         "yes" -- and the print started, on a yes to something else."""
@@ -709,7 +813,9 @@ class OnYourOwnWatch(Folder, unittest.IsolatedAsyncioTestCase):
         old.start(old.reply_to_audio(self.np.zeros(16000, self.np.float32), endpoint_s=0.55))   # (heard as it went)
         await asyncio.wait_for(asyncio.to_thread(going_up.wait, 10), 15)
         try:
-            self.assertEqual(" ".join(await self.turn(new, "Yes, the bed is clear.")), self.session_mod.PRINT_LAPSED)
+            # (nor is it told "I didn't start anything", of the one going up: a review, 2026-12-22)
+            self.assertEqual(" ".join(await self.turn(new, "Yes, the bed is clear.")),
+                             "I'm starting the P4 case on the Prusa: its file has to go up first.")
         finally:
             gate.set()
         await asyncio.wait_for(old.task, 20)
