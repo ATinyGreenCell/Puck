@@ -308,7 +308,7 @@ class ThroughTheSession(quick.Case):
     async def test_a_misheard_change_is_offered_and_not_done(self):
         s = self.session()
         said = await self.turn(s, "Tim the screen.")
-        self.assertEqual(said, ["Did you mean: dim the screen? Say yes,", "and I will."])
+        self.assertEqual(said, ["Did you mean: dim the screen? Say yes, and I will."])
         self.assertEqual(self.done, [], "it changed the screen on a guess")
 
     async def test_and_then_yes_carries_it_out(self):

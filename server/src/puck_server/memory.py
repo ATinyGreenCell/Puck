@@ -59,7 +59,7 @@ Short facts about your work, one a line. Puck adds to this each night from what 
 you say "remember that ...". Change or delete any line: it counts from the next question.
 """
 MAX_FACTS = 400            # past this the oldest it learned itself go (they stay in the log)
-MAX_FACT_CHARS = 200       # of one it learned; what they said to remember may be longer
+MAX_FACT_CHARS = 300       # of one it learned; what they said to remember may be longer
 MAX_TOLD_CHARS = 400
 SHOWN, SHOWN_CHARS = 5, 600   # facts that go along with a question: ~0.2 s of reading for the box
 ABOUT_THEM = 8
@@ -213,10 +213,27 @@ def _logged(**what) -> None:
     (STATE_DIR / "log.jsonl").chmod(0o600)
 
 
+# What promises more, and so is no end of a fact.
+_DANGLES = re.compile(r"(?:[\s,;:–—-]+(?:and|or|but|with|without|of|in|on|at|to|for|from|by|as|than|the|a|an|across|into|about|also|"
+                      r"then|is|was|are|were))*[\s,;:–—-]*$", re.I)
+
+
+def _cut(text: str, most: int) -> str:
+    """The beginning of a text that is longer than `most`: whole sentences if there are any, else what stands before a
+    semicolon, else whole words. Ending there, not in the middle: of the 31 facts the nights had learned, five ended in a
+    comma, a semicolon or half a bracket ("... and kanamycin (all"), 2026-12-24."""
+    if (whole := re.match(rf".{{40,{most - 1}}}[.!?](?=\s)", text)) is not None:
+        return whole[0]
+    cut = (re.match(rf".{{40,{most}}}(?=;\s)", text) or re.match(rf".{{1,{most}}}(?=\s)", text) or re.match(rf".{{1,{most}}}", text))[0]
+    while cut.count("(") > cut.count(")"):
+        cut = cut[:cut.rindex("(")]
+    return _DANGLES.sub("", cut) or text[:most]
+
+
 def tidy(text: str, most: int = MAX_FACT_CHARS) -> str:
     text = trimmed(re.sub(r"\s+", " ", text), " -*\t")
-    if len(text) > most:   # whole sentences if there are any, else whole words
-        text = (re.match(rf".{{40,{most}}}[.!?;](?=\s)", text) or re.match(rf".{{1,{most}}}(?=\s)", text) or re.match(rf".{{1,{most}}}", text))[0]
+    if len(text) > most:
+        text = _cut(text, most)
     return text[:1].upper() + text[1:].rstrip()   # (strip() made "I select them" into "Iselect them", until 2026-12-22)
 
 

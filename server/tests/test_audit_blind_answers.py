@@ -34,6 +34,9 @@ from puck_server.lookup import Page
 from puck_server.session import Session
 from puck_server.tiiny_brain import TiinyBrain
 
+READ_PAPERS = Path(__file__).resolve().parents[2] / "tools" / "read-papers"
+THE_TOOL = unittest.skipUnless(READ_PAPERS.exists(), "tools/ isn't here (Puck's box has the server alone)")
+
 
 class _Box:
     """The Tiiny bridge: each question it is asked gets the next of `scripts`, a few characters at a time -- a text, or
@@ -765,12 +768,12 @@ class ThePapersPuckHas(_Puck):
         self.kept("# Gerbera hybrida, leaf explants\n\nThey use 12 mg/L of BAP in the medium.\n", with_its_pdf=False)
         self.assertIn("12 mg/L of BAP", await self.shown())
 
+    @THE_TOOL
     def test_the_tool_for_papers_put_there_by_hand_reads_them_the_same_way(self):
         folder = self.root / "papers"
         folder.mkdir()
         (folder / "gerbera.pdf").write_bytes(pdf(BAP))
-        tool = Path(__file__).resolve().parents[2] / "tools" / "read-papers"
-        done = subprocess.run([str(tool), str(folder)], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(READ_PAPERS), str(folder)], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         text = (folder / "gerbera.md").read_text(encoding="utf-8")
         self.assertIn("with 1-2 mg/L of BAP, and cells were plated at 10^8 cfu/ml.", text)
@@ -816,6 +819,7 @@ class NothingHereToReadAPdfWith(_Puck):
         self.assertIn("no text in it, only pictures of its pages, so I can't answer questions about it.",
                       await self.sent([]))
 
+    @THE_TOOL
     async def test_the_program_may_be_somewhere_else(self):
         with self.without_it(PUCK_PDFTOTEXT=self.REAL):
             self.assertNotIn("can't", await self.sent(BAP))
@@ -825,8 +829,7 @@ class NothingHereToReadAPdfWith(_Puck):
         stand_in.write_text(f"#!/bin/sh\necho here >> '{told}'\nexec {self.REAL} \"$@\"\n")
         stand_in.chmod(0o755)
         self.pdf.with_suffix(".md").unlink()
-        tool = Path(__file__).resolve().parents[2] / "tools" / "read-papers"
-        subprocess.run([str(tool), str(self.root / "papers")], check=True, capture_output=True, timeout=60,
+        subprocess.run([str(READ_PAPERS), str(self.root / "papers")], check=True, capture_output=True, timeout=60,
                        env={**os.environ, "PUCK_PDFTOTEXT": str(stand_in)})
         self.assertTrue(told.exists())
         self.assertTrue(self.pdf.with_suffix(".md").exists())

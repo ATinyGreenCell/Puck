@@ -2648,7 +2648,7 @@ class TiinyBrain:
             buf, ended = "", "stop"
         if (wanted := _SEARCH.search(buf)):
             query = buf[wanted.end():].strip().split("\n")[0].strip(" \"'`*.[]()“”‘’")
-            if commands.about_puck_itself(question["content"]) and not looked_up:
+            if not looked_up and (commands.about_puck_itself(question["content"]) or commands.searches_for_itself(query)):
                 log.info("a question about Puck itself (%r): answering from what Puck is, not from %r",
                          question["content"][:60], query[:60])
                 async for sentence in self._about_itself(convo, question, t0):

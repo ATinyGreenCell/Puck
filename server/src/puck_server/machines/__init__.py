@@ -297,6 +297,13 @@ _ALL = re.compile(rf"(?:how are|check(?: on)?|what are) (?:all )?(?:of )?(?:my|o
                   r"(?:machine|printer|instrument|computer) status|" +
                   "|".join(_wellness_forms(rf"(?:(?:all|any) )?(?:of )?(?:my|our|the) {_THEM}")))
 _ALL_OF_WHICH = re.compile(r"machine|printer|instrument|computer")
+# "Can you tell me which systems are online?" (2026-12-22: "I can't see the status of your systems right now.") Which
+# of them answer, by name, and not how each one is. ("What's up?" is nobody's machine, and "What's online?" may be the web.)
+_UP = r"(?:online|offline|on line|connected|reachable|up and running)(?: right now| now| at the moment)?"
+_ONLINE = re.compile(rf"(?:what|which)(?: of)?(?: (?:my|our|the|your))? (?:{_THEM}|systems|devices) (?:are|is) (?:currently |still )?"
+                     rf"(?:{_UP}|up(?: right now| now)?)|(?:what|who)(?:'s| is) (?:(?:currently|still) (?:online|offline)|(?:online|offline) (?:right )?now)|"
+                     rf"(?:is|are) (?:everything|all (?:of )?(?:my|our|the) (?:{_THEM}|systems)|(?:my|our|the) (?:{_THEM}|systems)(?: all)?) "
+                     rf"(?:currently |still )?{_UP}")
 # (not "how long left on the print": a timer can be called "print", and that question was a timer's first)
 _PRINT = re.compile(r"how(?:'s| is) (?:the|my) print(?: going| doing| coming along)?|how far along is (?:the|my) print|"
                     r"what(?:'s| is) printing")
@@ -440,6 +447,8 @@ def parse(text: str) -> commands.Command | None:
     m = _ALL.fullmatch(said)
     if m is not None:
         return commands.Command("machine_all", text=_ALL_OF_WHICH.search(m.group())[0] + "s")
+    if _ONLINE.fullmatch(said):
+        return commands.Command("machine_all", text="online")
     if _WHAT_IS_THE_NET.fullmatch(said) or _NET.fullmatch(said):
         return commands.Command("machine_all", text="what the puck net is" if _WHAT_IS_THE_NET.fullmatch(said) else "puck net")
     known = read()
@@ -886,8 +895,17 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
         for line in _net_lines(known, explained=cmd.text != "puck net"):
             yield line
         return
+    if cmd.kind == "machine_all" and cmd.text == "online" and known:
+        there = await asyncio.gather(*(status(m) for m in known))
+        up, away = ([m.called for m, r in zip(known, there) if r.ok is ok] for ok in (True, False))
+        names = lambda these: these[0] if len(these) == 1 else ", ".join(these[:-1]) + f" and {these[-1]}"   # noqa: E731
+        if up:
+            yield f"{names(up)[:1].upper()}{names(up)[1:]} {'is' if len(up) == 1 else 'are'} online."
+        if away:
+            yield f"I can't reach {names(away)}." if up else f"None of them: I can't reach {names(away)}."
+        return
     if cmd.kind == "machine_all":
-        which = cmd.text
+        which = "machines" if cmd.text == "online" else cmd.text
         chosen = [m for m in known if which == "machines" or
                   (which in ("printers", "printing") and m.kind in PRINTERS) or
                   (which == "computers" and m.kind in ("computer", "box")) or

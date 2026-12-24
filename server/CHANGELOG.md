@@ -10,6 +10,36 @@
 
 ---
 
+## [1.31.3] — 2026-12-24
+
+What Puck's own logs of three days showed going wrong at the bench.
+
+### Fixes
+
+- **"Turn up your volume to 50%" got "Did you mean: louder?"** Only "turn your volume up to 50%" was understood. Either order
+  works now, up or down, to an amount or by one, or all the way. Right after the volume, so do "turn it up to 50%", "a bit
+  more" and "40 percent".
+- **"Any new updates for you to download?" was looked for on the web**, which has the release notes of other assistants. Puck
+  says which version it is, which one the watch app is, and whether a newer watch app is out. And whatever the question was, a
+  search for a "Puck assistant" isn't made any more: Puck answers from what it knows about itself.
+- **A long lab entry was read back up to the middle of a sentence, with every "um", and there was no way to hear the rest.**
+  It is read in whole sentences, and "go on" reads the rest. The "um"s stay in the notebook and aren't read out.
+- **The voice said "friable" as "fri-uh-BLEH".** It says that and sixteen other lab words right now, among them Murashige,
+  trichome, cytokinin, meropenem and homozygous.
+- **Told "Continue, you were cut off", Puck went on with an older answer.** It says its last one again.
+- **"What about now?", right after asking how loud your voice is, was answered with a printer.** It takes the same reading
+  once more, for anything Puck reads: a sensor, the battery, a machine.
+- **"Which machines are online?" got "I can't see your systems".** Puck asks each of them, and says who answers and who
+  doesn't.
+- **"Find a paper that focuses on root growth" was looked for in just those words.** Puck looks for root growth. And on the
+  watch, which can't show a link, it says where the link is instead of "here's the link".
+- **Asked why "Hey Puck" doesn't wake the watch, Puck didn't know.** The watch app has no wake word: tap Puck on its screen,
+  or its tile. Puck says so now.
+- **One in six of the facts Puck learned at night ended in the middle of something.** They may be half as long again, and end
+  where a sentence or a part of one does.
+- **"What's the version of your operating system?" was searched for on the web**, and "What's the pressure outside?" too: the
+  one is Puck's own, and the other is what the watch measures.
+
 ## [1.31.2] — 2026-12-24
 
 More ways to ask for a measurement, and an error that was none.

@@ -23,6 +23,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
+WATCH_APP = "1.8.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
 SENSORS = ("heart_rate", "steps", "moving", "on_wrist", "activity",
@@ -72,6 +73,12 @@ MEASURED_S = 90             # a heart rate older than this isn't the one just as
 BATCH_MAX = 50_000          # entries in one batch from the watch (a message holds fewer)
 CLOCKS_APART_S = 3600       # a reading this far in the future is the watch's clock or ours being off
 BATCH_DAYS = 30             # how far back a batch may reach: a trip without the server in range
+
+
+
+def older_app(version: str) -> bool:
+    """Whether a watch app of this version is older than the one that goes with this server."""
+    return [int(n) for n in re.findall(r"\d+", version)[:3]] < [int(n) for n in WATCH_APP.split(".")]
 
 
 @dataclass
@@ -183,7 +190,8 @@ def prompt_line(body: Body) -> str:
         return (f"Right now you are speaking through their {body.model or 'watch'}, on their wrist: a small "
                 "round screen, a small speaker and vibration. Keep answers especially short. The microphone is "
                 "off once you have answered, and others may be listening: don't end with a question unless "
-                "you can't help without the answer." + _reads(body))
+                "you can't help without the answer. There is no wake word on the watch: saying \"Hey Puck\" to it does "
+                "nothing until they tap you, on its screen or on its tile. Asked why that doesn't work, say so." + _reads(body))
     return ("Right now you are speaking through the puck on their lab bench: a 1.75-inch round "
             "screen with a speaker.")
 

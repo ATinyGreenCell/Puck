@@ -178,6 +178,20 @@ def last_entry(root: Path | None = None) -> tuple[str, str] | None:
 
 # ---- reading a day whole, and changing one entry of it (the dashboard) ----
 
+_HUM = r"(?:[Uu]m+|[Uu]h+|[Uu]hm+|[Ee]rm|[Hh]mm+)"   # (not "UM", "ER")
+_HUM_FIRST = re.compile(rf"(^|[.!?]\s+)(?:{_HUM}\b[.,!?…]*\s+)+(\w+)")
+_HUM_LAST = re.compile(rf"(?:^|(?<=[.!?]))\s*{_HUM}\b[.,!?…]*\s*$")
+# (nor "a 0.2 um filter": right behind a number it is a unit)
+_HUM_WITHIN = re.compile(rf"(?:,\s*|(?<!\d)\s+){_HUM}\b,?(?=[\s.!?;:])")
+
+
+def aloud(text: str) -> str:
+    """An entry as it is read back: without the "um" and "uh" it was dictated with, each of which was read out with care
+    (2026-12-24). The notebook keeps every word."""
+    text = _HUM_FIRST.sub(lambda m: m[1] + (m[2].capitalize() if m[2].islower() else m[2]), re.sub(r"\s+", " ", text.strip()))
+    return _HUM_WITHIN.sub("", _HUM_LAST.sub("", text)).strip()
+
+
 @dataclass(frozen=True)
 class Entry:
     index: int     # its place in the day, from 0

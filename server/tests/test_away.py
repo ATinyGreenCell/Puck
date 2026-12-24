@@ -315,7 +315,7 @@ class AwayListener(quick.Case):
         self.assertNotIn("puck_net", reply)  # no Wi-Fi passwords for it
         self.assertEqual(reply["firmware"]["url"], "")
         self.assertNotIn(watch, self.ctx.devices)
-        self.assertRegex(self.ctx.describe_firmware(watch), r"^I'm Puck [\d.]+, and your watch app is version 1\.4\.0\.$")
+        self.assertRegex(self.ctx.describe_firmware(watch), r"^I'm Puck [\d.]+, and your watch app is version 1\.4\.0\. ")
         body["application"]["version"] = "1.5 and <all> that"   # said aloud: only a version
         await self.client.post("/xiaozhi/ota/", json=body, headers=headers)
         self.assertIn("version 1.4.0", self.ctx.describe_firmware(watch))

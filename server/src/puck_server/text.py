@@ -188,6 +188,15 @@ _VOICE_ONLY = [(re.compile(rf"\b{k}\b"), v) for k, v in {
 # The letter, not the article: "vitamin A", "10 A or T", "poly(A)". (A sentence's own "A" follows a period.)
 # "milli-litter" is what it makes of milliliter (they heard it, 2026-12-17); the British spelling comes out right.
 _VOICE_ONLY.append((re.compile(r"\b([Mm])illiliter(?=s?\b)"), r"\1illilitre"))
+# Lab words it misreads ("friable" as "fri-uh-BLEH": their note, 2026-12-22), written so that they come out right. Each was
+# compared with what its phonemizer makes of it (2026-12-24); "luciferase" is one that no spelling mends.
+_VOICE_ONLY += [(re.compile(rf"\b{k}(?=s?\b)", re.I), v) for k, v in {
+    "friable": "fryable", "murashige": "moora sheegay", "trichome": "trykome", "cytokinin": "cyto-kynin", "meropenem": "merrow-pennem",
+    "zeatin": "zeeatin", "zeocin": "zeeosin", "acetosyringone": "aseeto-siringgone", "chlorosis": "clorosis",
+    "anthocyanin": "antho-cyanin", "gentamicin": "gentamycin", "tetracycline": "tetracycleen", "thidiazuron": "thydiazuron",
+    "naphthaleneacetic": "naphthalene-acetic", "tiiny": "Tiny",
+}.items()]
+_VOICE_ONLY.append((re.compile(r"\b(homo|hemi|hetero)(?=zyg)", re.I), r"\1-"))
 _LETTER_A = re.compile(r"(?<=[a-z0-9] )A\b(?!')|(?<=\()A(?=\))")
 
 

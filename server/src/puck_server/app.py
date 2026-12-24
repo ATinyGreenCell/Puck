@@ -645,7 +645,8 @@ class Context:
         release = changelog.latest()
         mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
         if device in self.watch_apps:
-            return f"{mine}, and your watch app is version {self.watch_apps[device]}."
+            return f"{mine}, and your watch app is version {self.watch_apps[device]}." + \
+                (f" A newer one, {bodies.WATCH_APP}, is out." if bodies.older_app(self.watch_apps[device]) else "")
         info = self.devices.get(device) or {}
         running = info.get("elf_sha256") or ""
         if not running:
@@ -661,6 +662,20 @@ class Context:
         m = re.fullmatch(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d-[0-9a-f]+", build.get("build_id", ""))
         when = commands.say_when(f"{m[1]}-{m[2]}-{m[3]} {m[4]}:{m[5]}") if m else ""
         return f"{mine}. This puck runs the newest Puck OS build{', made ' + when if when else ''}: {ident}."
+
+    def describe_updates(self, device: str) -> str:
+        """For "any new updates for you to download?": what is newer than what runs, as far as it is known here, and how it
+        gets on. (It went to the web, and read the release notes of other assistants, 2026-12-24.)"""
+        how = "I don't look for updates myself: they're installed from your computer."
+        if (app := self.watch_apps.get(device)) is None:
+            return f"{self.describe_firmware(device)} {how}"
+        release = changelog.latest()
+        mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
+        if release is not None and release.when():
+            mine += f", from {release.when().removeprefix('on ')}"
+        if bodies.older_app(app):
+            return f"There's one for your watch: its app is {app}, and {bodies.WATCH_APP} is out. {mine}. {how}"
+        return f"None that I know of. {mine}, and your watch app is {app}, the newest. {how}"
 
     def pucks_at(self, ip: str | None) -> list[str]:
         """The pucks whose last config check came from `ip`."""

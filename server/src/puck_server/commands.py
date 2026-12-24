@@ -1618,6 +1618,16 @@ def asks_mechanism(text: str) -> bool:
     return bool(_MECHANISM.search(text))
 
 
+# As the model calls itself when it wants to search for it: "Puck voice assistant latest version release"
+_CALLS_IT_AN_ASSISTANT = re.compile(r"\bpuck'?s?\s+(?:[\w-]+\s+){0,2}?assistant\b", re.I)
+
+
+def searches_for_itself(query: str) -> bool:
+    """Search words of the model's that are about Puck, whatever the question was. Without the "Puck", which is theirs and
+    never leaves, "any new updates for you to download?" became "assistant latest version release" (2026-12-24)."""
+    return _CALLS_IT_AN_ASSISTANT.search(query) is not None
+
+
 def about_puck_itself(text: str) -> bool:
     """A question whose subject is Puck: what it knows, what it runs on, what it is made of."""
     return bool(_ABOUT_PUCK.search(text))
@@ -1948,14 +1958,24 @@ _VOLUME_STEP = [re.compile(p) for p in (
     rf"(?:speak|talk) (?:to me )?(?:(?P<bit>{_A_BIT}) )?(?:more )?(?P<dir>softly|quietly|loudly)",
     r"(?P<dir>(?:lower|drop|soften) your voice|keep (?:it|your voice) down)(?: (?P<bit>a (?:little|bit)|a lot))?",
 )]
-_VOLUME_SET = re.compile(rf"(?:(?:set|turn|change|put|bring|make) )?(?:{_VOLUME}|yourself) (?:(?P<dir>up|down) )?(?:to |at )?"
+# "Turn up your volume to 50%" got "Did you mean: louder?" (2026-12-24): only "turn your volume up to 50%" was understood. So
+# the one becomes the other. (And its voice, turned up or down, is its volume.)
+_UP_YOUR_VOLUME = re.compile(rf"(?P<verb>turn|crank|bring|put) (?:(?P<way>up|down) (?P<what>{_VOLUME}|your voice)|"
+                             r"your voice (?P<way2>up|down))(?= (?:to|by|at|all the way)\b|$)")
+_BY_SO_MUCH = re.compile(rf"(?:(?P<up>increase|raise|boost)|lower|decrease|reduce) (?P<what>{_VOLUME})(?= by \d{{1,3}} ?(?:%|percent)$)")
+_VOLUME_SET = re.compile(rf"(?:(?:set|turn|change|put|bring|make|crank) )?(?:{_VOLUME}|yourself) (?:(?P<dir>up|down) )?(?:to |at )?"
                          r"(?P<n>\d{1,3})(?:(?P<pct> ?(?:%|percent))|(?P<of> out of 10))?|"
                          # with "percent" it is never a liquid's
-                         rf"(?:increase|raise|boost|lower|decrease|reduce)d? {_VOLUME} (?:up |down )?to (?P<n2>\d{{1,3}}) ?(?:%|percent)")
+                         rf"(?:increase|raise|boost|lower|decrease|reduce)d? {_VOLUME} (?:up |down )?to (?P<n2>\d{{1,3}}) ?(?:%|percent)|"
+                         r"(?:(?:speak|talk|play|be) )?(?:at |to )?(?P<n3>\d{1,3}) ?(?:%|percent) volume")
 # (without "to" it is by how much: "turn the volume up two" went from 50 to 20, 2026-12-22)
 _VOLUME_BY = re.compile(rf"(?:(?:turn|bring|put) )?(?:{_VOLUME}|yourself) (?P<dir>up|down) (?P<by>by )?(?P<n>\d{{1,3}})(?P<pct> ?(?:%|percent))?")
-_VOLUME_NAMED = re.compile(rf"(?:(?:set|turn|put|go to) )?(?:{_VOLUME} (?:to |at )?(?:the )?(?P<name>max(?:imum)?|full|half|min(?:imum)?)|"
-                           r"(?P<name2>max(?:imum)?|full|half|min(?:imum)?) volume)")
+_VOLUME_NAMED = re.compile(rf"(?:(?:set|turn|put|go to|crank|bring) )?(?:{_VOLUME} (?:up |down )?(?:to |at )?(?:the )?"
+                           r"(?P<name>max(?:imum)?|full|half|min(?:imum)?)|(?P<name2>max(?:imum)?|full|half|min(?:imum)?) volume|"
+                           rf"(?:{_VOLUME}|yourself) (?:all the way (?P<all>up|down)|(?P<all2>up|down) all the way))")
+# Right behind the volume, asked for or changed: "turn it up to 50%", "make it 7", "a bit more", "50 percent"
+_IT_IS_THE_VOLUME = re.compile(r"\b(?P<verb>turn|crank|bring|put|set|make|change|raise|lower|increase|decrease|reduce) (?:it|that)\b")
+_MORE_OF_IT = re.compile(rf"(?:(?P<bit>{_A_BIT}) )?(?P<way>more|higher|up|less|lower|down)|(?:to |at )?(?P<n>\d{{1,3}}) ?(?:%|percent)")
 _VOLUME_ASK = re.compile(r"(?:what'?s|what is) (?:your|puck'?s|the speaker|the voice) volume(?: (?:level|at|set to|right now|now))*|"
                          r"what volume are you (?:at|on|set to)|how loud are you(?: set)?")
 # How loud *they* are, which is not how loud Puck is set. "How loud is my voice?" was answered "My
@@ -2091,6 +2111,12 @@ _ABOUT_FIRMWARE = re.compile(
     r"what(?:'s| is) the (?:firmware |software |build )?version(?: number)? (?:of|for) "
     r"(?:that|this|the|your) (?:build|firmware|software|puck ?os)|"
     r"what(?:'s| is) the (?:firmware|software|build) version(?: number)?|"
+    # "... the version number of your operating system" was searched for on the web, "every time" (their note, 2026-12-22)
+    r"(?:(?:what(?:'s| is)|tell me|check) )?the (?:current |latest |newest |exact )?version(?: number)? (?:of|for|on) your "
+    r"(?:own )?(?:operating system|software|firmware|os|app|system|code)|"
+    r"what(?:'s| is) your (?:current |latest )?operating system(?: version)?(?: number)?|"
+    r"(?:what|which)(?: version of(?: the| your)?)? operating system(?: version)?(?: number)? (?:are you|do you|is (?:this|it))"
+    r"(?: currently| now)?(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
     r"(?:when|how recently) (?:were you|was your (?:firmware|software)) (?:last )?(?:updated|built|flashed|installed)")
 
 
@@ -2536,10 +2562,26 @@ def parse_screen(text: str) -> Command | None:
     return None
 
 
+def about_the_volume(text: str) -> Command | None:
+    """What "it" is, right after Puck's volume was asked for or changed: "turn it up to 50%", "make it 7", "a bit more"."""
+    s = _POLITE_END.sub("", _strip_lead(_clean(strip_wake(text))))
+    if (m := _MORE_OF_IT.fullmatch(s)) is not None:
+        s = f"volume {m['n']}%" if m["n"] else f"{m['bit'] or ''} {'louder' if m['way'] in ('more', 'higher', 'up') else 'quieter'}"
+    else:
+        s, n = _IT_IS_THE_VOLUME.subn(r"\g<verb> your volume", s, count=1)
+        if not n:
+            return None
+    cmd = parse_sound(s.strip())
+    return cmd if cmd is not None and cmd.kind == "volume" else None
+
+
 def parse_sound(text: str) -> Command | None:
     """Puck's own speaker and microphone: "louder", "volume 50", "turn your mic down", "calibrate
     your mic"."""
     s = _POLITE_END.sub("", _strip_lead(_clean(text)))
+    s = _UP_YOUR_VOLUME.sub(lambda m: f"{m['verb']} {'your volume' if m['way2'] or m['what'] == 'your voice' else m['what']} "
+                                      f"{m['way'] or m['way2']}", s)
+    s = _BY_SO_MUCH.sub(lambda m: f"turn {m['what']} {'up' if m['up'] else 'down'}", s)
     if (m := next((m for p in _VOLUME_STEP if (m := p.fullmatch(s))), None)):
         said = m.groupdict()
         bit = said.get("bit") or said.get("bit2") or ""
@@ -2550,15 +2592,15 @@ def parse_sound(text: str) -> Command | None:
         n *= 10 if not m["pct"] and (n < 10 or n == 10 and not m["by"]) else 1
         return Command("volume", level=min(100, n) * (1 if m["dir"] == "up" else -1), change=True)
     if (m := _VOLUME_SET.fullmatch(s)):
-        if m["n2"]:
-            return Command("volume", level=min(100, int(m["n2"])))
+        if m["n2"] or m["n3"]:
+            return Command("volume", level=min(100, int(m["n2"] or m["n3"])))
         n = int(m["n"])
         # "Volume seven" is out of ten, and so is "volume ten", the loudest: it was the quietest, one more than "volume
         # nine" (2026-12-22). The quietest is "volume ten percent" -- and "down to ten", which can't mean the loudest.
         percent = m["pct"] or n > 10 or n == 10 and m["dir"] == "down" and not m["of"]
         return Command("volume", level=min(100, n if percent else n * 10))
     if (m := _VOLUME_NAMED.fullmatch(s)):
-        name = (m["name"] or m["name2"])[:3]
+        name = (m["name"] or m["name2"] or {"up": "max", "down": "min"}[m["all"] or m["all2"]])[:3]
         return Command("volume", level={"max": 100, "ful": 100, "hal": 50, "min": 10}[name])
     if _VOLUME_ASK.fullmatch(s):
         return Command("volume_ask")
@@ -2629,17 +2671,19 @@ def parse_sound(text: str) -> Command | None:
             what, before = _of_before(what)
         if (_MINE.search(what) if before else of_theirs(s)) and not _THAT_PAPER.fullmatch(s):
             return Command("lookup_own", text=s)   # no catalogue has it: "my draft", "the paper Dave sent me"
-        about = re.search(r"\b" + _PAPER_WORD + r"s?\s+(?:on|about|regarding|covering)\s+(?P<x>\S.*)$", s, re.I)
+        about = re.search(r"\b" + _PAPER_WORD + r"s?\s+" + _PAPER_ON + r"\s+(?P<x>\S.*)$", s, re.I)
         if about and not before:
             what = about["x"]   # "the latest papers on X": X, not "latest"
         elif m["what2"] and not before and (by := re.search(r"\b" + _PAPER_WORD + r"s?\s+(?:by|from)\s+(?P<x>\S.*)$", s, re.I)):
             what = f"{m['what2']} {by['x']}"   # "the 1987 paper by Mullis"
-        what = trimmed(re.sub(r"^\s*(?:on|about|regarding)\s+", "", what, flags=re.I), " ,.:;!?-\"'")
+        what = trimmed(re.sub(r"^\s*" + _PAPER_ON + r"\s+", "", what, flags=re.I), " ,.:;!?-\"'")
         return Command("paper", text=what, label="another day" if before and before["day"] and not what else "")
     if _ABOUT_NET.fullmatch(bare):
         return Command("about_net")
     if _ABOUT_FIRMWARE.fullmatch(bare):
         return Command("about_firmware")
+    if _ANY_UPDATES.fullmatch(bare):
+        return Command("about_firmware", text="updates")
     if _WHATS_NEW_EXPLAINED.fullmatch(bare):
         return Command("whats_new", text="explain", label=bare[:LONGEST_COMMAND])   # (label: the question, for the model)
     # (the whole of it too: "what's new in Puck?" had lost its "Puck" as if Puck were being spoken to)
@@ -2663,7 +2707,9 @@ _TAIL = r"(?:\s+(?:is it|are you|you|on|getting|right|now|at the moment|currentl
 _SENSOR_ASK = re.compile(
     r"(?:(?:what'?s|what is|how'?s|how is|how many|tell me|check|measure|read|take|give me|get"
     r"|am i|are you)\s+)?(?:me\s+)?(?:the\s+|my\s+)?(?:"
-    r"(?P<pressure>(?:air|barometric|atmospheric)\s+pressure|barometer(?:\s+reading)?)"
+    # ("What's the pressure outside?" was looked up on the web, for a town, 2026-12-21: it is what the watch reads.)
+    r"(?P<pressure>(?:air|barometric|atmospheric)\s+pressure(?:\s+(?:outside|outdoors))?|barometer(?:\s+reading)?"
+    r"|pressure\s+(?:outside|outdoors)|(?:outside|outdoor)\s+pressure)"
     r"|(?P<skin_temperature>skin\s+temp(?:erature)?|wrist\s+temp(?:erature)?)"
     r"|(?P<cadence>(?:step\s+)?cadence|steps?\s+(?:a|per)\s+minute|step\s+rate)"
     r"|(?P<heading>heading|compass(?:\s+(?:reading|bearing))?|bearing"
@@ -2723,12 +2769,34 @@ _WHATS_NEW_EXPLAINED = re.compile(
     rf"|what\s+do(?:es)?\s+{_ITS_UPDATES}\s+mean(?:\s+for me)?\s*[?.!]*"
     rf"|what(?:'?s| is)\s+your\s+(?:latest|newest|new|current)\s+(?:software|build|release|update)"
     rf"(?:\s+and\s+what(?:'?s| is| are| were)\s+{_ITS_UPDATES})?\s*[?.!]*", re.I)
+# Whether there are any to be had: "Any new updates for you to download?" was searched for on the web, which has the release
+# notes of other assistants (2026-12-24). Nothing of anybody else's behind it: "any updates on the gel", "for the OT-2".
+_ITS_SOFTWARE = (r"(?:puck(?: (?:app|o\.?s\.?|software))?|(?:my|the) watch(?: app)?|your (?:own )?code|(?:your|puck'?s|the) (?:own )?"
+                 r"(?:software|firmware|system|operating system|o\.?s\.?|app))")
+# (a new version may be anything's, talked of a moment ago: only Puck's own, named)
+_AN_UPDATE = (r"(?:(?:(?:software|firmware|system|app|puck) )?updates?|(?:newer|new|later|more recent) (?:versions?|releases?|builds?)"
+              rf"(?= (?:for|of|to|on) (?:you(?:rself)?|{_ITS_SOFTWARE})\b))")
+_THE_LATEST = r"the (?:very )?(?:latest|newest|current|most recent) (?:version|release|build|software|firmware|update)s?"
+_ITS_OWN_ONES = (rf"(?: (?:(?:right )?now|today|yet|out|out there|available|waiting|pending|ready|(?:for|of|to|on) (?:you(?:rself)?|{_ITS_SOFTWARE})|"
+                 r"(?:that )?(?:you|i) (?:can|could|should|need to|have to) (?:download|install|get)|"
+                 r"to (?:be )?(?:download|install|get)(?:ed)?))*")
+_ANY_UPDATES = re.compile(
+    r"(?:(?:(?:(?:tell me|let me know|do you know|check|see) )?if there(?:'s| is| are)|(?:are|is) there|(?:do|did) you (?:have|get|need|want|see|know of)|"
+    rf"have you got|got) (?:any |an |a |some |the )?|any |some )(?:(?:new|newer|more|other|recent|latest) )*?{_AN_UPDATE}{_ITS_OWN_ONES}"
+    rf"|(?:are you|is {_ITS_SOFTWARE}) (?:(?:all|fully|completely|currently|still) )*(?:up to date|updated|on {_THE_LATEST}|"
+    rf"(?:running|using) {_THE_LATEST})(?: (?:right )?now| today)?|is (?:this|that) {_THE_LATEST} of (?:you|puck)"
+    rf"|do you have {_THE_LATEST}|do you (?:need|have|want) (?:to be updated|to update|updating)(?: yourself)?(?: now)?"
+    rf"|(?:check|look|search)(?: online)? for (?:(?:any|an|a|the|your|new|newer|latest) )*{_AN_UPDATE}{_ITS_OWN_ONES}"
+    rf"|(?:(?:do|can) you )?(?:update (?:yourself|{_ITS_SOFTWARE})|(?:get|download|install|fetch) (?:(?:any|the|your|own|new|latest|available) )*updates?)"
+    r"(?: (?:by yourself|yourself|on your own|automatically|now))?")
+_FOR_THEM = re.compile(r"\bfor (?:me|us)\b", re.I)
 # Puck by name, or as what it runs: "in the Puck OS", "with you", "about your software". And when: "today", "since
 # yesterday". What is new or updated in Puck, or bare and lately, is its own notes': "What is the latest with the Puck
 # OS?" and "What was updated today?" were searched for on the web, which knows another Puck (2026-12-21). What is
 # new in anything else ("in plant biotech", "in the protocol") isn't.
 _PUCK_ITSELF = (r"(?:you(?:rself)?|(?:the\s+)?puck(?:'?s)?(?:\s+(?:o\.?s\.?|app|watch app|software|code|server|system|itself))?"
-                r"|(?:your|the)\s+(?:watch app|puck app)|your\s+(?:o\.?s\.?|app|software|code|server|system))")
+                r"|(?:your|the)\s+(?:watch app|puck app)"
+                r"|your\s+(?:own\s+)?(?:o\.?s\.?|operating system|app|software|firmware|code|server|system))")
 _LATELY = (r"(?:\s+(?:today|yesterday|tonight|lately|recently|overnight|this (?:morning|afternoon|evening|week|month)|"
            r"last (?:night|week|month)|since (?:yesterday|last (?:night|week|month|time)|(?:mon|tues|wednes|thurs|fri|satur|sun)day)))")
 _IN_PUCK = rf"(?:\s+(?:in|with|on|about|for|to|of)\s+{_PUCK_ITSELF})"
@@ -2760,6 +2828,11 @@ _WHATS_NEW = re.compile(
     # which searched the web for Puck's changelog. Bare -- no "on the election" after it -- it can only be Puck's.
     r"|(?:what'?s|what is|what are|what were)\s+(?:the|your)\s+(?:(?:most\s+)?recent|latest|last|newest)\s+"
     r"(?:updates?|changes|releases?)\s*[?.!]*"
+    # "What were the latest updates to your operating system?" (2026-12-22, with a note that Puck looks on the web for
+    # this every time): with what is Puck's named behind them.
+    r"|(?:(?:tell me|what are|what were|what'?s|what is|list|give me|read me|show me)\s+)?(?:about\s+)?(?:all\s+(?:of\s+)?)?"
+    r"(?:the|your)\s+(?:(?:most\s+)?recent\s+|latest\s+|last\s+|newest\s+|new\s+)?"
+    rf"(?:updates?|changes|releases?|fix(?:es)?|improvements|features){_IN_PUCK}{_LATELY}?\s*[?.!]*"
     r"|(?:have you been|were you|did you get)\s+(?:updated|upgraded|an update|an upgrade)"
     r"(?:\s+(?:recently|lately|today|again|since \w+))?\s*[?.!]*"
     r"|(?:your |the )?changelog\s*[?.!]*", re.I)
@@ -2893,6 +2966,12 @@ _HEALTH_ASK = re.compile(
 _ASK_LEAD = (r"(?:(?:hey |hi |ok(?:ay)? |so |um |puck,? |please |can you |could you |would you |"
              r"will you )*)")
 _PAPER_WORD = r"(?:paper|article|publication|study|pdf|preprint|manuscript)"
+# What comes before what it is about: "Find a paper that focuses on X" was answered "Looking for that focuses on X"
+# (2026-12-22), and looked for in those words.
+_PAPER_ON = (r"(?:(?:that|which)(?:'s|\s+is|\s+are|\s+was|\s+were)?\s+)?(?:(?:mainly|mostly|really|specifically|only|also)\s+)?"
+             r"(?:on|about|regarding|covering|concerning|focus(?:es|ed|ing)?\s+on|focuss(?:es|ed|ing)\s+on|cent(?:er|re)(?:s|ed)?\s+on|"
+             r"deal(?:s|t|ing)?\s+with|look(?:s|ed|ing)?\s+(?:at|into)|talk(?:s|ed|ing)?\s+about|cover(?:s|ed)|describ(?:es|ed|ing)|"
+             r"explain(?:s|ed|ing)|discuss(?:es|ed|ing)|investigat(?:es|ed|ing)|examin(?:es|ed|ing)|explor(?:es|ed|ing))")
 # "Send me the paper on X", "email me that paper", "get me the Mullis 1987 paper".
 _PAPER = re.compile(
     r"^\W*" + _ASK_LEAD +
@@ -3818,13 +3897,40 @@ _CARRIES_ON = re.compile(r"(?:and|then|also|next|after that|afterwards)\b", re.I
 # "Can you repeat that? I didn't hear you.": the model retold its answer, and the check on numbers then
 # took the retelling for arithmetic (2026-12-16). Only when that is all they say.
 _NOT_HEARD = r"(?:i |sorry i )?(?:didn't|did not|couldn't|could not|can't) (?:quite )?(?:hear|catch|get|understand) (?:you|that|it|what you said)|i missed (?:that|it|what you said)"
+# "Continue, you were cut off." (2026-12-22: the model went on with an answer from seven minutes before.) What they
+# missed is said again.
+_CUT_OFF = (r"(?:(?:go on|keep going|continue|carry on|finish|sorry|wait|hey|and|but|no|because|i think)[ ,]+)*"
+            r"(?:(?:you|your (?:voice|answer|audio)|the (?:sound|audio|voice|answer))(?:'re|'s)? "
+            r"(?:(?:were|was|got|are|is|just|have|has|been|being|had|kept|keep) )*(?:cut off|cut out|cutting out|cut short|interrupted)|"
+            r"you (?:just )?(?:broke up|were breaking up|are breaking up|didn't finish|"
+            r"stopped (?:halfway|midway|in the middle|mid[- ]?(?:sentence|way))(?: (?:through|of (?:it|that|the sentence)))?))")
 _REPEAT = re.compile(
     rf"(?:(?:sorry|pardon(?: me)?|excuse me|wait|{_NOT_HEARD}) )*"
     r"(?:(?:(?:can|could|would|will) you )?(?:please )?(?:just )?(?:repeat (?:that|it|yourself|your (?:last )?answer|the (?:last )?answer|"
     r"what you (?:just )?said)|say (?:that|it|what you (?:just )?said)(?: (?:one|1) more time| once more| again))|"
     r"what (?:did|was it) you (?:just )?(?:say|said)|what was that|come again|say again|repeat|(?:one|1) more time|once more|"
-    rf"{_NOT_HEARD}|pardon(?: me)?)"
+    rf"{_NOT_HEARD}|{_CUT_OFF}|pardon(?: me)?)"
     rf"(?: (?:again|please|for me|(?:one|1) more time|once more|{_NOT_HEARD}))*")
+
+
+_READ_ON = re.compile(r"(?:(?:yes|yeah|yep|sure|okay|ok|please|and|puck) )*(?:go on|go ahead|keep (?:going|reading)|carry on|"
+                      r"continue(?: reading)?|read on|(?:read )?(?:me )?(?:the rest|more)(?: of (?:it|that|them))?|"
+                      r"read (?:me )?(?:it all|all of it)|and then|what else)(?: (?:please|puck|now|then|with it))*")
+
+
+def goes_on(text: str) -> bool:
+    """"Go on", "the rest, please", or a bare yes: to "There's more. Say go on ..."."""
+    s = _clean(strip_wake(text)).strip(" .,!?")
+    return only_a_yes(s) or _READ_ON.fullmatch(s) is not None
+
+
+_AND_NOW = re.compile(r"(?:(?:okay|ok|and|so|alright|all right|well) )*(?:(?:what|how) about (?:right )?now|and (?:right )?now|"
+                      r"(?:what|how) is it (?:right )?now|check (?:it )?again|(?:try|measure) (?:it |that )?again)(?: (?:please|puck|then))*")
+
+
+def and_now(text: str) -> bool:
+    """"What about now?", and nothing else: what was asked before it, once more."""
+    return _AND_NOW.fullmatch(_clean(strip_wake(text)).strip(" .,!?")) is not None
 
 
 def is_repeat(text: str) -> bool:
@@ -3966,6 +4072,8 @@ def parse_one(text: str) -> Command | None:
         asked = _parse_whole(bare)
         if asked is not None and (cmd is None or _took_it_along(cmd, asked)):
             cmd = replace(asked, label="unsure") if asked.kind == "forget_last" else asked   # (no undoing it: it asks)
+    if cmd == Command("about_firmware", text="updates") and _FOR_THEM.search(text):
+        return None   # ("Do you have any updates for me?" asks what there is to tell: here "for me" isn't politeness)
     if cmd is not None and cmd.kind in _TAKES_THEIR_WORDS and _AND_POLITE.search(cmd.text):
         cmd = replace(cmd, text=_AND_POLITE.sub("", cmd.text))   # ("Remember that it's in the door, okay?")
     if cmd is None and (m := _A_NAME.match(text)) is not None:

@@ -2143,6 +2143,7 @@ class ASettingNotSavedYet(Pages):
         self.assertEqual((seen, self.kept()), ([True, "true"], {"PUCK_LOOKUPS": True}))
 
 
+@unittest.skipUnless(TOOLS.is_dir(), "tools/ isn't here (Puck's box has the server alone)")
 class FromTheCommandLine(TalkedTo):
     """tools/puck api and tools/puck dash, run as they are against the dashboard here."""
 
@@ -2202,6 +2203,7 @@ class FromTheCommandLine(TalkedTo):
         self.assertEqual(json.loads(out), {"open": 1})
 
 
+@unittest.skipUnless(TOOLS.is_dir(), "tools/ isn't here (Puck's box has the server alone)")
 class PuckOnTheMachineOneIsAt(Pages):
     """Installed by tools/install, with no box named: its settings, its data folder among them, are in puck.env."""
 

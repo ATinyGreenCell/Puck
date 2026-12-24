@@ -424,6 +424,18 @@ class Night(Folder):
         kept = [(fixes.folder() / f.id / "after" / "src/puck_server/commands.py").read_text() for f in fixes.all_fixes()]
         self.assertEqual((fix, [k for k in kept if "what a test left behind" in k]), (None, []))
 
+    def test_a_copy_has_what_the_tests_look_at_besides_the_code(self):
+        """Without the voice tuner beside it, two tests failed on the box in every copy, and forty where there is Node."""
+        repo, work = Path(self.tmp.name) / "repository", Path(self.tmp.name) / "work"
+        for name in ("server/src/a.py", "server/tests/test_a.py", "server/README.md", "server/CHANGELOG.md", "voice-tuner/index.html"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(name)
+        work.mkdir()
+        for tree in (_night.copy_of(repo / "server", work), _night.copy_of(repo / "server", work)):   # (a fix, and what it is held to)
+            for name in ("src/a.py", "tests/test_a.py", "README.md", "CHANGELOG.md"):
+                self.assertEqual((tree / name).read_text(), f"server/{name}")
+            self.assertEqual((tree.parent / "voice-tuner/index.html").read_text(), "voice-tuner/index.html")
+
     def test_all_the_tests_are_run_and_those_that_fail_named(self):
         tree = Path(self.tmp.name) / "tree"
         (tree / "tests").mkdir(parents=True)

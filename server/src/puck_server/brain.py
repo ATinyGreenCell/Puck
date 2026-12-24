@@ -127,10 +127,11 @@ _AN_AMOUNT = re.compile(r"(?<![^\W\d_])(?:(?:kilo|milli|micro|nano|pico)?(?:gram
 
 def split_first_clause(sentence: str) -> list[str]:
     """['Use 1 microliter of stock,', 'plus 49 microliters of diluent.'] for a long sentence with a
-    clause break after MIN_CLAUSE_WORDS words; otherwise the sentence alone."""
+    clause break after MIN_CLAUSE_WORDS words and as many behind it; otherwise the sentence alone. ("Did you mean:
+    louder? Say yes," | "and I will.", 2026-12-24: a pause that saved no time.)"""
     for m in _CLAUSE_END.finditer(sentence):
         head, tail = sentence[: m.start()].strip(), sentence[m.end() :].strip()
-        if len(head.split()) >= MIN_CLAUSE_WORDS and len(tail.split()) >= 2 and not _ENDS_IN_A_NUMBER.search(head):
+        if min(len(head.split()), len(tail.split())) >= MIN_CLAUSE_WORDS and not _ENDS_IN_A_NUMBER.search(head):
             return [head, tail]
     return [sentence]
 
@@ -193,13 +194,23 @@ _RECALL = re.compile(
     r"remind me (?:what|which|how|where|when)|go(?:ing)? back to)\b", re.I)
 
 
+SHORTENED = "[shortened]"
+
+
+def _shortened(text: str, most: int = 80) -> str:
+    """The beginning of what Puck said, in whole words, and marked as what it is. It ended in "...": told "Continue, you
+    were cut off", the model took an answer from seven minutes before for the one that had been, and went on with that
+    (2026-12-22)."""
+    return text if len(text) <= most else f"{text[:most + 1].rpartition(' ')[0].rstrip(' ,;:') or text[:most]} {SHORTENED}"
+
+
 def _told(exchange: list[dict], brief: bool = False) -> str:
     """An exchange as the model is reminded of it. brief: Puck's own words cut short."""
     lines = []
     for m in exchange:
         text = m["content"]
-        if brief and m["role"] != "user" and len(text) > 80:
-            text = text[:80].rstrip() + "..."
+        if brief and m["role"] != "user":
+            text = _shortened(text)
         lines.append(("They said: " if m["role"] == "user" else "You said: ") + text)
     return "\n".join(lines)
 
@@ -309,6 +320,10 @@ class Conversation:
         # it deletes something they said for good.
         self.unasked = ""
         self.other_papers: tuple[str, list] = ("", [])   # what was asked for, and the papers left for "another one"
+        # Of a long lab entry read back, the sentences still to come ("go on"). And the reading they asked for last, with
+        # when: "What about now?" is that one again (Session._that_again)
+        self.entry_left: list[str] = []
+        self.reading: tuple[object, float] = (None, float("-inf"))
         # The light Puck switched last: a machine's (its id), or its own ("", and its colour). And when (Session._that_light)
         self.light: tuple[str, str, float] = ("", "", float("-inf"))
         # The first two are part of how every prompt begins, so they hold only what stays the same from one

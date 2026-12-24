@@ -364,6 +364,13 @@ TO_AN_ALERT = frozenset({"machine_act", "machine_status", "machine_all", "stand_
 NO_WORDS_LONG_S = 180.0   # ...and while dictating, training or recording on purpose
 NO_WORDS_CLOSE_S = 45.0   # only noise, never a word, for this long: end the session anyway
 UNDO_WINDOW_S = 45.0      # after setting a timer, "cancel that" / "make it ten" mean that timer
+READ_BACK_WORDS = 60      # of a long lab entry read back, about this many at a time, in whole sentences...
+READ_BACK_REST = "There's more: say go on, and I'll read the rest."
+READ_BACK_GOES_ON_S = 300.0   # ...and "go on" this soon after is the rest of it
+# What they may ask of again with "What about now?", this soon after and with nothing said in between
+READINGS = frozenset({"speech_level", "noise", "sensor", "instrument", "body", "battery", "wifi", "health", "machine_status",
+                      "machine_all", "volume_ask"})
+READING_AGAIN_S = 180.0
 LIGHT_FOR_S = 3600.0      # so long "the lights" are the ones Puck switched last...
 LIGHT_BY_IT_S = 120.0     # ...and "it" or "them", said next
 CORRECTION_WITHIN_S = 180.0   # "no, it's ..." this soon after the model's answer puts that answer right
@@ -944,6 +951,7 @@ class Session:
         self._turn_no = 0   # turns heard with words in them; and the turn each follow-up below was made in:
         self._last_timer_turn = self._protocol_suggested_turn = self._protocol_offer_turn = -9
         self._light_turn = 0   # (a conversation that begins right after one knows it too: conversation.light)
+        self._reading_turn = 0   # (...and conversation.reading)
         self._greeting_text = ""  # what the greeting said (to recognize it leaking into the mic)
         self._woke_at: float | None = None  # the wake word, until the first thing said after it
         self._tapped_at: float | None = None   # ...and the same for a tap to talk on the watch, which has no wake word
@@ -3356,6 +3364,17 @@ class Session:
             return text if not did or did[0].kind in ("think", "lookup", "lookup_own") else "", answer, at
         return None
 
+    def _some_of_it(self, sentences: list[str]) -> list[str]:
+        """A long lab entry's next sentences, and what is left of it is kept for "go on". It stopped at the sixtieth word,
+        in the middle of a sentence, and there was no way to hear the rest (2026-12-24)."""
+        words, n = 0, 0
+        while n < len(sentences) and (n == 0 or words + len(sentences[n].split()) <= READ_BACK_WORDS):
+            words, n = words + len(sentences[n].split()), n + 1
+        if sum(len(s.split()) for s in sentences[n:]) <= READ_BACK_WORDS // 4:   # (not "There's more" for one short sentence)
+            n = len(sentences)
+        self.conversation.entry_left = sentences[n:]
+        return [*sentences[:n], *([READ_BACK_REST] if sentences[n:] else [])]
+
     async def _repeat(self) -> AsyncIterator[str]:
         """The last answer again, as it was said. A question they stopped Puck at before it had an
         answer is answered now."""
@@ -3814,6 +3833,9 @@ class Session:
                 return commands.and_then(also, commands.Command("print_lapsed", text=offer[0].text))
         if commands.is_bed_clear(text) and re.search(r"\bbed\b", text, re.I):   # (no print offered: no model either)
             return commands.Command("print_lapsed")
+        if self.conversation.entry_left and self.conversation.last_said.endswith(READ_BACK_REST) \
+                and now - self.conversation.spoke_at < READ_BACK_GOES_ON_S and commands.goes_on(text):
+            return commands.Command("note_read", label="rest")   # (before an open protocol's "more": it is what Puck offered)
         store = self._runs
         open_run = store.open(self.device_id) if store is not None else None
         if self._protocol_suggested and now - self._protocol_suggested[1] < TODO_ASK_S \
@@ -3855,6 +3877,8 @@ class Session:
         if (cmd := self._that_light(text) or
                 ("light" in text.lower() and commands.in_one_breath(text, self._that_light) or None)) is not None:
             return cmd
+        if (cmd := self._that_again(text)) is not None:
+            return cmd
         cmd = self._parsed(text)
         if cmd is not None and cmd.kind == "repeat" and open_run is not None and self._protocol_turn \
                 and not self.conversation.unasked:
@@ -3890,6 +3914,16 @@ class Session:
             return None
         return commands.Command("machine_act", label=machine, text=f"lights_{way}") if machine else \
             commands.Command("flashlight", label="off" if way == "off" else color)
+
+    def _that_again(self, text: str) -> commands.Command | None:
+        """"What about now?", right after "How loud's my voice?": that reading once more. The model was asked, and said it
+        couldn't see the printer just now (2026-12-22). And "turn it up", right after Puck's volume."""
+        asked, at = self.conversation.reading
+        if asked is None or time.monotonic() - at > READING_AGAIN_S or not self._next_turn(self._reading_turn):
+            return None
+        if asked.kind in ("volume", "volume_ask") and (cmd := commands.about_the_volume(text)) is not None:
+            return cmd
+        return asked if asked.kind in READINGS and commands.and_now(text) else None
 
     def _switched(self, machine: str, color: str = "") -> None:
         """A light was, just now."""
@@ -4296,15 +4330,19 @@ class Session:
         paper = found[0]
         self.conversation.other_papers = asked, found[1:]   # for "another one"
         await finder.fetch(paper)             # only a free, legal copy; None otherwise
-        finder.note(paper, asked_for=asked)   # the reading list either way
+        noted = finder.note(paper, asked_for=asked)   # the reading list either way
+        shown = bool(paper.link) and await self._show_qr(paper.link, paper.cite())
+        # ("Here's the link", said on the watch, which can't show one: "you didn't show me an actual link", 2026-12-22)
+        link = "here's the link" if shown else "the link is on your reading list, in the notebook's papers folder" \
+            if noted and paper.link else "I have no link I can show you"
         where = []
         if paper.saved is not None:
             where.append("it's in your papers folder")
         elif paper.pdf_url:
-            where.append("the publisher wouldn't hand the PDF over to me, so here's the link")
+            where.append(f"the publisher wouldn't hand the PDF over to me, so {link}")
         else:
-            where.append("here's the link")
-        if paper.link and await self._show_qr(paper.link, paper.cite()):
+            where.append(link)
+        if shown:
             where.append("and it's on my screen to scan")
         yield papers.say_found(paper, " ".join(where), more=len(found) - 1,
                                sure=papers.relevance(paper, asked) > papers.SURE)
@@ -4937,6 +4975,8 @@ class Session:
         self._to_do, self._begun = [], False
 
     async def _run_one(self, cmd: commands.Command) -> AsyncIterator[str]:
+        if cmd.kind in READINGS or cmd.kind == "volume":
+            self.conversation.reading, self._reading_turn = (cmd, time.monotonic()), self._turn_no
         body = getattr(self, "body", None)
         if body is not None and body.kind != "puck" and cmd.kind == "health":
             yield health.say_server_health(health.server_checks(self.ctx))   # it can't report on itself
@@ -5176,6 +5216,9 @@ class Session:
             last = notebook.last_entry()
             when = f" Your last one is from {commands.say_when(last[0])}." if last else ""
             yield f"I can't delete a note.{when} You can take one out on the dashboard, under Notebook."
+        elif cmd.kind == "note_read" and cmd.label == "rest" and self.conversation.entry_left:
+            for line in self._some_of_it(self.conversation.entry_left):
+                yield line
         elif cmd.kind == "note_read":
             waiting = write_unsaved()
             last = waiting[-1] if waiting else notebook.last_entry()
@@ -5183,9 +5226,11 @@ class Session:
                 yield "Your notebook is empty."
             else:
                 when, text = last
-                words = text.split()
-                text = " ".join(words[:60]) + (" ... and more in the notebook." if len(words) > 60 else "")
-                yield f"Your last note, from {commands.say_when(when)}: {text}"
+                sentences, rest = brain_mod.pop_sentences(notebook.aloud(text) + " ")
+                first, *more = self._some_of_it([*sentences, *filter(None, [rest.strip()])] or [text])
+                yield f"Your last note, from {commands.say_when(when)}: {first}"
+                for line in more:
+                    yield line
                 if waiting:
                     yield "It isn't in the notebook yet: I couldn't write to it."
         elif cmd.kind == "stop":
@@ -5240,7 +5285,7 @@ class Session:
             async for line in self._whats_new(cmd):
                 yield line
         elif cmd.kind == "about_firmware":
-            describe = getattr(self.ctx, "describe_firmware", None)
+            describe = getattr(self.ctx, "describe_updates" if cmd.text == "updates" else "describe_firmware", None)
             yield describe(self.device_id) if describe else "I can't tell which build I'm running."
         elif cmd.kind == "repeat":
             async for line in self._repeat():
@@ -5294,6 +5339,7 @@ class Session:
             yield forget_mod.spoken(receipt)
         elif cmd.kind == "forget":
             self.conversation.messages.clear()
+            self.conversation.entry_left = []
             if memory._CLEARED.search(self._utterance):   # (a "fresh start" is only about the conversation)
                 await asyncio.to_thread(memory.clear_day)
             if re.search(r"\b(?:delete|erase|wipe|forget|history)\b", self._utterance, re.I):

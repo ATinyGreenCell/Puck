@@ -1800,6 +1800,8 @@ def strip_conversations(gone: list[Exchange], live) -> int:
     write down as shown to the model."""
     if gone:
         trace.only_own_words()
+        for convo in getattr(live, "_conversations", {}).values():
+            convo.entry_left = []   # (of a lab entry read back, what is left: it may be out of what goes)
     n = sum(_strip(convo.messages, gone) for convo in getattr(live, "_conversations", {}).values())
     if n and hasattr(live, "write_conversations_now"):
         live.write_conversations_now()

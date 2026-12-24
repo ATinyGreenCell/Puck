@@ -317,7 +317,8 @@ def _as_it_was(fix: Fix, ask):
 
 def copy_of(root: Path, under: Path) -> Path:
     """Its code and its tests, with what Python has compiled of them: that goes by a file's size and date, so it holds
-    for a copy, and without it every process started there would read all of Puck anew. And the notes that tests look at."""
+    for a copy, and without it every process started there would read all of Puck anew. And what tests look at besides: the
+    notes, and the voice tuner beside the server."""
     tree = Path(tempfile.mkdtemp(prefix="copy-", dir=under))
     ignore = shutil.ignore_patterns(".pytest_cache")
     shutil.copytree(root / "src", tree / "src", ignore=ignore)
@@ -325,6 +326,9 @@ def copy_of(root: Path, under: Path) -> Path:
     for name in ("README.md", "CHANGELOG.md"):
         if (root / name).exists():
             shutil.copy2(root / name, tree / name)
+    tuner = root.parent / "voice-tuner"
+    if tuner.is_dir() and not (under / tuner.name).exists():   # (one for all the copies there)
+        shutil.copytree(tuner, under / tuner.name)
     return tree
 
 

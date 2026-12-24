@@ -240,9 +240,11 @@ class Updates(quick.Case):
 
     async def test_its_version_with_the_watch_apps(self):
         from puck_server.app import Context
-        ctx = types.SimpleNamespace(watch_apps={"w": "1.6.22"}, devices={})
-        text = Context.describe_firmware(ctx, "w")
-        self.assertEqual(text, "I'm Puck 9.1.0, and your watch app is version 1.6.22.")
+        ctx = types.SimpleNamespace(watch_apps={"w": bodies.WATCH_APP}, devices={})
+        self.assertEqual(Context.describe_firmware(ctx, "w"), f"I'm Puck 9.1.0, and your watch app is version {bodies.WATCH_APP}.")
+        ctx.watch_apps["w"] = "1.6.22"
+        self.assertEqual(Context.describe_firmware(ctx, "w"), "I'm Puck 9.1.0, and your watch app is version 1.6.22. "
+                                                              f"A newer one, {bodies.WATCH_APP}, is out.")
 
 
 class Voices(quick.Case):
