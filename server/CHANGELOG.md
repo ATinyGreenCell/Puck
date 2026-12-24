@@ -10,6 +10,73 @@
 
 ---
 
+## [1.31.0] — 2026-12-23
+
+The NanoDrop has a tab of its own on Puck's dashboard, with everything it can do. A machine that is driven over Ethernet
+can be brought under Puck too, and there is a step-by-step way to bring the next one. The boards need their 1.4.0 for the
+Ethernet: `tools/puck-stick update --all`.
+
+### NanoDrop
+
+- **The NanoDrop can be worked from Puck's dashboard.** Blank, measure, check whether it is clean, look with the lamp
+  out, press the arm. The spectrum is drawn while it is taken and gets better scan by scan, it can be stopped between
+  two of them, and what it is doing is shown whoever asked, by voice or on the page. Agents can do the same through the
+  dashboard's API.
+- **It measures more than DNA and RNA.** Protein from its absorbance at 280 nanometers (BSA, IgG, lysozyme, or your own
+  protein's extinction), the density of a culture at 600, any nucleic acid with a factor of your own, and a whole
+  spectrum from 220 to 750 nanometers, read at the wavelengths you name.
+- **A sample can have a name.** Typed on the tab before it is measured ("prep 1" goes on to "prep 2" by itself), or given
+  to a reading afterwards, one taken by voice too. It goes into the notebook and the list of readings with it.
+- **With the arm up, its lamp isn't flashed.** Asked from the tab, the NanoDrop looks for the room's light first, with
+  its lamp out. When it sees any, it says so and waits for you.
+- **"Stop the NanoDrop" stops it.** So do a tap on the watch and the tab's own Stop: between two scans its lamp is put
+  out, the arm let up, and nothing is kept. A tap used to count only until it had begun, and the lamp then flashed to the
+  end of a blank you had called off. "Stand down" stops whatever is under way as well.
+- **How it is, at a glance.** Whether the lamp is out, about how many flashes it has given in all, how bright it was at
+  each blank, how long the blank is still good for, and how far the short path has been measured on your instrument.
+
+### Machine
+
+- **A machine that is driven over Ethernet can be brought under Puck.** On the home network, or with its cable in the
+  Ethernet socket of a Puck stick, where nobody else can reach it. The stick finds out what is at the other end, gives a
+  machine that stands alone an address, and never gives out addresses on somebody's network. It is off until you turn it
+  on: `tools/puck-stick ethernet`.
+- **There is a way to follow for the next machine.** `PUCKIFY.md` goes from an instrument on the bench to one Puck
+  drives: what to find out before a line of code, a driver to copy, its voice commands, its tab on the dashboard, and
+  what to test. A PCR cycler, the SimpliAmp, is filled in as the example, as far as it can be without having one on the
+  cable. `tools/puck machines knock` says which ports of a machine answer, and with `--ask` what it says to a question.
+- **All the boards together are the Puck net.** "How's the Puck net?" says what is on each, and so do the dashboard and
+  `tools/puck-stick net`.
+
+### Fixes
+
+- **With its arm up, the NanoDrop's lamp flashed twenty-five times before Puck said so.** Asked out loud, it stops after
+  the first scan now, which is two flashes, and when the arm is lifted in the middle nothing more is flashed. A bright
+  lamp beside the instrument doesn't stop it.
+- **A drop that broke while it was measured gave a number all the same.** The scans didn't agree, and their average was
+  told as if they had: a culture of 2.5 read as 9.5. Puck asks for a fresh drop now.
+- **Good samples were flashed twice as often as they needed.** Every one of them measured the instrument's second path
+  again, for as long as it would have lasted. After ten of them that is known well enough, and only a sample too strong
+  for the first path is read at the second.
+- **That the lamp won't go out was the last thing Puck said, if it got to it at all.** It is the first now.
+- **A board could restart if its machine was unplugged at the very moment it was being reset.** It takes a look first
+  now. The lamp was looked after as it came back, as after any restart.
+- **An update of a board could fail for no reason of its own.** When the connection ended just as the update began, all
+  three tries were made on the one that had ended.
+- **Asked how the NanoDrop is just after a restart, Puck said to ask Puck.** With the board's power off it went on saying
+  so. It says that the board isn't connected now.
+- **The switch for "Puck may act on your machines" was the wrong way round.** It was off when Puck might, and on when it
+  stood down.
+- **A library in Puck told Microsoft what kind of computer it runs on.** It is the one that runs Puck's voice and its
+  hearing, onnxruntime, and from its version 1.32 on it does that by itself: the processor, the system, a number it gives
+  that computer, and it can name the models it loads. Nothing that was said, and nothing you keep. Puck switches that off
+  now, before the library is loaded.
+- **Running Puck's own tests left hundreds of folders behind each time.** Many computers keep their temporary folder in
+  memory, and there that was memory gone until the next restart. The tests clear up after themselves now. And one of them
+  made a file in Puck's real data folder where there was none yet, a key for commands on that computer: not any more.
+
+---
+
 ## [1.30.0] — 2026-12-23
 
 The NanoDrop ND-1000 works without a laptop beside it, on a small board of its own, and its lamp — which is next to

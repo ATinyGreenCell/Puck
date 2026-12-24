@@ -1,5 +1,6 @@
-// A Puck stick: a small computer beside a machine that only speaks USB. It joins the home Wi-Fi, connects to Puck, and
-// does the USB transfers Puck asks for on the machine plugged into it: the NanoDrop first. README.md has the rest.
+// A Puck stick: a small computer beside a machine that speaks USB, or Ethernet, and is on no network. It joins the home
+// Wi-Fi, connects to Puck, and passes on what Puck and the machine say to each other: the NanoDrop first. README.md has
+// the rest.
 #include <stdio.h>
 
 #include "config.h"
@@ -16,6 +17,7 @@
 #include "update.h"
 #include "usb_dev.h"
 #include "wifi.h"
+#include "wire.h"
 
 static const char *TAG = "stick";
 #define ALONE_S 1800             // this long on the network and never through to Puck: it may be us, so start again
@@ -24,8 +26,9 @@ static stick_config_t config;
 // What is left, at the least it has been: for the log, a minute after it starts and every hour from then on.
 static void room_left(void)
 {
-    static const char *const TASKS[] = {"stick_link", "stick_worker", "wifi_join", "usb_client", "usb_lib", "usb_lamp"};
-    char text[160];
+    static const char *const TASKS[] = {"stick_link", "stick_worker", "wifi_join", "usb_client", "usb_lib", "usb_lamp",
+                                        "stick_net", "stick_wire", "emac_rx"};
+    char text[240];
     int n = snprintf(text, sizeof(text), "%u KB of memory (now %u)", (unsigned)esp_get_minimum_free_heap_size() / 1024,
                      (unsigned)esp_get_free_heap_size() / 1024);
     for (size_t i = 0; i < sizeof(TASKS) / sizeof(TASKS[0]); i++) {
@@ -54,8 +57,15 @@ void app_main(void)
              config.ssid);
     wifi_start(&config);
     link_start(&config);
+    bool wired = false;
     for (uint32_t second = 1;; second++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
+        // Its Ethernet is no use without Puck, and comes after it: should it ever get in the way of the Wi-Fi, each start
+        // still has a moment in which Puck can switch it off
+        if (!wired && second >= 5 && !link_alone_s()) {
+            wire_start(&config);
+            wired = true;
+        }
         usb_dev_watch();
         update_watch();
         if (link_alone_s() > ALONE_S) {

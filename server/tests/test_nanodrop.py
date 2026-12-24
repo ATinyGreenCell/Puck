@@ -427,7 +427,7 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(shown, [])
             self.assertIsNone(notebook.last_entry())
             folder = machines.machines_file().with_name("instruments") / "nanodrop"
-            self.assertEqual(sorted(f.name for f in folder.rglob("*.*")), ["blank.npz", "lamp.json"])
+            self.assertEqual(sorted(f.name for f in folder.rglob("*.*")), ["blank.npz", "blanks.jsonl", "lamp.json"])
             self.fake.lamp_scale = 1.0          # the arm down now: the same blank still holds
             said = [x async for x in machines.speak(commands.Command("machine_act", label="nanodrop", text="measure"))]
         self.assertRegex(said[1], r"^(9[7-9]|10[0-3]) nanograms per microliter")

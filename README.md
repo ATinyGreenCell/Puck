@@ -38,15 +38,19 @@ one person: read **Limits** before relying on it.
   reShape incubator, your computers (through an agent that can run its named actions and nothing else) -- and does a
   few safe things where you allow it: an OT-2's deck lights, pausing a print. "How's the Prusa?", "how long left?",
   "how are my machines?". A NanoDrop ND-1000 is blanked and read by voice, its spectrum drawn on the watch, through a
-  small "Puck stick" beside it: a computer that puts the instrument's USB on the network for Puck.
+  small "Puck stick" beside it: a computer that puts the instrument's USB on the network for Puck. On the dashboard it
+  has a tab of its own that does everything it can do: DNA, RNA, protein, cultures, whole spectra.
+- **Your next machine.** [PUCKIFY.md](PUCKIFY.md) goes step by step from an instrument on the bench to one that Puck
+  drives, over USB or Ethernet, through a stick or on your network: one Python file gives it its voice commands, its tab
+  on the dashboard and its API. The sticks together are the Puck net, updated over Wi-Fi.
 - **Prints that start when you say, and alerts when they stop.** Put a sliced file in a printer's queue and say
   "print the case on the Prusa": Puck says how long it takes and how much filament (read from the file), checks the
   printer is idle with the right filament and nozzle, asks "Is the bed clear?", and starts exactly that file on your
   yes. When a print stops for you -- the printer needs you at its screen, an error, a pause, or it finishes -- your
   watch buzzes like an alarm and Puck says so, over whatever it was doing.
 - **A dashboard, for you and for your agents.** One JSON API, and a page built on it alone: how Puck is, the
-  notebook (every version of an entry kept), the memory, settings, your machines and the prints waiting, NanoDrop
-  and Qubit readings, conversations as they happen (with their recordings), Puck's skills and fixes, its log and
+  notebook (every version of an entry kept), the memory, settings, your machines and the prints waiting, a tab for
+  each instrument that has one, NanoDrop and Qubit readings, conversations as they happen (with their recordings), Puck's skills and fixes, its log and
   nightly reports. Its Voice tab is the voice tuner, run from Puck's own model files.
 - **Skills, routines and wishes.** Abilities are drop-in Python files; yours run only once you approve them, and
   only as approved (by their hash). Teach a routine by voice ("when I say gel time, set a 35-minute timer and note

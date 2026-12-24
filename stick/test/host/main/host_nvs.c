@@ -31,7 +31,7 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *n)
     static const char *const SET[][2] = {{"host", "127.0.0.1"}, {"ssid", "home"}, {"psk", "not a secret"}};
     char text[256];
     const char *v = changed(key, text, "r") ? text : !strcmp(key, "name") ? getenv("STICK_NAME")
-                    : !strcmp(key, "allow") ? getenv("STICK_ALLOW") : NULL;
+                    : !strcmp(key, "allow") ? getenv("STICK_ALLOW") : !strcmp(key, "ethernet") ? getenv("STICK_ETHERNET") : NULL;
     for (size_t i = 0; i < sizeof(SET) / sizeof(SET[0]); i++)
         if (!strcmp(key, SET[i][0])) v = SET[i][1];
     if (!v) return ESP_ERR_NVS_NOT_FOUND;

@@ -1,4 +1,5 @@
-"""Puck sticks: small computers beside machines that only speak USB, passing the machine's USB to Puck.
+"""Puck sticks: small computers beside machines that aren't on any network, passing the machine's USB, or its Ethernet,
+to Puck.
 
 A stick dials Puck -- it listens on nothing -- at GET /puck/stick/v1 on the home listener: a WebSocket. Never on the
 away listener (Funnel): a stick lives at home, and Funnel's requests come from localhost. A stick knows nothing about
@@ -55,6 +56,30 @@ A stick serves only the vendor:product pairs it was set up with, whatever it is 
 stick (softstick.py) never hands Puck its own keyboard or camera. A hardware stick, which has nothing else on its USB,
 says so when it is something else that is plugged in, with "served": false in "devices".
 
+A hardware stick has an Ethernet socket too, for a machine that is driven over that (wire.py; on the stick, main/net.c).
+It is off until the stick is told to use it (stickware.ethernet). The machine on it is on a network of its own with the
+stick, and the stick opens TCP connections to it, and to nothing that isn't on that cable:
+
+    Puck  -> stick  {"type": "net", "seq", "id": K, "op": OP, "timeout_ms": 2000, ...}
+        open        "to": "192.168.77.2", "port": 7000, "last": BASE64
+                                                    to "" is the only machine there. last (it may be left out, 256 bytes
+                                                    at most): sent to it, if the connection to Puck ends while this is open
+        send        "sock": N, "data": BASE64       16 KB at most
+        recv        "sock": N, "size": BYTES        what there is, as soon as there is any, 16 KB at most
+        close       "sock": N
+    stick -> Puck   {"type": "net", "seq", "id": K, "ok": true, ...}      open: "sock": N, "at": "192.168.77.2".
+                                                    recv: "data": BASE64, empty when the machine has hung up
+                    {"type": "net", "seq", "id": K, "ok": false, "error": "timeout"|"gone"|"net"|"refused", "why": ".."}
+    stick -> Puck   {"type": "wire", "seq", "link": true, "mbps": 100, "role": "serves"|"guest"|"fixed"|"",
+                     "ip": "192.168.77.1/24", "peers": [{"ip": "192.168.77.2", "name": ".."}], "heard": "192.168.0.10",
+                     "why": ".."}                   when it changes. serves: the stick gives out the addresses there;
+                                                    guest: something else does, and the stick took one; fixed: the
+                                                    address it was told. heard: what a machine there goes by. why: what
+                                                    is wrong with it
+
+As many as four of them at a time, and on each of them one send and one recv at a time. They end with the connection to
+Puck, and none of them holds up another, nor what the stick does on its USB.
+
 The program on a hardware stick is replaced over the same connection, and so is the list of what it serves
 (stickware.py; on the stick, main/update.c). One that can says what it runs, first thing on each connection:
 
@@ -65,6 +90,7 @@ The program on a hardware stick is replaced over the same connection, and so is 
                      "not_kept": 16 HEX or "",      the program that made way for this one
                      "crash": "TASK at PC...",      where, if a crash is why it started
                      "allow": "2457:1002,...",      what it serves
+                     "ethernet": "off"|"on"|"192.168.0.1/24",       (one from before 1.4.0 doesn't say, and has none)
                      "boot": 8 HEX}                 another one each time it starts
     Puck  -> stick  {"type": "update", "seq", "id": K, "op": OP, ...}
         begin       "size": BYTES, "data": BASE64   its size and SHA-256. It goes beside the one that runs, and any
@@ -75,6 +101,7 @@ The program on a hardware stick is replaced over the same connection, and so is 
                                                     minutes, or that restarts, makes way for the one before it
         back                                        restart into the one before
         allow       "devices": "2457:1002,..."      serve these instead, from a restart now on
+        ethernet    "to": "on"                      use that socket, or don't, from a restart now on
     stick -> Puck   {"type": "update", "seq", "id": K, "ok": true}
                     {"type": "update", "seq", "id": K, "ok": false, "error": "busy"|"refused", "why": ".."}
                                                     busy: a device is in use, and a restart would take it away
@@ -229,6 +256,7 @@ class Conn:
         self.since = time.time()
         self.about: dict | None = None   # the program it runs, from a stick whose program can be replaced
         self.lamp: dict | None = None    # a NanoDrop's lamp, as its stick last found it (_lamp)
+        self.wire: dict | None = None    # its Ethernet socket, and who is there (_wire)
         self.trying: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
 
@@ -290,7 +318,7 @@ def _about(obj: dict) -> dict | None:
     return {"fw": text("fw", 32), "build": text("build", 16), "chip": text("chip", 16), "rev": number("rev"),
             "room": number("room"), "trial": obj.get("trial") is True, "started": text("started", 16),
             "why": text("why", 100), "not_kept": text("not_kept", 16), "crash": text("crash", 160),
-            "allow": text("allow", 100), "boot": text("boot", 8)}
+            "allow": text("allow", 100), "ethernet": text("ethernet", 20), "boot": text("boot", 8)}
 
 
 def _lamp(obj: dict) -> dict | None:
@@ -304,6 +332,51 @@ def _lamp(obj: dict) -> dict | None:
             "times": times, "found": number("found") or 0}
 
 
+def _wire(obj: dict) -> dict:
+    """What a stick says of its Ethernet socket, with nothing in it that isn't what it should be."""
+    def text(v, n: int) -> str:
+        return re.sub(r"[^ -~]", "?", v)[:n] if isinstance(v, str) else ""
+
+    def ip(v) -> str:
+        return v if isinstance(v, str) and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?", v) else ""
+    peers = [{"ip": ip(p.get("ip")), "name": text(p.get("name"), 64)} for p in obj.get("peers") or ()
+             if isinstance(p, dict) and ip(p.get("ip"))] if isinstance(obj.get("peers"), list) else []
+    return {"link": obj.get("link") is True, "mbps": obj["mbps"] if type(obj.get("mbps")) is int else 0,
+            "role": obj["role"] if obj.get("role") in ("serves", "guest", "fixed") else "", "ip": ip(obj.get("ip")),
+            "peers": peers[:8], "heard": ip(obj.get("heard")), "why": text(obj.get("why"), 200)}
+
+
+def _usb_of(m) -> str:
+    """Which of a stick's USB devices this machine is, "" for one on its Ethernet."""
+    from .kinds import kind_of
+    kind = kind_of(m.kind)
+    return str(m.extra.get("usb") or (kind.usb if kind and re.fullmatch(r"stick:[a-z0-9_-]+", m.address) else ""))
+
+
+def on_it(s: dict, known: list) -> list[str]:
+    """What is on this stick (one of status()), by the names of the machines enrolled there, or else as each calls
+    itself."""
+    mine = [(m.called, _usb_of(m)) for m in known if re.match(rf"stick:{re.escape(s['stick'])}(?:$|[/:])", m.address)]
+    out = [next((called for called, usb in mine if usb == d["dev"]), d["product"] or d["dev"]) for d in s["devices"]]
+    if (s.get("wire") or {}).get("link"):
+        out += [called for called, usb in mine if not usb] or ["something on its Ethernet"]
+    return out
+
+
+def wire_said(w: dict) -> str:
+    """Of _wire(): what is on its Ethernet, for a line in the log or on the command line."""
+    if w["why"]:
+        return f"its Ethernet: {w['why']}"
+    if not w["link"]:
+        return "nothing on its Ethernet"
+    there = ", ".join(f"{p['ip']} {p['name']}".strip() for p in w["peers"])
+    if not there and w["heard"]:
+        there = f"{w['heard']}, by an address of its own"
+    how = {"serves": "a cable of its own", "guest": f"a network, where it is {w['ip']}",
+           "fixed": f"it is {w['ip']} there"}.get(w["role"], "it is finding out what the cable leads to")
+    return f"on its Ethernet {there or 'something that says nothing yet'} ({how})"
+
+
 class Hub:
     def __init__(self) -> None:
         self.conns: dict[str, Conn] = {}
@@ -312,6 +385,11 @@ class Hub:
         self._tries: dict[str, list[float]] = {}
         self._closing: set[asyncio.Task] = set()   # held: a task nobody holds can be collected mid-way
         self.sent_back: dict[str, str] = {}        # why Puck didn't keep a stick's new program
+
+    def here(self) -> None:
+        """This is the Puck that runs, and the loop it runs on: from its start (app.py), not from the first stick that
+        connects. With a stick's power off as it started, it said of itself that it wasn't running."""
+        self.loop, self.loop_thread = asyncio.get_running_loop(), threading.current_thread()
 
     def _too_often(self, peer: str) -> bool:
         now = time.monotonic()
@@ -322,7 +400,7 @@ class Hub:
 
     async def handle(self, request):
         from aiohttp import WSMsgType, web
-        self.loop, self.loop_thread = asyncio.get_running_loop(), threading.current_thread()
+        self.here()
         peer = request.remote or "?"
         if self._too_often(peer):
             return web.Response(status=429, text="too many tries\n")
@@ -367,7 +445,7 @@ class Hub:
                     break
                 obj = unseal(conn.skey, b"S", msg.data, conn.seq_in)
                 conn.seq_in = obj["seq"]
-                if obj.get("type") in ("usb", "update"):
+                if obj.get("type") in ("usb", "update", "net"):
                     fut = conn.pending.get(obj.get("id"))
                     if fut is not None and not fut.done():
                         fut.set_result(obj)
@@ -384,6 +462,9 @@ class Hub:
                     conn.lamp = lamp
                     from . import nanodrop
                     await nanodrop.lamp_news(stick, lamp, (conn.about or {}).get("boot", ""))
+                elif obj.get("type") == "wire" and (wire := _wire(obj)) != conn.wire:
+                    conn.wire = wire
+                    log.info("stick %s: %s", stick, wire_said(wire))
         except Broken as e:
             log.warning("stick %s: %s; closing it", stick, e)
         finally:
@@ -477,6 +558,30 @@ def _seconds(at) -> list[float]:
     return [t / 1e6 for t in at if type(t) is int] if isinstance(at, list) else []
 
 
+def _asked(hub: Hub, conn: Conn | None, stick: str, kind: str, op: str, timeout_ms: int, **kw) -> dict:
+    """What the stick answered. From a worker thread only: it waits on the event loop. A failure the stick tells of is
+    raised as what it is."""
+    if conn is None or hub.loop is None:
+        raise Gone(f"the {stick} stick isn't connected")
+    if threading.current_thread() is hub.loop_thread:
+        raise RuntimeError("a stick asked for something on the event loop's own thread")
+    wait = timeout_ms / 1000 + SLACK_S
+    fut = asyncio.run_coroutine_threadsafe(conn.request(op, wait, kind=kind, timeout_ms=int(timeout_ms), **kw), hub.loop)
+    try:
+        reply = fut.result(wait + 1.0)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise Timeout(f"the {stick} stick didn't answer in time") from None
+    if reply.get("ok") is True:
+        return reply
+    error, why = str(reply.get("error") or kind), str(reply.get("why") or "")[:200]
+    gone = "the device isn't plugged in" if kind == "usb" else "the connection to the machine ended"
+    of, otherwise = {"timeout": (Timeout, "no answer in time"), "gone": (Gone, gone)}.get(error, (UsbError, error))
+    failure = of(why or otherwise)
+    failure.ran = Ran(at=_seconds(reply.get("at"))) if isinstance(reply.get("at"), list) else None
+    raise failure
+
+
 class StickUsb:
     """usb.Transport over a stick: one device on it, by vendor:product (and serial). Blocking, from a worker thread
     only: it waits on the event loop, which mustn't be the thread it is called from. lost: see "open" above."""
@@ -494,27 +599,8 @@ class StickUsb:
         self._call("open", 3000, **({"lost": self.lost} if self.lost else {}))
 
     def _call(self, op: str, timeout_ms: int = 1000, **kw) -> dict:
-        conn = self.hub.conns.get(self.stick)
-        if conn is None or self.hub.loop is None:
-            raise Gone(f"the {self.stick} stick isn't connected")
-        if threading.current_thread() is self.hub.loop_thread:
-            raise RuntimeError("StickUsb called on the event loop's own thread")
-        wait = timeout_ms / 1000 + SLACK_S
-        fut = asyncio.run_coroutine_threadsafe(
-            conn.request(op, wait, dev=self.dev, serial=self.serial, timeout_ms=int(timeout_ms), **kw), self.hub.loop)
-        try:
-            reply = fut.result(wait + 1.0)
-        except concurrent.futures.TimeoutError:
-            fut.cancel()
-            raise Timeout(f"the {self.stick} stick didn't answer in time") from None
-        if reply.get("ok") is True:
-            return reply
-        error, why = str(reply.get("error") or "usb"), str(reply.get("why") or "")[:200]
-        kind, otherwise = {"timeout": (Timeout, "no answer in time"), "gone": (Gone, "the device isn't plugged in")}.get(
-            error, (UsbError, error))
-        failure = kind(why or otherwise)
-        failure.ran = Ran(at=_seconds(reply.get("at"))) if "at" in reply else None
-        raise failure
+        return _asked(self.hub, self.hub.conns.get(self.stick), self.stick, "usb", op, timeout_ms, dev=self.dev,
+                      serial=self.serial, **kw)
 
     def write(self, ep: int, data: bytes, timeout_ms: int = 1000) -> int:
         reply = self._call("write", timeout_ms, ep=int(ep), data=base64.b64encode(bytes(data)).decode())
@@ -568,9 +654,65 @@ class StickUsb:
             pass
 
 
+def no_ethernet(conn: Conn) -> str:
+    """Why nothing can be reached from this stick's Ethernet socket, or "". (A software stick says so when asked.)"""
+    if conn.fw.startswith("softstick"):
+        return ""
+    if conn.about is None or not conn.about["ethernet"]:
+        return (f"the {conn.stick} stick's own program is from before its Ethernet could be used: tools/puck-stick update "
+                f"{conn.stick}")
+    if conn.about["ethernet"] == "off":
+        return f"the {conn.stick} stick's Ethernet socket is off: tools/puck-stick ethernet {conn.stick} on"
+    return ""
+
+
+class StickWire:
+    """wire.Wire through a stick: a TCP connection from its Ethernet socket, to `host` ("": the only machine there).
+    Blocking, as StickUsb is. last: see "open" above. It ends with the stick's connection to Puck: a stick that comes back
+    has nothing open any more."""
+    PART = 12_288
+
+    def __init__(self, stick: str, host: str, port: int, timeout_s: float = 5.0, last: bytes = b"",
+                 hub: Hub | None = None) -> None:
+        self.hub, self.stick, self.peer, self.sock = hub or HUB, stick, host, 0
+        self.conn = self.hub.live(stick)
+        if self.conn is None and self.hub.loop is None:
+            raise Gone(f"it is on the {stick} stick, and only the running Puck sees its sticks")
+        if self.conn is not None and (why := no_ethernet(self.conn)):
+            raise UsbError(why)
+        reply = self._call("open", timeout_s, to=host, port=int(port),
+                           **({"last": base64.b64encode(last).decode()} if last else {}))
+        if type(reply.get("sock")) is not int:
+            raise UsbError("the stick opened something, and didn't say what")
+        self.sock, self.peer = reply["sock"], str(reply.get("at") or host)[:64]
+
+    def _call(self, op: str, timeout_s: float, **kw) -> dict:
+        now = self.hub.conns.get(self.stick)
+        if now is not None and now is not self.conn:
+            raise Gone(f"the {self.stick} stick was away, and its connection to the machine ended with that")
+        return _asked(self.hub, now, self.stick, "net", op, min(max(1, round(timeout_s * 1000)), 60_000), **kw)
+
+    def send(self, data: bytes, timeout_s: float = 5.0) -> None:
+        for at in range(0, len(data), self.PART):
+            self._call("send", timeout_s, sock=self.sock, data=base64.b64encode(bytes(data[at:at + self.PART])).decode())
+
+    def recv(self, size: int = 4096, timeout_s: float = 1.0) -> bytes:
+        reply = self._call("recv", timeout_s, sock=self.sock, size=min(size, 16_384))
+        try:
+            return base64.b64decode(str(reply.get("data") or ""), validate=True)
+        except ValueError as e:
+            raise UsbError("the stick sent bytes that weren't base64") from e
+
+    def close(self) -> None:
+        try:
+            self._call("close", 1.0, sock=self.sock)
+        except UsbError:
+            pass
+
+
 def status() -> list[dict]:
     """The sticks connected now, for "how are my machines" and the dashboard: no keys, no addresses' secrets."""
     return [{"stick": c.stick, "fw": c.fw, "since": c.since, "peer": c.peer, "devices": list(c.devices),
              "others": list(c.others), "about": dict(c.about) if c.about else None,
-             "lamp": dict(c.lamp) if c.lamp else None}
+             "lamp": dict(c.lamp) if c.lamp else None, "wire": dict(c.wire) if c.wire else None}
             for c in list(HUB.conns.values()) if HUB.live(c.stick) is c]

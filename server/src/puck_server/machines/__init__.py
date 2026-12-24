@@ -48,15 +48,16 @@ from pathlib import Path
 
 from .. import commands
 from ..config import DATA_DIR
+from .kinds import kind_of, known_kinds
 
 log = logging.getLogger(__name__)
 
-KINDS = ("opentrons", "prusalink", "elegoo", "reshape", "nanodrop", "computer", "box")
 PRINTERS = ("prusalink", "elegoo")
 SCOPES = ("read", "act", "start")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 ASK_S = 12.0            # one machine's answer, at most: someone is waiting
 ACT_GRACE_S = 1.5       # between saying what Puck is about to do and doing it: time for "stop" to be said
+STOPS_IN_S = 8.0        # what is under way on a machine and told to stop has stopped by then, or Puck says it hasn't
 MOST_IN_PROMPT = 12     # machines named in the model's rule about them (prompt_rule)
 TEND_FIRST_S = 300.0    # after a start, the first look in on the machines that need it (tend)
 TEND_EVERY_S = 6 * 3600.0   # and then every six hours: well inside an OT-2's ten days
@@ -83,7 +84,7 @@ def _stand_down_file() -> Path:
 class Machine:
     id: str                              # "jacques": how files and commands name it
     called: str                          # as it is said: "Jacques", "the Prusa"
-    kind: str                            # KINDS
+    kind: str                            # what it is, and so who drives it (kinds.py)
     address: str = ""                    # "192.0.2.10:31950", "you@labpc", "" for the box Puck runs on
     scopes: tuple[str, ...] = ("read",)
     aliases: tuple[str, ...] = ()        # other names it answers to: "the OT-2", "the resin printer"
@@ -154,7 +155,7 @@ def read() -> list[Machine]:
         except (KeyError, TypeError, ValueError) as e:
             log.error("the machine %r in %s can't be read: %s", mid, path, e)
             continue
-        if not ID.fullmatch(mid) or m.kind not in KINDS:
+        if not ID.fullmatch(mid) or m.kind not in known_kinds():
             log.error("the machine %r in %s isn't one Puck knows how to reach", mid, path)
             continue
         out.append(m)
@@ -206,7 +207,7 @@ def _write_json(path: Path, data: dict, mode: int) -> None:
 
 def save(m: Machine) -> None:
     """Enrol a machine, or change one: its record (no secret in it)."""
-    if not ID.fullmatch(m.id) or m.kind not in KINDS:
+    if not ID.fullmatch(m.id) or m.kind not in known_kinds():
         raise ValueError(f"{m.id!r} ({m.kind}) isn't a machine Puck can keep")
     raw = to_change(machines_file())
     raw[m.id] = {"called": m.called, "kind": m.kind, "address": m.address, "scopes": list(m.scopes),
@@ -300,7 +301,7 @@ _ALL_OF_WHICH = re.compile(r"machine|printer|instrument|computer")
 # (not "how long left on the print": a timer can be called "print", and that question was a timer's first)
 _PRINT = re.compile(r"how(?:'s| is) (?:the|my) print(?: going| doing| coming along)?|how far along is (?:the|my) print|"
                     r"what(?:'s| is) printing")
-_STAND_DOWN = re.compile(r"stand down")
+_STAND_DOWN = re.compile(r"stand down|(?:stop|halt) (?:all (?:of )?)?(?:the |my |your )?machines")
 _STAND_UP = re.compile(r"stand up|carry on with (?:the|my) machines|you can act again")
 # (the printer is the one that is printing: "Pause the printer." went to the model, which said that it had -- a review,
 # 2026-12-22)
@@ -308,6 +309,8 @@ _THE_PRINT = r"(?:the|my|that|this) (?:print(?: job)?|(?:3d |three d )?printer)"
 _PAUSE_PRINT = re.compile(rf"pause {_THE_PRINT}|pause (?:the )?printing")
 _CANCEL = r"(?:stop|cancel|abort|end|kill)"
 _CANCEL_PRINT = re.compile(rf"{_CANCEL} {_THE_PRINT}|{_CANCEL} printing(?: it| that| this)?")
+# Said while something is being done on a machine, or on its way to one: all of it
+_EVERYTHING = re.compile(rf"(?:{_CANCEL}|halt) (?:everything|it all|all of it)(?: now)?")
 # ...and the ways to say so that are only about a print while one is on its way to the printer (_STARTS): with the last
 # part still on the plate, "Wait!" is one of them, and so is "No, don't!"
 _CALL_OFF = re.compile(rf"(?:(?:oh|no|wait|actually|sorry|hold on|hang on)[,.!]? )*(?:wait|hold on|hang on|"
@@ -362,21 +365,21 @@ def _can_forms(name: str) -> list[str]:
             rf"what (?:can|could) you do (?:with|on|to|for) {n}"]
 
 
-# Names a machine also answers to for its kind, when it is the only one of that kind: "my OpenTrons" is Jacques.
-# (the names a scientist calls them by, and as a recognizer may write them)
-KIND_NAMES = {"opentrons": ("opentrons", "open trons", "open tron", "ot-2", "ot 2", "ot2", "ot two", "o t 2", "o t two",
-                            "robot", "liquid handler", "pipetting robot"),
-              "prusalink": ("prusa", "prusa printer", "mk4", "mk 4", "filament printer", "fdm printer"),
-              "elegoo": ("elegoo", "resin printer", "saturn", "mars"),
-              "reshape": ("reshape", "incubator"),
-              "nanodrop": ("nanodrop", "nano drop", "nanodrop spectrophotometer", "spectrophotometer")}
-
-
 def _names_for(machine: "Machine", known: list["Machine"]) -> tuple[str, ...]:
-    """Its own names, then its kind's, when no other machine is of that kind."""
+    """Its own names, then its kind's ("my OpenTrons" is Jacques: kinds.py), when no other machine is of that kind."""
     if sum(k.kind == machine.kind for k in known) != 1:
         return machine.names
-    return machine.names + tuple(n for n in KIND_NAMES.get(machine.kind, ()) if n not in machine.names)
+    return machine.names + tuple(n for n in known_kinds()[machine.kind].names if n not in machine.names)
+
+
+# All the Puck sticks together are the Puck net: what their owner calls them (2026-12-23). "How's the Puck net?" "What's on
+# the Puck net?" "What is the Puck net?"
+_NET_NAME = r"puck(?:'?s)?[ -]?net(?:s|work|works)?"
+_NET = re.compile("|".join((*_status_forms(_NET_NAME, ""), *_status_forms("puck sticks?", ""),
+                            rf"(?:what|who|(?:what|which) (?:sticks|machines|instruments))(?:'s|'re| is| are)? (?:there )?"
+                            rf"(?:(?:connected|plugged in|hooked up) )?(?:on|to|in|into) (?:the |my )?{_NET_NAME}(?: right now| now)?",
+                            r"(?:what|which) (?:puck )?sticks (?:are (?:there|connected|on)|do you have|have you got)(?: right now| now)?")))
+_WHAT_IS_THE_NET = re.compile(rf"what(?:'s| is) (?:the |my |a )?{_NET_NAME}")
 
 
 # "What machines do you have?" "Which machines can you control?"
@@ -386,27 +389,8 @@ _WHICH = re.compile(r"(?:what|which) (?:machines|instruments|devices) (?:do you 
 
 
 def _act_forms(name: str, kind: str) -> list[tuple[str, str]]:
-    n = rf"(?:the |my )?{name}(?:'s|s|')?"
-    if kind == "opentrons":
-        the, on = "(?:the )?(?:deck )?lights?", f"(?:on|of|in|at|for) {n}"
-        return [(rf"(?:turn|switch|put) {way} {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? {way}|"
-                 rf"{n} (?:deck )?lights? {way}|lights? {way} (?:on|for) (?:the )?{name}|"
-                 rf"(?:turn|switch|put) {way} {the} {on}|(?:turn|switch) {the} (?:{way} {on}|{on} {way})",
-                 f"lights_{way}") for way in ("on", "off")]
-    if kind in PRINTERS:
-        return [(rf"pause (?:(?:the (?:print|job)|printing) on )?{n}(?: print)?", "pause"),
-                (rf"{_CANCEL} (?:(?:the print|printing) on )?{n}(?: print)?", "cancel")]
-    if kind == "nanodrop":
-        on = rf"(?:on|with|using) {n}"
-        return [(rf"blank {n}|blank (?:it |the sample |this )?{on}|{n} blank|take a blank {on}", "blank"),
-                (rf"measure {n}|measure (?:the |my |this )?(?:sample |dna |ds ?dna |double[- ]stranded dna )?{on}|"
-                 rf"{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
-                (rf"measure (?:the |my |this )?rna {on}|{n} measure rna", "measure_rna"),
-                (rf"measure (?:the |my |this )?(?:ss ?dna|single[- ]stranded dna) {on}|"
-                 rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"),
-                (rf"(?:is|are) {n} clean|(?:check|see|test) (?:if |whether )?{n} is clean|{n} clean check|"
-                 rf"clean check {on}|(?:check|test) (?:the )?pedestals? {on}", "clean")]
-    return []
+    """What its kind can be asked to do, by its name (each driver's own: kinds.py)."""
+    return known_kinds()[kind].forms(name)
 
 
 def _start_forms(name: str) -> list[str]:
@@ -417,14 +401,12 @@ def _start_forms(name: str) -> list[str]:
             rf"(?:print|start printing|begin printing|start|send) (?P<what>.+?) (?:on|to|with) {n}"]
 
 
-# Said without a name, when only one machine could do it (a NanoDrop, its arm down on the sample, both hands busy).
-_BARE_ACTS = {"nanodrop": [(r"blank|blank it|take a blank|blank (?:the )?nano ?drop", "blank"),
-                           (r"measure|measure (?:it|this|that|the sample|my sample|dna|ds ?dna|double[- ]stranded dna)|"
-                            r"measure (?:the |my )?(?:dna|ds ?dna) (?:sample|concentration)", "measure"),
-                           (r"measure (?:the |my )?rna(?: sample| concentration)?|measure it as rna", "measure_rna"),
-                           (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna"),
-                           (r"clean check|check (?:if |whether )?(?:it'?s? |the pedestals? (?:is |are )?)?clean|"
-                            r"is (?:it|the pedestal) clean|did i get it clean|check the pedestals?", "clean")]}
+def _stop_forms(name: str) -> str:
+    """Stopping what Puck is in the middle of on a machine (panel.Job), whatever that is: "stop the NanoDrop". Every machine
+    with a panel has it by itself: it went to the language model, which can stop nothing, while the lamp flashed on."""
+    n = rf"(?:the |my )?{name}"
+    return (rf"(?:{_CANCEL}|halt) {n}(?: now)?|{_CANCEL} what(?:ever)? {n} is doing|{n},? stop|tell {n} to stop|"
+            rf"{_CANCEL} (?:the |that |this )?(?:\S+ )?(?:on|of|with) {n}")
 
 
 # Each machine's names stand in patterns of their own, and seven machines come to about 550 of them: more than Python keeps
@@ -443,13 +425,15 @@ def parse(text: str) -> commands.Command | None:
     said = plain(commands.strip_wake(text) or "")
     if not said or len(said) > 160:
         return None
-    if _STAND_DOWN.fullmatch(said):
+    if _STAND_DOWN.fullmatch(said) or _EVERYTHING.fullmatch(said) and under_way():
         return commands.Command("stand_down")
     if _STAND_UP.fullmatch(said):
         return commands.Command("stand_up")
     m = _ALL.fullmatch(said)
     if m is not None:
         return commands.Command("machine_all", text=_ALL_OF_WHICH.search(m.group())[0] + "s")
+    if _WHAT_IS_THE_NET.fullmatch(said) or _NET.fullmatch(said):
+        return commands.Command("machine_all", text="what the puck net is" if _WHAT_IS_THE_NET.fullmatch(said) else "puck net")
     known = read()
     if _WHICH.fullmatch(said):
         return commands.Command("machine_can")
@@ -479,10 +463,10 @@ def parse(text: str) -> commands.Command | None:
             if prints.means_the_one(hit["what"]) or \
                     prints.fits(hit["what"], prints.kept(starters[0].id, meta=False)):
                 return commands.Command("machine_print", label=starters[0].id, text=hit["what"])
-    for kind, forms in _BARE_ACTS.items():
-        mine = [k for k in known if k.kind == kind]
+    for kind in known_kinds().values():   # (without a name, when only one machine could do it: both hands busy at a NanoDrop)
+        mine = [k for k in known if k.kind == kind.id] if kind.bare else []
         if len(mine) == 1:
-            for pattern, action in forms:
+            for pattern, action in kind.bare:
                 if _compiled(pattern).fullmatch(said):
                     return commands.Command("machine_act", label=mine[0].id, text=action)
     for machine in known:
@@ -491,6 +475,8 @@ def parse(text: str) -> commands.Command | None:
             for pattern, action in _act_forms(esc, machine.kind):
                 if _compiled(pattern).fullmatch(said):
                     return commands.Command("machine_act", label=machine.id, text=action)
+            if known_kinds()[machine.kind].has_panel and _compiled(_stop_forms(esc)).fullmatch(said):
+                return commands.Command("machine_act", label=machine.id, text="cancel")
             if machine.kind in PRINTERS:   # (any printer: one that may not start prints says so, not the model)
                 for pattern in _start_forms(esc):
                     hit = _compiled(pattern).fullmatch(said)
@@ -514,8 +500,6 @@ _ASKED = (r"(?:home|park|calibrate|level|zero|tare|reset|restart|reboot|power cy
           r"heat|preheat|cool|set|change|update|shake|clean|flush|purge|prime)(?: up| down| on| off)?"
           rf"(?:(?! (?:with|by|from|to) )(?: (?!{_NO_ACT})\S+){{1,6}} (?:on|in|at|with))? (?:the |my )?"
           rf"(?P<name>NAMES)(?:'s|s|')?(?: (?!{_NO_ACT})\S+){{0,5}}")
-_ITS_ACTS = {"opentrons": r"\blights?\b", "prusalink": r"\bpause\b", "elegoo": r"\bpause\b",
-             "nanodrop": r"\bblank|\bmeasur"}
 
 
 def cannot(text: str) -> commands.Command | None:
@@ -534,7 +518,7 @@ def cannot(text: str) -> commands.Command | None:
             whose.setdefault(name, m)
     names = "|".join(re.escape(name) for name in sorted(whose, key=len, reverse=True))
     hit = re.fullmatch(_ASKED.replace("NAMES", names), said)
-    if hit is None or re.search(_ITS_ACTS.get(whose[hit["name"]].kind, "(?!)"), said):
+    if hit is None or re.search(known_kinds()[whose[hit["name"]].kind].its_words, said):
         return None
     return commands.Command("machine_can", label=whose[hit["name"]].id, text="asked")
 
@@ -711,13 +695,12 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
     for m in known:
         # (an act is offered only where a yes would get it done: never on a machine Puck may only look at, nor while
         # it stands down -- the review found both offered, then refused after the yes)
+        says = known_kinds()[m.kind].says
         for pattern, action in _act_forms(_MARK, m.kind) if acting and m.may("act") else []:
-            hit = _slotted(pattern).fullmatch(said) if action in _SAID_BEFORE else None   # (not "cancel": no act)
+            hit = _slotted(pattern).fullmatch(said) if action in says else None   # (not "cancel": no act)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
-                offer = _SAID_BEFORE[action].format(m.called).removesuffix(".")
-                offer = (offer.replace("Turning", "turn").replace("Pausing", "pause").replace("Blanking", "blank")
-                         .replace("Measuring", "measure"))
-                found.setdefault(m.id, (commands.Command("machine_act", label=m.id, text=action), offer))
+                found.setdefault(m.id, (commands.Command("machine_act", label=m.id, text=action),
+                                        says[action][1].format(m.called)))
         for pattern in _status_forms(_MARK, m.kind):
             hit = _slotted(pattern).fullmatch(said)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
@@ -768,13 +751,11 @@ class Reading:
     state: str = ""
     job: str = ""
     percent: int | None = None
+    detail: dict | None = None   # an act's: what came of it in figures, for the dashboard's tab for the machine (panel.py)
 
 
 def _adapter(kind: str):
-    from . import computers, instruments, nanodrop
-    return {"opentrons": instruments.OT2, "prusalink": instruments.PRUSA, "elegoo": instruments.ELEGOO,
-            "reshape": instruments.RESHAPE, "nanodrop": nanodrop.NANODROP, "computer": computers.COMPUTER,
-            "box": computers.BOX}[kind]
+    return known_kinds()[kind].adapter
 
 
 async def status(m: Machine, quiet: bool = False) -> Reading:
@@ -873,11 +854,12 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
     if cmd.kind == "stand_down":
         stand_down(True)
         log.info("standing down: no machine acts until stand up")
-        stopped = call_off()   # (a print on its way to a printer)
+        stopped = call_off(), stop_jobs()   # (a print on its way to a printer; a measurement, a block being heated)
         yield ("Standing down. I won't act on any machine, or draft any skill, until you say stand up. I'll still "
                "tell you how they are.")
-        async for line in stopped:
-            yield line
+        for told in stopped:
+            async for line in told:
+                yield line
         return
     if cmd.kind == "stand_up":
         was = standing_down()
@@ -892,6 +874,10 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
         except Unreadable:
             yield "I can't read the list of your machines, so I can't reach any. There's a mistake in that file."
             return
+    if cmd.kind == "machine_all" and "puck net" in cmd.text:
+        for line in _net_lines(known, explained=cmd.text != "puck net"):
+            yield line
+        return
     if cmd.kind == "machine_all":
         which = cmd.text
         chosen = [m for m in known if which == "machines" or
@@ -983,32 +969,44 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
             yield line
 
 
-# What Puck can do with a machine, by its kind and what it may do (scopes): never more than the adapters do.
-_KIND_SAID = {"opentrons": "your OT-2", "prusalink": "your Prusa printer", "elegoo": "your resin printer",
-              "reshape": "your incubator", "nanodrop": "your NanoDrop", "computer": "a computer of yours",
-              "box": "the box I run on"}
-_CAN_READ = {"opentrons": "check how it is and what it ran last", "prusalink": "check how it is and how far along a print is",
-             "elegoo": "check how it is and how far along a print is", "reshape": "check how it is",
-             "nanodrop": "check that it's plugged in and when it was blanked",
-             "computer": "check how busy it is", "box": "check how busy it is"}
-_CAN_ACT = {"opentrons": "switch its deck lights", "prusalink": "pause a print", "elegoo": "pause a print",
-            "nanodrop": "blank it, and measure DNA, RNA or single-stranded DNA on it"}
-_NEVER = {"opentrons": "I don't start runs on it.", "prusalink": "I don't start prints.", "elegoo": "I don't start prints."}
-_CAN_START = {"prusalink": "start a print you put in its queue, once you tell me the bed is clear"}
+def _net_lines(known: list[Machine], explained: bool = False) -> list[str]:
+    """The Puck net out loud: each stick, and what is on it. explained: what it is, first."""
+    from ..situation import listed
+    from . import sticks
+    names, there = sorted(sticks.stick_keys()), {s["stick"]: s for s in sticks.status()}
+    out = ["The Puck net is my sticks: small boards beside instruments that aren't on any network, passing each one's USB "
+           "or Ethernet to me."] if explained else []
+    if not names:
+        return [*out, "There's no stick on the Puck net yet."]
+    if len(names) > 1:
+        away = len(names) - len(there)
+        out.append(f"The Puck net has {len(names)} sticks" + (f", and {away} of them {'is' if away == 1 else 'are'} away."
+                                                              if away else ", all connected."))
+    # (the ones that are there first, and what doesn't fit is only counted)
+    for name in sorted(names, key=lambda n: n not in there)[:MOST_TOLD]:
+        who = f"The {name} stick"
+        if name not in there:
+            out.append(f"{who} isn't connected.")
+            continue
+        on = sticks.on_it(there[name], known)
+        out.append(f"{who} has {listed(on)} on it." if on else f"{who} is connected, with nothing plugged into it.")
+    if len(names) > MOST_TOLD:
+        out.append(f"And {len(names) - MOST_TOLD} more.")
+    return out
 
 
 def can_say(m: Machine) -> str:
     """"Jacques is your OT-2: I can check how it is and what it ran last, and switch its deck lights. I don't start
-    runs on it." From its kind and its scopes: what the adapters (instruments.py) really do."""
-    what = _KIND_SAID.get(m.kind, "one of your machines")
-    can = _CAN_READ.get(m.kind, "check how it is")
-    if m.may("act") and m.kind in _CAN_ACT:
-        can += f", and {_CAN_ACT[m.kind]}"
-    starts = m.may("start") and m.kind in _CAN_START
+    runs on it." From its kind (kinds.py) and its scopes: never more than its driver really does."""
+    k = known_kinds()[m.kind]
+    can = k.reads
+    if m.may("act") and k.acts:
+        can += f", and {k.acts}"
+    starts = m.may("start") and k.starts
     if starts:
-        can += f", and {_CAN_START[m.kind]}"
-    never = "" if starts else _NEVER.get(m.kind, "")
-    return f"{m.called[0].upper()}{m.called[1:]} is {what}: I can {can}." + (f" {never}" if never else "")
+        can += f", and {k.starts}"
+    never = "" if starts else k.never
+    return f"{m.called[0].upper()}{m.called[1:]} is {k.said}: I can {can}." + (f" {never}" if never else "")
 
 
 class Act:
@@ -1017,8 +1015,10 @@ class Act:
     It was the reply's own until a review (2026-12-22): "Pausing the print on the Prusa", another printer's alert in the
     second and a half before it was done, or the watch out of range -- and no pause, nor a word of it. What cuts a reply
     short has nothing to do with the act: what was announced is done, and if it doesn't go as asked, whoever asked is
-    told (unheard). Only a stop the person means ends it, before it has begun (stop) -- and a print's start for as long
-    as its file is going up (called_off): a minute or two, in which they see the last part still on the plate."""
+    told (unheard). Only a stop the person means ends it: before it has begun (stop), while a print's file is going up
+    (called_off: a minute or two, in which they see the last part still on the plate), or between two steps of what a
+    driver does as a job (panel.CALLED_OFF): a NanoDrop flashed its lamp to the end of a blank that had been tapped away
+    (the review of 2026-12-23)."""
 
     def __init__(self, m: Machine, what: str, do, job=None) -> None:
         self.m, self.what = m, what          # (what: as it goes on after "You asked me to")
@@ -1062,6 +1062,8 @@ class Act:
             self.begun.set()
             return
         self.begun.set()
+        from .panel import CALLED_OFF
+        CALLED_OFF.set(self._stopped.is_set)   # (in this task of its own, and the thread its driver works in)
         try:
             self.reading = await do()
         except Exception:  # noqa: BLE001 -- (never without an end: somebody may be waiting for what came of it)
@@ -1138,6 +1140,32 @@ def call_off(mid: str = "") -> AsyncIterator[str]:
     return lines()
 
 
+def under_way(mid: str = "") -> bool:
+    """Is Puck in the middle of something on this machine, or on any: a job, or a print on its way to it?"""
+    from . import panel
+    return any(mid in ("", act.m.id) for act in _STARTS.values()) or any(mid in ("", job.machine) for job in panel.going())
+
+
+def stop_jobs(by: str = "", mid: str = "") -> AsyncIterator[str]:
+    """Stops what is being done on any machine, or on this one, between two of its steps (panel.Job), now; what to say of
+    it: nothing, with nothing under way. by: only what was asked for so ("voice")."""
+    from . import panel
+    jobs = [job for job in panel.going(by) if mid in ("", job.machine)]
+    for job in jobs:
+        job.stop()
+
+    async def lines() -> AsyncIterator[str]:
+        for job in jobs:
+            m = next((k for k in read() if k.id == job.machine), None)
+            who = m.said if m is not None else "It"
+            if await panel.over(job, STOPS_IN_S):
+                yield job.reading.lines[0] if job.by == "voice" else f"{who} has stopped." if job.stopped else \
+                    f"{who} was done already."
+            else:
+                yield f"{who} hasn't stopped yet. Look at it."
+    return lines()
+
+
 def stopping(act: Act) -> AsyncIterator[str]:
     """Stops an act they want stopped, now; what to say of it. With a file on its way to a printer, what that came to
     takes a few seconds' look at the printer."""
@@ -1176,12 +1204,6 @@ def _announcing(act: Act, doing):
             act.stop()
 
 
-_SAID_BEFORE = {"lights_on": "Turning on {}'s lights.", "lights_off": "Turning off {}'s lights.",
-                "pause": "Pausing the print on {}.", "blank": "Blanking {}.", "measure": "Measuring DNA on {}.",
-                "measure_rna": "Measuring RNA on {}.", "measure_ssdna": "Measuring single-stranded DNA on {}.",
-                "clean": "Checking whether {} is clean."}
-
-
 def _which(ask_which, cmd: commands.Command, names: dict[str, str]) -> None:
     """Puck asks "Which one?": the answer is this command again, for what the name they say stands for (speak). "The
     Prusa." went to the language model, which can pause nothing, and the print went on (a review, 2026-12-22)."""
@@ -1194,6 +1216,14 @@ def _which(ask_which, cmd: commands.Command, names: dict[str, str]) -> None:
 async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, show=None,
                doing=None, heard=None, ask_which=None) -> AsyncIterator[str]:
     under_way = [a for a in _STARTS.values() if m is None or a.m.id == m.id]
+    if cmd.text == "cancel" and m is not None and m.kind not in PRINTERS:   # "stop the NanoDrop": whoever asked for it
+        stopped = False
+        async for line in stop_jobs(mid=m.id):
+            stopped = True
+            yield line
+        if not stopped:
+            yield f"I'm not doing anything on {m.called} just now, so there's nothing to stop."
+        return
     if cmd.text == "cancel":   # "cancel the print": one whose file is still going up. (One that prints is only paused.)
         async for line in call_off(m.id if m is not None else ""):
             yield line
@@ -1278,7 +1308,7 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
         return reading
     act = Act(m, f"pause the print on {m.called}" if action == "pause" else action, do)
     with _announcing(act, doing):   # (said before it is done, with a moment to say "stop" in: Act)
-        yield _SAID_BEFORE.get(action, "Doing that on {}.").format(m.called)
+        yield known_kinds()[m.kind].says.get(action, ("Doing that on {}.",))[0].format(m.called)
         if heard is not None:
             await heard()
         act.announced.set()

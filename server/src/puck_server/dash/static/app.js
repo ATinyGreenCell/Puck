@@ -74,7 +74,7 @@ function dots(share, n = 20, kind = '') {
 const chip = (words, kind = '') => h('span', { class: `chip ${kind}` }, words);
 
 // ── talking to Puck ──
-class Refused extends Error { constructor(status, message) { super(message); this.status = status; } }
+class Refused extends Error { constructor(status, message, data) { super(message); this.status = status; this.data = data || {}; } }
 async function call(method, path, body) {
   const init = { method, credentials: 'same-origin', headers: {} };
   if (method !== 'GET') { init.headers['X-Puck'] = '1'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
@@ -85,7 +85,7 @@ async function call(method, path, body) {
   // (`tailscale serve` is there when Puck isn't, and answers for it: a 502 with nothing in it, which Puck never said)
   if (!data && r.status >= 502 && r.status <= 504) throw new Refused(0, "Puck isn't answering: is it restarting?");
   if (r.status === 401 && path !== '/api/v1/login') { signedOut(); throw new Refused(401, 'sign in'); }
-  if (!r.ok) throw new Refused(r.status, (data && data.error) || `Puck said ${r.status}`);
+  if (!r.ok) throw new Refused(r.status, (data && data.error) || `Puck said ${r.status}`, data);
   return data;
 }
 const get = (path) => call('GET', path);
@@ -155,8 +155,8 @@ function sure(label, warning, act, kind = 'small') {
   });
   return b;
 }
-function switchFor(on, onchange, kind = '') {
-  const s = h('button', { class: `switch ${kind}`, role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false' });
+function switchFor(on, onchange) {
+  const s = h('button', { class: 'switch', role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false' });
   s.addEventListener('click', () => onchange(s.getAttribute('aria-checked') !== 'true', s));
   return s;
 }
@@ -350,13 +350,29 @@ const PLACES = [['overview', 'Overview'], ['conversations', 'Conversations'], ['
   ['voice', 'Voice'], ['machines', 'Machines'], ['puck', "Puck's own"], ['todo', 'To-do'], ['logs', 'Log'], ['nightly', 'Nightly']];
 let stopView = null, signed = null, waitingFixes = 0;
 const app = document.getElementById('app');
+// The machines with a tab of their own, before the readings they take: whichever of them has a panel (machines/panel.py).
+let panels = [], panelsAt = 0;
+const places = () => PLACES.flatMap((p) => (p[0] === 'readings' ? [...panels.map((m) => [`machine/${m.id}`, m.title]), p] : [p]));
 
+function drawNav(nav, here) {
+  fill(nav, places().map(([id, name]) => h('button', {
+    type: 'button', class: id === here ? 'here' : '', 'data-place': id, onclick: () => { location.hash = `#/${id}`; } },
+    name, id === 'puck' && waitingFixes ? h('span', { class: 'count', title: 'fixes waiting for the watch', text: waitingFixes }) : null)));
+  const at = $('.here', nav);   // (on a phone there is room for three or four of them: the one you are on is one of those)
+  if (at) requestAnimationFrame(() => at.scrollIntoView({ block: 'nearest', inline: 'center' }));
+}
 function frame(here) {
   clear(app);
   const mini = h('canvas', { 'aria-hidden': 'true' });
-  const nav = h('nav', { 'aria-label': 'Places' }, PLACES.map(([id, name]) => h('button', {
-    type: 'button', class: id === here ? 'here' : '', 'data-place': id, onclick: () => { location.hash = `#/${id}`; } },
-    name, id === 'puck' && waitingFixes ? h('span', { class: 'count', title: 'fixes waiting for the watch', text: waitingFixes }) : null)));
+  const nav = h('nav', { 'aria-label': 'Places' });
+  drawNav(nav, here);
+  if (Date.now() - panelsAt > 30000) {
+    panelsAt = Date.now();
+    get('/api/v1/panels').then((r) => {
+      const had = JSON.stringify(panels); panels = r.panels;
+      if (JSON.stringify(panels) !== had && nav.isConnected) drawNav(nav, here);
+    }).catch(() => { panelsAt = 0; });
+  }
   const main = h('main');
   app.append(h('header', { class: 'top' }, mini, h('div', { class: 'brand' }, 'Puck', h('small', { text: 'dashboard' })),
     h('div', { class: 'spacer' }), h('button', { class: 'btn quiet small', type: 'button', onclick: signOut }, 'Sign out')), nav, main);
@@ -364,7 +380,8 @@ function frame(here) {
   return main;
 }
 
-async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } drafts.clear(); signedOut(); }
+async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } leave(); }
+const leave = () => { drafts.clear(); bench.clear(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
 function signedOut() {   // (by Puck, a sign-in that ran out: what was being written is there again after the next one)
   signed = false;
   if (stopView) { stopView(); stopView = null; }
@@ -392,7 +409,7 @@ async function route() {
   if (signed === null) {
     try { await get('/api/v1/whoami'); signed = true; } catch (e) { if (e.status === 401) return; signed = true; }
   }
-  const main = frame(view);
+  const main = frame(view === 'machine' ? `machine/${rest[0] || ''}` : view);
   // (a link with a broken escape in it, "#/notebook/%E0%A4%A", threw here and left the page empty: it is taken as it
   // is, and the view says what it makes of it -- the audit, 2026-12-21)
   const words = (part) => { try { return decodeURIComponent(part); } catch (e) { return part; } };
@@ -820,8 +837,8 @@ function settingsView(main) {
       fill(doors, h('h2', { text: 'Who can come in' }), h('p', { class: 'small dim', text: 'The token, and these browsers signed in with it.' }),
         ss.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, x.agent || 'a browser', h('div', { class: 'tiny dim', text: `since ${when(x.made)} · seen ${when(x.seen)}` })))),
         h('div', { class: 'split', style: { 'margin-top': '8px' } },
-          sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) { drafts.clear(); signedOut(); } }),
-          sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) { drafts.clear(); signedOut(); } }, 'small amber')));
+          sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) leave(); }),
+          sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) leave(); }, 'small amber')));
     } catch (e) { fail(doors, e); }
   }
   function tunableView(t) {
@@ -868,23 +885,24 @@ function machinesView(main) {
   async function load(fresh) {
     try {
       const m = await get('/api/v1/machines'); machines = m.machines;
-      const sw = switchFor(m.standing_down, async (on) => {
-        const r = await doing(null, () => post('/api/v1/machines/stand-down', { on }), on ? 'Puck stands down: it acts on none of your machines.' : 'Puck may act on your machines again.');
+      const sw = switchFor(!m.standing_down, async (may) => {   // on: it may (it was the other way round, "Puck may act on them" beside a switch that was off)
+        const r = await doing(null, () => post('/api/v1/machines/stand-down', { on: !may }), may ? 'Puck may act on your machines again.' : 'Puck stands down: it acts on none of your machines.');
         if (r) stand(r.standing_down);
-      }, 'amber');
+      });
       const title = h('h2'), says = h('div', { class: 'small dim' });
       const stand = (down) => {   // (all three by what Puck answered: only the switch was, under a heading that said the opposite)
-        sw.setAttribute('aria-checked', down ? 'true' : 'false');
-        title.textContent = down ? 'Standing down' : 'Puck may act on them';
-        says.textContent = down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run, and nothing from this page.';
+        sw.setAttribute('aria-checked', down ? 'false' : 'true');
+        title.textContent = down ? 'Standing down' : 'Puck may act on them'; title.className = down ? 'amber' : '';
+        says.textContent = down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run. A machine with a tab of its own is worked from there.';
       };
       stand(m.standing_down);
       const ask = h('button', { class: 'btn small', type: 'button' }, 'Ask them again');
       ask.addEventListener('click', () => readings(true, ask));
       fill(top, h('div', { class: 'split' }, h('div', { class: 'grow' }, title, says), sw),
         h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow tiny faint', text: 'Each machine is asked when this page opens, at most once a minute.' }), ask),
-        (m.sticks || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Puck sticks connected now' }),
-          m.sticks.map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${s.stick} stick · ${s.fw || '?'} · ${(s.devices || []).map((d) => d.product || d.dev).join(', ') || 'nothing plugged in'}` })))) : null,
+        (m.sticks || []).length + (m.sticks_away || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'The Puck net: the sticks beside your instruments' }),
+          (m.sticks || []).map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${s.stick} · ${s.on_it.join(', ') || 'nothing plugged in'}` }), h('div', { class: 'tiny faint', text: [s.fw || '?', s.ethernet].filter(Boolean).join(' · ') }))),
+          (m.sticks_away || []).map((n) => h('div', { class: 'row dot off' }, h('div', { class: 'grow', text: `${n} · not connected` })))) : null,
         (m.prints_waiting || []).length ? h('div', { style: { 'margin-top': '10px' } }, h('div', { class: 'tiny faint', text: 'Waiting to print: say "print it on the Prusa" on your watch' }),
           m.prints_waiting.map((p) => h('div', { class: 'row dot' }, h('div', { class: 'grow', text: `${p.called} · ${p.minutes ?? '?'} min · ${p.grams != null ? Math.round(p.grams) : '?'} g ${p.material || ''} · for ${p.printer || 'any printer that may start prints'}` })))) : null,
         (m.prints_in_doubt || []).map((p) => h('div', { class: 'row dot warn' }, h('div', { class: 'grow', text: `${p.called} · sent ${when(p.sent)}, and nobody can say whether it started: look at the printer. Asked for by name, Puck sends it again` }))));
@@ -895,7 +913,8 @@ function machinesView(main) {
   function draw(state) {
     fill(list, machines.length ? machines.map((m) => {
       const r = state[m.id];
-      return h('section', { class: `card${r && !r.ok ? ' warn' : ''}` }, h('div', { class: 'split' }, h('h2', { class: 'grow', text: m.called }), chip(m.kind, 'plain')),
+      return h('section', { class: `card${r && !r.ok ? ' warn' : ''}` }, h('div', { class: 'split' }, h('h2', { class: 'grow', text: m.called }),
+        m.panel ? h('a', { class: 'btn small', href: `#/machine/${encodeURIComponent(m.id)}` }, 'Its tab') : null, chip(m.kind, 'plain')),
         h('div', { class: 'tiny faint', text: `${m.address || 'here'} · may ${m.scopes.join(' and ')} · ${m.names.slice(0, 4).join(', ')}` }),
         r ? h('div', { style: { 'margin-top': '8px' } }, r.lines.map((l) => h('div', { class: `row dot${r.ok ? (r.busy ? ' warn' : '') : ' bad'}` }, h('div', { class: 'grow', text: l }))), r.trouble ? h('p', { class: 'amber small', text: r.trouble }) : null) :
           h('p', { class: 'dim small', text: 'Asking…' }));
@@ -906,6 +925,254 @@ function machinesView(main) {
     if (r) draw(Object.fromEntries(r.machines.map((x) => [x.id, x])));
   }
   load(false);
+}
+
+// ── a machine's own tab: how it is, what can be asked of it, and what came of it ──
+// Nothing here knows any machine: it draws what the machine's panel says (machines/panel.py), so the next instrument that
+// Puck learns to work has a tab by itself.
+const bench = new Map();   // "machine control" -> {setting: value}, as they were left: in this page's memory only
+// machine -> {job, control, given}: what was last asked of it from here. (Not in its view: one left while a sample was
+// measured had the next sample kept under the same name.)
+const askedOf = new Map();
+const usedUp = (words) => {   // a name that ends in a number goes on to the next; any other has been used
+  const m = /^(|.*[^\d.:/])(\d+)$/.exec(words.trim());
+  return m ? m[1] + String(Number(m[2]) + 1).padStart(m[2].length, '0') : '';
+};
+
+function machineView(main, [id = '']) {
+  const at = `/api/v1/machines/${encodeURIComponent(id)}`;
+  const name = h('h1', { text: (panels.find((m) => m.id === id) || {}).title || 'Machine' });
+  const chips = h('div', { class: 'chips' }), wrong = h('section', { class: 'card warn' }), asks = h('div', { class: 'stack' });
+  const facts = h('div', { class: 'facts' }), kept = card(null), others = card(null);
+  // What is being done, or was done last. Its parts stay the same ones while it goes on: a touch on Stop that began before
+  // the page was drawn again and ended after it would have touched nothing.
+  const head = h('div', { class: 'grow' }), stop = h('button', { class: 'btn amber', type: 'button', hidden: true }, 'Stop');
+  const bar = dots(0, 24, 'run'), took = h('div', { class: 'tiny faint' }), far = h('div', { 'aria-live': 'off' }, bar, took), canvas = h('canvas', { class: 'spectrum', hidden: true, 'aria-label': 'what it measured' });
+  const readout = h('div', { class: 'tiny dim readout' }), more = h('div');
+  const result = h('section', { class: 'card result' }, h('div', { class: 'split head' }, head, stop), far, canvas, readout, more);
+  const below = h('div', { class: 'grid' }, others, facts);   // (what it is there for, what came of it, then the rest: on a phone too)
+  addTo(main, h('div', { class: 'split machine' }, name, chips), h('div', { class: 'stack' }, wrong,
+    h('div', { class: 'cols bench' }, asks, h('div', { class: 'stack' }, result, kept)), below));
+
+  let now = null, job = null, looked = false, gone = false, following = null, asking = false, chart = null, curve = null, list = [];
+  const drawn = {}, uses = [];
+  const once = (what, value, draw) => { const v = JSON.stringify(value); if (drawn[what] !== v) { drawn[what] = v; draw(); } };
+  // What says how long ago something was goes on saying it right, and nothing else is drawn again for that.
+  const ages = new Map();
+  const aged = (el, words) => { ages.set(el, words); el.textContent = words(); return el; };
+  const age = () => { for (const [el, words] of ages) if (!el.isConnected) ages.delete(el); else if (el.textContent !== words()) el.textContent = words(); };
+
+  // -- what can be asked --
+  const valuesOf = (c) => {
+    const key = `${id} ${c.id}`;
+    if (!bench.has(key)) bench.set(key, {});
+    const values = bench.get(key);   // (with a setting that is new since: Puck may have been updated under an open page)
+    for (const f of c.fields) if (!f.hidden && !(f.id in values)) values[f.id] = f.type === 'switch' ? !!f.value : String(f.value ?? '');
+    return values;
+  };
+  const applies = (c, f, values) => {
+    if (!f.when) return true;
+    const other = c.fields.find((x) => x.id === f.when.field);
+    return !!other && applies(c, other, values) && f.when.is.includes(values[other.id]);
+  };
+  const given = (c) => { const v = valuesOf(c); return Object.fromEntries(c.fields.filter((f) => !f.hidden && applies(c, f, v)).map((f) => [f.id, v[f.id]])); };
+
+  function setting(c, f, values, changed) {   // one of a control's settings, and where its value is put when it is used up
+    const set = (v) => { values[f.id] = v; changed(); };
+    let put = () => {}, own;
+    if (f.type === 'choice') {
+      const about = h('div', { class: 'tiny faint about' });
+      const row = h('div', { class: 'pills', role: 'radiogroup', 'aria-label': f.label }, f.choices.map((x) => h('button', {
+        class: 'btn small', type: 'button', role: 'radio', 'data-choice': x.id, onclick: () => { set(x.id); light(); } }, x.label)));
+      const light = () => {
+        for (const b of row.children) { const on = b.dataset.choice === values[f.id]; b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); }
+        about.textContent = (f.choices.find((x) => x.id === values[f.id]) || {}).about || '';
+      };
+      light();
+      own = [row, about];
+    } else if (f.type === 'switch') {
+      own = switchFor(values[f.id], (on, el) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); set(on); });
+    } else {
+      const box = h('input', { type: 'text', inputmode: f.type === 'text' ? null : 'decimal', placeholder: f.hint, maxlength: f.most || 200,
+        'aria-label': f.label, autocomplete: 'off', spellcheck: 'false' });
+      box.value = values[f.id];
+      box.addEventListener('input', () => set(box.value));
+      put = (v) => { values[f.id] = v; box.value = v; };
+      own = f.unit ? h('div', { class: 'split unit' }, h('div', { class: 'grow' }, box), h('span', { class: 'small dim', text: f.unit })) : box;
+    }
+    return { f, put, el: h('div', { class: 'setting', 'data-setting': f.id }, h('div', { class: 'small dim', text: f.label }), own) };
+  }
+
+  function drawAsks(controls) {
+    uses.length = 0;
+    const one = (c) => {
+      const values = valuesOf(c), its = [];
+      const fit = () => { for (const x of its) x.el.hidden = !applies(c, x.f, values); };
+      for (const f of c.fields) if (!f.hidden) its.push(setting(c, f, values, fit));
+      fit();
+      const kind = c.main ? 'big' : 'small', why = h('div', { class: 'small amber' });
+      const words = c.press || c.label;
+      const button = c.sure ? sure(words, c.sure, (b) => ask(c, b), kind) : h('button', { class: `btn ${kind}`, type: 'button', onclick: () => ask(c, button) }, words);
+      button.dataset.do = c.id;
+      uses.push({ c, button, why, its });
+      return { its: its.map((x) => x.el), button, why };
+    };
+    const main = controls.filter((c) => c.main), rest = controls.filter((c) => !c.main);
+    fill(asks, main.map((c) => { const p = one(c); return h('section', { class: 'card' }, h('h2', { text: c.label }), p.its, p.button, p.why, h('p', { class: 'tiny faint', text: c.about })); }));
+    fill(others, rest.length ? h('h2', { text: main.length ? 'What else it can do' : 'What it can do' }) : null, rest.map((c) => {
+      const p = one(c);
+      return h('div', { class: 'row' }, h('div', { class: 'grow' }, h('div', { text: c.label }), h('div', { class: 'tiny faint', text: c.about }), p.its, p.why), p.button);
+    }));
+  }
+  function able() {   // which of its buttons can be used just now, and why not
+    const busy = !!job && !job.over;
+    for (const u of uses) {
+      const why = now ? now.why_not || (now.now.here ? now.now.why_not[u.c.id] || '' : now.now.trouble) : '';
+      u.button.disabled = busy || !!why;
+      u.button.classList.toggle('busy', busy && job.do === u.c.id);
+      u.why.textContent = !busy && now && !now.why_not && now.now.here ? why : '';   // (what holds for all of them is said once, above)
+    }
+  }
+  async function ask(c, button, withThis) {
+    const with_ = withThis || given(c);
+    const r = await doing(button, () => post(`${at}/do`, { do: c.id, with: with_, ...(c.sure ? { sure: true } : {}) }), null, () => look());
+    if (!r) { able(); return; }
+    askedOf.set(id, { job: r.job.id, control: c.id, given: with_ });
+    follow(r.job);
+    result.scrollIntoView({ block: matchMedia('(max-width: 760px)').matches ? 'start' : 'nearest', behavior: 'smooth' });
+  }
+
+  // -- what is being done, and what came of it --
+  stop.addEventListener('click', async () => {
+    if (job && !job.over) { stop.disabled = true; try { await post(`${at}/stop`, { job: job.id }); toast('Stopping it, between two of its steps.'); } catch (e) { stop.disabled = false; toast(e.message, 'amber'); } }
+  });
+  const plain = (words) => String(words || '').split(/\s+/).filter(Boolean).join(' ');   // (as Puck takes a name)
+  function usedName(j) {   // what was asked for from here is done: the name it had goes on to the next
+    const asked = askedOf.get(id), c = asked && now && now.controls.find((x) => x.id === asked.control);
+    if (!c || asked.job !== j.id) return;
+    askedOf.delete(id);
+    const values = valuesOf(c);
+    if (j.ok) for (const f of c.fields) if (f.counts_up && plain(values[f.id]) === plain(asked.given[f.id])) {
+      values[f.id] = usedUp(values[f.id] || '');
+      for (const u of uses) if (u.c.id === c.id) for (const x of u.its) if (x.f.id === f.id) x.put(values[f.id]);
+    }
+  }
+  function follow(j) {
+    if (gone) return;   // (an answer that came after the page was left)
+    if (j && job && j.id === job.id && job.over && !j.over) return;   // (an answer that was overtaken by a later one)
+    if (!j && job) {   // (Puck has started again, and knows of none)
+      if (job.over) { able(); return; }
+      j = { ...job, over: true, ok: false, stopped: false, detail: null, lines: ['Puck started again in the middle of that, so what came of it isn\'t known. Look at the machine.'] };
+    }
+    const ended = j && j.over && (!job || job.id !== j.id || !job.over), first = !looked;
+    job = j; looked = true;
+    once('job', j, drawResult);
+    if (j && !j.over && !following) following = every(350, async () => {
+      if (asking) return;
+      asking = true;
+      try {
+        const r = await get(`${at}/job`);
+        follow(r.job); trouble();
+      } catch (e) { trouble(e); } finally { asking = false; }
+    });
+    if (following && (!j || j.over)) { following(); following = null; }
+    if (ended) usedName(j);
+    if (ended && !first) { look(); readings(); }
+    able();
+  }
+  function drawResult() {
+    const j = job, d = (j && j.over && j.detail) || {};
+    ages.delete(took);
+    stop.hidden = bar.hidden = !j || j.over;
+    if (j && !j.over) stop.disabled = j.stopping;
+    if (!j) { fill(head, h('p', { class: 'dim', text: 'Nothing asked of it since Puck started.' })); fill(took); fill(more); show(null); return; }
+    const sample = j.with && j.with.sample, who = j.by === 'the dashboard' ? null : `asked for by ${j.by}`;
+    if (!j.over) {
+      fill(head, h('h2', { text: `${j.label}${sample ? ` · ${sample}` : ''}` }), h('div', { class: 'small dim', text: j.stopping ? 'Stopping…' : j.step || 'Starting' }));
+      // (the same dots all along: only the ones that light up now do so in white, and the one it is at breathes)
+      const lit = Math.floor(j.share * bar.children.length);
+      [...bar.children].forEach((dot, i) => { dot.classList.toggle('lit', i < lit); dot.classList.toggle('now', i === lit); });
+      took.textContent = [`${Math.round(j.took_s)} s`, who].filter(Boolean).join(' · ');
+      fill(more); show(j.so_far && j.so_far.curve);
+      return;
+    }
+    fill(head, h('h2', { text: d.title || j.label }), d.value ? h('div', { class: 'value' }, d.value, h('small', { text: d.unit || '' })) : null);
+    aged(took, () => [when(j.began + j.took_s), `took ${Math.round(j.took_s)} s`, who].filter(Boolean).join(' · '));
+    const again = d.again && now && now.controls.find((c) => c.id === j.do);
+    fill(more, (d.lines || j.lines).map((l) => h('p', { class: j.ok ? 'small' : 'amber', text: l })), (d.notes || []).map((n) => h('p', { class: 'amber', text: n })),
+      (d.rows || []).length ? kv(...d.rows.flat()) : null,
+      again || d.reading ? h('div', { class: 'split', style: { 'margin-top': '10px' } },
+        again ? h('button', { class: 'btn amber', type: 'button', onclick: (e) => ask(again, e.target, { ...j.with, ...d.again.with }) }, d.again.label) : null,
+        d.reading ? h('a', { class: 'btn small', href: `#/readings/${d.reading}` }, 'With the other readings') : null) : null);
+    show(d.curve);
+  }
+  function show(c) { curve = c && c.y && c.y.length > 1 ? c : null; canvas.hidden = !curve; readout.textContent = ''; draw(); }
+  function draw() {
+    chart = curve ? spectrumChart(canvas, [{ ...curve, rgb: SERIES[0] }], curve.marks || []) : null;
+    for (const c of facts.querySelectorAll('canvas')) if (c.points) spectrumChart(c, [{ x0: 0, dx: 1, y: c.points, rgb: SERIES[0] }], []);
+  }
+  const point = (e) => {
+    if (!chart || !curve) return;
+    const nm = chart.at(e.offsetX); if (nm < chart.x0 || nm > chart.x1) return;
+    const v = curve.y[Math.max(0, Math.min(curve.y.length - 1, Math.round((nm - curve.x0) / curve.dx)))];
+    readout.textContent = `${Math.round(nm)} ${curve.x || 'nm'} · ${curve.what ? `${Math.abs(v) < 100 ? v.toFixed(1) : Math.round(v)} · ${curve.what}` : `${v.toFixed(3)} · absorbance over 10 mm`}`;
+  };
+  canvas.addEventListener('pointermove', point); canvas.addEventListener('pointerdown', point);
+  canvas.addEventListener('pointerleave', () => { readout.textContent = ''; });
+
+  // -- what it has measured --
+  function drawKept() {
+    if (!list.length) { clear(kept); return; }
+    const copy = h('button', { class: 'btn quiet small', type: 'button' }, 'Copy as a table');
+    copy.addEventListener('click', () => doing(copy, async () => {
+      if (!navigator.clipboard) throw new Error('This browser only copies from a page it trusts (https, or this computer).');
+      const cells = list.map((r) => [`${r.day} ${r.time}`, r.sample, kindOf(r), ...cameTo(r, true), r.r280 != null ? r.r280.toFixed(2) : '', r.r230 != null ? r.r230.toFixed(2) : '', r.read_at]);
+      await navigator.clipboard.writeText([['when', 'sample', 'as', 'value', 'unit', '260/280', '260/230', 'read at'], ...cells].map((row) => row.join('\t')).join('\n') + '\n');
+    }, `${list.length} readings copied: paste them into a sheet.`));
+    fill(kept, h('div', { class: 'split' }, h('h2', { class: 'grow', text: 'What it measured last' }), copy), list.map((r) => {
+      const [value, unit] = cameTo(r);
+      return h('div', { class: `row dot${r.notes.length ? ' warn' : ''}` }, h('div', { class: 'grow' },
+        h('div', {}, h('a', { class: 'plain', href: `#/readings/${r.id}` }, h('b', { text: value }), h('span', { class: 'small dim', text: `${unit ? ` ${unit}` : ''} ${kindOf(r)}` })), r.sample ? ` ${r.sample}` : ''),
+        aged(h('div', { class: 'tiny dim' }), () => [when(`${r.day}T${r.time}`), r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.notes[0] || null].filter(Boolean).join(' · '))),
+        namer(r, () => redrawn(drawKept)));
+    }));
+  }
+  async function readings() {
+    if (!now || !now.now.readings) return;
+    try { list = (await get(`/api/v1/readings?machine=${encodeURIComponent(id)}`)).readings.slice(0, 12); redrawn(drawKept); } catch (e) { /* the next one that comes in brings them */ }
+  }
+
+  // -- how it is --
+  function trouble(e) {   // (one card for whatever is wrong with all of it: Puck itself, what it may do, the machine)
+    const words = e ? e.message : now ? now.why_not || now.now.trouble : '';
+    once('wrong', words, () => fill(wrong, words ? h('p', { text: words }) : null));
+  }
+  async function look() {
+    let got;
+    try { got = await get(`${at}/panel`); } catch (e) { if (e.status !== 401 && !gone) trouble(e); return; }
+    if (gone) return;
+    const first = !now;
+    now = got;
+    name.textContent = got.title;
+    trouble();
+    once('chips', got.now.chips, () => fill(chips, got.now.chips.map((c) => chip(c.words, c.how))));
+    once('asks', got.controls, () => redrawn(() => drawAsks(got.controls)));
+    once('facts', got.now.facts, () => {
+      fill(facts, got.now.facts.map((f) => card(f.title, f.dots ? h('canvas', { class: 'spectrum trend', 'aria-label': f.dots.label }) : null,
+        f.dots ? h('div', { class: 'tiny faint', text: f.dots.label }) : null, (f.rows || []).length ? kv(...f.rows.flat()) : null, (f.lines || []).map((l) => h('p', { class: 'small dim', text: l })))));
+      let i = 0;
+      for (const f of got.now.facts) if (f.dots) facts.querySelectorAll('canvas')[i++].points = f.dots.y;
+      draw();
+    });
+    follow(got.job);
+    age();
+    if (first) readings();
+  }
+  const done = every(3000, look);
+  let resized = 0;
+  const onResize = () => { clearTimeout(resized); resized = setTimeout(draw, 120); };
+  window.addEventListener('resize', onResize);
+  return () => { gone = true; done(); if (following) following(); window.removeEventListener('resize', onResize); };
 }
 
 // ── Puck's own ──
@@ -1013,11 +1280,44 @@ function nightlyView(main, [day]) {
 }
 
 // ── readings (the NanoDrop's): each spectrum drawn in Puck's own dots ──
-const KIND = { dsdna: 'dsDNA', rna: 'RNA', ssdna: 'ssDNA' };
+const KIND = { dsdna: 'dsDNA', rna: 'RNA', ssdna: 'ssDNA', other: 'nucleic acid', protein: 'protein', cells: 'cells', uvvis: 'UV-Vis' };
+const kindOf = (r) => r.label || KIND[r.kind] || r.kind;
 const SERIES = ['94,242,214', '255,181,71', '235,240,245', '154,92,255'];   // the one shown, then up to three to compare
-const fmtNg = (v) => (v === null || v === undefined ? '—' : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(1));
+const fixed = (v, places) => (Number(v.toFixed(places)) + 0).toFixed(places);   // (+ 0: never "-0.0")
+const fmtNg = (v) => (v === null || v === undefined ? '—' : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : fixed(v, 1));
 // A Qubit's under 10 in three figures, as in the notebook: one decimal made 0.148 ng/µL "0.1" and 0.043 "0.0".
 const fmtQubit = (v) => (typeof v === 'number' && Math.abs(v) < 10 ? String(Number(v.toPrecision(3))) : fmtNg(v));
+// What a reading came to: a number and its unit, or for a whole spectrum what it was read at.
+// sheet: as a spreadsheet takes it, where "1,250" is two numbers or none.
+function cameTo(r, sheet = false) {
+  if (r.ng_ul != null) return [sheet && Math.abs(r.ng_ul) >= 1000 ? fixed(r.ng_ul, 0) : (r.instrument === 'qubit' ? fmtQubit : fmtNg)(r.ng_ul), 'ng/µL'];
+  // (a protein that takes much more light than most is measured far below 0.1 mg/mL)
+  if (r.value != null) return [fixed(r.value, Math.abs(r.value) >= 100 ? 0 : Math.abs(r.value) >= 20 ? 1 : Math.abs(r.value) < 0.1 && r.unit === 'mg/mL' ? 3 : 2), r.unit || ''];
+  const at = Object.entries(r.at || {}).filter(([, v]) => v != null).slice(0, 3).map(([w, v]) => `A${w} ${fixed(v, 2)}`);
+  return [at.join(' · ') || r.notes[0] || '—', ''];
+}
+// What its sample is called: a word to touch, and a box to write it in. (Its own until it is kept: the list is drawn
+// again when the next reading comes in, which is just when somebody names the last one.)
+function namer(r, done) {
+  const box = h('span', { class: 'split namer' }), key = `sample ${r.id}`;
+  const show = () => fill(box, h('button', { class: 'btn quiet small', type: 'button', onclick: (e) => { e.stopPropagation(); edit(); box.querySelector('input').focus(); } }, r.sample ? 'Rename' : 'Name it'));
+  const edit = () => {
+    if (!drafts.has(key)) drafts.set(key, { text: r.sample || '' });
+    const input = writing(h('input', { type: 'text', maxlength: 60, placeholder: 'prep 1', 'aria-label': "the sample's name", autocomplete: 'off' }), key);
+    const go = h('button', { class: 'btn small', type: 'button' }, 'Keep');
+    const keep = async () => {
+      const words = input.value;
+      const out = await doing(go, () => post(`/api/v1/readings/${r.id}/sample`, { sample: words }), (x) => (x.notebook ? 'Named, in the notebook too.' : 'Named.'));
+      if (out) { settled(key, words); Object.assign(r, out.reading); done(out.reading); }
+    };
+    go.addEventListener('click', (e) => { e.stopPropagation(); keep(); });
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); keep(); } if (e.key === 'Escape') { drafts.delete(key); show(); } });
+    fill(box, input, go);
+  };
+  if (drafts.has(key)) edit(); else show();
+  return box;
+}
 // What to do about it, by which way it was out ("Too low" was told to dilute); nothing when it doesn't say which.
 const qubitAdvice = (said) => (/low|</i.test(said) ? ' Too little for this assay: use more of the sample, or a more sensitive kit.' :
   /high|>/i.test(said) ? ' Too much for this assay: dilute the sample, or use a kit with a higher range.' : '');
@@ -1028,7 +1328,7 @@ function spectrumChart(canvas, series, marks = [230, 260, 280]) {
   const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
   canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
   const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-  if (!series.length || W < 50) return null;
+  if (!series.length || !series[0].y || series[0].y.length < 2 || W < 50) return null;
   const pad = { l: 44, r: 12, t: 12, b: 30 };
   const first = series[0], x0 = first.x0, x1 = first.x0 + first.dx * (first.y.length - 1);
   let lo = 0, hi = 0.5;
@@ -1050,7 +1350,8 @@ function spectrumChart(canvas, series, marks = [230, 260, 280]) {
   g.fillText(hi >= 10 ? (hi / 1.06).toFixed(0) : (hi / 1.06).toFixed(2), pad.l - 8, Y(hi / 1.06) + 4);
   g.fillText('0', pad.l - 8, Y(0) + 4);
   series.forEach((s, k) => {
-    const pts = s.y.map((v, i) => [X(s.x0 + s.dx * i), Y(v)]);
+    // (one that goes on for longer than the first, a whole spectrum beside DNA's, is drawn as far as that goes)
+    const pts = s.y.map((v, i) => [s.x0 + s.dx * i, v]).filter(([x]) => x >= x0 && x <= x1).map(([x, v]) => [X(x), Y(v)]);
     const step = k ? 3.4 : 3.1, span = H - pad.t - pad.b;   // (closer, the glows add up to a neon tube)
     g.shadowBlur = k ? 5 : 7; g.shadowColor = `rgba(${s.rgb},.8)`;
     let left = 0;
@@ -1118,9 +1419,9 @@ function readingsView(main, [machine, day, stem]) {
   canvas.addEventListener('mouseleave', () => { readout.textContent = 'Point at the curve for a value.'; });
   function shown() {
     return [picked, ...compare].filter(Boolean).map((id) => got.get(id)).filter(Boolean)
-      .map((r, k) => [r, { ...(wide ? r.wide : r.curve), rgb: SERIES[k] }]);
+      .map((r, k) => [r, { ...((wide && r.wide) || r.curve), rgb: SERIES[k] }]);
   }
-  function draw() { chart = spectrumChart(canvas, shown().map(([, s]) => s)); }
+  function draw() { const r = got.get(picked); chart = spectrumChart(canvas, shown().map(([, s]) => s), (r && r.marks) || undefined); }
   function toggle(id) {
     if (id === picked) return;
     compare = compare.includes(id) ? compare.filter((x) => x !== id) : [...compare, id].slice(-3);
@@ -1133,14 +1434,14 @@ function readingsView(main, [machine, day, stem]) {
       const inCmp = compare.includes(r.id), here = r.id === picked, qubit = r.instrument === 'qubit';
       const add = here || qubit || (got.get(picked) && got.get(picked).instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
         onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id); } }, inCmp ? '−' : '+');
-      const value = r.ng_ul != null ? (qubit ? fmtQubit : fmtNg)(r.ng_ul) : (r.notes[0] || '—');
+      const [value, unit] = cameTo(r);
       rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0', onclick: () => goTo(`#/readings/${r.id}`) },
-        h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${r.ng_ul != null ? ' ng/µL' : ''} ${KIND[r.kind] || r.kind}` })),
+        h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${unit ? ` ${unit}` : ''} ${kindOf(r)}` })),
           h('div', { class: 'tiny dim', text: (qubit ? [r.time.slice(0, 5), 'Qubit', r.sample || null] :
-            [r.time.slice(0, 5), r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
+            [r.time.slice(0, 5), r.sample || null, r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
         add));
     }
-    fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure".' }));
+    fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure", or use its tab here.' }));
   }
   async function showPicked() {
     if (!picked) { fill(chartCard, h('p', { class: 'empty', text: 'Pick a reading.' })); clear(info); return; }
@@ -1149,17 +1450,19 @@ function readingsView(main, [machine, day, stem]) {
       const r = got.get(picked), sm = r.summary || {};
       if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
       fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip', style: { '--c': `rgb(${s.rgb})` } },
-        `${x.day} ${x.time.slice(0, 5)} · ${fmtNg(x.ng_ul)}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
-      fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${fmtNg(r.ng_ul)} `, h('span', { class: 'small dim', text: `ng/µL ${KIND[r.kind] || r.kind}` })),
-        h('div', { class: 'tiny dim', text: `${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` })),
-        h('label', { class: 'split tiny dim' }, 'whole spectrum', range)), canvas, readout, legend);
+        `${x.sample || `${x.day} ${x.time.slice(0, 5)}`} · ${cameTo(x)[0]}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
+      fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${cameTo(r)[0]} `, h('span', { class: 'small dim', text: `${cameTo(r)[1]} ${kindOf(r)}`.trim() })),
+        h('div', { class: 'split' }, h('span', { class: 'tiny dim', text: `${r.sample ? `${r.sample} · ` : ''}${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` }),
+          namer(r, (now) => { for (const x of all) if (x.id === now.id) Object.assign(x, now); drawList(); showPicked(); }))),
+        r.wide ? h('label', { class: 'split tiny dim' }, 'whole spectrum', range) : null), canvas, readout, legend);
       draw();
       const blank = sm.blank_at ? new Date(sm.blank_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : null;
-      fill(info, h('h2', { text: 'This reading' }), kv('260/280', r.r280 != null ? r.r280.toFixed(2) : '—', '260/230', r.r230 != null ? r.r230.toFixed(2) : '—',
-        'A260 (10 mm)', r.a260_10mm != null ? r.a260_10mm.toFixed(3) : '—', 'read at', r.read_at || '—',
+      const its = Array.isArray(sm.rows) ? sm.rows.flat() :   // (a protein's, a culture's, a whole spectrum's: worked out where it was read)
+        ['260/280', r.r280 != null ? r.r280.toFixed(2) : '—', '260/230', r.r230 != null ? r.r230.toFixed(2) : '—', 'A260 (10 mm)', r.a260_10mm != null ? r.a260_10mm.toFixed(3) : '—'];
+      fill(info, h('h2', { text: 'This reading' }), kv(...its, sm.base_nm ? 'baseline taken off' : null, sm.base_nm ? `at ${sm.base_nm} nm` : null, 'read at', r.read_at || '—',
         sm.a260_1mm !== undefined ? 'A260 at 1 mm' : null, sm.a260_1mm, sm.ratio_used !== undefined ? 'paths\' ratio used' : null, sm.ratio_used,
         sm.ratio_measured ? 'ratio measured here' : null, sm.ratio_measured ? Number(sm.ratio_measured).toFixed(3) : null,
-        'blank from', blank, 'exposure', sm.integration_ms ? `${sm.integration_ms} ms` : null),
+        'blank from', blank && r.buffer ? `${blank}, ${r.buffer}` : blank, 'exposure', sm.integration_ms ? `${sm.integration_ms} ms` : null),
         r.notes.map((n) => h('p', { class: 'amber small', text: n })),
         r.corrected ? h('p', { class: 'amber small', text: `Corrected ${r.corrected.on || ''}: ${r.corrected.why || ''} It was ${fmtNg(r.corrected.was && r.corrected.was.ng_ul)} ng/µL.` }) : null,
         h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn small', href: r.csv, download: '' }, 'The raw spectrum (CSV)'),
@@ -1377,5 +1680,5 @@ function voiceView(main) {
 }
 
 const VIEWS = { overview, conversations: conversationsView, notebook: notebookView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
-  machines: machinesView, puck: puckView, todo: todoView, logs: logsView, nightly: nightlyView };
+  machines: machinesView, machine: machineView, puck: puckView, todo: todoView, logs: logsView, nightly: nightlyView };
 route();

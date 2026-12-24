@@ -27,8 +27,9 @@ from . import forget as forget_mod
 from . import talking
 from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, skills
+from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
-from .machines import stickware
+from .machines import stickware, wire
 from .away import Away, Links
 from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings, own_token
@@ -1586,6 +1587,45 @@ async def stick_allow(request: web.Request) -> web.StreamResponse:
     return await _stick_job(request, stickware.allow_with(request.query.get("devices", "").split(",")))
 
 
+async def stick_ethernet(request: web.Request) -> web.StreamResponse:
+    """POST /puck/local/sticks/ethernet?stick=NAME&to=on|off|192.168.0.1/24: whether the stick's Ethernet socket is used."""
+    _require_own_user(request)
+    return await _stick_job(request, stickware.ethernet_to(request.query.get("to", "")))
+
+
+async def machine_try(request: web.Request) -> web.Response:
+    """POST /puck/local/try?id=nanodrop: how that machine is now, as Puck would say it. Here, because only this process
+    has the sticks."""
+    _require_own_user(request)
+    m = next((k for k in machines.read() if k.id == request.query.get("id")), None)
+    if m is None:
+        raise web.HTTPNotFound(text="no machine by that id is enrolled\n")
+    reading = await machines.status(m)
+    return web.json_response({"lines": reading.lines, "ok": reading.ok})
+
+
+async def machine_knock(request: web.Request) -> web.Response:
+    """POST /puck/local/knock?address=stick:bench&port=7000&port=...: which of these ports of a machine answer, and what
+    each says before it is asked anything (machines/wire.py). With &ask=...&ask=..., one port, and what it says to each of
+    these lines. Here, because only this process has the sticks."""
+    _require_own_user(request)
+    try:
+        ports, ask = [int(p) for p in request.query.getall("port", [])], request.query.getall("ask", [])
+        if not 0 < len(ports) <= 32:
+            raise ValueError("which ports? One to 32 of them")
+        if ask and (len(ports) > 1 or len(ask) > 8 or any(not 0 < len(line) <= 200 for line in ask)):
+            raise ValueError("to be asked something: one port, and up to 8 lines")
+        if ask and machines.standing_down():   # (nobody but whoever types it knows what a line does there)
+            raise wire.WireError("Puck is standing down: it says nothing to any of your machines")
+        found = await asyncio.to_thread(wire.knock, request.query.get("address", ""), ports, ask=ask)
+    except ValueError as e:
+        raise web.HTTPBadRequest(text=f"{e}\n") from None
+    except wire.WireError as e:
+        raise web.HTTPConflict(text=f"{e}\n") from None
+    return web.json_response({"ports": [{"port": k.port, "answers": k.answers, "words": k.words, "said": k.said}
+                                        for k in found]})
+
+
 async def _stick_job(request: web.Request, job) -> web.StreamResponse:
     """Done in a task of its own, which goes on when whoever asked is cut off. The answer is a line of JSON for each
     step, as it happens: {"say": "..."}, and "ok" in the last."""
@@ -2294,6 +2334,9 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/local/sticks/program", stick_program)
     app.router.add_post("/puck/local/sticks/back", stick_back)
     app.router.add_post("/puck/local/sticks/allow", stick_allow)
+    app.router.add_post("/puck/local/sticks/ethernet", stick_ethernet)
+    app.router.add_post("/puck/local/try", machine_try)
+    app.router.add_post("/puck/local/knock", machine_knock)
     app.router.add_post("/puck/ask", ask_by_text)
     app.router.add_post("/puck/debug/reset-offer", reset_offer)
     app.router.add_post("/puck/debug/snapshot", request_snapshot)
@@ -2390,17 +2433,23 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         await start_away_listener(app, ctx)
         await start_dash_listener(app, ctx)
 
+    async def sticks_come_here(_app: web.Application) -> None:
+        stick_hub.HUB.here()
+
+    app.on_startup.append(sticks_come_here)
     if warm_up:  # tests build the routes alone
         app.on_startup.append(on_startup)
 
     async def on_shutdown(_app: web.Application) -> None:
         """Every conversation, on both listeners, ended now and properly (a lab entry being dictated is
         saved): left to aiohttp, they were waited for one listener after the other, longer than systemd
-        waits before it kills the server."""
+        waits before it kills the server. What is being done on a machine is stopped meanwhile, and left safe."""
+        machines_let_go = asyncio.ensure_future(machine_panel.let_go())
         channels = list(_open_channels(ctx))
         if channels:
             await asyncio.wait([asyncio.ensure_future(ws.close(code=1001, message=b"restarting")) for ws in channels],
                                timeout=2)
+        await machines_let_go
 
     app.on_shutdown.append(on_shutdown)
 

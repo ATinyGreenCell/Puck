@@ -275,6 +275,8 @@ class AServerOfAnyKind(unittest.IsolatedAsyncioTestCase):
         from puck_server import tiiny_brain
         self.scenario = "pinger"
         import time
+        with mock.patch.object(tiiny_brain, "ANSWER_S", 0.1):   # (a first one, which has to load what every answer needs)
+            _ = [s async for s in self.brain.reply(Conversation(), "Why does my gel smear?")]
         with mock.patch.object(tiiny_brain, "ANSWER_S", 1.0):
             t0 = time.monotonic()
             said = [s async for s in self.brain.reply(Conversation(), "Why does my gel smear?")]

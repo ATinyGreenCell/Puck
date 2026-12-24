@@ -59,6 +59,7 @@ static struct {
     bool cut, left, came, freed;       // seen or done, and not dealt with yet
     bool hung;                         // the library's own task waits for something that has gone by
     int slow;                          // ticks until a port switched off is seen to be (it can take that long)
+    bool late;                         // the library knows that it left, and the program hears of it only a while later
     int there;                         // the device object: which plugging-in it is, 0 for none
     bool known, gone, open, claimed;
     uint8_t address;
@@ -179,6 +180,7 @@ static void look(void)                 // is it still in, or has one been plugge
     int n = atoi(line + 1);
     if ((h.port == UP || h.port == DISABLED) && n != h.there) {        // (another plugging-in at once: it never let go,
         h.cut = true;                                                  // an error on the wire shut the port)
+        h.late = strstr(line, " late") != NULL;
         USB_DWC_HS.hprt_reg.val = n ? 0x1001 : 0x1000;
     }
     if (h.port == EMPTY && n) {
@@ -243,6 +245,11 @@ static void it_left(void)
         xSemaphoreGive(h.client);
     }
     if (h.open) {
+        if (h.late) {
+            unlock();
+            vTaskDelay(200);
+            lock();
+        }
         tell(USB_HOST_CLIENT_EVENT_DEV_GONE);            // freed once the client has closed it
         return;
     }

@@ -197,7 +197,9 @@ class Lamp(unittest.IsolatedAsyncioTestCase):
             said = await asyncio.to_thread(nanodrop.NANODROP._act, m, "blank")
         self.assertIn("Blanked", " ".join(said.lines))
         kept = nanodrop.lamp_record(m)
-        self.assertEqual(kept["times"], 20)                              # (two paths, five scans, two flashes each)
+        # In goes, as a stick counts them: two paths, five scans. It was kept in flashes, and each of those told as two.
+        self.assertEqual(kept["times"], 10)
+        self.assertEqual(nanodrop.flashes_for(kept["total_s"], kept["times"]), 20)
         self.assertAlmostEqual(kept["total_s"], fake.lit_s, delta=0.01)
         self.assertGreater(kept["last_out"], 0)
 

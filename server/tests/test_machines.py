@@ -94,6 +94,20 @@ class Saying(Folder):
             self.assertEqual(commands.parse(said).kind, kind, said)
 
 
+    def test_the_puck_net_is_all_the_sticks(self):
+        """What their owner calls them, 2026-12-23."""
+        for said in ("How's the Puck net?", "Hey Puck, how's the Puck net doing?", "How is my puck-net?", "Check the PuckNet.",
+                     "What's on the Puck net?", "Which sticks are on the Puck net right now?", "Is the Puck network okay?",
+                     "Status of the Puck net.", "Who's on the Puck net?", "What machines are connected to the puck net?",
+                     "Is anything wrong with the Puck net?", "Which sticks are connected?", "How are the Puck sticks?"):
+            with self.subTest(said=said):
+                self.assertEqual(commands.parse(said), commands.Command("machine_all", text="puck net"))
+        self.assertEqual(commands.parse("What is the Puck net?"), commands.Command("machine_all", text="what the puck net is"))
+        for said in ("How's the net?", "What's on the net?", "How do neural nets work?", "Is the network okay?",
+                     "What is a mist net?", "Which sticks are best for grafting?"):
+            with self.subTest(said=said):
+                self.assertNotIn("puck net", getattr(commands.parse(said), "text", None) or "")
+
     def test_its_lights_and_a_pause_in_the_other_common_words(self):
         self.enrol()
         self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
@@ -140,6 +154,35 @@ class Saying(Folder):
 
 
 class AskedLive(Folder, unittest.IsolatedAsyncioTestCase):
+    async def test_what_is_on_the_puck_net(self):
+        from puck_server.machines import sticks
+
+        async def said(words="What's on the Puck net?"):
+            return [x async for x in machines.speak(commands.parse(words))]
+        nd = {"dev": "2457:1002", "product": "NanoDrop Device"}
+        there = [{"stick": "bench", "devices": [nd], "wire": None}]
+        with mock.patch.object(sticks, "status", lambda: there):
+            self.assertEqual(await said(), ["There's no stick on the Puck net yet."])
+            sticks.set_stick_key("bench", "7c" * 32)
+            self.enrol(id="nanodrop", called="the NanoDrop", kind="nanodrop", address="stick:bench", aliases=(),
+                       extra={"usb": "2457:1002"})
+            self.assertEqual(await said(), ["The bench stick has the NanoDrop on it."])
+            what = await said("What's the Puck net?")
+            self.assertEqual((len(what), what[1]), (2, "The bench stick has the NanoDrop on it."))
+            self.assertIn("The Puck net is my sticks", what[0])
+            sticks.set_stick_key("attic", "8d" * 32)
+            sticks.set_stick_key("shelf", "9e" * 32)
+            there.append({"stick": "shelf", "devices": [], "wire": None})
+            self.assertEqual(await said(), ["The Puck net has 3 sticks, and 1 of them is away.",
+                                            "The bench stick has the NanoDrop on it.",
+                                            "The shelf stick is connected, with nothing plugged into it.",
+                                            "The attic stick isn't connected."])
+            for n in range(9):
+                sticks.set_stick_key(f"z{n}", "9e" * 32)
+            many = await said()
+            self.assertEqual((len(many), many[0], many[-1]), (9, "The Puck net has 12 sticks, and 10 of them are away.",
+                                                              "And 5 more."))
+
     async def test_a_list_it_can_t_read_isn_t_an_empty_one(self):
         for kind, none in (("machine_all", "none is enrolled"), ("machine_can", "None of your machines is enrolled")):
             for wrong in ("", '{"jacques" {}}'):
@@ -969,6 +1012,54 @@ class TheCommandLine(Folder):
             path.write_text(right)
         self.assertEqual(self.run_cli(*add, stdin=netrc)[0], 0)
         self.assertEqual(sorted(m.id for m in machines.read()), ["jacques", "prusa"])
+
+    def test_one_driver_that_doesn_t_load_costs_only_its_own_machines(self):
+        """A slip in the newest driver, and Puck knew no machine at all: every sentence about any of them raised."""
+        from puck_server.machines import kinds
+        self.addCleanup(kinds.known_kinds.cache_clear)
+        self.enrol()
+        Path(self.tmp.name, "zz_broken_driver.py").write_text("raise RuntimeError('a slip in it')\n")
+        with mock.patch.object(kinds, "DRIVERS", (*kinds.DRIVERS, "zz_broken_driver", "zz_no_such_driver")), \
+                mock.patch.object(machines, "__path__", [*machines.__path__, self.tmp.name]), \
+                self.assertLogs(kinds.log, "ERROR") as logged:
+            kinds.known_kinds.cache_clear()
+            self.assertIn("nanodrop", kinds.known_kinds())
+            self.assertEqual([m.id for m in machines.read()], ["jacques"])
+        self.assertEqual([line.split("ERROR:", 1)[1].splitlines()[0].split(":", 1)[1] for line in logged.output],
+                         ["the driver zz_broken_driver can't be used", "the driver zz_no_such_driver can't be used"])
+
+    def test_every_driver_there_is_loads(self):
+        """(Now that one that doesn't is only written down, nothing else would say so.)"""
+        import importlib
+
+        from puck_server.machines import kinds
+        for name in kinds.DRIVERS:
+            with self.subTest(name=name):
+                its = importlib.import_module(f"puck_server.machines.{name}").KINDS
+                self.assertTrue(its)
+                self.assertLessEqual({k.id for k in its}, set(kinds.known_kinds()))
+
+    def test_what_lets_puck_in_is_asked_for_kept_and_never_shown(self):
+        """For any kind that says it wants something (Kind.secret), as for the reShape; and one that doesn't isn't given
+        it for nothing: it was dropped without a word, and they thought that Puck had it."""
+        from dataclasses import replace
+
+        from puck_server.machines import kinds
+        cycler = replace(kinds.known_kinds()["nanodrop"], id="cycler", said="your cycler", names=("cycler",), usb="",
+                         address="HOST", port=7000, secret="its access code")
+        with mock.patch.dict(kinds.known_kinds(), {"cycler": cycler}):
+            add = ("add", "cycler", "--kind", "cycler", "--called", "the cycler", "--address", "192.0.2.7")
+            code, out = self.run_cli(*add)
+            self.assertEqual((code, out), (2, "its access code? Give it with --token-stdin, or at the prompt (PUCK_TTY=1 "
+                                              "over ssh)\n"))
+            self.assertIsNone(machines.find("cycler"))
+            code, out = self.run_cli(*add, "--token-stdin", stdin="0p3n-s3same\n")
+            self.assertEqual((code, machines.secret("cycler")), (0, {"token": "0p3n-s3same"}), out)
+            self.assertNotIn("s3same", out + machines.machines_file().read_text())
+        code, out = self.run_cli("add", "nd", "--kind", "nanodrop", "--called", "x", "--address", "local", "--token-stdin",
+                                 stdin="0p3n\n")
+        self.assertEqual((code, out), (2, "a nanodrop is reached without a key: Puck has no use for that one\n"))
+        self.assertIsNone(machines.find("nd"))
 
     def test_an_entry_puck_can_t_use_stays_in_its_file(self):
         from puck_server.machines import sticks

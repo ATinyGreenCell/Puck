@@ -165,7 +165,7 @@ class WhichPath(Bench):
         said = self.act(fake, "measure")
         text = " ".join(said.lines)
         self.assertIn("short path, whose length I haven't measured on this one yet", text)
-        self.assertIn("could be out by a few percent", text)
+        self.assertIn("could be out by a tenth", text)      # (5 is the maker's word, and it was 4.4 to 4.8 on this one)
 
     def test_a_faint_sample_is_read_at_1_mm_and_keeps_no_ratio(self):
         fake = self.blanked(ng_ul=5.0)

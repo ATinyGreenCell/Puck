@@ -45,7 +45,7 @@ copy "$HERE/kokoro_box.py" "$HERE/kokoro_box_worker.py" "$HERE/kokoro_npu.py" "$
 
 echo "== its environment ($ROOT/venv)"
 # (Whether its packages import, not whether a venv is there: one cut off halfway is repaired.)
-ssh_box "set -e; cd $ROOT
+ssh_box "set -e; cd $ROOT; export ORT_DISABLE_TELEMETRY=1
     venv/bin/python -c 'import torch, onnxruntime, numpy, tiiny_runtime' 2>/dev/null && { echo 'already there'; exit 0; }
     export UV_CACHE_DIR=\${UV_CACHE_DIR:-$ROOT/.uv-cache}
     /data/puck/bin/uv venv -q --allow-existing --python /data/puck/python/cpython-3.12-linux-aarch64-gnu/bin/python3.12 venv
@@ -54,7 +54,7 @@ ssh_box "set -e; cd $ROOT
     venv/bin/python -c 'import torch, onnxruntime, numpy, tiiny_runtime; print(\"installed\")'"
 
 echo "== does it load? (the NPU, briefly)"
-ssh_box "$ROOT/venv/bin/python $ROOT/kokoro_npu.py $ROOT fp32"
+ssh_box "ORT_DISABLE_TELEMETRY=1 $ROOT/venv/bin/python $ROOT/kokoro_npu.py $ROOT fp32"
 cat <<EOF
 
 To speak with it, Puck's TextToSpeech wraps its processor session (one setting, e.g. PUCK_VOICE_NPU=$ROOT):

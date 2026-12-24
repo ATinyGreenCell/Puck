@@ -99,7 +99,7 @@ if [ -d "$cb/enc448/package" ] || ssh_box test -d /data/puck/cohere/encoder; the
         copy "$HOME/.cache/tiiny-export/tiiny_export/vendor/tiiny_example" "$BOX:/data/puck/cohere/src/"
     copy "$here/server/box/cohere/cohere_box.py" "$here/server/box/cohere/cohere_box_worker.py" "$BOX:/data/puck/cohere/"
     # (Whether its packages import, not whether a venv is there: one cut off halfway was never repaired.)
-    cohere_new=$(ssh_box 'set -e; cd /data/puck/cohere
+    cohere_new=$(ssh_box 'set -e; cd /data/puck/cohere; export ORT_DISABLE_TELEMETRY=1
         venv/bin/python -c "import torch, onnxruntime, tokenizers, numpy" 2>/dev/null && exit 0
         [ -x venv/bin/python ] || echo new
         export UV_CACHE_DIR=/data/puck/.uv-cache UV_PYTHON_INSTALL_DIR=/data/puck/python

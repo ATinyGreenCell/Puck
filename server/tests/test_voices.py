@@ -343,7 +343,7 @@ class DesignTool(unittest.IsolatedAsyncioTestCase):
     async def tool(self, *args, stdin: str | None = None):
         """tools/puck-voice, against this test's server: (exit code, what it said, what it complained of)."""
         env = {**os.environ, "PUCK_SERVER": "localhost", "PUCK_PORT": str(self.client.server.port),
-               "PUCK_CONFIG": self.tmp.name}
+               "PUCK_CONFIG": self.tmp.name, "TMPDIR": self.tmp.name}   # (where it puts the sound it tried)
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(TOOL), *args, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None else None,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

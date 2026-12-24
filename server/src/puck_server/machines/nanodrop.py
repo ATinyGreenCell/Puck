@@ -61,17 +61,17 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import threading
 import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
-from . import Machine, Reading
+from . import Machine, Reading, assays, panel
+from .kinds import Kind
 from .usb import Gone, Timeout, Transport, UsbError, device_id, plugged_in
 
 log = logging.getLogger(__name__)
@@ -113,16 +113,21 @@ LEAK_BAND = (450.0, 520.0)   # where the lamp is brightest and nothing in a samp
 LEAK_COUNTS = 25.0        # more than this above the dark before it, in the dark after: some of the flash fell in it
 BLACK = slice(2, 24)      # optically black: what the detector gives without light, in every scan (235 counts at
                           # 3 ms, 240 at 400: measured)
+ROOM_NM = (500.0, 700.0)  # with the arm up the detector looks out into the room: its light is seen here, the lamp out...
+ROOM_COUNTS = 25.0        # ...as more counts than this above the detector's floor in EXPOSE_MS. With the arm down there
+                          # were 2 to 4 of them in every reading kept (five, over two days: measured)
 NO_LIGHT = 60             # fewer counts than this above the dark at 260 nm is no light at all
 WINDOW_NM = 1.0           # a wavelength's absorbance: the mean over ±1 nm (about 6 pixels)
 BASELINE_NM = 340.0
+SEEN_AT = (260.0, BASELINE_NM, 450.0, 600.0, 700.0)   # no sample takes all of the lamp's light at every one of these
 CURVE_NM = (220, 350)     # what the NanoDrop shows for nucleic acids
 BLANK_FOR_S = 30 * 60     # an older blank isn't used: blank again
 SCANS = 5                 # pairs averaged for one exposure (one flash varies by 1-2% per pixel in the UV)
 UV_FLASHES = 2            # what a reading is taken with: 705 counts at 260 nm, and 484 nm just short of saturating
 FACTORS = {"dsdna": 50.0, "rna": 40.0, "ssdna": 33.0}
-SAID = {"dsdna": "double-stranded DNA", "rna": "RNA", "ssdna": "single-stranded DNA"}
-SHORT = {"dsdna": "dsDNA", "rna": "RNA", "ssdna": "ssDNA"}
+FACTOR_RANGE = (15.0, 150.0)   # what one of their own may be ("other": the manual's)
+SAID = {"dsdna": "double-stranded DNA", "rna": "RNA", "ssdna": "single-stranded DNA", "other": "nucleic acid"}
+SHORT = {"dsdna": "dsDNA", "rna": "RNA", "ssdna": "ssDNA", "other": "nucleic acid"}
 ACT_KINDS = {"measure": "dsdna", "measure_rna": "rna", "measure_ssdna": "ssdna"}
 # A pedestal with nothing left on it reads as its own blank. Thermo's own acceptance for that ("Troubleshooting", the
 # blanking cycle): a re-measured blank "should be a spectrum that varies no more than 0.050 A (10mm absorbance
@@ -140,6 +145,7 @@ CALIBRATE_FROM = 0.3      # A260 at 1 mm from this up: both paths are read, and 
 RATIO_RANGE = (3.0, 7.0)  # a ratio outside this is a bad pair of readings, not the paths
 RATIOS_KEPT = 25
 RATIOS_TRUSTED = 3        # measured ratios before their median replaces the nominal one
+RATIOS_ENOUGH = 10        # ...and with so many, the lamp isn't flashed any more only to measure another
 TOO_STRONG_A = 1.5        # A260 at the short path above this: past what it reads well (dilute)
 TOO_WEAK_NG = 2.0         # dsDNA ng/µL below this is noise on an ND-1000
 ND_SPECTRUM = 4096        # its bytes, and then one more, 0x69, in a packet of its own
@@ -152,6 +158,11 @@ LOST = {"write": [[EP_CMD, base64.b64encode(data).decode()] for data in OFF]}
 
 class NanoDropError(Exception):
     """Said to the user as it is: what went wrong, in a sentence."""
+
+
+class ArmUp(NanoDropError):
+    """The room's light reaches the detector, so the arm isn't down: seen with the lamp out, before it is flashed at all,
+    and in the dark half of every scan."""
 
 
 # ---- the instrument ----
@@ -179,15 +190,19 @@ class ND1000:
     """One act on the instrument: setup(), press(), then exposures -- blank(), sample(), spectrum(), look() -- and
     close(). The lamp is lit only inside a scan, for one or two flashes, and never while anything is read."""
 
-    def __init__(self, link: Transport) -> None:
+    def __init__(self, link: Transport, job: "panel.Job | None" = None) -> None:
         self.link = link
+        self.job = job or panel.Job("", "")     # how far it is, and whether they want it stopped (panel.py)
+        self.window = (0.0, 1.0)                # how much of the act the next exposure is, for that
+        self.on_scan: Callable | None = None    # shown each scan as it comes, dark and lit
+        self.careful = False                    # the arm was looked for, and was down (room_light)
         self.coeffs: list[float] | None = None
         self.integration_ms = 0                 # as it was last told, 0 for not yet
         self.magnet = False
         self.mishaps = 0
         self.left = False                       # it dropped off its USB, and didn't come back
         self.lamp_s = 0.0                       # how long its lamp was lit in this act, as asked for
-        self.flashes = 0                        # and how many times
+        self.flashes = self.bursts = 0          # and how often it flashed, in how many goes
         self.leaks = 0                          # scans thrown away because the lamp's light wasn't all in them
         self.out: bool | None = None            # the lamp, as the instrument last said (close())
 
@@ -352,6 +367,8 @@ class ND1000:
         """One dark scan and one lit scan of the same integration, in a single run beside the instrument: the lamp is
         lit for flash_ms in the middle of the integration the lit scan is of, and out before anything is read. A third
         scan after it shows by its own light whether the lamp went out and whether the flash was all in the lit one."""
+        self.job.go_on()                    # (the lamp is out, so here it can be stopped: before every flash, that of a
+        #                                      scan done again after a mishap too)
         if left := self._drain(EP_DATA):
             log.info("nanodrop: %d bytes were still queued from before: drained", left)
         free = self.integration_ms - READOUT_MS            # of the marked integration, after the one before is here
@@ -361,6 +378,7 @@ class ND1000:
         wait = (1500 + 3 * self.integration_ms) // 1
         self.lamp_s += flash_ms / 1000       # (counted before it is asked for: a run that fails may still have lit it)
         self.flashes += FLASHES_IN.get(flash_ms, 0)
+        self.bursts += 1
         ran = self.link.run([
             ("write", EP_CMD, b"\x09"), ("read", EP_DATA, READ_SIZE, wait),            # the dark
             ("write", EP_CMD, b"\x09"), ("wait", before / 1000),                       # ...then the one to flash in
@@ -387,11 +405,21 @@ class ND1000:
         self._through(lambda: self._integration(max(ms, flash_ms + READOUT_MS + 2 * MARGIN_MS)))
         was = self.lamp_s
         darks, lits, full = [], [], np.zeros(PIXELS, dtype=bool)
-        for _ in range(max(1, scans)):
+        scans, (lo, hi) = max(1, scans), self.window
+        for i in range(scans):
+            self.job.at(f"Reading {'the short path' if self.magnet else 'at 1 mm'}: scan {i + 1} of {scans}",
+                        lo + (hi - lo) * i / scans)
             dark, lit = self._through(lambda: self._pair(flash_ms))
+            self._still_down(dark, lit)
             darks.append(dark)
             lits.append(lit)
             full |= lit >= FULL
+            if self.on_scan is not None:
+                try:
+                    self.on_scan(np.mean(darks, axis=0), np.mean(lits, axis=0), full)
+                except Exception:  # noqa: BLE001 -- (a picture on the way there is never worth a reading's flashes)
+                    log.exception("nanodrop: what there is of a reading so far couldn't be shown")
+                    self.on_scan = None
         # How much they differed: at the brightest pixel that none of them saturated (a saturated one reads 4095 in
         # every scan, and would say they agreed perfectly).
         mean = np.mean(lits, axis=0)
@@ -405,7 +433,14 @@ class ND1000:
         middle = float(np.median(at_peak))
         keep = np.abs(at_peak - middle) <= ODD_SCAN * max(1.0, abs(middle))
         if int(np.count_nonzero(keep)) < min(LEAST_SCANS, len(lits)):
-            keep = np.ones(len(lits), dtype=bool)        # (no three alike: nothing to choose between them)
+            # No three alike. Their mean was a reading of nothing at all, given without a word: a drop that broke after
+            # the first scan made a culture of OD 2.5 one of 9.5 (the review of 2026-12-23).
+            if float(at_peak.max()) > NO_LIGHT:
+                log.warning("nanodrop: no %d of its scans alike: %s counts at %.0f nm", LEAST_SCANS,
+                            ", ".join(f"{v:.0f}" for v in at_peak), self.wavelengths()[peak])
+                raise NanoDropError("its scans didn't agree with one another. Did the drop break, or was the arm lifted? "
+                                    "Wipe it, put a fresh drop on, and try again")
+            keep = np.ones(len(lits), dtype=bool)        # (no light in any of them, which is said as that)
         dropped = len(lits) - int(np.count_nonzero(keep))
         if dropped:
             log.info("nanodrop: %d of %d scans caught another number of flashes than the rest: left out", dropped,
@@ -428,6 +463,28 @@ class ND1000:
         """What the detector sees with the lamp never lit: light from the room, or from the sample itself."""
         dark = self.dark(ms, scans)
         return Exposure(dark=np.zeros(PIXELS), lit=dark, integration_ms=self.integration_ms, flashes=0, scans=scans)
+
+    def room_light(self) -> float:
+        """Counts above the detector's own floor where the room would be seen, in a scan with the lamp out. Next to
+        none with the arm down; it costs the lamp nothing to know."""
+        return self._room_in(self.dark(EXPOSE_MS, 1))
+
+    def _room_in(self, dark: np.ndarray) -> float:
+        nm = self.wavelengths()
+        return float(np.median(dark[(nm >= ROOM_NM[0]) & (nm <= ROOM_NM[1])]) - np.median(dark[BLACK]))
+
+    def _still_down(self, dark: np.ndarray, lit: np.ndarray) -> None:
+        """Raises ArmUp when this scan shows that the arm is up. Its dark half is there anyway, and costs nothing: without
+        a look at it, an arm that was lifted, or never lowered, had the lamp flashed 25 times for nothing.
+
+        Where the arm was looked for first (careful), the room's light alone says it has been lifted since. Where it
+        wasn't -- out loud, or they say it is down -- only the room's light and none of the lamp's: a bright lamp beside
+        the instrument never stands in the way of a reading that can be had."""
+        room, nm, light = self._room_in(dark), self.wavelengths(), lit - dark
+        seen = max(float(np.mean(light[np.abs(nm - w) <= WINDOW_NM])) for w in SEEN_AT)
+        if room > ROOM_COUNTS and (self.careful or seen < NO_LIGHT):
+            raise ArmUp(f"{room:.0f} counts of the room's light with the lamp out"
+                        + ("" if self.careful else ", and none of the lamp's with it lit"))
 
     # -- what goes wrong in the middle --
 
@@ -507,10 +564,12 @@ class ND1000:
         self._arm(magnet)
         counts = sorted(FLASH_MS)
         tried: list[int] = []
+        first = 0.0
         while True:
             got = self.expose(flashes)
             tried.append(flashes)
             light = got.light
+            first = first or float(np.mean(light[np.abs(nm - 260.0) <= WINDOW_NM]))
             if float(np.median(light[(nm >= 255) & (nm <= 265)])) < NO_LIGHT and flashes == max(counts):
                 raise NanoDropError("there was almost no light at 260 nanometers. Is the arm down on the blank?")
             if bool(np.any(got.full & band)):
@@ -529,7 +588,8 @@ class ND1000:
             log.info("nanodrop: %d flashes a scan for this blank (tried %s)", flashes,
                      ", ".join(str(n) for n in tried[:-1]))
         return Blank(dark=got.dark, lit=got.lit, integration_ms=got.integration_ms, coeffs=list(self.coeffs or ()),
-                     at=time.time(), magnet=magnet, flashes=got.flashes, scans=got.scans, spread=got.spread)
+                     at=time.time(), magnet=magnet, flashes=got.flashes, scans=got.scans, spread=got.spread,
+                     full=got.full, first=first)
 
     def sample(self, blank: "Blank") -> Exposure:
         """The sample at the blank's own path, integration time and flashes: what it is measured against."""
@@ -575,6 +635,8 @@ class Blank:
     flashes: int = UV_FLASHES   # in each of its lit scans: a sample is read with the same, or it means nothing
     scans: int = SCANS
     spread: float = 0.0
+    full: np.ndarray | None = None   # pixels that were at the top of the counts in any of its scans
+    first: float = 0.0      # counts at 260 nm in its first exposure, which always has UV_FLASHES: how bright the lamp is
 
 
 @dataclass
@@ -583,6 +645,7 @@ class Blanks:
     isn't used -- version 1 had the short path alone, version 2 a lamp left flashing throughout -- so: blank again."""
     released: Blank
     magnet: Blank
+    buffer: str = ""        # what it was taken on, where they said
 
     @property
     def at(self) -> float:
@@ -604,7 +667,8 @@ class Blanks:
         np.savez(tmp, v=3, coeffs=np.array(r.coeffs), dark_r=r.dark, lit_r=r.lit, ms_r=r.integration_ms, at_r=r.at,
                  dark_m=m.dark, lit_m=m.lit, ms_m=m.integration_ms, at_m=m.at,
                  flashes=np.array([r.flashes, m.flashes]), scans=np.array([r.scans, m.scans]),
-                 spread=np.array([r.spread, m.spread]))
+                 spread=np.array([r.spread, m.spread]), first=np.array([r.first, m.first]), buffer=self.buffer,
+                 **{f"full_{k}": b.full for k, b in (("r", r), ("m", m)) if b.full is not None})
         tmp.replace(path)
 
     @classmethod
@@ -615,10 +679,13 @@ class Blanks:
                     return None
                 coeffs = [float(c) for c in f["coeffs"]]
                 flashes, scans, spread = f["flashes"], f["scans"], f["spread"]
+                first = f["first"] if "first" in f else (0.0, 0.0)   # (one from before 1.31.0 hasn't these three)
+                full = [f[k] if k in f else None for k in ("full_r", "full_m")]
                 return cls(released=Blank(f["dark_r"], f["lit_r"], int(f["ms_r"]), coeffs, float(f["at_r"]), False,
-                                          int(flashes[0]), int(scans[0]), float(spread[0])),
+                                          int(flashes[0]), int(scans[0]), float(spread[0]), full[0], float(first[0])),
                            magnet=Blank(f["dark_m"], f["lit_m"], int(f["ms_m"]), coeffs, float(f["at_m"]), True,
-                                        int(flashes[1]), int(scans[1]), float(spread[1])))
+                                        int(flashes[1]), int(scans[1]), float(spread[1]), full[1], float(first[1])),
+                           buffer=str(f["buffer"]) if "buffer" in f else "")
         # (and one cut short -- the box losing power as it was written -- is no blank either: it raised, and Puck said
         # it couldn't reach the NanoDrop until it was blanked again. The review, 2026-12-21)
         except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
@@ -644,6 +711,7 @@ class Result:
     too_strong: bool = False
     path_mm: float = RELEASED_PATH_MM
     short: bool = False           # read at the short path (the magnet engaged)
+    factor: float = 50.0          # ng/µL for an A260 of 1 over 10 mm
 
 
 def _at(nm: np.ndarray, a: np.ndarray, where: float) -> float:
@@ -747,10 +815,11 @@ def scatter_baseline(nm: np.ndarray, a: np.ndarray, full: np.ndarray | None = No
     return baseline, {"s": float(s), "b": float(b), "rms": rms, "se340": se340, "at340": float(s + b), "fitted": n}
 
 
-def a260_at_path(nm: np.ndarray, a: np.ndarray) -> float:
-    """A260 at the instrument's own path, the 340 nm baseline taken off: what decides which path a reading uses."""
+def a260_at_path(nm: np.ndarray, a: np.ndarray, where: float = 260.0) -> float:
+    """A260 (or where a protein is read, A280) at the instrument's own path, the 340 nm baseline taken off: what decides
+    which path a reading uses."""
     lit_px = slice(FIRST_LIT, PIXELS - 1)
-    return _at(nm[lit_px], a[lit_px], 260.0) - _at(nm[lit_px], a[lit_px], BASELINE_NM)
+    return _at(nm[lit_px], a[lit_px], where) - _at(nm[lit_px], a[lit_px], BASELINE_NM)
 
 
 def light_share(blank: Blank, dark: np.ndarray, lit: np.ndarray, nm: np.ndarray, at: float = 260.0) -> float:
@@ -771,16 +840,41 @@ def curve_of(nm: np.ndarray, a: np.ndarray, path_mm: float, lo: float = CURVE_NM
     return [round(float(v), 4) for v in (10.0 / path_mm) * (np.interp(grid, nm, smooth) - base)]
 
 
+def light_curve(nm: np.ndarray, light: np.ndarray, what: str = "the lamp's light, in counts") -> dict:
+    """The light itself rather than what a sample took of it, 220 to 750 nm, to draw."""
+    grid = np.arange(assays.SCAN_NM[0], assays.SCAN_NM[1] + 1, 2, dtype=float)
+    lit_px = slice(FIRST_LIT, PIXELS - 1)
+    return {"x0": assays.SCAN_NM[0], "dx": 2, "y": [round(float(v), 1) for v in np.interp(grid, nm[lit_px], light[lit_px])],
+            "marks": [260], "what": what}
+
+
+def _good(nm: np.ndarray, blank: "Blank", full: np.ndarray | None) -> np.ndarray:
+    """The pixels that neither the blank nor the sample filled to the top. (A blank from before 1.31.0 doesn't say which
+    they were: near enough to the top, then.)"""
+    return assays.readable(nm, blank.full if blank.full is not None else blank.lit >= 0.97 * FULL, full)
+
+
+def _runs(which: np.ndarray) -> list[list[int]]:
+    """Pixels as their first and last of each run: [[812, 823]]."""
+    at = np.flatnonzero(which)
+    if not len(at):
+        return []
+    cuts = np.flatnonzero(np.diff(at) > 1)
+    return [[int(a), int(b)] for a, b in zip(at[np.r_[0, cuts + 1]], at[np.r_[cuts, len(at) - 1]])]
+
+
 def analyse(nm: np.ndarray, a: np.ndarray, kind: str = "dsdna", path_mm: float = RELEASED_PATH_MM,
-            full: np.ndarray | None = None) -> Result:
-    """From the absorbance by pixel (at the instrument's own path) to what is said and shown."""
+            full: np.ndarray | None = None, factor: float | None = None) -> Result:
+    """From the absorbance by pixel (at the instrument's own path) to what is said and shown. factor: their own, for a
+    nucleic acid that is none of the three."""
+    factor = factor or FACTORS[kind]
     lit_px = slice(FIRST_LIT, PIXELS - 1)
     nm, a = nm[lit_px], a[lit_px]
     scale = 10.0 / path_mm
     base = _at(nm, a, BASELINE_NM)
     a260_raw = _at(nm, a, 260.0) - base
     a260, a280, a230 = (scale * (_at(nm, a, w) - base) for w in (260.0, 280.0, 230.0))
-    ng = a260 * FACTORS[kind]
+    ng = a260 * factor
     r280 = a260 / a280 if a280 > 0.005 * scale else None
     r230 = a260 / a230 if a230 > 0.005 * scale else None
     curve = curve_of(nm, a, path_mm)
@@ -799,24 +893,24 @@ def analyse(nm: np.ndarray, a: np.ndarray, kind: str = "dsdna", path_mm: float =
         notes.append("That's more than the NanoDrop reads well: dilute it ten times and measure again.")
     if a260 < -0.02 * scale:
         notes.append("It read lighter than the blank: blank again with the same buffer.")
-    elif ng < TOO_WEAK_NG * FACTORS[kind] / 50:
+    elif ng < TOO_WEAK_NG * factor / 50:
         notes.append("That's at the bottom of what the NanoDrop can measure.")
     elif r230 is not None and r230 < 1.5:
         notes.append("260 over 230 is low: salt or guanidine carried over?")
     elif r280 is not None and r280 < (1.9 if kind == "rna" else 1.7):
         notes.append("260 over 280 is low: protein or phenol carried over?")
-    moved = (a260 - a260_s) * FACTORS[kind]      # (how many ng/uL of the reading were the sample scattering light)
-    cloudy = bool(scatter["fitted"] and moved >= max(SCATTER_SHOWS * abs(ng), SCATTER_LEAST_NG * FACTORS[kind] / 50))
+    moved = (a260 - a260_s) * factor      # (how many ng/uL of the reading were the sample scattering light)
+    cloudy = bool(scatter["fitted"] and moved >= max(SCATTER_SHOWS * abs(ng), SCATTER_LEAST_NG * factor / 50))
     if cloudy:
         # Before the ratios, which it explains: a cloudy sample reads high everywhere, and 260 over 230 lowest of all.
         first = max((i for i, n in enumerate(notes) if "saturated" in n or "dilute" in n), default=-1) + 1
         notes.insert(first, f"It's cloudy: it scatters {scale * scatter['at340']:.2f} absorbance at 340 nanometers. "
                             f"Taking that off as a curve rather than a flat line, it reads "
-                            f"{max(0.0, a260_s * FACTORS[kind]):.0f} nanograms per microliter.")
+                            f"{max(0.0, a260_s * factor):.0f} nanograms per microliter.")
     return Result(kind=kind, ng_ul=ng, a260=a260, a280=a280, a230=a230, r280=r280, r230=r230, curve=curve,
-                  notes=notes, too_strong=too_strong, path_mm=path_mm, scatter=scatter,
+                  notes=notes, too_strong=too_strong, path_mm=path_mm, scatter=scatter, factor=factor,
                   a260_scatter=a260_s if scatter["fitted"] else 0.0,
-                  ng_ul_scatter=(a260_s * FACTORS[kind]) if scatter["fitted"] else 0.0)
+                  ng_ul_scatter=(a260_s * factor) if scatter["fitted"] else 0.0)
 
 
 def _spoken_number(x: float) -> str:
@@ -826,7 +920,7 @@ def _spoken_number(x: float) -> str:
 
 
 def said(r: Result) -> list[str]:
-    floor = TOO_WEAK_NG * FACTORS[r.kind] / 50
+    floor = TOO_WEAK_NG * r.factor / 50
     if r.ng_ul < floor:   # (water read "-0.4 nanograms per microliter" out loud: the card keeps the number)
         lines = [f"Nothing measurable: under {max(1, round(floor))} nanograms per microliter of {SAID[r.kind]}."]
         return lines + [n for n in r.notes if "bottom of what" not in n][:1]
@@ -842,8 +936,18 @@ def said(r: Result) -> list[str]:
     return lines
 
 
-def path_said(r: Result) -> str:
+def path_said(r) -> str:
     return "1 mm" if not r.short else f"{r.path_mm:.2f} mm".replace(".00 mm", " mm")
+
+
+def rows(r: Result) -> list[list[str]]:
+    """Beside the number on the dashboard's tab."""
+    out = [["260/280", f"{r.r280:.2f}"] if r.r280 is not None else None,
+           ["260/230", f"{r.r230:.2f}"] if r.r230 is not None else None, ["A260", f"{r.a260:.3f}"],
+           ["A280", f"{r.a280:.3f}"], ["A230", f"{r.a230:.3f}"], ["read at", path_said(r)]]
+    if r.kind == "other":
+        out.append(["ng/µL for an A260 of 1", f"{r.factor:g}"])
+    return [x for x in out if x is not None]
 
 
 def card(r: Result, title: str = "NanoDrop") -> dict:
@@ -865,15 +969,23 @@ def card(r: Result, title: str = "NanoDrop") -> dict:
             "seconds": 300}
 
 
-def notebook_text(r: Result, called: str, blank_at: float, spectrum: str) -> str:
+def named(called: str, sample: str) -> str:
+    """How an entry in the notebook begins: "The NanoDrop, prep 3"."""
+    return called[:1].upper() + called[1:] + (f", {sample}" if sample else "")
+
+
+def notebook_text(r: Result, called: str, blank_at: float, spectrum: str, sample: str = "", buffer: str = "") -> str:
     ratios = ", ".join(x for x in (f"260/280 {r.r280:.2f}" if r.r280 is not None else "",
                                    f"260/230 {r.r230:.2f}" if r.r230 is not None else "") if x)
-    text = (f"{called[:1].upper() + called[1:]}, {SHORT[r.kind]}: {r.ng_ul:.1f} ng/µL" + (f" ({ratios})" if ratios else "")
-            + f". A260 {r.a260:.3f} at 10 mm, read at {path_said(r)}, blank from "
-            f"{datetime.fromtimestamp(blank_at):%H:%M}.")
+    text = (f"{named(called, sample)}, {SHORT[r.kind]}: {r.ng_ul:.1f} ng/µL" + (f" ({ratios})" if ratios else "")
+            + f". A260 {r.a260:.3f} at 10 mm, read at {path_said(r)}, {blank_from(blank_at, buffer)}.")
     if r.notes:
         text += " " + r.notes[0]
     return text + f" Spectrum: {spectrum}"
+
+
+def blank_from(at: float, buffer: str = "") -> str:
+    return f"blank from {datetime.fromtimestamp(at):%H:%M}" + (f" ({buffer})" if buffer else "")
 
 
 # ---- the lamp's own record ----
@@ -917,8 +1029,8 @@ def _write_lamp(m: Machine, record: dict) -> None:
 
 def flashes_for(seconds: float, times: int = 0) -> int:
     """About how many flashes that much lit time is. It is lit in short bursts, so the count goes by how long each one
-    was, not by the total: 15 ms is one flash, 28 is two, and after the third at about 37 one every 9 (measured on the
-    user's instrument). `times` is how many bursts there were; without it, taken as one."""
+    was, not by the total: 24 ms is two flashes, 31 is three, and then there is one about every 9 (FLASH_MS, measured on
+    a real instrument). `times` is how many bursts there were; without it, taken as one."""
     if seconds <= 0:
         return 0
     each = seconds / max(1, times)
@@ -965,7 +1077,7 @@ def lamp_counted(m: Machine, nd: "ND1000") -> None:
         return
     try:
         was = lamp_record(m)
-        was.update(total_s=was["total_s"] + nd.lamp_s, times=was["times"] + nd.flashes,
+        was.update(total_s=was["total_s"] + nd.lamp_s, times=was["times"] + nd.bursts,
                    since=was["since"] or time.time(), written=time.time(),
                    last_out=time.time() if nd.out else was["last_out"])
         _write_lamp(m, was)
@@ -1033,14 +1145,42 @@ def _instrument_dir(m: Machine) -> Path:
     return machines_file().with_name("instruments") / m.id
 
 
+@dataclass(frozen=True)
+class Ask:
+    """What is asked of it: out loud one of ASKED, on the dashboard's tab anything it can do (nanodrop_panel.py)."""
+    do: str                        # blank, measure, clean, look or press
+    what: str = "dsdna"            # measured as: dsdna, rna, ssdna, other, protein, cells or uvvis
+    sample: str = ""               # what they call it
+    buffer: str = ""               # what a blank is taken on
+    path: str = "auto"             # auto, 1mm or short
+    factor: float | None = None    # for "other": ng/µL for an A260 of 1 over 10 mm
+    protein: str = "1abs"          # one of assays.PROTEINS, or "own", with its e1
+    e1: float = 10.0
+    at: tuple[float, ...] = ()     # for "uvvis": the wavelengths to read
+    base: str = "none"             # ...and its baseline: none, 340 or lowest
+    careful: bool = False          # look for the room's light before the lamp is flashed: with the arm up, it isn't
+
+    @property
+    def nucleic(self) -> bool:
+        return self.what in SAID
+
+
+ASKED = {"blank": Ask("blank"), "measure": Ask("measure"), "measure_rna": Ask("measure", what="rna"),
+         "measure_ssdna": Ask("measure", what="ssdna"), "clean": Ask("clean")}
+LABELS = {"blank": "Blanking", "measure": "Measuring DNA", "measure_rna": "Measuring RNA",
+          "measure_ssdna": "Measuring single-stranded DNA", "clean": "Checking whether it's clean"}
+READ_AT = {"protein": assays.A280, "cells": assays.A600}   # nm: what decides the path, where it isn't 260
+SCAN_AT = (230.0, 260.0, 280.0)   # a full spectrum is read here when no wavelengths are asked for
+LOOK_MS = 1000                    # a look with the lamp out: long enough to see a dim room
+
+
 class _NanoDrop:
-    """A machine of kind "nanodrop" (machines/__init__.py): address "stick:NAME" (a Puck stick, sticks.py) or
-    "local" (plugged into the machine Puck runs on). Acts: blank, measure (dsDNA), measure_rna, measure_ssdna."""
-    ACTS = {"blank", "measure", "measure_rna", "measure_ssdna", "clean"}
+    """A machine of kind "nanodrop" (kinds.py): address "stick:NAME" (a Puck stick, sticks.py) or "local" (plugged into
+    the machine Puck runs on). Acts out loud: ASKED. Everything it can do: do(), for the dashboard's tab."""
+    ACTS = set(ASKED)
     ACT_S = 45.0   # (a blank fits its integration time at both paths, through a stick, and may have to wait for it)
 
     def __init__(self) -> None:
-        self._locks: dict[str, threading.Lock] = {}
         self._unsaved: dict[str, Blanks] = {}   # the last blank, where the disk wouldn't take it
 
     def _link(self, m: Machine) -> Transport:
@@ -1083,6 +1223,37 @@ class _NanoDrop:
         kept = self.ratios(m)
         return float(np.median(kept)) if len(kept) >= RATIOS_TRUSTED else NOMINAL_RATIO
 
+    def blanks_file(self, m: Machine) -> Path:
+        return _instrument_dir(m) / "blanks.jsonl"
+
+    def blank_history(self, m: Machine, most: int = 200) -> list[dict]:
+        """The last blanks taken, oldest first: when, on what, and how bright the lamp was. A lamp wears out by getting
+        dimmer, so this is where it shows first."""
+        try:
+            lines = self.blanks_file(m).read_text(encoding="utf-8").splitlines()[-most:]
+        except (OSError, ValueError):
+            return []
+        out = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:   # (one cut short, the box losing power as it was written)
+                continue
+            if isinstance(rec, dict) and isinstance(rec.get("at"), (int, float)):
+                out.append(rec)
+        return out
+
+    def about_file(self, m: Machine) -> Path:
+        return _instrument_dir(m) / "about.json"
+
+    def about(self, m: Machine) -> dict:
+        """What it said of itself the last time it was asked (a look): never its serial number."""
+        try:
+            got = json.loads(self.about_file(m).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return got if isinstance(got, dict) else {}
+
     def _keep_ratio(self, m: Machine, r: float) -> None:
         kept = (self.ratios(m) + [round(r, 4)])[-RATIOS_KEPT:]
         path = self.ratios_file(m)
@@ -1096,29 +1267,36 @@ class _NanoDrop:
         except OSError as e:
             log.warning("nanodrop %s: the paths' ratio wasn't kept: %s", m.id, e)
 
-    def _status(self, m: Machine) -> Reading:
+    def reached(self, m: Machine) -> tuple[dict | None, str]:
+        """(what its stick last said of its lamp, or None; why it can't be asked for anything, or "")"""
         from .sticks import HUB
         want = str(m.extra.get("usb") or f"{VID:04x}:{PID:04x}")
-        lamp = None
         if m.address.startswith("stick:"):
             stick = m.address.split(":", 1)[1]
             conn = HUB.live(stick)   # (connected, and still holding its key)
-            lamp = conn.lamp if conn is not None else None
             if conn is None and HUB.loop is None:   # (tools/puck machines try: a process of its own, no sticks)
-                return Reading([f"{m.said} is on {self._where(m)}. Only the running Puck sees its sticks: ask Puck "
-                                "how it is."], ok=False)
+                return None, (f"{m.said} is on {self._where(m)}. Only the running Puck sees its sticks, and it isn't "
+                              "running here.")
             if conn is None:
-                return Reading([f"I can't see {m.called}: {self._where(m)} isn't connected."], ok=False)
+                return None, f"I can't see {m.called}: {self._where(m)} isn't connected."
             if not any(d.get("dev") == want for d in conn.devices):
-                return Reading([f"{self._where(m)[:1].upper() + self._where(m)[1:]} is connected, but {m.called} "
-                                "isn't plugged into it."], ok=False)
-        else:   # (nothing looked, and one lying unplugged on the bench "is plugged in": a review, 2026-12-22)
-            try:
-                there = plugged_in([device_id(want)])
-            except UsbError as e:   # (no USB library, say)
-                return Reading([f"I can't look at {m.called}: {e}."], ok=False)
-            if not any(str(m.extra.get("serial") or "") in ("", d["serial"]) for d in there):
-                return Reading([f"{m.said} isn't plugged into {self._where(m)}."], ok=False)
+                return conn.lamp, (f"{self._where(m)[:1].upper() + self._where(m)[1:]} is connected, but {m.called} "
+                                   "isn't plugged into it.")
+            return conn.lamp, ""
+        if panel.current(m.id) is not None:   # (it is there, then; and nothing asks its USB for its name while it flashes)
+            return None, ""
+        try:   # (nothing looked, and one lying unplugged on the bench "is plugged in": a review, 2026-12-22)
+            there = plugged_in([device_id(want)])
+        except UsbError as e:   # (no USB library, say)
+            return None, f"I can't look at {m.called}: {e}."
+        if not any(str(m.extra.get("serial") or "") in ("", d["serial"]) for d in there):
+            return None, f"{m.said} isn't plugged into {self._where(m)}."
+        return None, ""
+
+    def _status(self, m: Machine) -> Reading:
+        lamp, trouble = self.reached(m)
+        if trouble:
+            return Reading([trouble], ok=False)
         b = self._last_blank(m)
         if b is None:
             blanked = "It hasn't been blanked at both paths yet."
@@ -1135,20 +1313,17 @@ class _NanoDrop:
         return await asyncio.to_thread(self._status, m)
 
     def _act(self, m: Machine, action: str) -> Reading:
-        lock = self._locks.setdefault(m.id, threading.Lock())
-        if not lock.acquire(timeout=1.0):
-            return Reading([f"{m.said} is already busy with a measurement."], ok=False)
-        try:
-            return self._do(m, action)
-        finally:
-            lock.release()
+        """Out loud. The instrument is one job's at a time, a voice's or the dashboard's (panel.py)."""
+        return panel.now(m, panel.Job(m.id, action, LABELS[action]), lambda job: self.do(m, ASKED[action], job))
 
-    def _do(self, m: Machine, action: str) -> Reading:
+    def do(self, m: Machine, ask: Ask, job: "panel.Job") -> Reading:
+        """Does it, start to end. The job is begun already, and is ended by whoever began it."""
         blanks = None
-        if action != "blank":
+        if ask.do in ("measure", "clean"):
             blanks = self._blank(m)
             if blanks is None:
                 return Reading([f"Blank {m.called} first: put the buffer on, lower the arm, and say blank."], ok=False)
+        job.at("Waking it", 0.0)
         try:
             link = self._link(m)
         except Gone as e:
@@ -1157,7 +1332,7 @@ class _NanoDrop:
         except UsbError as e:
             log.warning("nanodrop %s: couldn't open it: %s", m.id, e)
             return Reading([f"I couldn't open {m.called}: {e}."], ok=False)
-        nd = ND1000(link)
+        nd = ND1000(link, job)
         reading = taken = how = result = None
         try:
             # (its calibration is asked for every time, which takes half a second: it may be another instrument in the
@@ -1165,49 +1340,157 @@ class _NanoDrop:
             # and a wrong concentration was given without a word: a review, 2026-12-22)
             nd.setup()
             nm = nd.wavelengths()
-            if blanks is None:
-                nd.press()
-                taken = Blanks(released=nd.blank(magnet=False), magnet=nd.blank(magnet=True))
+            if ask.careful and ask.do in ("blank", "measure", "clean"):
+                job.at("Looking whether the arm is down", 0.06)
+                if (room := nd.room_light()) > ROOM_COUNTS:
+                    raise ArmUp(f"{room:.0f} counts of the room's light with the lamp out")
+                nd.careful = True
+            if ask.do == "blank":
+                self._press(nd)
+                nd.on_scan = lambda dark, lit, full: self._light_so_far(job, nm, lit - dark)
+                nd.window = (0.12, 0.54)
+                released = nd.blank(magnet=False)
+                nd.window = (0.54, 0.97)
+                taken = Blanks(released=released, magnet=nd.blank(magnet=True), buffer=ask.buffer)
+            elif ask.do == "press":
+                self._press(nd)
+                reading = Reading(["The arm went down on it, and up again."])
+            elif ask.do == "look":
+                reading = self._look(m, nd, nm)
             elif blanks.coeffs and nd.coeffs and any(abs(x - y) > 1e-9 for x, y in zip(blanks.coeffs, nd.coeffs)):
                 reading = Reading(["That blank came from another instrument's calibration: blank again."], ok=False)
-            elif action == "clean":
-                nd.press()
+            elif ask.do == "clean":
+                self._press(nd)
                 b = blanks.released                     # (1 mm: the path that shows a trace of anything)
+                nd.window = (0.12, 0.97)
                 clean = nd.expose(b.flashes, CLEAN_SCANS, b.integration_ms)
                 how = {"a": absorbance(b, clean.dark, clean.lit), "spread": round(clean.spread, 4)}
             else:
-                nd.press()
-                how = self._read_ranged(m, nd, blanks, nm)
-                if light_share(how["blank"], how["dark"], how["lit"], nm, BASELINE_NM) < NO_LIGHT_SHARE:
-                    # (noise over noise was hundreds of nanograms per microliter, for the notebook too: an audit,
-                    # 2026-12-22)
+                self._press(nd)
+                how = self._read_ranged(m, nd, blanks, nm, ask)
+                # (noise over noise was hundreds of nanograms per microliter, for the notebook too: an audit, 2026-12-22.
+                # What isn't a nucleic acid may well take all the light at 340 nm: then anywhere will do.)
+                seen = [light_share(how["blank"], how["dark"], how["lit"], nm, w)
+                        for w in ((BASELINE_NM,) if ask.nucleic else SEEN_AT)]
+                if max(seen) < NO_LIGHT_SHARE:
                     raise NanoDropError("there was almost no light. Is the arm down on the sample?")
-                result = analyse(nm, how["a"], ACT_KINDS[action], how["path_mm"], how["full"])
-                result.short = how["short"]
+                result = self._worked_out(ask, nm, blanks, how)
+        except panel.Stopped:
+            log.info("nanodrop %s: %s stopped, as asked", m.id, ask.do)
+            reading = Reading(["Stopped, and nothing was kept."], ok=False)
+        except ArmUp as e:
+            log.info("nanodrop %s: %s %s: %s", m.id, ask.do, "given up" if nd.flashes else "not begun", e)
+            much = f"I stopped after {nd.flashes} flashes" if nd.flashes else "I haven't flashed anything"
+            reading = Reading([f"The arm looks up: {e}. {much}. Lower it onto the drop, and ask again."], ok=False)
+            if ask.careful:
+                reading.detail = {"again": {"label": "It is down: flash anyway", "with": {"anyway": True}}}
         except NanoDropError as e:
-            log.warning("nanodrop %s: %s failed: %s", m.id, action, e)
+            log.warning("nanodrop %s: %s failed: %s", m.id, ask.do, e)
             reading = Reading([f"{m.said}: {e}" + ("" if str(e)[-1:] in ".?!" else ".")], ok=False)
         except Gone as e:
-            log.warning("nanodrop %s: %s failed: %s", m.id, action, e)
+            log.warning("nanodrop %s: %s failed: %s", m.id, ask.do, e)
             reading = Reading([f"{m.said} came off its USB in the middle of it, which it does when something "
                                "disturbs the bus. Its lamp is out. Try again."], ok=False)
         except (Timeout, UsbError) as e:
-            log.warning("nanodrop %s: %s failed: %s: %s", m.id, action, type(e).__name__, e)
+            log.warning("nanodrop %s: %s failed: %s: %s", m.id, ask.do, type(e).__name__, e)
             reading = Reading([f"{m.said} stopped answering in the middle, so there's no reading."], ok=False)
         finally:
             nd.close()
             if not getattr(link, "guards_lamp", False):
                 lamp_counted(m, nd)      # (a stick counts every flash itself, and says so: lamp_news)
             link.close()
-        if reading is None and action == "clean":
+        if reading is None and ask.do == "clean":
             reading = self._clean(m, nm, how)
         elif reading is None:
-            reading = self._reading(m, blanks, nm, how, result) if taken is None else self._keep_blank(m, taken, nm)
+            reading = (self._reading(m, blanks, nm, how, result, ask) if taken is None
+                       else self._keep_blank(m, taken, nm, "say measure" if job.by == "voice" else "press Measure"))
+        lamp = ""
         if nd.out is False:
             log.warning("nanodrop %s: it says its lamp is still lit", m.id)
-            reading.lines.append("Its lamp is still lit, and it won't go out: unplug its power for a moment.")
+            lamp = "Its lamp is still lit, and it won't go out: unplug its power for a moment."
         elif nd.out is None and nd.lamp_s:
-            reading.lines.append("I couldn't get it to say whether its lamp went out.")
+            lamp = "I couldn't get it to say whether its lamp went out."
+        elif ask.do == "look":
+            lamp = "Its lamp is out." if nd.out else "It doesn't say whether its lamp is out."
+        first = reading.ok and ask.do != "look"   # (only four lines are said, and of a reading with a note it was the fifth)
+        for lines in (reading.lines, (reading.detail or {}).get("lines")):   # (out loud, and on the page)
+            if lamp and lines is not None:
+                lines.insert(0 if first else len(lines), lamp)
+        return reading
+
+    @staticmethod
+    def _press(nd: ND1000) -> None:
+        nd.job.go_on()
+        nd.job.at("Pressing the arm down", 0.08)
+        nd.press()
+
+    # -- shown while it is still being measured --
+
+    @staticmethod
+    def _light_so_far(job: "panel.Job", nm: np.ndarray, light: np.ndarray) -> None:
+        job.so_far = {"curve": light_curve(nm, light)}
+
+    @staticmethod
+    def _curve_so_far(job: "panel.Job", ask: Ask, nm: np.ndarray, blank: Blank, path_mm: float) -> Callable:
+        def show(dark: np.ndarray, lit: np.ndarray, full: np.ndarray) -> None:
+            a = absorbance(blank, dark, lit)
+            if ask.what in ("cells", "uvvis"):
+                lit_px = slice(FIRST_LIT, PIXELS - 1)
+                y = assays.curve_of(nm[lit_px], a[lit_px], _good(nm, blank, full)[lit_px], path_mm, 0.0,
+                                    *assays.SCAN_NM, 2.0)
+                job.so_far = {"curve": {"x0": assays.SCAN_NM[0], "dx": 2, "y": y, "marks": list(ask.at or SCAN_AT)}}
+            else:
+                job.so_far = {"curve": {"x0": CURVE_NM[0], "dx": 1, "y": curve_of(nm, a, path_mm),
+                                        "marks": [230, 260, 280]}}
+        return show
+
+    # -- what comes of it --
+
+    def _worked_out(self, ask: Ask, nm: np.ndarray, blanks: Blanks, how: dict) -> "Result | assays.Spectral":
+        good = _good(nm, how["blank"], how["full"])
+        if ask.nucleic:
+            r = analyse(nm, how["a"], ask.what, how["path_mm"], ~good, ask.factor)
+        else:
+            lit_px = slice(FIRST_LIT, PIXELS - 1)
+            at = nm[lit_px], how["a"][lit_px], good[lit_px]
+            same = {"window": WINDOW_NM, "too_strong": TOO_STRONG_A}
+            if ask.what == "protein":
+                r = assays.protein(*at, ask.protein, ask.e1, how["path_mm"], **same)
+            elif ask.what == "cells":
+                r = assays.cells(*at, how["path_mm"], **same, spreads=((how["blank"].spread, how["blank"].scans),
+                                                                       (how["spread"], how["scans"])))
+            else:
+                light = (how["blank"].lit - how["blank"].dark)[lit_px]
+                r = assays.uvvis(*at, ask.at or SCAN_AT, ask.base, how["path_mm"], **same, lit=light >= NO_LIGHT)
+        r.short = how["short"]
+        return r
+
+    def _look(self, m: Machine, nd: ND1000, nm: np.ndarray) -> Reading:
+        """What the detector sees with the lamp never lit, and what the instrument says of itself."""
+        nd.job.at("Looking, with its lamp out", 0.2)
+        seen = nd.look(LOOK_MS)
+        nd.job.go_on()
+        nd.job.at("Looking as a reading does", 0.7)
+        room = nd.room_light()          # (last, so that it is left with a short integration, as every act leaves it)
+        nd.job.at("Asking it what it is", 0.9)
+        about = {"nm": [round(float(nm[0]), 1), round(float(nm[-1]), 1)], **nd.information(), "asked": time.time()}
+        try:
+            path = self.about_file(m)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(about, indent=1) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        except OSError as e:
+            log.warning("nanodrop %s: what it says of itself wasn't kept: %s", m.id, e)
+        up = room > ROOM_COUNTS
+        log.info("nanodrop %s: looked with the lamp out: %.0f counts of the room's light in %d ms", m.id, room, EXPOSE_MS)
+        reading = Reading([f"It sees the room, {room:.0f} counts of it: the arm is up, or something lets light in."
+                           if up else f"It's dark in there ({max(0.0, room):.0f} counts), as it should be with the arm "
+                                      "down."])
+        light = seen.lit - float(np.median(seen.lit[BLACK]))
+        reading.detail = {"title": "What it sees with the lamp out", "value": f"{max(0.0, room):.0f}",
+                          "unit": f"counts in {EXPOSE_MS} ms", "rows": [["the arm", "looks up" if up else "looks down"]],
+                          "notes": [], "curve": light_curve(nm, light, f"counts in {LOOK_MS} ms, the lamp out")}
         return reading
 
     def _clean(self, m: Machine, nm: np.ndarray, how: dict) -> Reading:
@@ -1255,6 +1538,12 @@ class _NanoDrop:
             lines.append(f"The whole spectrum sits {drift:+.3f} off its blank, which is the lamp drifting rather than "
                          "anything on the glass. Blank it again if you are about to measure something faint.")
         reading = Reading(lines, ok=sure != "not clean")
+        verdict = {"clean": "clean", "about at it": "about at the limit"}.get(sure, "not clean")
+        reading.detail = {"title": "Clean check", "value": f"{biggest:.3f}", "unit": "A at 10 mm, at the worst",
+                          "rows": [["verdict", verdict], *([f"A{int(w)}", f"{v:+.3f}"] for w, v in found.items()),
+                                   ["noise", f"{noise:.3f}"], ["Thermo's limit", f"{CLEAN_A:.3f}"]], "notes": [],
+                          "curve": {"x0": CURVE_NM[0], "dx": 1, "y": curve_of(at_nm, a, RELEASED_PATH_MM),
+                                    "marks": [230, 260, 280]}}
         reading.card = {"title": f"{m.called.removeprefix('the ').strip() or 'NanoDrop'} · clean check",
                         "value": f"{biggest:.3f}", "unit": "A (10 mm)",
                         "lines": [f"A{int(w)}  {v:+.3f}" for w, v in found.items()] + [f"noise  {noise:.3f}"],
@@ -1264,78 +1553,144 @@ class _NanoDrop:
                         "seconds": 300}
         return reading
 
-    def _keep_blank(self, m: Machine, b: Blanks, nm: np.ndarray) -> Reading:
+    def _keep_blank(self, m: Machine, b: Blanks, nm: np.ndarray, then: str = "say measure") -> Reading:
         self._unsaved.pop(m.id, None)
         try:
             b.save(self.blank_file(m))
         except OSError as e:   # (the file is for a restart: until then this one does. A full disk was said as "I
             self._unsaved[m.id] = b      # couldn't reach the NanoDrop": a review, 2026-12-22)
             log.warning("nanodrop %s: the blank wasn't kept on disk: %s", m.id, e)
+        try:
+            self.blanks_file(m).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.blanks_file(m), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": round(b.at), "buffer": b.buffer, "first": [round(b.released.first, 1),
+                                                                                   round(b.magnet.first, 1)],
+                                    "flashes": [b.released.flashes, b.magnet.flashes],
+                                    "spread": [round(b.released.spread, 4), round(b.magnet.spread, 4)]},
+                                   ensure_ascii=False) + "\n")
+        except OSError as e:
+            log.warning("nanodrop %s: how bright the lamp was wasn't kept: %s", m.id, e)
         light = [float(np.mean((x.lit - x.dark)[np.abs(nm - 260) <= WINDOW_NM])) for x in (b.released, b.magnet)]
         log.info("nanodrop %s: blanked (1 mm: %d flashes, %.0f counts at 260 nm, %.1f%% apart; short path: %d flashes, "
                  "%.0f counts, %.1f%%)", m.id, b.released.flashes, light[0], 100 * b.released.spread,
                  b.magnet.flashes, light[1], 100 * b.magnet.spread)
-        return Reading(["Blanked, at both paths. Now the sample: lower the arm on it and say measure."])
+        reading = Reading([f"Blanked, at both paths. Now the sample: lower the arm on it and {then}."])
+        reading.detail = {"title": "Blank" + (f" · {b.buffer}" if b.buffer else ""), "value": f"{light[0]:.0f}",
+                          "unit": "counts at 260 nm",
+                          "rows": [["at 1 mm", f"{light[0]:.0f} counts, {b.released.flashes} flashes a scan"],
+                                   ["at the short path", f"{light[1]:.0f} counts, {b.magnet.flashes} flashes a scan"],
+                                   ["scans apart", f"{100 * b.released.spread:.1f}% and {100 * b.magnet.spread:.1f}%"]],
+                          "notes": [], "curve": light_curve(nm, b.released.lit - b.released.dark)}
+        return reading
 
-    def _reading(self, m: Machine, blanks: Blanks, nm: np.ndarray, how: dict, result: Result) -> Reading:
+    def _reading(self, m: Machine, blanks: Blanks, nm: np.ndarray, how: dict, result: "Result | assays.Spectral",
+                 ask: Ask = Ask("measure")) -> Reading:
         """A reading kept, written down and said."""
         if how["ratio_measured"] is not None:
             self._keep_ratio(m, how["ratio_measured"])
             log.info("nanodrop %s: the paths' ratio, measured on this sample: %.3f (%d kept, now %.3f)", m.id,
                      how["ratio_measured"], len(self.ratios(m)), self.ratio(m))
-        spectrum = self._keep(m, nm, how["blank"], how["dark"], how["lit"], result, how)
-        lines = said(result)
+        nucleic = isinstance(result, Result)
+        spectrum = self._keep(m, nm, how["blank"], how["dark"], how["lit"], result, how, ask.sample, blanks.buffer)
+        lines, more = said(result) if nucleic else assays.said(result), []   # (more: what isn't its numbers in words)
         try:
             from .. import notebook
-            notebook.add_entry(notebook_text(result, m.called, blanks.at, spectrum))
+            notebook.add_entry(
+                notebook_text(result, m.called, blanks.at, spectrum, ask.sample, blanks.buffer) if nucleic else
+                f"{named(m.called, ask.sample)}, {assays.notebook_text(result, path_said(result)).rstrip('.')}. "
+                f"B{blank_from(blanks.at, blanks.buffer)[1:]}. Spectrum: {spectrum}")
         except (OSError, ValueError) as e:
             log.warning("nanodrop %s: the reading wasn't written to the notebook: %s", m.id, e)
-            lines.append("I couldn't write that in your notebook, so note it down yourself.")
-        log.info("nanodrop %s: %s %.1f ng/ul at %s (260/280 %s, 260/230 %s)", m.id, result.kind, result.ng_ul,
-                 path_said(result),
-                 f"{result.r280:.2f}" if result.r280 is not None else "-",
-                 f"{result.r230:.2f}" if result.r230 is not None else "-")
+            more.append("I couldn't write that in your notebook, so note it down yourself.")
+        if nucleic:
+            log.info("nanodrop %s: %s %.1f ng/ul at %s (260/280 %s, 260/230 %s)", m.id, result.kind, result.ng_ul,
+                     path_said(result),
+                     f"{result.r280:.2f}" if result.r280 is not None else "-",
+                     f"{result.r230:.2f}" if result.r230 is not None else "-")
+        else:
+            log.info("nanodrop %s: %s %s at %s", m.id, result.kind,
+                     f"{assays.amount(result)} {result.unit}" if result.value is not None else "read", path_said(result))
         if result.short and not how.get("ratio_trusted"):
             # Said, not hidden: the number rests on a path length nobody has measured on this instrument yet.
-            lines.append(f"That was read at the short path, whose length I haven't measured on this one yet, so it "
-                         f"could be out by a few percent. {RATIOS_TRUSTED - len(self.ratios(m))} more samples that "
-                         f"read between about 150 and 500 will settle it.")
-        reading = Reading(lines)
-        reading.card = card(result, m.called.removeprefix("the ").strip() or "NanoDrop")
+            more.append(f"That was read at the short path, whose length I haven't measured on this one yet, so it "
+                        f"could be out by a tenth. {RATIOS_TRUSTED - len(self.ratios(m))} more samples that "
+                        f"read between about 150 and 500 will settle it.")
+        reading = Reading(lines + more)
+        reading.detail = {**self._detail(result, ask.sample, spectrum), "lines": more}
+        if nucleic:
+            reading.card = card(result, m.called.removeprefix("the ").strip() or "NanoDrop")
         return reading
 
-    def _read_ranged(self, m: Machine, nd: ND1000, blanks: Blanks, nm: np.ndarray) -> dict:
+    @staticmethod
+    def _detail(r: "Result | assays.Spectral", sample: str, kept: str) -> dict:
+        """For the dashboard's tab: the number, what stands beside it, the curve, and the reading it is kept as."""
+        if isinstance(r, Result):
+            value, unit, beside, label = f"{r.ng_ul:.1f}" if abs(r.ng_ul) < 1000 else f"{r.ng_ul:.0f}", "ng/µL", rows(r), \
+                SHORT[r.kind]
+            curve = {"x0": CURVE_NM[0], "dx": 1, "y": r.curve, "marks": [230, 260, 280]}
+        else:
+            value, unit, label = assays.amount(r) if r.value is not None else "", r.unit, r.label
+            beside = assays.rows(r) + [["read at", path_said(r)]]
+            curve = {"x0": r.curve_nm[0], "dx": r.curve_nm[1], "y": r.curve, "marks": r.marks}
+        # (kept as instruments/<machine>/<year>/<day>/<time-kind>.csv; the readings' own name for it leaves the year out)
+        parts = kept.removesuffix(".csv").split("/") if kept.endswith(".csv") else []
+        return {"title": label + (f" · {sample}" if sample else ""), "value": value, "unit": unit, "rows": beside,
+                "notes": list(r.notes), "curve": curve, "reading": "/".join((parts[1], *parts[3:])) if parts else ""}
+
+    def _read_ranged(self, m: Machine, nd: ND1000, blanks: Blanks, nm: np.ndarray, ask: Ask = Ask("measure")) -> dict:
         """The sample at 1 mm, and at the short path when 1 mm can't read it (or, in range at both, to measure the
-        paths' ratio): which exposure the reading stands on, and at what path."""
+        paths' ratio): which exposure the reading stands on, and at what path. Or at the one path they chose."""
+        path = "1mm" if ask.what == "cells" else ask.path   # (a millimeter of culture is thin enough for any of them)
+        ratio_now = self.ratio(m)
+        show = lambda blank, mm: self._curve_so_far(nd.job, ask, nm, blank, mm)   # noqa: E731
+        if path == "short":
+            nd.window, nd.on_scan = (0.12, 0.97), show(blanks.magnet, RELEASED_PATH_MM / ratio_now)
+            only = nd.sample(blanks.magnet)
+            return {"ratio_used": round(ratio_now, 4), "ratio_measured": None, "spread": round(only.spread, 4),
+                    "scans": only.scans, "ratio_trusted": len(self.ratios(m)) >= RATIOS_TRUSTED,
+                    "blank": blanks.magnet, "dark": only.dark, "lit": only.lit,
+                    "a": absorbance(blanks.magnet, only.dark, only.lit), "path_mm": RELEASED_PATH_MM / ratio_now,
+                    "short": True, "full": only.full}
+        nd.window = (0.12, 0.97) if path == "1mm" else (0.12, 0.54)
+        nd.on_scan = show(blanks.released, RELEASED_PATH_MM)
         got = nd.sample(blanks.released)
         dark1, lit1 = got.dark, got.lit
         a1 = absorbance(blanks.released, dark1, lit1)
-        a260_1 = a260_at_path(nm, a1)
-        share = light_share(blanks.released, dark1, lit1, nm)
-        ratio_now = self.ratio(m)
-        out = {"a260_1mm": round(a260_1, 4), "light_1mm": round(share, 4), "ratio_used": round(ratio_now, 4),
+        where, level = READ_AT.get(ask.what, 260.0), _at if ask.what == "cells" else a260_at_path
+        if ask.what == "uvvis":   # (whichever of the wavelengths asked for takes the most, and no baseline taken off)
+            level = _at
+            where = max(ask.at or SCAN_AT, key=lambda w: _at(nm, a1, w))
+        a260_1 = level(nm, a1, where)
+        share = light_share(blanks.released, dark1, lit1, nm, where)
+        out = {f"a{where:.0f}_1mm": round(a260_1, 4), "light_1mm": round(share, 4), "ratio_used": round(ratio_now, 4),
                "ratio_measured": None}
-        out["spread"] = round(got.spread, 4)
+        out["spread"], out["scans"] = round(got.spread, 4), got.scans
         # Which reading stands. The 1 mm path is the one Thermo calibrates, so a reading taken there needs no ratio
         # at all; a short-path reading is only as good as the ratio it is divided by. While that ratio has not been
         # measured on this instrument -- Thermo's nominal 5 against the 4.4 to 4.8 seen here is a tenth of the answer
         # -- a 1 mm reading is preferred wherever it is usable at all, noisier though it is at the dark end.
-        trusted = len(self.ratios(m)) >= RATIOS_TRUSTED
+        ratios = len(self.ratios(m))
+        trusted = ratios >= RATIOS_TRUSTED
         stands = share >= MIN_LIGHT_SHARE and (a260_1 <= USE_1MM_UP_TO or not trusted)
         out["ratio_trusted"] = trusted
-        if stands and a260_1 < CALIBRATE_FROM:   # (too little absorbance for the pair to say anything about the paths)
+        # (too little absorbance for the pair to say anything about the paths, or nobody asked for the other one; and a
+        # full spectrum's highest point is anywhere at all, on a steep slope as likely as not, so it says nothing of them.
+        # And once the ratio is known well enough, a sample that doesn't need the other path isn't flashed for it: a strong
+        # one, which is read at both anyway, still adds to it)
+        if path == "1mm" or stands and (a260_1 < CALIBRATE_FROM or ask.what == "uvvis" or ratios >= RATIOS_ENOUGH):
             out.update(blank=blanks.released, dark=dark1, lit=lit1, a=a1, path_mm=RELEASED_PATH_MM, short=False,
                        full=got.full)
             return out
+        nd.window, nd.on_scan = (0.54, 0.97), None if stands else show(blanks.magnet, RELEASED_PATH_MM / ratio_now)
         short = nd.sample(blanks.magnet)
         am = absorbance(blanks.magnet, short.dark, short.lit)
-        a260_m = a260_at_path(nm, am)
-        out["a260_short"] = round(a260_m, 4)
+        a260_m = level(nm, am, where)
+        out[f"a{where:.0f}_short"] = round(a260_m, 4)
         # Both paths were read, so their ratio is there to be had -- and it is kept whenever the 1 mm reading is one
         # that would have been trusted on its own: enough of the blank's light left at 260 nm. It used to be kept only
         # where the 1 mm reading was also the one that stood, which threw away every pair above A260 1.0 -- the first
         # real sample measured 4.82 that way and it went unused, leaving Thermo's nominal 5 in its place (2026-12-23).
-        if share >= MIN_LIGHT_SHARE and a260_1 >= CALIBRATE_FROM and a260_m > 0.02 \
+        if ask.what != "uvvis" and share >= MIN_LIGHT_SHARE and a260_1 >= CALIBRATE_FROM and a260_m > 0.02 \
                 and RATIO_RANGE[0] <= a260_1 / a260_m <= RATIO_RANGE[1]:
             out["ratio_measured"] = a260_1 / a260_m
         if stands:
@@ -1344,14 +1699,18 @@ class _NanoDrop:
         else:
             out.update(blank=blanks.magnet, dark=short.dark, lit=short.lit, a=am,
                        path_mm=RELEASED_PATH_MM / ratio_now, short=True, full=short.full)
+            out["spread"], out["scans"] = round(short.spread, 4), short.scans
         return out
 
-    def _keep(self, m: Machine, nm: np.ndarray, blank: Blank, dark: np.ndarray, lit: np.ndarray, r: Result,
-              how: dict | None = None) -> str:
+    def _keep(self, m: Machine, nm: np.ndarray, blank: Blank, dark: np.ndarray, lit: np.ndarray,
+              r: "Result | assays.Spectral", how: dict | None = None, sample: str = "", buffer: str = "") -> str:
         """The whole spectrum, raw counts and all, beside a summary: the reading can be worked out again from it."""
         now = datetime.now()
         folder = _instrument_dir(m) / f"{now:%Y}" / f"{now:%Y-%m-%d}"
         stem = f"{now:%H%M%S}-{r.kind}"
+        while any((folder / f"{stem}{end}").exists() for end in (".json", ".csv")):   # (never over another reading: the
+            now += timedelta(seconds=1)                                               # hour that comes twice, in autumn)
+            folder, stem = _instrument_dir(m) / f"{now:%Y}" / f"{now:%Y-%m-%d}", f"{now:%H%M%S}-{r.kind}"
         try:
             folder.mkdir(parents=True, exist_ok=True)
             a = absorbance(blank, dark, lit)
@@ -1359,16 +1718,16 @@ class _NanoDrop:
             rows += [f"{p},{nm[p]:.3f},{blank.dark[p]:.0f},{blank.lit[p]:.0f},{dark[p]:.0f},{lit[p]:.0f},{a[p]:.5f}"
                      for p in range(PIXELS)]
             (folder / f"{stem}.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
-            summary = {"kind": r.kind, "ng_ul": round(r.ng_ul, 2), "a260_10mm": round(r.a260, 4),
-                       "a280_10mm": round(r.a280, 4), "a230_10mm": round(r.a230, 4), "r280": r.r280, "r230": r.r230,
+            whose = {"sample": sample, "buffer": buffer}
+            summary = {"kind": r.kind, **{k: v for k, v in whose.items() if v},
+                       **(self._nucleic(r) if isinstance(r, Result) else self._other(r)),
                        "path_mm": round(r.path_mm, 4), "read_at": path_said(r),
-                       "a260_10mm_scatter_corrected": round(r.a260_scatter, 4),
-                       "ng_ul_scatter_corrected": round(r.ng_ul_scatter, 2),
-                       "scatter": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.scatter.items()},
+                       "too_bright": _runs(~_good(nm, blank, (how or {}).get("full"))),
                        "integration_ms": blank.integration_ms, "blank_at": blank.at, "notes": r.notes,
                        "machine": m.id, "at": now.isoformat(timespec="seconds"),
                        **{k: v for k, v in (how or {}).items()
-                          if k in ("a260_1mm", "a260_short", "light_1mm", "ratio_used", "ratio_measured", "spread")},
+                          if k in ("light_1mm", "ratio_used", "ratio_measured", "spread") or
+                          k[0] == "a" and k.endswith(("_1mm", "_short"))},
                        "flashes": blank.flashes, "scans": blank.scans}
             (folder / f"{stem}.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
         except OSError as e:
@@ -1376,9 +1735,61 @@ class _NanoDrop:
             return "(not kept)"
         return f"instruments/{m.id}/{now:%Y}/{now:%Y-%m-%d}/{stem}.csv"
 
+    @staticmethod
+    def _nucleic(r: Result) -> dict:
+        return {"ng_ul": round(r.ng_ul, 2), "a260_10mm": round(r.a260, 4), "a280_10mm": round(r.a280, 4),
+                "a230_10mm": round(r.a230, 4), "r280": r.r280, "r230": r.r230,
+                **({"factor": r.factor} if r.kind == "other" else {}),
+                "a260_10mm_scatter_corrected": round(r.a260_scatter, 4),
+                "ng_ul_scatter_corrected": round(r.ng_ul_scatter, 2),
+                "scatter": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.scatter.items()}}
+
+    @staticmethod
+    def _other(r: assays.Spectral) -> dict:
+        return {"label": r.label, "value": None if r.value is None else round(r.value, 4), "unit": r.unit,
+                "at_10mm": {f"{w:g}": None if v is None else round(v, 4) for w, v in r.at.items()},
+                "base_nm": r.base_nm, "r280": r.r280, "give_or_take": None if r.give is None else round(r.give, 4),
+                "peaks": [round(p) for p in r.peaks], "rows": assays.rows(r)}
+
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         import asyncio
         return await asyncio.to_thread(self._act, m, action)
 
 
 NANODROP = _NanoDrop()
+
+
+def _forms(name: str) -> list[tuple[str, str]]:
+    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    on = rf"(?:on|with|using) {n}"
+    return [(rf"blank {n}|blank (?:it |the sample |this )?{on}|{n} blank|take a blank {on}", "blank"),
+            (rf"measure {n}|measure (?:the |my |this )?(?:sample |dna |ds ?dna |double[- ]stranded dna )?{on}|"
+             rf"{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
+            (rf"measure (?:the |my |this )?rna {on}|{n} measure rna", "measure_rna"),
+            (rf"measure (?:the |my |this )?(?:ss ?dna|single[- ]stranded dna) {on}|"
+             rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"),
+            (rf"(?:is|are) {n} clean|(?:check|see|test) (?:if |whether )?{n} is clean|{n} clean check|"
+             rf"clean check {on}|(?:check|test) (?:the )?pedestals? {on}", "clean")]
+
+
+KINDS = (Kind(
+    "nanodrop", "your NanoDrop", NANODROP,
+    names=("nanodrop", "nano drop", "nanodrop spectrophotometer", "spectrophotometer"),
+    reads="check that it's plugged in and when it was blanked",
+    acts="blank it, and measure DNA, RNA or single-stranded DNA on it",
+    forms=_forms, its_words=r"\bblank|\bmeasur",
+    # (without a name: a NanoDrop, its arm down on the sample, both hands busy)
+    bare=((r"blank|blank it|take a blank|blank (?:the )?nano ?drop", "blank"),
+          (r"measure|measure (?:it|this|that|the sample|my sample|dna|ds ?dna|double[- ]stranded dna)|"
+           r"measure (?:the |my )?(?:dna|ds ?dna) (?:sample|concentration)", "measure"),
+          (r"measure (?:the |my )?rna(?: sample| concentration)?|measure it as rna", "measure_rna"),
+          (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna"),
+          (r"clean check|check (?:if |whether )?(?:it'?s? |the pedestals? (?:is |are )?)?clean|"
+           r"is (?:it|the pedestal) clean|did i get it clean|check the pedestals?", "clean"),
+          (r"(?:stop|cancel|abort) (?:the |this |that )?(?:measurement|measuring|blank|blanking|flashing)", "cancel")),
+    says={"blank": ("Blanking {}.", "blank {}"), "measure": ("Measuring DNA on {}.", "measure DNA on {}"),
+          "measure_rna": ("Measuring RNA on {}.", "measure RNA on {}"),
+          "measure_ssdna": ("Measuring single-stranded DNA on {}.", "measure single-stranded DNA on {}"),
+          "clean": ("Checking whether {} is clean.", "check whether {} is clean")},
+    address="stick:NAME (a Puck stick) or local (Puck's own USB)", usb=f"{VID:04x}:{PID:04x}",
+    panel="nanodrop_panel:PANEL"),)

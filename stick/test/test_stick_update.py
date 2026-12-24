@@ -19,8 +19,10 @@ from unittest import mock
 
 from test_stick_link import ANY, Linked
 
+from fake_block import FakeBlock
 from puck_server.machines import sticks, stickware
 from puck_server.machines.usb import Timeout
+from puck_server.machines.wire import Lines, connect
 
 
 def program(version, faults="", size=60_000, project=b"puck_stick", chip=0x12, revisions=(300, 399)):
@@ -354,6 +356,81 @@ class Updates(Linked):
         self.assertEqual(self.ends, [])
         await asyncio.to_thread(link.close)
         self.assertIn("0403:6001 now", await asking)
+
+    async def ethernet(self, to):
+        return await stickware.ethernet("bench", to, self.told.append, self.hub)
+
+    async def test_its_ethernet_is_switched_on_and_stays_what_it_was_told_to_be(self):
+        await self.on()
+        self.assertEqual((self.about()["ethernet"], self.hub.conns["bench"].wire), ("off", None))
+        self.assertEqual(await self.ethernet("on"), "its Ethernet is on now")
+        self.assertEqual(await self.ethernet("on"), "its Ethernet is on already")
+        await self.until(lambda: self.hub.conns["bench"].wire)
+        self.assertEqual(self.ends, [3])
+        self.pull()                                                 # through a power cut...
+        await self.until(lambda: len(self.ends) == 2 and self.about())
+        self.assertEqual(self.about()["ethernet"], "on")
+        new = stickware.read_image(program("1.2.0"))                # ...and with a new program
+        await self.update(new)
+        await self.runs(new)
+        self.assertEqual(self.about()["ethernet"], "on")
+        for to in ("192.168.100.101/24", "off"):
+            self.assertEqual(await self.ethernet(to), f"its Ethernet is {to} now")
+        await self.runs(new)
+
+    async def test_and_is_told_nothing_it_can_t_be(self):
+        """What stickware.py wouldn't send, asked of the stick itself."""
+        await self.on()
+        for wrong in ({}, {"to": ""}, {"to": 5}, {"to": "ON"}, {"to": "yes"}, {"to": "192.168.0.1"}, {"to": "192.168.0.0/24"},
+                      {"to": "8.8.8.8/24"}, {"to": "192.168.0.1/24 "}, {"to": "on" * 300}):
+            with self.subTest(wrong):
+                got = await self.hub.conns["bench"].request("ethernet", 5, kind="update", **wrong)
+                self.assertRegex(got["why"], "its Ethernet can't be that")
+        self.assertEqual((self.ends, self.about()["ethernet"]), ([], "off"))
+
+    async def test_it_does_not_restart_while_a_machine_on_its_cable_is_in_use_either(self):
+        block = FakeBlock()
+        self.addCleanup(block.close)
+        self.env |= {"STICK_ETHERNET": "on", "STICK_REACH": "127.0.0.1"}
+        await self.on()
+        with mock.patch.object(sticks, "HUB", self.hub):
+            w = await asyncio.to_thread(connect, f"stick:bench:{block.port}")
+            asking = asyncio.create_task(self.ethernet("off"))
+            await self.until(lambda: any("in use" in t for t in self.told))
+            self.assertEqual(await asyncio.to_thread(Lines(w).ask, "SET?"), "OFF")
+            self.assertEqual(self.ends, [])
+            await asyncio.to_thread(w.close)
+            self.assertEqual(await asking, "its Ethernet is off now")
+        self.assertEqual(self.ends, [3])
+
+    async def heating(self):
+        """A machine on its cable that Puck has set to 60, and that is to be switched off should Puck go."""
+        block = FakeBlock()
+        self.addCleanup(block.close)
+        self.env |= {"STICK_ETHERNET": "on", "STICK_REACH": "127.0.0.1"}
+        await self.on()
+        p = mock.patch.object(sticks, "HUB", self.hub)
+        p.start()
+        self.addCleanup(p.stop)
+        w = await asyncio.to_thread(lambda: connect(f"stick:bench:{block.port}", last=b"OFF\r\n"))
+        self.assertEqual(await asyncio.to_thread(Lines(w).ask, "SET 60"), "OK")
+        self.assertEqual(block.set, 60)
+        return block
+
+    async def test_a_machine_hears_its_last_word_before_the_stick_restarts_too(self):
+        """The review of 2026-12-23: only when Puck went. A stick that started again by itself left it as it was."""
+        block = await self.heating()
+        (self.flash / "radio").touch()                              # (gone from one moment to the next, in the middle of it)
+        await self.until(lambda: self.ends)
+        self.assertEqual((self.ends, block.asked, block.set), ([3], ["SET 60", "OFF"], None))
+        await self.until(lambda: block.now == 0)
+
+    async def test_and_before_one_it_was_told_to_make(self):
+        """A connection Puck has left alone for a minute doesn't keep the stick from it."""
+        block = await self.heating()
+        await asyncio.sleep(61)
+        self.assertEqual(await self.ethernet("off"), "its Ethernet is off now")
+        self.assertEqual((self.ends, block.asked, block.set), ([3], ["SET 60", "OFF"], None))
 
     async def test_a_new_program_serves_what_the_one_before_did(self):
         await self.on()

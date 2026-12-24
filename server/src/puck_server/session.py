@@ -5169,9 +5169,11 @@ class Session:
             self._mic_check = None
             ringing = await self._stop_ringing()
             if ringing is None and not self._stop_means_the_alarm and STOPS_A_START.search(self._utterance):
-                async for line in machines_mod.call_off():   # (a print on its way to a printer: what became of it)
-                    ringing = ""
-                    yield line
+                # (a print on its way to a printer, a measurement asked for out loud: what became of it)
+                for told in (machines_mod.call_off(), machines_mod.stop_jobs("voice")):
+                    async for line in told:
+                        ringing = ""
+                        yield line
             if ringing != "":
                 yield ringing or "Okay."
         elif cmd.kind.startswith(("routine_", "wish_")):

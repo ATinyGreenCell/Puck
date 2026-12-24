@@ -3,6 +3,7 @@ and the two things that must never happen -- a step skipped without being seen, 
 starts itself.
 """
 
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,7 @@ class Walking(test_realtime.Realtime):
     def puck(self):
         """A session with one protocol on disk and a puck that answers its tools."""
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
         (root / "colony-cracking.md").write_text(SAMPLE, encoding="utf-8")
         self.root = root
         protocols.PROTOCOLS_DIR = root          # where all_protocols() looks

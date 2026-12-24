@@ -45,3 +45,11 @@ SOFTWARE.
 The ND-1000's USB protocol was worked out and published by others: open-teched-nanodrop (WUR Open Science &
 Education) and PyLabRobot's `nanodrop_1000` backend. Puck's driver is its own implementation of what they found, and
 `machines/nanodrop.py` says so at the top. Everything Puck adds to it was measured on the user's own instrument.
+
+## What is known of Thermo Fisher's thermal cyclers
+
+**From:** [PyLabRobot](https://github.com/PyLabRobot/pylabrobot), its ProFlex and ATC driver
+(`thermo_fisher_thermocycler.py`), MIT, Copyright (c) 2018 dgretton.
+
+**What Puck took:** which ports such a cycler answers at, and what it understands, as notes for a driver that isn't
+written yet (`PUCKIFY.md`, the SimpliAmp's sheet). No code, and not the maker's secret that the login takes.

@@ -29,6 +29,10 @@ CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=1024
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23040
 CONFIG_LWIP_TCP_WND_DEFAULT=23040
 CONFIG_LWIP_LOCAL_HOSTNAME="puck-stick"
+# What the Ethernet cable leads to (main/wire.c) is its own affair: the stick isn't looked for by name there, and a network
+# at its other end doesn't change where the stick looks up names.
+CONFIG_MDNS_PREDEF_NETIF_ETH=n
+CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
 # Puck's messages are four deep. cJSON would follow a thousand levels down, past the end of a task's stack, and the first
 # message is read before anyone has proved who they are.
 CONFIG_CJSON_NESTING_LIMIT=8

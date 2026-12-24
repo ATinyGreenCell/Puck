@@ -139,6 +139,26 @@ class Port(Linked):
         await self.works()
         self.assertEqual(self.usb.did[:2], ["reset"] * 2)
 
+    async def test_one_that_has_just_left_is_not_reset_as_well(self):
+        """The library hears of it first, and stops the stick if its port is shut in that moment: in a storm of tests on a
+        busy computer, 2026-12-23. It was the lamp's guard that did, of a NanoDrop that had left with it lit."""
+        await self.linked()
+        for n in range(3):
+            link = await self.open()
+            self.usb.late = True
+            self.usb.unplug()
+            await asyncio.sleep(0.05 + n * 0.05)
+            with self.assertRaises(Gone):
+                await asyncio.to_thread(link.reset)
+            await self.until(lambda: self.devices() == [])
+            self.usb.plug()
+            await self.until(lambda: self.devices() == [ANY])
+        self.usb.late = False
+        link = await self.open()
+        await asyncio.to_thread(link.write, 2, b"abc")
+        self.assertEqual(await asyncio.to_thread(link.read, 0x82, 64), b"abc")
+        self.assertFalse(self.heard("would have stopped"))
+
     async def test_a_transfer_that_never_comes_back_restarts_the_stick(self):
         await self.linked()
         link = await self.open()

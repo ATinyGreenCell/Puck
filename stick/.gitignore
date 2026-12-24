@@ -7,4 +7,9 @@
 /test/host/dependencies.lock
 /test/host/sdkconfig
 /test/host/sdkconfig.old
+/test/wire/build/
+/test/wire/dependencies.lock
+/test/wire/managed_components/
+/test/wire/sdkconfig
+/test/wire/sdkconfig.old
 __pycache__/

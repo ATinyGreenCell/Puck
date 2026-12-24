@@ -89,9 +89,13 @@ class FollowUpsBelongToTheNextTurn(unittest.TestCase):
 
     def test_the_slow_patterns_are_quick(self):
         for text in ("?!? " * 300, "buck. uh " * 200, "?" * 1200 + " look it up"):
-            t0 = time.perf_counter()
-            commands.parse(text)
-            self.assertLess(time.perf_counter() - t0, 0.05, text[:20])
+            took = []
+            for _ in range(3):      # (the best of them: it's the patterns that are timed, not what else the computer does)
+                commands._clean.cache_clear()
+                t0 = time.perf_counter()
+                commands.parse(text)
+                took.append(time.perf_counter() - t0)
+            self.assertLess(min(took), 0.2, text[:20])      # (0.06 on a laptop that is saving its battery)
 
 
 class ATurn(unittest.IsolatedAsyncioTestCase):

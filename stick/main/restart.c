@@ -6,6 +6,7 @@
 #include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "hal/wdt_hal.h"
+#include "net.h"
 #include "riscv/rv_utils.h"
 #include "soc/cache_reg.h"
 #include "soc/rtc.h"
@@ -58,7 +59,11 @@ void IRAM_ATTR __wrap_esp_restart_noos(void)
 static void __attribute__((noreturn)) again(const char *why, bool hung)
 {
     restart_note(why, hung);
-    if (!hung) usb_dev_hold();
+    restart_in(SURELY_MS);
+    if (!hung) {
+        net_bye();               // (some seconds, at most. The lamp's guard is at work until they are over)
+        usb_dev_hold();
+    }
     // esp_restart() asks the radio to stop first, and a radio that doesn't answer can be why we are here
     restart_in(SURELY_MS);
     esp_restart();

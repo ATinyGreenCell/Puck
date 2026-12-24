@@ -273,7 +273,7 @@ class PuckStick(unittest.TestCase):
     def test_it_goes_no_further_when_one_does_not_take_it(self):
         self.there(a=stick(), b=stick(), c=stick(), d=stick())
         for how, said in (("3", "b doesn't run it"), ("2", "b wasn't sent it"),
-                          *((n, "I lost sight of b in the middle of it, and Puck goes on with it (puck-stick sticks says what it "
+                          *((n, "I lost sight of b in the middle of it, and Puck goes on with it (puck-stick net says what it "
                                 "runs now)") for n in ("1", "255", "143"))):       # (Puck stopped; the ssh to it did)
             with self.subTest(how):
                 self.calls.write_text("")
@@ -307,13 +307,16 @@ class PuckStick(unittest.TestCase):
         self.assertNotIn("idf.py", self.calls.read_text())
 
     def test_the_rest_is_pucks_to_do(self):
-        for args, asked in ((("sticks",), "sticks"), (("back", "bench"), "stick-back bench"),
+        for args, asked in ((("net",), "sticks"), (("sticks",), "sticks"), (("back", "bench"), "stick-back bench"),
+                            (("ethernet", "bench", "on"), "stick-ethernet bench on"),
+                            (("ethernet", "bench", "192.168.0.1/24"), "stick-ethernet bench 192.168.0.1/24"),
                             (("allow", "bench", "2457:1002", "067B:2303"), "stick-allow bench 2457:1002 067B:2303")):
             self.calls.write_text("")
             self.there()
             self.assertEqual(self.run_it(*args).returncode, 0)
             self.assertEqual(self.calls.read_text(), f"puck machines {asked}\n")
         self.assertEqual(self.run_it("allow", "bench", "2457").returncode, 1)
+        self.assertEqual(self.run_it("ethernet", "bench", "192.168.0.1").returncode, 1)
 
     def test_it_asks_for_a_password_in_a_terminal_only(self):
         done = self.run_it("setup", "bench", "--ssid", "Home")

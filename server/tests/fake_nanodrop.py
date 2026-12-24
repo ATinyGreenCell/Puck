@@ -67,6 +67,7 @@ class FakeND:
         self.ng_ul = ng_ul
         self.on_sample = False     # the blank first, then the sample
         self.turbid = 0.0          # how much it scatters, as absorbance at 340 nm and 10 mm
+        self.shape = None          # nm -> absorbance over 10 mm, for a sample that isn't DNA
         self.room = 0.0            # the arm up: counts a second of the room's light, at its brightest
         self.glows = None          # nm -> counts, seen in every integration (something that glows by itself)
         self.afterglow_s = 0.0     # what a flash leaves glowing, and for how long
@@ -125,7 +126,7 @@ class FakeND:
     def absorb(self, nm):
         if not self.on_sample:
             return np.zeros_like(nm)
-        a10 = self.ng_ul / 50.0 * np.interp(nm, SHAPE_NM, SHAPE_A)
+        a10 = self.shape(nm) if self.shape else self.ng_ul / 50.0 * np.interp(nm, SHAPE_NM, SHAPE_A)
         # A cloudy sample scatters as well: Rayleigh, as the fourth power of the wavelength. `turbid` is how much
         # absorbance that is at 340 nm, at 10 mm.
         if self.turbid:

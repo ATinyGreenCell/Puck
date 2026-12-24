@@ -10,22 +10,35 @@
         nanodrop    --address stick:NAME|local      a NanoDrop ND-1000, on a Puck stick (sticks.py) or on Puck's own USB
                     [--usb VID:PID]                 (2457:1002 unless said; its two paths are found by itself)
         box                                         the machine Puck runs on
+        One that speaks TCP (none yet: see PUCKIFY.md) takes --address HOST[:PORT] on the home network, or
+        stick:NAME[/HOST][:PORT] when its Ethernet cable goes into a stick. One that wants a key or a code to let Puck
+        in is asked for it as the reShape is.
     tools/puck machines scopes ID read|read,act|read,act,start   what Puck may do there (start: a printer's prints)
     tools/puck machines stage FILE --called NAME [--alias NAME ...] [--for ID]   a sliced print, waiting to be started
     tools/puck machines staged                    the prints waiting (prints.py)
     tools/puck machines unstage NAME              take one out of the queue
     tools/puck machines try ID                    how it is now, as Puck would say it
+    tools/puck machines knock ADDRESS PORT [PORT ...]
+                                                  which of these TCP ports of a machine answer, and what each says before
+                                                  it is asked anything: nothing is sent to it (ADDRESS as above)
+    tools/puck machines knock ADDRESS PORT --ask LINE [--ask LINE ...]
+                                                  one port, and what it answers to each of these lines: for the question
+                                                  that says what it is, before anybody has a driver for it
     tools/puck machines remove ID                 forget it, and its secrets
     tools/puck machines pubkey                    Puck's own SSH key for your computers (made the first time)
     tools/puck machines stick-key NAME [--replace]
                                                   a Puck stick's key, from stdin (softstick.py add does this).
                                                   --replace: though there is a stick by that name with another
-    tools/puck machines sticks [--json]           the sticks Puck knows, and what each runs and has plugged into it
+    tools/puck machines sticks [--json]           the Puck net: the sticks Puck knows, what each runs, and what is on it
     tools/puck machines stick-update NAME         a stick's own program, over Wi-Fi: the new one from stdin
                                                   (tools/puck-stick update builds it and sends it here)
     tools/puck machines stick-back NAME           the stick runs the program it had before this one
     tools/puck machines stick-allow NAME VID:PID [VID:PID ...]
                                                   the USB devices the stick serves from now on, for another machine
+    tools/puck machines stick-ethernet NAME on|off|ADDRESS/BITS
+                                                  use the stick's Ethernet socket, or don't. on: it finds out what the
+                                                  cable leads to. ADDRESS/BITS, 192.168.0.1/24: the stick's own address
+                                                  beside a machine that has a fixed one
     tools/puck machines stick-remove NAME         forget a stick's key: it can't connect any more
 
 A secret -- a password, a token -- is never an argument (it would be in your shell's history and the process list):
@@ -38,6 +51,7 @@ import asyncio
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -46,8 +60,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import (ID, KINDS, Machine, Unreadable, keys_file, machines_file, read, remove, save, set_secret, ssh_dir,
+from . import (ID, Machine, Reading, Unreadable, keys_file, machines_file, read, remove, save, set_secret, ssh_dir,
                status, to_change)
+from .kinds import Kind, known_kinds
 
 NOT_BEGUN, NO = 2, 3     # how a stick's command ends, besides 0: nothing was asked of the stick, or Puck's own answer is no
 
@@ -66,11 +81,28 @@ def _netrc(text: str) -> dict:
     return out
 
 
+def _reached(kind: Kind, address: str, usb: str) -> dict:
+    """What is kept of a machine on USB or Ethernet besides its address, which has to be one its driver can use.
+    ValueError, in words."""
+    if kind.usb and (address == "local" or re.fullmatch(r"stick:[a-z0-9_-]+", address)):
+        from .usb import device_id
+        device_id(usb or kind.usb)
+        return {"usb": (usb or kind.usb).lower()}
+    if not kind.port or not address:
+        raise ValueError(f"a {kind.id} needs --address: {kind.address}")
+    from .wire import address as reads
+    reads(address, kind.port)
+    return {}
+
+
 def _add(args) -> int:
     if not ID.fullmatch(args.id):
         print(f"{args.id!r} isn't a machine id: lower-case letters, digits, - and _", file=sys.stderr)
         return 2
-    extra, secret, address = {}, {}, args.address or ""
+    extra, secret, address, kind = {}, {}, args.address or "", known_kinds()[args.kind]
+    if args.token_stdin and not kind.secret:   # (it was dropped without a word, and they thought Puck had it)
+        print(f"a {kind.id} is reached without a key: Puck has no use for that one", file=sys.stderr)
+        return 2
     if args.kind == "prusalink":
         if not args.netrc:
             print("a Prusa needs --netrc FILE (or - for stdin): machine IP login maker password ...", file=sys.stderr)
@@ -83,25 +115,14 @@ def _add(args) -> int:
         address = address or found.get("host", "")
         secret = {"user": found.get("user", "maker"), "password": found["password"]}
     elif args.kind == "reshape":
-        token = sys.stdin.readline().strip() if args.token_stdin else \
-            getpass.getpass("reShape API key (not shown): ").strip() if sys.stdin.isatty() else ""
-        if not token:
-            print("no key: give it with --token-stdin, or at the prompt (PUCK_TTY=1 over ssh)", file=sys.stderr)
-            return 2
-        secret = {"token": token}
         if args.group:
             extra["group"] = args.group
-    elif args.kind == "nanodrop":
-        if not (address == "local" or address.startswith("stick:")):
-            print("a NanoDrop needs --address stick:NAME (a Puck stick) or --address local", file=sys.stderr)
-            return 2
-        from .usb import device_id
+    elif kind.usb or kind.port:
         try:
-            device_id(args.usb)
+            extra = _reached(kind, address, args.usb)
         except ValueError as e:
             print(e, file=sys.stderr)
             return 2
-        extra = {"usb": args.usb.lower()}
     elif args.kind == "elegoo":
         from .instruments import discover_elegoo
         found = discover_elegoo(address)
@@ -113,6 +134,13 @@ def _add(args) -> int:
     if args.kind not in ("box", "reshape") and not address:
         print(f"a {args.kind} needs --address", file=sys.stderr)
         return 2
+    if kind.secret:
+        token = sys.stdin.readline().strip() if args.token_stdin else \
+            getpass.getpass(f"{args.called}, {kind.secret} (not shown): ").strip() if sys.stdin.isatty() else ""
+        if not token:
+            print(f"{kind.secret}? Give it with --token-stdin, or at the prompt (PUCK_TTY=1 over ssh)", file=sys.stderr)
+            return 2
+        secret = {"token": token}
     m = Machine(id=args.id, called=args.called, kind=args.kind, address=address,
                 scopes=("read", "act") if args.act else ("read",), aliases=tuple(args.alias or ()), extra=extra)
     if secret:
@@ -129,10 +157,41 @@ def _try(mid: str) -> int:
     if m is None:
         print(f"no machine {mid!r}", file=sys.stderr)
         return 1
-    reading = asyncio.run(status(m))
+    reading = _how(m)
     for line in reading.lines:
         print(f"  {line}")
     return 0 if reading.ok else 1
+
+
+def _how(m: Machine) -> Reading:
+    """How it is now. The Puck that is running asks it: only that one has the sticks, and knows whether it is in the middle
+    of something there (a second connection to a block that was being heated: the review of 2026-12-23)."""
+    from ..config import own_token
+    try:
+        with _ask_server(f"/puck/local/try?{urllib.parse.urlencode({'id': m.id})}", token=own_token()) as resp:
+            got = json.loads(resp.read())
+        return Reading([str(line) for line in got["lines"]], ok=got["ok"] is True)
+    except (OSError, ValueError, KeyError, TypeError):   # (not running, or it doesn't know this kind yet: asked from here)
+        return asyncio.run(status(m))
+
+
+def _knock(args) -> int:
+    from ..config import own_token
+    lines = args.ask or []
+    asks = urllib.parse.urlencode([("address", args.address), *(("port", p) for p in args.ports),
+                                   *(("ask", line) for line in lines)])
+    try:
+        with _ask_server(f"/puck/local/knock?{asks}", token=own_token()) as resp:
+            found = json.loads(resp.read())["ports"]
+    except (OSError, ValueError, KeyError) as e:
+        why = e.read(300).decode("utf-8", "replace").strip() if isinstance(e, urllib.error.HTTPError) else e
+        print(f"Puck, on its own machine, couldn't try: {why}", file=sys.stderr)
+        return NOT_BEGUN
+    for k in found:
+        print(f"  {k['port']:5}  {'answers: ' if k['answers'] else ''}{k['words']}")
+        for line, said in zip(lines, k.get("said") or []):
+            print(f"         {line!r}: {said}")
+    return 0 if any(k["answers"] for k in found) else 1
 
 
 def _sticks(args) -> int:
@@ -141,7 +200,7 @@ def _sticks(args) -> int:
     to_change(sticks.keys_file())
     if args.what == "sticks":
         return _list_sticks(args.json)
-    if args.what in ("stick-update", "stick-back", "stick-allow"):
+    if args.what in ("stick-update", "stick-back", "stick-allow", "stick-ethernet"):
         return _stick_job(args)
     try:
         if args.what == "stick-remove":
@@ -184,7 +243,7 @@ def _list_sticks(as_json: bool) -> int:
         print(json.dumps({"running": now is not None, "sticks": {n: (now or {}).get(n) for n in names}}))
         return 0
     if not names:
-        print("No stick is known yet: tools/puck-stick setup NAME, or softstick.py add NAME")
+        print("No stick is on the Puck net yet: tools/puck-stick setup NAME, or softstick.py add NAME")
     for n in names:
         s = (now or {}).get(n)
         print(f"  {n:12} " + (_stick_said(s) if s else "not connected" if now is not None else ""))
@@ -194,6 +253,7 @@ def _list_sticks(as_json: bool) -> int:
 
 
 def _stick_said(s: dict) -> str:
+    from .sticks import wire_said
     from .stickware import rev
     a, minutes = s.get("about"), int(time.time() - s["since"]) // 60
     what = f"{a['fw']} ({a['build']}) on an {a['chip']} {rev(a['rev'])}" + (", on trial" if a["trial"] else "") \
@@ -202,7 +262,7 @@ def _stick_said(s: dict) -> str:
                       + [f"{d['dev']} {d['product']}".strip() + ", which it doesn't serve (tools/puck-stick allow "
                          f"{s['stick']} {d['dev']})" for d in s.get("others") or []]) or "nothing plugged in"
     since = f"{minutes} min" if minutes < 120 else f"{minutes // 60} h" if minutes < 2880 else f"{minutes // 1440} days"
-    return f"{what}, connected for {since}: {there}"
+    return f"{what}, connected for {since}: {there}" + (f"; {wire_said(s['wire'])}" if s.get("wire") else "")
 
 
 def _stick_job(args) -> int:
@@ -211,6 +271,8 @@ def _stick_job(args) -> int:
     data, path, more = b"", args.what.removeprefix("stick-"), {"stick": args.name}
     if args.what == "stick-allow":
         more["devices"] = ",".join(args.devices)
+    if args.what == "stick-ethernet":
+        more["to"] = args.to
     if args.what == "stick-update":
         data, path = sys.stdin.buffer.read(MAX_IMAGE + 1), "program"
         try:
@@ -309,15 +371,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list").add_argument("--check", action="store_true")
     a = sub.add_parser("add")
     a.add_argument("id")
-    a.add_argument("--kind", required=True, choices=KINDS)
+    a.add_argument("--kind", required=True, choices=tuple(known_kinds()))
     a.add_argument("--called", required=True, help='as it is said: "Jacques", "the Prusa"')
     a.add_argument("--address", default="")
     a.add_argument("--alias", action="append", help="another name it answers to (again for more)")
     a.add_argument("--act", action="store_true", help="may act there too (lights, pausing a print)")
     a.add_argument("--netrc", help="a Prusa's PrusaLink credentials: a netrc file, or - for stdin")
-    a.add_argument("--token-stdin", action="store_true", help="reShape: read the API key from stdin")
+    a.add_argument("--token-stdin", action="store_true", help="read its key from stdin, for one that wants one (reShape)")
     a.add_argument("--group", help="reShape: the group your plates are in (the first one, otherwise)")
-    a.add_argument("--usb", default="2457:1002", help="nanodrop: its USB vendor:product")
+    a.add_argument("--usb", default="", help="one on USB: its vendor:product, where it isn't the usual one")
     s = sub.add_parser("scopes")
     s.add_argument("id")
     s.add_argument("scopes", choices=("read", "read,act", "read,act,start"))
@@ -330,6 +392,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("unstage").add_argument("name")
     for verb in ("try", "remove", "refuses-shell"):
         sub.add_parser(verb).add_argument("id")
+    n = sub.add_parser("knock", help="which TCP ports of a machine answer, and what each says first")
+    n.add_argument("address")
+    n.add_argument("ports", nargs="+", type=int)
+    n.add_argument("--ask", action="append", metavar="LINE", help="one port: what it answers to this line (again for more)")
     sub.add_parser("pubkey")
     k = sub.add_parser("stick-key")
     k.add_argument("name")
@@ -341,6 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     other = sub.add_parser("stick-allow")
     other.add_argument("name")
     other.add_argument("devices", nargs="+")
+    cable = sub.add_parser("stick-ethernet")
+    cable.add_argument("name")
+    cable.add_argument("to", help="on, off, or the stick's own address there: 192.168.0.1/24")
     try:
         return _run(p.parse_args(argv))
     except Unreadable as e:
@@ -360,7 +429,7 @@ def _run(args) -> int:
             print(f"  {m.id:12} {m.called:16} {m.kind:10} {m.address or '-':24} may {' and '.join(m.scopes)}"
                   + (f"  (also: {', '.join(m.aliases)})" if m.aliases else ""))
             if args.check:
-                for line in asyncio.run(status(m)).lines[:2]:
+                for line in _how(m).lines[:2]:
                     print(f"      {line}")
         return 0
     if args.what == "add":
@@ -378,6 +447,8 @@ def _run(args) -> int:
         return _prints(args)
     if args.what == "try":
         return _try(args.id)
+    if args.what == "knock":
+        return _knock(args)
     if args.what == "refuses-shell":
         return _refuses_shell(args.id)
     if args.what == "remove":

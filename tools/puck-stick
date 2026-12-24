@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""A Puck stick: the ESP32-P4 beside a machine that only speaks USB (stick/README.md).
+"""A Puck stick: the ESP32-P4 beside a machine that speaks USB or Ethernet, and is on no network (stick/README.md). All of
+them together are the Puck net.
 
 Over Wi-Fi, through Puck, wherever the sticks are:
 
-  puck-stick sticks       the sticks Puck knows, what each runs, and what is plugged into it
+  puck-stick net          the Puck net: the sticks Puck knows, what each runs, and what is on it (or: puck-stick sticks)
   puck-stick update NAME... | --all [--image FILE]
                           a new program for these: built here for each one's chip (or this one), and sent. One stick
                           after another, and no further when one doesn't take it. A new program is on trial: one that
                           crashes, hangs, or doesn't get back to Puck makes way for the one before it, by itself
   puck-stick back NAME    the program it had before this one
   puck-stick allow NAME VID:PID ...
-                          the USB devices it serves, for another machine ("sticks" shows what is plugged in)
+                          the USB devices it serves, for another machine ("net" shows what is plugged in)
+  puck-stick ethernet NAME on | off | ADDRESS/BITS
+                          use its Ethernet socket, or don't (it is off until told). on: it finds out by itself what the
+                          cable leads to: a network that gives it an address, or a machine alone, which it gives one.
+                          ADDRESS/BITS, 192.168.0.1/24: the stick's own address beside a machine that has a fixed one
 
 With its USB-C cable in this computer, the first time, and when nothing else will do:
 
@@ -335,7 +340,7 @@ def update(names: list[str], everyone: bool, image: str | None) -> int:
             raise Trouble("no stick that can be updated is connected")
     for n in names:
         if n not in there:
-            raise Trouble(f"Puck knows no stick called {n}: puck-stick sticks")
+            raise Trouble(f"Puck knows no stick called {n}: puck-stick net")
         if not there[n]:
             raise Trouble(f"the {n} stick isn't connected to Puck")
         if not there[n].get("about"):
@@ -354,7 +359,7 @@ def update(names: list[str], everyone: bool, image: str | None) -> int:
         if done.returncode:
             left = names[i + 1:]
             raise Trouble({NOT_BEGUN: f"{n} wasn't sent it", NO: f"{n} doesn't run it"}.get(
-                done.returncode, f"I lost sight of {n} in the middle of it, and Puck goes on with it (puck-stick sticks says "
+                done.returncode, f"I lost sight of {n} in the middle of it, and Puck goes on with it (puck-stick net says "
                                  "what it runs now)") + (f", so it wasn't sent to {', '.join(left)}" if left else ""))
     return 0
 
@@ -363,6 +368,12 @@ def allow(name: str, devices: list[str]) -> int:
     if len(devices) > 8 or not all(DEVICE.fullmatch(d.lower()) for d in devices):
         raise Trouble("a device is VID:PID, like 2457:1002 (eight at most)")
     return machines("stick-allow", name, *devices).returncode
+
+
+def ethernet(name: str, to: str) -> int:
+    if to not in ("on", "off") and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}/\d{1,2}", to):
+        raise Trouble("its Ethernet is on, off, or the stick's own address beside a machine's fixed one: 192.168.0.1/24")
+    return machines("stick-ethernet", name, to).returncode
 
 
 # ---- listening ----
@@ -409,7 +420,7 @@ def main() -> int:
     w = sub.add_parser("log")
     w.add_argument("seconds", nargs="?", type=float)
     w.add_argument("--reset", action="store_true")
-    sub.add_parser("sticks")
+    sub.add_parser("sticks", aliases=["net"])
     u = sub.add_parser("update")
     u.add_argument("names", nargs="*", metavar="NAME")
     u.add_argument("--all", action="store_true")
@@ -418,6 +429,9 @@ def main() -> int:
     a = sub.add_parser("allow")
     a.add_argument("name")
     a.add_argument("devices", nargs="+", metavar="VID:PID")
+    e = sub.add_parser("ethernet")
+    e.add_argument("name")
+    e.add_argument("to", metavar="on|off|ADDRESS/BITS")
     args = p.parse_args()
     for sig in (signal.SIGHUP, signal.SIGTERM):       # (a terminal closed: what setup has in memory goes all the same)
         signal.signal(sig, lambda *_: sys.exit(1))
@@ -434,6 +448,8 @@ def main() -> int:
             return update(args.names, args.all, args.image)
         elif args.what == "allow":
             return allow(args.name, args.devices)
+        elif args.what == "ethernet":
+            return ethernet(args.name, args.to)
         else:
             return machines(*(["stick-back", args.name] if args.what == "back" else ["sticks"])).returncode
     except Trouble as e:

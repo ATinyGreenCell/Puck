@@ -1,11 +1,14 @@
-"""A software Puck stick: serves USB devices plugged into this computer to Puck, the way a hardware stick will.
+"""A software Puck stick: serves machines on this computer's USB, or on its Ethernet, to Puck, the way a hardware stick
+does.
 
     python -m puck_server.machines.softstick add NAME [--replace]
         a new stick called NAME: its key here (~/.config/puck/sticks/NAME.key, yours only) and on the box (through
         tools/puck, over ssh, on stdin: never on a command line). One that has a key here keeps it, and the box is given
         that. --replace: though the box has a stick by that name with another key, which can't connect from then on
-    python -m puck_server.machines.softstick run NAME --allow 2457:1002 [--allow ...] [--box ws://HOST:8000/puck/stick/v1]
-        serve those devices, and only those, until stopped; it reconnects by itself
+    python -m puck_server.machines.softstick run NAME [--allow 2457:1002 ...] [--reach 192.168.0.10 ...]
+                                                 [--box ws://HOST:8000/puck/stick/v1]
+        serve those USB devices, and connections to those hosts (a machine whose Ethernet cable goes into this computer),
+        and nothing else, until stopped; it reconnects by itself
 
 Opening a device needs permission to it: a udev rule, as for the NanoDrop
     SUBSYSTEM=="usb", ATTR{idVendor}=="2457", ATTR{idProduct}=="1002", MODE="0660", GROUP="plugdev", TAG+="uaccess"
@@ -25,16 +28,19 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from .sticks import HEX64, MAX_MSG, STICK_ID, Broken, mac, seal, session_key, unseal
 from .usb import Gone, LocalUsb, Ran, Timeout, UsbError, device_id, plugged_in
+from .wire import HOST, LocalWire
 
 log = logging.getLogger("puck-stick")
 
-FW = "softstick 2"
+FW = "softstick 3"
 RUN_MAX, RUN_MAX_S = 16, 60.0      # steps in one run, and how long it may take (as on a hardware stick: link.c)
 READ_MAX = 16_384
+SOCKS_MAX, LAST_MAX = 4, 256       # connections at a time, and the bytes sent to a machine as Puck is lost (net.c)
 LOOK_S = 5.0          # how often what is plugged in is looked at again
 KEYS = Path(os.environ.get("PUCK_CONFIG") or Path.home() / ".config" / "puck") / "sticks"
 
@@ -144,7 +150,92 @@ class Served:
             self._drop(key)
 
 
-async def serve_once(name: str, key: bytes, url: str, served: Served) -> None:
+class _Open:
+    def __init__(self, wire: LocalWire, last: bytes) -> None:
+        self.wire, self.last, self.sending = wire, last, threading.Lock()
+
+
+class Reached:
+    """TCP connections to the hosts it was told of, and to no others. do() blocks, and may run in several threads at once: one
+    that waits for a machine's answer holds up nobody else."""
+
+    def __init__(self, allowed: list[str]) -> None:
+        self.allowed, self.made, self.times, self.lock = allowed, 0, 0, threading.Lock()
+        self.open: dict[int, _Open | None] = {}      # (None: on its way)
+
+    def do(self, req: dict) -> dict:
+        op = req.get("op")
+        try:
+            timeout_s = min(max(int(req.get("timeout_ms") or 1000), 1), 60_000) / 1000
+            if op == "open":
+                host, last = str(req.get("to") or ""), base64.b64decode(str(req.get("last") or ""), validate=True)
+                if not host and len(self.allowed) == 1:
+                    host = self.allowed[0]
+                if host not in self.allowed:
+                    why = "which one? It reaches " + ", ".join(self.allowed) if self.allowed and not host else \
+                        "not a machine this stick was told to reach"
+                    return {"ok": False, "error": "refused", "why": why}
+                if len(last) > LAST_MAX:
+                    return {"ok": False, "error": "refused", "why": f"a last word has {LAST_MAX} bytes at most"}
+                return self._opened(host, int(req["port"]), timeout_s, last)
+            sock = int(req["sock"])
+            at = self.open.get(sock)
+            if at is None:
+                return {"ok": False, "error": "gone", "why": "that connection has ended"}
+            if op == "send":
+                data = base64.b64decode(str(req.get("data") or ""), validate=True)
+                with at.sending:
+                    at.wire.send(data, timeout_s)
+                return {"ok": True}
+            if op == "recv":
+                size = min(max(int(req.get("size") or 4096), 1), READ_MAX)
+                return {"ok": True, "data": base64.b64encode(at.wire.recv(size, timeout_s)).decode()}
+            if op == "close":
+                self.open.pop(sock, None)
+                at.wire.close()
+                return {"ok": True}
+            return {"ok": False, "error": "refused", "why": f"no such op: {str(op)[:20]}"}
+        except UsbError as e:
+            return {"ok": False, "error": "timeout" if isinstance(e, Timeout) else "gone", "why": str(e)}
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return {"ok": False, "error": "refused", "why": "a request it couldn't read"}
+
+    def _opened(self, host: str, port: int, timeout_s: float, last: bytes) -> dict:
+        with self.lock:
+            if len(self.open) >= SOCKS_MAX:
+                return {"ok": False, "error": "refused", "why": f"{SOCKS_MAX} connections at a time, and no more"}
+            self.made += 1
+            sock, times = self.made, self.times
+            self.open[sock] = None
+        try:
+            wire = LocalWire(host, port, timeout_s)
+        except BaseException:
+            self.open.pop(sock, None)
+            raise
+        with self.lock:
+            if times == self.times:
+                self.open[sock] = _Open(wire, last)
+                return {"ok": True, "sock": sock, "at": host}
+        wire.close()                                 # (the connection to Puck ended meanwhile: nobody knows of this one)
+        return {"ok": False, "error": "gone", "why": "that connection has ended"}
+
+    def close(self) -> None:
+        """The connection to Puck has ended: whatever was asked to be sent then is, after what is being sent."""
+        with self.lock:
+            left, self.open, self.times = [at for at in self.open.values() if at is not None], {}, self.times + 1
+        for at in left:
+            try:
+                if at.last:
+                    whole = at.sending.acquire(timeout=2.0)
+                    at.wire.send(at.last, 1.0)
+                    if whole:
+                        at.sending.release()
+            except UsbError as e:
+                log.warning("%s was in use as the connection ended, and wasn't told so: %s", at.wire.peer, e)
+            at.wire.close()
+
+
+async def serve_once(name: str, key: bytes, url: str, served: Served, reached: Reached | None = None) -> None:
     import aiohttp
     async with aiohttp.ClientSession() as http, http.ws_connect(url, heartbeat=15.0, max_msg_size=MAX_MSG) as ws:
         first = await ws.receive(timeout=10)
@@ -178,6 +269,27 @@ async def serve_once(name: str, key: bytes, url: str, served: Served) -> None:
                     seen = now
                     await send({"type": "devices", "devices": now})
 
+        usb, going, over = asyncio.Lock(), set(), False
+
+        async def answer(req: dict) -> None:
+            """What is on its USB is asked one thing after another, in the order it came. What is on its Ethernet waits for
+            nothing but itself: a machine that takes its time would hold up the rest."""
+            kind = req["type"]
+            try:
+                if kind == "net":
+                    reply = await asyncio.to_thread(reached.do, req) if reached is not None else \
+                        {"ok": False, "error": "refused", "why": "this stick reaches no machine over Ethernet (--reach)"}
+                else:
+                    async with usb:
+                        if over:
+                            return
+                        reply = await asyncio.to_thread(served.do, req)
+            except Exception:  # noqa: BLE001 -- (without an answer Puck would wait for it)
+                log.exception("a %s request went wrong", kind)
+                reply = {"ok": False, "error": kind, "why": "the stick's program went wrong with that"}
+            if not ws.closed:
+                await send({"type": kind, "id": req.get("id"), **reply})
+
         log.info("connected to Puck at %s, serving %s", url, ", ".join(d["dev"] for d in devices) or "nothing yet")
         watcher = asyncio.create_task(watch(devices))
         try:
@@ -186,19 +298,26 @@ async def serve_once(name: str, key: bytes, url: str, served: Served) -> None:
                     break
                 req = unseal(skey, b"B", msg.data, seq["in"])
                 seq["in"] = req["seq"]
-                if req.get("type") == "usb":
-                    reply = await asyncio.to_thread(served.do, req)
-                    await send({"type": "usb", "id": req.get("id"), **reply})
+                if req.get("type") in ("usb", "net"):
+                    going.add(task := asyncio.create_task(answer(req)))
+                    task.add_done_callback(going.discard)
         finally:
+            over = True
             watcher.cancel()
-            await asyncio.to_thread(served.close)
+
+            async def let_go() -> None:
+                async with usb:
+                    await asyncio.to_thread(served.close)
+            # (both at once: neither a lamp nor a heater that is on waits for the other to be off)
+            await asyncio.gather(let_go(), *([asyncio.to_thread(reached.close)] if reached is not None else []))
+            await asyncio.gather(*going, return_exceptions=True)   # (each has ended with its connection)
 
 
-async def run(name: str, key: bytes, url: str, served: Served) -> None:
+async def run(name: str, key: bytes, url: str, served: Served, reached: Reached | None = None) -> None:
     wait = 1.0
     while True:
         try:
-            await serve_once(name, key, url, served)
+            await serve_once(name, key, url, served, reached)
             wait = 1.0
             log.info("Puck closed the connection")
         except Broken as e:
@@ -265,7 +384,8 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--replace", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("name")
-    r.add_argument("--allow", action="append", required=True, help="VID:PID of a device to serve (repeatable)")
+    r.add_argument("--allow", action="append", default=[], help="VID:PID of a device to serve (repeatable)")
+    r.add_argument("--reach", action="append", default=[], help="a machine to connect to over Ethernet (repeatable)")
     r.add_argument("--box", help="ws://HOST:8000/puck/stick/v1 (default: the box in ~/.config/puck/box)")
     args = p.parse_args(argv)
     if not STICK_ID.fullmatch(args.name):
@@ -277,12 +397,16 @@ def main(argv: list[str] | None = None) -> int:
                         datefmt="%H:%M:%S")
     try:
         allowed = [device_id(x) for x in args.allow]
+        if strange := [h for h in args.reach if not HOST.fullmatch(h)]:
+            raise ValueError(f"{strange[0]!r} isn't a machine's address")
+        if not allowed and not args.reach:
+            raise ValueError("what is it to serve? --allow VID:PID, or --reach HOST")
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-    served = Served(allowed)
+    served, reached = Served(allowed), Reached(args.reach) if args.reach else None
     try:
-        asyncio.run(run(args.name, _key(args.name), args.box or _box_url(), served))
+        asyncio.run(run(args.name, _key(args.name), args.box or _box_url(), served, reached))
     except KeyboardInterrupt:
         pass
     return 0

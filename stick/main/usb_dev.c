@@ -422,6 +422,18 @@ usb_result_t usb_dev_run(usb_step_t *t, int n, uint8_t *to, size_t room, int *do
     return end(r);
 }
 
+// Its port off, and it is reset by power_back(). False: it has just left by itself. The library knows that before we do,
+// and stops the stick, as the device is let go, if its port was shut in between (root_port_recycle()).
+static bool shut_port(void)                // s.lock held
+{
+    for (int i = 0; i < 100 && !s.gone && !USB_DWC_HS.hprt_reg.prtena; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s.gone) return false;
+    s.reset_at = ms();
+    s.cut = true;
+    usb_host_lib_set_root_port_power(false);   // (the 5 V stays on: the device sees the bus stop, then a reset)
+    return true;
+}
+
 static void power_back(void)
 {
     // The library has to be done with the device that left first: it would take a port that has its power back sooner
@@ -464,9 +476,7 @@ usb_result_t usb_dev_clear_halt(uint8_t ep)
     } else if (xSemaphoreTake(s.done, pdMS_TO_TICKS(1000)) != pdTRUE) {
         // The default endpoint can't be called back: the device that sits on a request is reset instead.
         ESP_LOGW(TAG, "no answer to a request in a second: resetting it");
-        s.reset_at = ms();
-        s.cut = cut = true;
-        usb_host_lib_set_root_port_power(false);
+        cut = shut_port();
         wait_called_back();
         r = because(USB_TIMEOUT, "no answer in time");
     } else if (s.ctrl->status != USB_TRANSFER_STATUS_COMPLETED) {
@@ -484,9 +494,7 @@ usb_result_t usb_dev_reset(void)
 {
     usb_result_t r = begin(0);
     if (r != USB_DONE) return r;
-    s.reset_at = ms();
-    s.cut = true;
-    usb_host_lib_set_root_port_power(false);   // (the 5 V stays on: the device sees the bus stop, then a reset)
+    if (!shut_port()) return end(because(USB_GONE, "it left the USB just now"));
     end(USB_DONE);
     power_back();
     return USB_DONE;
@@ -643,6 +651,7 @@ void usb_dev_nobody_uses_it(void)
 
 void usb_dev_hold(void)
 {
+    if (!s.lock) return;         // (it starts again before it has looked at its USB at all: update_boot)
     xSemaphoreTake(s.lock, pdMS_TO_TICKS(LIT_MAX_US / 1000 + 1000));     // (a run ends before it, and none is begun after)
 }
 
@@ -794,8 +803,9 @@ static void on_event(const usb_host_client_event_msg_t *m, void *arg)
         if (m->dev_gone.dev_hdl != s.dev) return;                    // (it left while it was being taken)
         s.ours = s.cut;
         s.cut = false;
+        s.left_at = ms();
+        s.gone = true;                                               // (first of all: a line in the log takes longer than much else)
         if (!s.ours) how_it_left();
-        s.gone = true;
     }
 }
 

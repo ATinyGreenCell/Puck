@@ -659,8 +659,8 @@ class StandingDown(Pages):
           out.push(now());
           return out;
         """, at="#/machines")
-        down = ["Standing down", "Puck acts on none of your mach", "true"]
-        self.assertEqual(seen, [down, ["Puck may act on them", "Within what each may be asked:", "false"], down, down])
+        down = ["Standing down", "Puck acts on none of your mach", "false"]     # (on: Puck may act)
+        self.assertEqual(seen, [down, ["Puck may act on them", "Within what each may be asked:", "true"], down, down])
 
 
 class AClickOnWhatTheAddressAlreadySays(Pages):
@@ -1970,6 +1970,7 @@ class TheLogPastMidnight(TalkedTo):
                 self.write(Midnight.now, "the first line of the new day")
             privlog.path(date.fromisoformat(self.day[3])).unlink()
 
+        self.addCleanup(setattr, Midnight, "now", TODAY.date())   # (left at tomorrow, it was for whichever test came next)
         Midnight.now = TODAY + timedelta(hours=23)
         with mock.patch.object(dash, "date", Midnight):
             return await self.page(self.LOOK + scenario, at="#/logs", midnight=midnight)

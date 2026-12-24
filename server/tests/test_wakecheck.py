@@ -5,6 +5,7 @@ threshold is never confused with the floor a running check sets, and that the ad
 when the scores do not support lowering anything.
 """
 
+import shutil
 import tempfile
 import time
 import unittest
@@ -136,6 +137,7 @@ class KeepingIt(unittest.TestCase):
     def test_the_numbers_and_the_report_are_written(self):
         c = check([0.06, 0.09, 0.12, 0.14, 0.18, 0.21, 0.3, 0.33], normal_pct=15)
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
         self.assertIsNotNone(c.save(root / "checks"))
         path = c.write_report(root / "reports")
         self.assertIsNotNone(path)
@@ -209,6 +211,7 @@ class ThroughTheSession(test_realtime.Realtime):
         super().setUp()
         self.kept = (wakecheck.TRIALS_DIR, wakecheck.REPORTS_DIR)
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
         wakecheck.TRIALS_DIR, wakecheck.REPORTS_DIR = root / "checks", root / "reports"
 
     def tearDown(self):

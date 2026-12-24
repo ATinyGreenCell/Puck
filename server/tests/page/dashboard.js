@@ -89,7 +89,9 @@ class EventSource extends Target {
 }
 Object.assign(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2, all: [] });
 
+const copied = [];   // what was put on the clipboard
 const browser = {
+  navigator: { clipboard: { writeText: async (words) => { copied.push(words); } } },
   document: doc, Node, Element, location, history, fetch: pageFetch, EventSource, TextDecoder, URLSearchParams,
   console, setTimeout, clearTimeout, setInterval, clearInterval, devicePixelRatio: 1,
   matchMedia: () => ({ matches: true }), requestAnimationFrame: () => 0,   // (reduced motion, and nothing is drawn)
@@ -100,7 +102,7 @@ vm.createContext(browser);
 
 const main = () => doc.querySelector('main');
 const page = {
-  net, visited, doc, win, EventSource, Ev, sleep, main, TextEncoder,
+  copied, net, visited, doc, win, EventSource, Ev, sleep, main, TextEncoder,
   $: (selector, inside = doc) => inside.querySelector(selector), $$: (selector, inside = doc) => inside.querySelectorAll(selector),
   text: (el = main()) => (el ? el.textContent : ''),
   toast: () => (doc.querySelector('.toast') || { textContent: '' }).textContent,

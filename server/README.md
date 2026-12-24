@@ -444,7 +444,8 @@ model is asked, which goes to the model server that answers it (on the Tiiny box
 `PUCK_MODEL_URL` points), and four kinds of request, each written down (below) with exactly what went out: the words of
 a web search (to Exa, or Parallel if Exa is down), a place for the weather (Open-Meteo), the watch's public address to
 find the town it is in (ipwho.is, or ipapi.co), and a paper search (OpenAlex, Europe PMC). No audio, no notes, nothing
-else that was said.
+else that was said. The library that runs Puck's own small models, onnxruntime, would report to Microsoft by itself (what
+computer it runs on, which models it loads); Puck switches that off before it loads it (`ORT_DISABLE_TELEMETRY`).
 
 | What | Where (in `data/` unless said) | How long |
 |---|---|---|
@@ -1096,7 +1097,7 @@ Puck reaches beyond itself only to machines you enrolled, each with what it may 
 | An Opentrons OT-2 | its robot server on the local network (port 31950) | its last run, the protocol, its health check, the deck lights | switch the deck lights |
 | A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print; with the start scope, start a print from its queue |
 | An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print |
-| A NanoDrop ND-1000 | its own USB protocol, through a Puck stick (below), or plugged into the machine Puck runs on | whether it is plugged in, when it was blanked, and how long its lamp has been lit in all | blank it; measure DNA, RNA or single-stranded DNA |
+| A NanoDrop ND-1000 | its own USB protocol, through a Puck stick (below), or plugged into the machine Puck runs on | whether it is plugged in, when it was blanked, and how long its lamp has been lit in all | blank it; measure DNA, RNA or single-stranded DNA; check whether it is clean. From its tab on the dashboard also protein, cultures, any wavelengths, a look with the lamp out |
 | The reShape incubator | reShape's cloud API, with a key from reShape (the one machine reached over the internet) | the latest imaging job and its analysis | nothing |
 | Your computers | Puck's agent on them, over SSH, with a key that can run the agent and nothing else | uptime, how busy, memory, disks, the graphics card, failed services | nothing |
 | The machine Puck runs on | itself | the same as a computer | nothing |
@@ -1109,13 +1110,22 @@ can't, and what it can do on that machine. An act is said before it is done, and
 tap in the second and a half between the two stops it. Whatever else cuts Puck short there (another printer's alert,
 the watch out of range) doesn't: what was said is done, and if a printer didn't do as asked, you are told.
 
+A blank or a measurement can still be stopped once it has begun, between two of its scans: by a tap, by Stop on its tab,
+or by "stop the NanoDrop", whoever asked for it and wherever. Its lamp is out then, its arm up, and nothing was kept.
+(While Puck answers it doesn't listen, and that answer lasts as long as the measurement: there, it is the tap. If the
+watch went dark meanwhile, the measurement goes on, and "stop" is heard when you look at it again.) Any machine that has a
+tab is stopped so. "Stop all the machines" is the same as "stand down".
+
 **The NanoDrop's lamp.** It is a xenon flash lamp, next to impossible to replace, and it wears out by being lit, so Puck
 lights it as little as there is any use in: for one burst of two flashes per scan, about 24 milliseconds, with the dark
 scan taken beside it and nothing read while it is lit. A whole blank at both paths and a sample costs about 420
 milliseconds of lamp, where the instrument's own software flashes for seconds. A Puck stick holds the instrument to
 that whatever Puck asks of it, counts every flash, and says so; Puck adds that up in
 `data/instruments/<id>/lamp.json`, tells you when you ask how the NanoDrop is, and says out loud -- and on your watch --
-if the lamp is ever lit and won't go out. A cloudy sample is read twice over: once as the instrument's own software
+if the lamp is ever lit and won't go out. With the arm up it isn't flashed at all when you ask from the tab, and out loud
+no more than the first scan's twice, which is how Puck knows then; lifted in the middle, not after that scan. The short
+path is measured against the long one with your own samples, and after ten of them only a sample that is too strong for
+the long path is flashed at both. Scans that don't agree with one another, as when the drop breaks, give no number. A cloudy sample is read twice over: once as the instrument's own software
 would, and once with a fitted scattering curve taken off instead of a flat line, and you are told both.
 Starting a run on an OT-2 is never offered. Starting a print is a scope of its own, `start`, given to a printer
 only by you (`tools/puck machines scopes prusa read,act,start`), for files you put in its queue
@@ -1138,8 +1148,8 @@ print. If the connection breaks on the way, Puck looks at the printer before it 
 settle it, it says it can't tell whether the print started. If Puck itself was restarted
 meanwhile, your watch is told so. That print no longer waits, and isn't lost: ask for it by name, and Puck says when it
 was sent, that it may have been printed, and asks about the bed again as for any other. The dashboard lists the queue
-but never starts anything. "Stand down" stops every act and every start, and the nightly drafting of skills, until
-"stand up". Only the names of machines you enrolled are listened for -- and their sound: "Branzino" written "Bronzino" by
+but never starts anything. "Stand down" stops every act and every start, what is under way included, and the nightly
+drafting of skills, until "stand up". Only the names of machines you enrolled are listened for -- and their sound: "Branzino" written "Bronzino" by
 the recognizer still finds Branzino (a question is answered, naming the machine first; an act is offered, and waits
 for a yes). A word the recognizer knows is taken at its word, so "how's the strain doing?" is never about the Saturn:
 the words come from a dictionary (SCOWL's, in `machines/`) and `machines/lab_talk.txt`, where any bench word Puck
@@ -1168,10 +1178,13 @@ watch learns of that when it next asks, within half an hour or so.
   Elegoo is asked what it is. A secret is never an argument, never said, logged or shown: it is kept in
   `data/machine-keys.json`, readable by Puck's user only. If you edit `data/machines.json` by hand and slip, these
   commands say in which line, and write nothing over it.
-* **An instrument with only a USB plug** goes into a Puck stick (`stick/README.md`): a small board that joins the Wi-Fi,
-  connects to Puck, and does the USB transfers Puck asks for. Its machine's address is `stick:NAME`. A laptop can stand
-  in for one (`python -m puck_server.machines.softstick`). There can be any number of them, and their program is updated
-  over the Wi-Fi: `tools/puck-stick sticks`, `update`, `back` and `allow`.
+* **An instrument that is on no network** goes into a Puck stick (`stick/README.md`): a small board that joins the Wi-Fi,
+  connects to Puck, and passes on what Puck and the instrument say to each other, over its USB or its Ethernet cable. Its
+  machine's address is `stick:NAME`. A laptop can stand in for one (`python -m puck_server.machines.softstick`). There can
+  be any number of them -- together they are the Puck net: "how's the Puck net?" -- and their program is updated over the
+  Wi-Fi: `tools/puck-stick net`, `update`, `back`, `allow` and `ethernet`.
+* **A kind of instrument Puck doesn't know yet:** `PUCKIFY.md`, at the top of the repository, goes from one on the bench
+  to one that Puck drives. It is one Python file, which gives it its voice commands, its tab and its API.
 * **Enrolling a computer**, from a computer that can reach it: `tools/puck-enroll-computer NAME USER@HOST --here` (or
   `--via HOST`). It copies the agent (`machines/agent.py`) to `~/.local/share/puck-agent/puck-agent` there and adds one
   line to `~/.ssh/authorized_keys`: `restrict,command="python3 -I ...puck-agent --name NAME --scopes read"` with Puck's
@@ -1902,8 +1915,8 @@ One JSON API, and a page built on it alone, so a person and an agent see the sam
 hearing and voice, who is connected, the box's processor, memory and disk, what each data folder holds, the nightly
 jobs), the notebook (read, search, add, change or take out an entry: the version it replaced is kept in
 `notebook/.history/<day>/`, and can be put back or deleted for good), the memory (facts, recent conversations, the
-receipts of what was deleted for good), the settings that may be tuned, your machines, Puck's skills, routines, wishes
-and fixes, the to-do list, and Puck's own log and nightly reports.
+receipts of what was deleted for good), the settings that may be tuned, your machines, a tab of its own for each that has
+one, Puck's skills, routines, wishes and fixes, the to-do list, and Puck's own log and nightly reports.
 
     tools/puck dash --copy                 # on the laptop: the token from the box, on the clipboard; and the address
     https://<the box>.<tailnet>.ts.net:8444/dash/   # the page (tools/puck dash says where): paste the token once
@@ -1912,6 +1925,8 @@ and fixes, the to-do list, and Puck's own log and nightly reports.
     tools/puck api GET /api/v1/status
     tools/puck api POST /api/v1/todo '{"text": "pour plates"}'
     tools/puck api GET /api/v1/conversations/live   # each exchange as it happens, a line of JSON each
+    tools/puck api GET /api/v1/machines/nanodrop/panel      # what can be asked of a machine that has a tab, and how it is
+    tools/puck api POST /api/v1/machines/nanodrop/do '{"do": "measure", "with": {"what": "rna", "sample": "prep 1"}, "wait": true}'
 
 A time in an answer has the box's offset (`2026-12-22T09:00:00+00:00`), so a page opened in another time zone counts
 right. A day, and a time of day beside one (a line of the log, an entry's heading), is the box's own.
@@ -1937,6 +1952,9 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
   Host is a name Puck answers to, and if the dashboard was opened under that very name over HTTP, its cookie goes
   with every request. Over `tailscale serve` it can't happen: HTTPS needs the certificate for the box's full name,
   which no one else has. Open the dashboard over HTTPS, or by the box's address written out.
+- **A machine's tab** (`machines/panel.py`) works it as your voice does, and is held to the same: only where you gave
+  the act scope, never while Puck stands down, and one thing at a time, whoever asks. What is under way can be stopped
+  between two steps. Starting a print or a robot's run is on no tab.
 - **Live conversations** are Server-Sent Events: six streams open at most, every listener's together. When all six
   are taken, the oldest of the same sign-in makes way (a page gone without closing, most likely: a phone that
   slept) and is told so; another sign-in's never does.
@@ -2000,5 +2018,6 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
   Example: `curl -X POST -H "X-Puck-Debug: 1" "http://127.0.0.1:8000/puck/debug/snapshot?count=1"`
 - Local, and Puck's own user only: the same, with `Authorization: Bearer` and what is in `data/own_token`, which only that
   user can read and nobody is told (the server makes it as it starts). Its commands use them: `/puck/local/forget`
-  (`forget.py`), and `/puck/local/sticks/program`, `/back` and `/allow` (`tools/puck machines stick-...`; the list of
-  the sticks, `/puck/local/sticks`, does without the token)
+  (`forget.py`), `/puck/local/sticks/program`, `/back`, `/allow` and `/ethernet` (`tools/puck machines stick-...`; the
+  list of the sticks, `/puck/local/sticks`, does without the token), and `/puck/local/try` and `/puck/local/knock`
+  (`tools/puck machines try` and `knock`: the running Puck does them, as it alone sees its sticks)

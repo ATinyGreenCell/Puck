@@ -8,3 +8,4 @@ void wifi_start(const stick_config_t *c);
 void wifi_look(void);               // not set up yet: the networks it can hear, in the log
 bool wifi_up(void);                 // it has an address now
 bool wifi_wait(int timeout_ms);     // until it has one
+void wifi_name(char out[]);         // as sockets know it, once it is up ("st1"; IFNAMSIZ)

@@ -1,6 +1,7 @@
 #include "link.h"
 
 #include <inttypes.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
@@ -8,7 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
-#include "cJSON.h"
+#include "ask.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -19,12 +20,13 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mbedtls/base64.h"
+#include "net.h"
 #include "psa/crypto.h"
 #include "restart.h"
 #include "update.h"
 #include "usb_dev.h"
 #include "wifi.h"
+#include "wire.h"
 
 static const char *TAG = "link";
 
@@ -35,11 +37,10 @@ static const char *TAG = "link";
 #define QUIET_MS 40000           // this long without a word from Puck and it isn't there any more...
 #define ASK_MS 15000             // ...and after this long of nothing, the stick pings it to see (Puck answers at once)
 #define IN_USE_MS 60000          // a device Puck opened and never closed isn't in use any more after this long
-#define READ_MAX 16384           // bytes in one read, or one write, or all the reads of one run
-#define FRAME_MAX (READ_MAX * 4 / 3 + 1024)
+#define READ_MAX LINK_PART       // bytes in one read, or one write, or all the reads of one run
+#define FRAME_MAX LINK_ROOM
 #define TAG_LEN 64               // a frame: 64 hex characters, a space, the JSON
 #define STRANGER_MAX 512         // before anyone has proved who they are: parsing takes many times a message's length
-#define TIMEOUT_MAX_MS 60000
 #define LOST_MAX 8               // writes to do if the connection ends, and the bytes in each
 #define LOST_BYTES 64
 #define RUN_MAX 16               // steps in one run, and the bytes in each of its writes, which each have this long
@@ -49,7 +50,7 @@ static const char *TAG = "link";
 typedef enum {
     OP_OPEN, OP_WRITE, OP_READ, OP_RUN, OP_CLEAR, OP_RESET, OP_CLOSE, OP_REFUSE, OP_LINK_LOST,
     OP_BEGIN, OP_PART, OP_INSTALL, OP_KEEP, OP_BACK,     // "update": this stick's own program (update.h)
-    OP_ALLOW,                                            // and the devices it serves (config.h)
+    OP_ALLOW, OP_ETHERNET,                               // and what it serves (config.h)
 } op_t;
 
 // What Puck wants done with a device if this connection ends while it is open: "lost", in its "open"
@@ -153,7 +154,7 @@ static bool put(char *text, size_t n)        // L.tx held
 
 // Takes L.tx and gives where the JSON goes, with its sequence number already in; NULL when the session that asked is
 // over (and L.tx isn't held then).
-static char *begin(uint32_t session, int *n)
+char *link_begin(uint32_t session, int *n)
 {
     xSemaphoreTake(L.tx, portMAX_DELAY);
     if (!L.live || L.broken || L.session != session) {
@@ -165,7 +166,7 @@ static char *begin(uint32_t session, int *n)
     return json;
 }
 
-static bool finish(size_t n)                 // signs the n bytes of JSON, sends them, gives L.tx back
+bool link_finish(size_t n)                   // signs the n bytes of JSON, sends them, gives L.tx back
 {
     uint8_t mac[32];
     bool ok = hmac(L.skey, "S", 1, L.frame + TAG_LEN + 1, n, mac);
@@ -185,7 +186,7 @@ static const char *const ERRORS[] = {"", "timeout", "gone", "usb", "refused"};  
 static void reply(const req_t *r, usb_result_t result, const char *why, size_t n_out, const uint8_t *data, size_t len)
 {
     int n;
-    char *json = begin(r->session, &n);
+    char *json = link_begin(r->session, &n);
     if (!json) return;
     n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"usb\",\"id\":%d,", r->id);
     if (result != USB_DONE) {
@@ -199,7 +200,7 @@ static void reply(const req_t *r, usb_result_t result, const char *why, size_t n
     } else {
         n += snprintf(json + n, FRAME_MAX - n, "\"ok\":true,\"n\":%u}", (unsigned)n_out);
     }
-    finish(n);
+    link_finish(n);
 }
 
 static void reply_run(const req_t *r, usb_result_t result, const char *why, const uint8_t *data)
@@ -207,14 +208,14 @@ static void reply_run(const req_t *r, usb_result_t result, const char *why, cons
     const run_t *run = r->run;
     size_t len = 0;
     int n;
-    char *json = begin(r->session, &n);
+    char *json = link_begin(r->session, &n);
     if (!json) return;
     n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"usb\",\"id\":%d,\"at\":[", r->id);
     for (int i = 0; i < run->done; i++) n += snprintf(json + n, FRAME_MAX - n, "%s%d", i ? "," : "", run->step[i].at);
     if (result != USB_DONE) {
         n += snprintf(json + n, FRAME_MAX - n, "],\"step\":%d,\"ok\":false,\"error\":\"%s\",\"why\":\"%s\"}", run->done,
                       ERRORS[result], why);
-        finish(n);
+        link_finish(n);
         return;
     }
     n += snprintf(json + n, FRAME_MAX - n, "],\"got\":[");
@@ -228,7 +229,7 @@ static void reply_run(const req_t *r, usb_result_t result, const char *why, cons
     if (mbedtls_base64_encode((unsigned char *)json + n, FRAME_MAX - n - 3, &b64, data, len)) b64 = 0;
     n += b64;
     n += snprintf(json + n, FRAME_MAX - n, "\"}");
-    finish(n);
+    link_finish(n);
 }
 
 // ---- doing what Puck asks: one thing at a time, in the order asked ----
@@ -239,10 +240,10 @@ static void tell_devices(uint32_t session, char *told, size_t room)
     usb_dev_list(now, sizeof(now));
     if (!strcmp(now, told)) return;
     int n;
-    char *json = begin(session, &n);
+    char *json = link_begin(session, &n);
     if (!json) return;
     n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"devices\",\"devices\":%s}", now);
-    if (finish(n)) snprintf(told, room, "%s", now);
+    if (link_finish(n)) snprintf(told, room, "%s", now);
 }
 
 static char told[256];           // the devices Puck last heard of in this session
@@ -252,10 +253,10 @@ static void tell_notes(uint32_t session)
     char note[USB_NOTE_ROOM];    // (words of usb_dev.c's own: nothing in them that JSON would mind)
     while (usb_dev_note(note)) {
         int n;
-        char *json = begin(session, &n);
+        char *json = link_begin(session, &n);
         if (!json) return;
         n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"note\",\"text\":\"%s\"}", note);
-        if (!finish(n)) return;
+        if (!link_finish(n)) return;
         usb_dev_noted();
     }
 }
@@ -266,12 +267,12 @@ static void tell_lamp(uint32_t session)      // of a NanoDrop: what it says of i
     usb_lamp_t now;
     if (!usb_dev_lamp(&now) || (now.n == told_n && session == told_in)) return;
     int n, ago = (int)((uint32_t)(esp_timer_get_time() / 1000) - now.at);
-    char *json = begin(session, &n);
+    char *json = link_begin(session, &n);
     if (!json) return;
     n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"lamp\",\"lit\":%d,\"stuck\":%s,\"ago_ms\":%d,\"on_us\":%" PRId64
                   ",\"times\":%" PRIu32 ",\"found\":%" PRIu32 "}", now.lit, now.stuck ? "true" : "false",
                   ago > 0 ? ago : 0, now.lit_us, now.times, now.found);
-    if (!finish(n)) return;
+    if (!link_finish(n)) return;
     told_n = now.n;
     told_in = session;
 }
@@ -282,17 +283,18 @@ static void say_about(uint32_t session)
     update_about(about, sizeof(about));
     config_allowed(L.cfg, allowed);
     int n;
-    char *json = begin(session, &n);
+    char *json = link_begin(session, &n);
     if (!json) return;
-    n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"about\",%s,\"allow\":\"%s\",\"boot\":\"%s\"}", about, allowed, L.boot);
-    finish(n);
+    n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"about\",%s,\"allow\":\"%s\",\"ethernet\":\"%s\",\"boot\":\"%s\"}", about,
+                  allowed, L.cfg->ethernet, L.boot);
+    link_finish(n);
 }
 
 // An "update": Puck's part in replacing the program this stick runs, or in giving it another machine to serve. in_use: a
-// device is open, and a restart would take it away in the middle of something.
+// machine is, and a restart would take it away in the middle of something.
 static void update(const req_t *r, bool in_use)
 {
-    bool restarts = r->op == OP_INSTALL || r->op == OP_BACK || r->op == OP_ALLOW;
+    bool restarts = r->op == OP_INSTALL || r->op == OP_BACK || r->op == OP_ALLOW || r->op == OP_ETHERNET;
     bool busy = restarts && in_use;
     const char *why = r->why;
     if (busy) {
@@ -305,17 +307,18 @@ static void update(const req_t *r, bool in_use)
         case OP_KEEP: why = update_keep(); break;
         case OP_BACK: why = update_back(); break;
         case OP_ALLOW: why = config_allow((const char *)r->data) ? NULL : "that isn't a list of devices it can keep"; break;
+        case OP_ETHERNET: why = config_ethernet((const char *)r->data) ? NULL : "its Ethernet can't be that"; break;
         default: break;
         }
     }
     int n;
-    char *json = begin(r->session, &n);
+    char *json = link_begin(r->session, &n);
     if (json) {
         n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"update\",\"id\":%d,", r->id);
         n += why ? snprintf(json + n, FRAME_MAX - n, "\"ok\":false,\"error\":\"%s\",\"why\":\"%s\"}",
                             busy ? "busy" : "refused", why)
                  : snprintf(json + n, FRAME_MAX - n, "\"ok\":true}");
-        finish(n);
+        link_finish(n);
     }
     if (restarts && !why) {
         vTaskDelay(pdMS_TO_TICKS(500));                    // (for Puck to hear it)
@@ -366,7 +369,7 @@ static void worker(void *arg)
                 continue;
             }
             if (r.update) {
-                update(&r, esp_timer_get_time() - used < IN_USE_MS * 1000LL);
+                update(&r, esp_timer_get_time() - used < IN_USE_MS * 1000LL || net_in_use());
                 free(r.data);
                 continue;
             }
@@ -409,24 +412,6 @@ static void worker(void *arg)
 }
 
 // ---- hearing ----
-
-static int number(const cJSON *o, const char *name, int otherwise)
-{
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, name);
-    return cJSON_IsNumber(v) ? v->valueint : otherwise;
-}
-
-static const char *string(const cJSON *o, const char *name)
-{
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, name);
-    return cJSON_IsString(v) && v->valuestring ? v->valuestring : "";
-}
-
-static bool decode(const char *b64, uint8_t *to, size_t room, size_t *n)
-{
-    size_t len = strlen(b64);
-    return len && !mbedtls_base64_decode(to, room, n, (const unsigned char *)b64, len);
-}
 
 // {"write": [[2, "AwA="], ...], "reset": true}: false if it isn't one
 static bool lost_from(const cJSON *o, lost_t *to)
@@ -488,7 +473,7 @@ static void update_asked(const cJSON *o)
 {
     static const struct { const char *name; op_t op; } OPS[] = {
         {"begin", OP_BEGIN}, {"part", OP_PART}, {"install", OP_INSTALL}, {"keep", OP_KEEP}, {"back", OP_BACK},
-        {"allow", OP_ALLOW},
+        {"allow", OP_ALLOW}, {"ethernet", OP_ETHERNET},
     };
     req_t r = {.op = OP_REFUSE, .update = true, .session = L.session, .id = number(o, "id", 0),
                .why = "no such op"};
@@ -508,7 +493,8 @@ static void update_asked(const cJSON *o)
         r.size = size;
         r.at = at;
     }
-    if (r.op == OP_ALLOW && !(r.data = (uint8_t *)strdup(string(o, "devices")))) {
+    if ((r.op == OP_ALLOW || r.op == OP_ETHERNET)
+            && !(r.data = (uint8_t *)strdup(string(o, r.op == OP_ALLOW ? "devices" : "to")))) {
         r.op = OP_REFUSE;
         r.why = "a request it couldn't read";
     }
@@ -522,9 +508,7 @@ static void asked(const cJSON *o)
         {"reset", OP_RESET}, {"close", OP_CLOSE},
     };
     req_t r = {.op = OP_REFUSE, .session = L.session, .id = number(o, "id", 0), .ep = number(o, "ep", -1),
-               .timeout_ms = number(o, "timeout_ms", 1000), .why = "no such op"};
-    if (r.timeout_ms < 1) r.timeout_ms = 1;
-    if (r.timeout_ms > TIMEOUT_MAX_MS) r.timeout_ms = TIMEOUT_MAX_MS;
+               .timeout_ms = timeout_ms(o), .why = "no such op"};
     snprintf(r.serial, sizeof(r.serial), "%s", string(o, "serial"));
     const char *op = string(o, "op"), *dev = string(o, "dev");
     for (size_t i = 0; i < sizeof(OPS) / sizeof(OPS[0]); i++)
@@ -726,24 +710,31 @@ static void session(void)
         }
         if (!strcmp(string(o, "type"), "usb")) asked(o);
         if (!strcmp(string(o, "type"), "update")) update_asked(o);
+        if (!strcmp(string(o, "type"), "net")) net_asked(L.session, o);
         cJSON_Delete(o);
     }
     if (n == 0) ESP_LOGW(TAG, "not a word from Puck in %d s", QUIET_MS / 1000);
-    xSemaphoreTake(L.tx, portMAX_DELAY);
-    L.live = false;
     L.last_live = esp_timer_get_time() / 1000000;
-    psa_destroy_key(L.skey);
-    xSemaphoreGive(L.tx);
+    L.live = false;
     const req_t lost = {.op = OP_LINK_LOST};
     xQueueSendToFront(L.asked, &lost, portMAX_DELAY);
+    // (Not before that: whoever is in the middle of telling Puck something can take seconds to see that nobody is there)
+    xSemaphoreTake(L.tx, portMAX_DELAY);
+    psa_destroy_key(L.skey);
+    xSemaphoreGive(L.tx);
+    net_lost();
     ESP_LOGI(TAG, "disconnected from Puck");
 }
+
+static struct ifreq wifi;        // by name, once it is there
 
 static void reader(void *arg)
 {
     int wait = 1;
     for (;;) {
         if (!wifi_wait(60000)) continue;
+        wifi_name(wifi.ifr_name);
+        wire_names();
         L.broken = false;
         int64_t since = 0;                                 // when it had proved it is Puck
         esp_transport_get_payload_transport_handle(L.ws);  // (which forgets a frame the last connection ended in)
@@ -770,6 +761,11 @@ static void reader(void *arg)
     }
 }
 
+uint32_t link_session(void)
+{
+    return L.live ? L.session : 0;
+}
+
 int link_alone_s(void)
 {
     return L.live ? 0 : (int)(esp_timer_get_time() / 1000000 - L.last_live);
@@ -787,13 +783,18 @@ void link_start(const stick_config_t *c)
     L.frame = malloc(TAG_LEN + 1 + FRAME_MAX);
     L.heard = malloc(FRAME_MAX);
     ESP_ERROR_CHECK(L.frame && L.heard ? ESP_OK : ESP_ERR_NO_MEM);
-    L.ws = esp_transport_ws_init(esp_transport_tcp_init());
+    // Over the Wi-Fi and nothing else: what is on the Ethernet cable (wire.c) can have the same addresses, or be the same
+    // network, and what is meant for Puck would go to it
+    esp_transport_handle_t tcp = esp_transport_tcp_init();
+    esp_transport_tcp_set_interface_name(tcp, &wifi);
+    L.ws = esp_transport_ws_init(tcp);
     const esp_transport_ws_config_t ws = {
         .ws_path = PATH,
         .user_agent = "puck-stick",
         .propagate_control_frames = true,                  // (pings are answered in hear(), one writer at a time)
     };
     ESP_ERROR_CHECK(esp_transport_ws_set_config(L.ws, &ws));
+    net_start();
     xTaskCreate(worker, "stick_worker", 6144, NULL, 6, NULL);
     xTaskCreate(reader, "stick_link", 8192, NULL, 5, NULL);
 }

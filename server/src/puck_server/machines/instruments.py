@@ -35,7 +35,8 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-from . import KIND_NAMES, Machine, Reading, called_off
+from . import _CANCEL, Machine, Reading, called_off
+from .kinds import Kind, known_kinds
 
 log = logging.getLogger(__name__)
 
@@ -386,7 +387,7 @@ class _Prusa:
         if job.nozzle and not isinstance(nozzle, (int, float)):
             notes.append(f"I can't tell what nozzle it has: this one wants {job.nozzle:g} millimetres.")
         names = " ".join((m.called, *m.aliases, str(info.get("hostname") or "")))
-        its = self._models(names) or self._models(" ".join(KIND_NAMES[m.kind]))   # (an MK4, if they don't say)
+        its = self._models(names) or self._models(" ".join(known_kinds()[m.kind].names))   # (an MK4, if they don't say)
         if (wants := self._models(job.model)) and not wants & its:
             notes.append(f"It was sliced for another model, {job.model}, as far as I can tell.")
         return True, "", " ".join(notes)
@@ -720,6 +721,46 @@ OT2 = _OT2()
 PRUSA = _Prusa()
 ELEGOO = _Elegoo()
 RESHAPE = _Reshape()
+
+
+# ---- what each kind is to Puck (kinds.py) ----
+
+def _lights_forms(name: str) -> list[tuple[str, str]]:
+    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    the, on = "(?:the )?(?:deck )?lights?", f"(?:on|of|in|at|for) {n}"
+    return [(rf"(?:turn|switch|put) {way} {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? {way}|"
+             rf"{n} (?:deck )?lights? {way}|lights? {way} (?:on|for) (?:the )?{name}|"
+             rf"(?:turn|switch|put) {way} {the} {on}|(?:turn|switch) {the} (?:{way} {on}|{on} {way})",
+             f"lights_{way}") for way in ("on", "off")]
+
+
+def _print_forms(name: str) -> list[tuple[str, str]]:
+    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    return [(rf"pause (?:(?:the (?:print|job)|printing) on )?{n}(?: print)?", "pause"),
+            (rf"{_CANCEL} (?:(?:the print|printing) on )?{n}(?: print)?", "cancel")]
+
+
+_PAUSE = {"pause": ("Pausing the print on {}.", "pause the print on {}")}
+_PRINTER = dict(forms=_print_forms, says=_PAUSE, its_words=r"\bpause\b", acts="pause a print",
+                never="I don't start prints.")
+# (the names: what a scientist calls them by, and as a recognizer may write them)
+KINDS = (
+    Kind("opentrons", "your OT-2", OT2,
+         names=("opentrons", "open trons", "open tron", "ot-2", "ot 2", "ot2", "ot two", "o t 2", "o t two", "robot",
+                "liquid handler", "pipetting robot"),
+         reads="check how it is and what it ran last", acts="switch its deck lights",
+         never="I don't start runs on it.", forms=_lights_forms, its_words=r"\blights?\b",
+         says={"lights_on": ("Turning on {}'s lights.", "turn on {}'s lights"),
+               "lights_off": ("Turning off {}'s lights.", "turn off {}'s lights")},
+         address="its IP address (port 31950 is assumed)"),
+    Kind("prusalink", "your Prusa printer", PRUSA,
+         names=("prusa", "prusa printer", "mk4", "mk 4", "filament printer", "fdm printer"),
+         reads="check how it is and how far along a print is",
+         starts="start a print you put in its queue, once you tell me the bed is clear", **_PRINTER),
+    Kind("elegoo", "your resin printer", ELEGOO, names=("elegoo", "resin printer", "saturn", "mars"),
+         reads="check how it is and how far along a print is", address="its IP address", **_PRINTER),
+    Kind("reshape", "your incubator", RESHAPE, names=("reshape", "incubator"), secret="its API key"),
+)
 
 
 def discover_elegoo(address: str, wait_s: float = 2.0) -> dict:

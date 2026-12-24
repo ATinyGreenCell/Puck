@@ -2984,9 +2984,11 @@ def _stops_it(words: str) -> Command | None:
 
 def stops_no_print(cmd: Command) -> bool:
     """"Stop the print", with nothing on its way to a printer (one that prints can only be paused). To a ringing timer,
-    that is the timer, which they called "print": it rang on, and the Prusa was spoken of (a review, 2026-12-22)."""
+    that is the timer, which they called "print": it rang on, and the Prusa was spoken of (a review, 2026-12-22). And so
+    is "stop the NanoDrop", with nothing being done there."""
     from . import machines
-    return (cmd.kind, cmd.text) == ("machine_act", "cancel") and not machines._STARTS
+    return (cmd.kind, cmd.text) == ("machine_act", "cancel") and not machines._STARTS and \
+        not (cmd.label and machines.under_way(cmd.label.lower()))
 
 
 _OFF_WITH_IT = re.compile(r"(?:(?:stop|cancel|dismiss|silence|mute|snooze)(?: (?:it|that|this|ringing|beeping|"

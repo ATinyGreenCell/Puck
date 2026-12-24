@@ -1,5 +1,5 @@
 """The program on a Puck stick, replaced over its connection (sticks.py, "update"; on the stick, main/update.c), and
-which machine it serves.
+which machine it serves: what is on its USB, and whether its Ethernet socket is used.
 
 Each stick by its own name: as many as there are, on one network, each with what it needs for the machine beside it.
 
@@ -17,6 +17,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import logging
 import re
 import struct
@@ -91,12 +92,13 @@ async def _ask(conn: Conn, op: str, **kw) -> None:
         raise NoUpdate(str(reply.get("why") or "it refused, and didn't say why")[:200])
 
 
-async def _ready(hub: Hub, stick: str, wait_s: float, say: Callable[[str], None]) -> Conn:
-    """The stick's connection, once it has said what it runs, and that isn't on trial itself."""
+async def _ready(hub: Hub, stick: str, wait_s: float, say: Callable[[str], None], over: Conn | None = None) -> Conn:
+    """The stick's connection, once it has said what it runs, and that isn't on trial itself. over: one that has ended. (It
+    can still be there for a moment, and three tries were used up on it at once: a test on a busy computer, 2026-12-23.)"""
     until, told, waiting = time.monotonic() + wait_s, False, False
     while True:
         conn = hub.live(stick)
-        if conn is None:
+        if conn is None or conn is over:
             if stick not in stick_keys():
                 raise NoUpdate("Puck knows no stick by that name")
             if time.monotonic() >= until:
@@ -224,8 +226,9 @@ async def _update(hub: Hub, stick: str, image: Image, say: Callable[[str], None]
     # (Not only as it is installed: a machine is gone for a moment after each measurement, and when the stick has just
     # started. A program that can't see it was kept then, in a storm of tests, 2026-12-23.)
     seen: set[str] = set()
+    over = None
     for n in range(TRIES):
-        conn = await _ready(hub, stick, BACK_S if n else 0.0, say)
+        conn = await _ready(hub, stick, BACK_S if n else 0.0, say, over)
         a = conn.about
         if a["build"] == image.build:
             return f"it runs {image.version} ({image.build}) already"
@@ -239,6 +242,7 @@ async def _update(hub: Hub, stick: str, image: Image, say: Callable[[str], None]
             await _send(conn, image, say, seen)
         except (Gone, Timeout) as e:
             say(f"that didn't get through: {e}")
+            over = conn if isinstance(e, Gone) else None
             continue
         say("restarting into it")
         if await _outcome(hub, conn, image, say):
@@ -299,6 +303,50 @@ async def allow(stick: str, devices: list[str], say: Callable[[str], None], hub:
     return f"it serves {want} now"
 
 
+def ethernet_to(to: str):
+    """ethernet(), as run() takes it."""
+    async def job(stick: str, say: Callable[[str], None], hub: Hub | None = None) -> str:
+        return await ethernet(stick, to, say, hub)
+    return job
+
+
+# What a stick may be told to go by, and the stick looks again (cable.c). Python's is_private is wider: 0.254.255.9 is, too
+AT_HOME = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")]
+
+
+def _ethernet(to: str) -> str:
+    """As a stick keeps it: "on", "off" or "192.168.0.1/24". NoUpdate for anything else."""
+    want = to.strip().lower()
+    if want in ("on", "off"):
+        return want
+    try:
+        at = ipaddress.IPv4Interface(want)
+    except ValueError:
+        at = None
+    if at is None or "/" not in want or not 8 <= at.network.prefixlen <= 30:
+        raise NoUpdate("its Ethernet is on, off, or an address for the stick beside a machine's own, like 192.168.0.1/24")
+    if at.ip in (at.network.network_address, at.network.broadcast_address) or not any(at.ip in net for net in AT_HOME):
+        raise NoUpdate(f"{at.ip} can't be the stick's address on a cable like that")
+    return str(at)
+
+
+async def ethernet(stick: str, to: str, say: Callable[[str], None], hub: Hub | None = None) -> str:
+    """The stick's Ethernet socket is used from now on, or isn't. "on" finds out by itself what the cable leads to: a
+    network that gives it an address, or a machine alone, which it gives one. A machine with a fixed address of its own
+    needs the stick to have one beside it: "192.168.0.1/24"."""
+    hub, want = hub or HUB, _ethernet(to)
+    with _alone(hub, stick):
+        conn = await _ready(hub, stick, BACK_S, say)
+        if not conn.about["ethernet"]:
+            raise NoUpdate("its program is from before its Ethernet could be used: update it first")
+        if conn.about["ethernet"] == want:
+            return f"its Ethernet is {want} already"
+        now = await _restarted(hub, conn, "ethernet", say, "restarting", to=want)
+    if now["ethernet"] != want:
+        raise NoUpdate(f"its Ethernet is still {now['ethernet']}")
+    return f"its Ethernet is {want} now"
+
+
 def update_with(data: bytes):
     """update(), as run() takes it, with this program."""
     async def job(stick: str, say: Callable[[str], None], hub: Hub | None = None) -> str:
@@ -307,8 +355,8 @@ def update_with(data: bytes):
 
 
 async def run(stick: str, job, tell: Callable[[dict], None], hub: Hub | None = None) -> None:
-    """job (update_with(), back, allow_with()), told as it goes: {"say": ...} for each step, then {"ok": true or false,
-    "say"}."""
+    """job (update_with(), back, allow_with(), ethernet_to()), told as it goes: {"say": ...} for each step, then
+    {"ok": true or false, "say"}."""
     def say(text: str) -> None:
         log.info("the %s stick's program: %s", stick, text)
         tell({"say": text})

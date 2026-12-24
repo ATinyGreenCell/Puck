@@ -3,8 +3,9 @@ if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/${usb}/include/usb/usb_host.h")
     message(FATAL_ERROR "The USB library's headers aren't here yet: tools/puck-stick build fetches them.")
 endif()
 idf_component_register(
-    SRCS "host_main.c" "host_usb.c" "host_ota.c" "host_nvs.c" "${usb}/src/usb_helpers.c" "../../../main/link.c"
-         "../../../main/usb_dev.c" "../../../main/nanodrop.c" "../../../main/update.c" "../../../main/config.c"
+    SRCS "host_main.c" "host_usb.c" "host_ota.c" "host_nvs.c" "host_wire.c" "${usb}/src/usb_helpers.c"
+         "../../../main/link.c" "../../../main/usb_dev.c" "../../../main/nanodrop.c" "../../../main/update.c"
+         "../../../main/config.c" "../../../main/net.c" "../../../main/cable.c"
     INCLUDE_DIRS "fake" "../../../main" "${usb}/include"
     PRIV_REQUIRES esp_timer tcp_transport mbedtls freertos log esp_system esp_partition)
 # Headers of parts of ESP-IDF that it doesn't build for this computer: host_ota.c and host_nvs.c do what they say

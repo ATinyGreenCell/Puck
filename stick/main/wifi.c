@@ -24,6 +24,7 @@ static const char *TAG = "wifi";
 #define LOOK_MS 15000
 
 static EventGroupHandle_t bits;
+static esp_netif_t *netif;
 static char host[48];
 
 static const char *reason(int r)
@@ -159,7 +160,7 @@ void wifi_start(const stick_config_t *c)
     snprintf(host, sizeof(host), "puck-stick-%s", c->name);
     for (char *p = host; *p; p++)
         if (*p == '_') *p = '-';
-    esp_netif_t *netif = esp_netif_create_default_wifi_sta();
+    netif = esp_netif_create_default_wifi_sta();
     esp_netif_set_hostname(netif, host);
     radio_on();
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL));
@@ -184,6 +185,11 @@ void wifi_start(const stick_config_t *c)
 bool wifi_up(void)
 {
     return bits && xEventGroupGetBits(bits) & UP;
+}
+
+void wifi_name(char out[])
+{
+    if (esp_netif_get_netif_impl_name(netif, out) != ESP_OK) out[0] = '\0';
 }
 
 bool wifi_wait(int timeout_ms)

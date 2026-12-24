@@ -22,7 +22,9 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "psa/crypto.h"
+#include "net.h"
 #include "restart.h"
+#include "usb_dev.h"
 
 #define HEAD (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
 #define SHA 32
@@ -82,6 +84,14 @@ static int active(void)              // the entry the boot loader goes by, or -1
         if (ota[i].seq && ota[i].state != ESP_OTA_IMG_INVALID && ota[i].state != ESP_OTA_IMG_ABORTED
                 && (best < 0 || ota[i].seq > ota[best].seq)) best = i;
     return best;
+}
+
+bool host_radio_gone(void)
+{
+    char path[512];
+    if (!getenv("STICK_FLASH")) return false;
+    snprintf(path, sizeof(path), "%s/radio", getenv("STICK_FLASH"));
+    return unlink(path) == 0;
 }
 
 static _Noreturn void end_as(const char *how, int code)
@@ -292,6 +302,8 @@ void esp_chip_info(esp_chip_info_t *out)
 void restart(const char *why)
 {
     restart_note(why, false);
+    net_bye();
+    usb_dev_hold();
     end_as("restart", 3);
 }
 

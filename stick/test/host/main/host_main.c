@@ -1,6 +1,6 @@
-// The stick's link.c, usb_dev.c, update.c and config.c on this computer. Its settings come from the environment
-// (host_nvs.c), it is always "on the Wi-Fi", what is plugged into it is the test (host_usb.c), and its flash is a folder
-// (host_ota.c).
+// The stick's link.c, usb_dev.c, net.c, update.c and config.c on this computer. Its settings come from the environment
+// (host_nvs.c), it is always "on the Wi-Fi", what is plugged into it is the test (host_usb.c) and this computer
+// (host_wire.c), and its flash is a folder (host_ota.c).
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +17,7 @@
 #include "update.h"
 #include "usb_dev.h"
 #include "wifi.h"
+#include "wire.h"
 
 static stick_config_t config;
 
@@ -39,6 +40,7 @@ char *strnstr(const char *in, const char *what, size_t n)
 bool wifi_up(void) { return true; }
 bool wifi_wait(int timeout_ms) { return true; }
 void wifi_start(const stick_config_t *c) {}
+void wifi_name(char out[]) { out[0] = '\0'; }
 
 void app_main(void)
 {
@@ -50,13 +52,14 @@ void app_main(void)
     if (!config_load(&config)) return;
     if (host_is("blind")) config.allowed = 0;
     usb_dev_start(&config);
+    wire_start(&config);
     if (!host_is("deaf")) link_start(&config);
     if (host_is("hangs")) vTaskDelete(NULL);
     for (int second = 1;; second++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         if (host_is("falls") && second == 2) abort();
         if (!host_on_trial() && ((host_is("sours") && second == 1) || (host_is("tires") && second == WELL_S + 2))) abort();
-        if (!host_on_trial() && host_is("strays")) restart("the radio stopped answering");       // (as wifi.c does)
+        if ((!host_on_trial() && host_is("strays")) || host_radio_gone()) restart("the radio stopped answering");      // (as wifi.c does)
         usb_dev_watch();
         update_watch();
     }

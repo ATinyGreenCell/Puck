@@ -8,6 +8,8 @@ The dangerous parts, which the tests below pin down:
   * a cue that is only a cue: the step as written is always there to be read out.
 """
 
+import atexit
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -58,8 +60,12 @@ Touch a single colony with a sterile tip and swirl it in the tube.
 """
 
 
+_TMP = tempfile.mkdtemp()      # for all that these tests write, and gone with them
+atexit.register(shutil.rmtree, _TMP, True)
+
+
 def _folder(**files: str) -> Path:
-    root = Path(tempfile.mkdtemp())
+    root = Path(tempfile.mkdtemp(dir=_TMP))
     for name, text in files.items():
         (root / f"{name}.md").write_text(text, encoding="utf-8")
     return root
@@ -240,7 +246,7 @@ class SteppingByVoice(unittest.TestCase):
 
 class WhereYouAre(unittest.TestCase):
     def setUp(self):
-        self.runs = protocols.Runs(Path(tempfile.mkdtemp()) / "runs.json")
+        self.runs = protocols.Runs(Path(tempfile.mkdtemp(dir=_TMP)) / "runs.json")
 
     def test_a_run_survives_being_reloaded(self):
         run = self.runs.start("puck", "colony-cracking")
@@ -268,7 +274,7 @@ class WhereYouAre(unittest.TestCase):
         self.assertTrue(run.stale)
 
     def test_an_unreadable_file_is_not_a_crash(self):
-        path = Path(tempfile.mkdtemp()) / "runs.json"
+        path = Path(tempfile.mkdtemp(dir=_TMP)) / "runs.json"
         path.write_text("{not json", encoding="utf-8")
         self.assertIsNone(protocols.Runs(path).open("puck"))
 
@@ -322,7 +328,7 @@ class WhatAnAuditFound(unittest.TestCase):
     def test_finishing_does_not_bookmark_the_last_step(self):
         """Bookmarking it had the next run open on the last step and skip the whole protocol,
         while saying they had "stopped" at something they had finished."""
-        runs = protocols.Runs(Path(tempfile.mkdtemp()) / "runs.json")
+        runs = protocols.Runs(Path(tempfile.mkdtemp(dir=_TMP)) / "runs.json")
         run = runs.start("puck", "colony-cracking")
         run.step = 3
         runs.put("puck", run)
@@ -347,7 +353,7 @@ class WhatAnAuditFound(unittest.TestCase):
                     '{"open": {"d": {"step": 3}}}',
                     '[1, 2, 3]', '{not json', ''):
             with self.subTest(bad=bad):
-                path = Path(tempfile.mkdtemp()) / "runs.json"
+                path = Path(tempfile.mkdtemp(dir=_TMP)) / "runs.json"
                 path.write_text(bad, encoding="utf-8")
                 runs = protocols.Runs(path)
                 run = runs.open("d")                       # must not raise

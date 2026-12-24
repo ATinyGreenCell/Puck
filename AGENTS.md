@@ -26,7 +26,7 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 | `modelapi.py`, `boxcheck.py`, `hardware.py` | Talking to any model server (Ollama's or OpenAI's API); what the machine can run |
 | `homenet.py`, `announce.py`, `away.py` | Which networks are home; saying where Puck is on them (mDNS); pairing and access from away |
 | `ask.py` | Questions as text, from a Siri Shortcut: tokens with one door each |
-| `machines/` | Enrolled machines and what Puck may do on each (scopes read, act, start): instruments (OT-2, PrusaLink, Elegoo SDCP, reShape), computers through a restricted SSH agent (`agent.py`), the print queue (`prints.py`), printer alerts (`alerts.py`), the NanoDrop (`nanodrop.py`) on a Puck stick (`sticks.py`, `softstick.py`) |
+| `machines/` | Enrolled machines and what Puck may do on each (scopes read, act, start): instruments (OT-2, PrusaLink, Elegoo SDCP, reShape), computers through a restricted SSH agent (`agent.py`), the print queue (`prints.py`), printer alerts (`alerts.py`), the NanoDrop (`nanodrop.py`) on a Puck stick (`sticks.py`, `softstick.py`). A kind of machine is one record (`kinds.py`), its dashboard tab one `panel.Panel` (`panel.py`), one that speaks TCP goes through `wire.py`; `skeleton.py` is one to copy, and [PUCKIFY.md](PUCKIFY.md) the way from a new machine to a driver |
 | `dash/` | The dashboard: one JSON API (`GET /api/v1` lists it) and a page built on it alone, for people and agents; `voice.py` serves the voice tuner as its Voice tab from Puck's own model files |
 | `skills/`, `routines.py`, `wishes.py` | Abilities as drop-in files, approved by hash; routines taught by voice; the wish list, and skills drafted from it overnight |
 | `fixes/` | Fixes to Puck's own code, drafted overnight as data, approved only on the watch with its key, undone in one step (`guard.py` undoes one Puck can't start with) |
@@ -65,7 +65,8 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
   and only then listens; over the lock screen its conversation answers about the printers and nothing else.
 - **Nothing starts on a machine without its scope and a yes to the very thing described.** A print starts
   only on a printer with the "start" scope, on the yes to "Is the bed clear?" that follows the question
-  heard to the end, and only for the file described (its hash). The dashboard never starts anything.
+  heard to the end, and only for the file described (its hash). The dashboard never starts a print or a robot's run;
+  whatever else is asked of a machine from its tab is held to the same scope, and to Puck standing down.
 - **A silent action is still an action** for "repeat that", protocol steps and follow-ups.
 - **Offers lapse after one answered turn** (`Session._next_turn`): "yes", "never mind" and "make it
   ten" only refer to the turn just before.

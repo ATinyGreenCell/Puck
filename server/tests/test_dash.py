@@ -5,6 +5,7 @@ forget.py looks; and the away listener never has any of it."""
 import asyncio
 import json
 import os
+import shutil
 import stat
 import tempfile
 import threading
@@ -36,6 +37,7 @@ def fake_ctx(**more):
 class Dash(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.data, self.nb = self.tmp / "data", self.tmp / "notebook"
         self.data.mkdir()
         self.nb.mkdir()

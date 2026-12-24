@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from puck_server import app as app_mod
 from puck_server import away, bodies, devicelog, weather
+from puck_server.machines import panel
 
 
 def packed_zeros(mb: int) -> bytes:
@@ -55,12 +56,16 @@ class PackedBodies(unittest.IsolatedAsyncioTestCase):
         self.assertLess(worst, 0.15, "unpacking 400 MB of zeros takes ten times that")
 
     def test_the_one_at_home_is_set_up_the_same(self):
-        # (and not the server's logging either: it would write this test run into Puck's own log, data/log)
+        # (and not the server's logging either: it would write this test run into Puck's own log, data/log. Nor the token of
+        # Puck's own user, which it made in data/ wherever there was none yet: on GitHub, 2026-12-23)
         with mock.patch.object(app_mod.web, "run_app") as run, mock.patch.object(app_mod, "Context"), \
                 mock.patch.object(app_mod, "build_app"), mock.patch.object(app_mod, "current_release"), \
-                mock.patch.object(app_mod.privlog, "setup"), mock.patch.object(app_mod.logging, "getLogger"):
+                mock.patch.object(app_mod.privlog, "setup"), mock.patch.object(app_mod.logging, "getLogger"), \
+                mock.patch.object(app_mod.forget_mod, "upgrade_receipts", return_value=0), \
+                mock.patch.object(app_mod, "own_token") as token:
             app_mod.main()
         self.assertFalse(run.call_args.kwargs["auto_decompress"])
+        token.assert_called_once_with(make=True)
 
 
 class TheLog(unittest.TestCase):
@@ -128,6 +133,28 @@ class Stopping(unittest.IsolatedAsyncioTestCase):
         await app.on_shutdown[-1](app)
         self.assertTrue(all(c.closed for c in channels))
         self.assertLess(time.monotonic() - t, 0.6)
+
+    async def test_what_is_being_done_on_a_machine_is_stopped_and_it_is_left_safe(self):
+        """Its thread kept Puck from ending, until systemd killed the two of them: nobody switched the heater off."""
+        off = []
+
+        def heat(job):
+            try:
+                job.rest(60)
+            finally:
+                time.sleep(0.3)                 # (it takes a moment, and is waited for)
+                off.append(job.machine)
+        jobs = [panel.begin(panel.Job(mid, "heat", "Heat")) for mid in ("block", "bath")]
+        doing = [asyncio.create_task(asyncio.to_thread(
+            panel.done, types.SimpleNamespace(id=job.machine, called=f"the {job.machine}"), job, heat)) for job in jobs]
+        await asyncio.sleep(0.1)
+        app = app_mod.build_app(types.SimpleNamespace(voice_channels=set()), warm_up=False)
+        t = time.monotonic()
+        await app.on_shutdown[-1](app)
+        self.assertEqual(sorted(off), ["bath", "block"])
+        self.assertLess(time.monotonic() - t, 3)
+        for r in await asyncio.gather(*doing):
+            self.assertFalse(r.ok)
 
 
 class FromAWebService(unittest.IsolatedAsyncioTestCase):

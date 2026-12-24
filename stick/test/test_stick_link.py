@@ -49,6 +49,7 @@ class Usb:
         self.fails = {}                             # {a packet to it: how many times that doesn't get there}
         self.held = set()                           # packets to it that are neither taken nor refused
         self.shut = False                           # it dropped off: nothing gets there until the port is started anew
+        self.late = False                           # when it leaves, the library knows a while before the program
         self.plugs, self.began = [], time.monotonic()      # when each plug and unplug was (for a test that fails)
         self.leaves = 0                             # how many times it is gone again before it is claimed
         self.stuck = False                          # calling a transfer back never ends
@@ -79,7 +80,7 @@ class Usb:
     def _answer(self, op, ep="0", data=""):
         ep = int(ep)
         if op == "port":
-            return "={} {}".format(*self.there)
+            return "={} {}".format(*self.there) + (" late" if self.late else "")
         if op == "reset":
             self.did.append("reset")
             self.shut = False

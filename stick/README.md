@@ -1,17 +1,19 @@
 # The Puck stick
 
-A small computer beside a machine that only speaks USB. It joins the home Wi-Fi, connects to Puck, and does the USB
-transfers Puck asks for on whatever is plugged into it. The first is the NanoDrop ND-1000: "Hey Puck, blank", with no
-laptop on the bench.
+A small computer beside a machine that is on no network. It joins the home Wi-Fi, connects to Puck, and passes on what
+Puck and the machine say to each other, over the machine's USB or its Ethernet cable. The first is the NanoDrop ND-1000:
+"Hey Puck, blank", with no laptop on the bench. All the sticks together are **the Puck net**.
 
 What the machine's bytes mean, Puck knows (`server/src/puck_server/machines/nanodrop.py`): a new machine is a new driver
 there, not new firmware here. The stick reads along on a NanoDrop's traffic for two reasons: to say in its log what is
-going on, and to know when the lamp is lit. `MACHINES.md` is about putting the next machine on its own board.
+going on, and to know when the lamp is lit. `PUCKIFY.md`, at the top of the repository, goes from a machine on the bench
+to one that Puck drives; `MACHINES.md` is about what that asks of the stick.
 
 ## The board
 
-Waveshare ESP32-P4-NANO. Its USB-A socket is the machine's; its USB-C is power, and the cable to this computer for
-setting it up. The Wi-Fi is the ESP32-C6 beside the P4: 2.4 GHz only.
+Waveshare ESP32-P4-NANO. Its USB-A socket is the machine's, and so is its Ethernet socket, for one that is driven over
+that. Its USB-C is power, and the cable to this computer for setting it up. The Wi-Fi is the ESP32-C6 beside the P4:
+2.4 GHz only.
 
 This computer has to be let at the USB-C port once (Linux; then unplug the board and plug it in again):
 
@@ -24,7 +26,7 @@ Once, with its USB-C cable in this computer:
     tools/puck-stick flash              # builds for the chip that is there (ESP-IDF 6.1, tools/idf-env.sh), and flashes it
     tools/puck-stick setup bench        # its name, its key, the Wi-Fi (the password is asked for)
     tools/puck-stick log                # what it says
-    tools/puck-stick sticks             # what Puck says
+    tools/puck-stick net                # what Puck says
 
 From then on any USB-C charger will do, and the rest goes over the Wi-Fi.
 
@@ -40,12 +42,13 @@ can be asked of it from there: it makes one connection, to Puck, and does what c
 Each has a name and a key of its own, and `setup` asks before a name that is in use goes to another board. They run the
 same program: which machine is on which is a setting.
 
-    tools/puck-stick sticks                     # each one, what it runs, and what is plugged into it
+    tools/puck-stick net                        # the Puck net: each stick, what it runs, and what is on it
     tools/puck-stick update --all               # the program as it is in this folder, for every one that is connected
     tools/puck-stick update bench shelf         # or for these
     tools/puck-stick update shelf --image FILE  # or a program of its own for one
     tools/puck-stick back shelf                 # the program it had before this one
     tools/puck-stick allow shelf 067b:2303      # the USB devices it serves, when it moves to another machine
+    tools/puck-stick ethernet shelf on          # its Ethernet socket is for a machine too, from now on
 
 They are updated one after another, and no further when one doesn't take it. It is two minutes or less for each. The
 machine on it can be used the while: the stick waits for it to be free, and then is gone for some ten seconds.
@@ -67,6 +70,30 @@ back, or it returns to the program before.
 
 What still needs the cable: the network's name and password, where Puck is (`setup`), the boot loader, and how the flash
 is divided (`flash`). The Wi-Fi chip's own firmware is as it came with the board; nothing here changes it.
+
+## A machine on its Ethernet
+
+For one that is driven over a network, where the home network doesn't reach or isn't where it should be. Off until it is
+told to; the machine on the stick's USB goes on as before, beside it.
+
+    tools/puck-stick ethernet bench on                  # then plug the machine's cable in
+    tools/puck-stick net                                # what is there, and at what address
+    tools/puck machines knock stick:bench 7000 7443     # which of these ports answer there, and what each says first
+
+`on` finds out by itself what the cable leads to:
+
+- something there gives out addresses, a router or the machine itself: the stick takes one, like any other guest;
+- nothing has, twelve seconds after the cable is in: it is a machine alone, and the stick gives it an address. Should
+  something there turn out to give out addresses after all, or should there be more than one machine, or a switch that
+  makes itself heard, it stops doing so at once: what it must never do is give out addresses on somebody's network.
+
+A machine with an address of its own that can't be changed is met there: `ethernet bench 192.168.0.1/24` is the stick's
+address beside it, any other one than the machine's. With `on` the stick says what it hears a machine there go by, which
+is the way to find that out. One that asks for an address only as it is switched on has to be switched off and on again.
+
+Puck then opens TCP connections to it through the stick (`server/src/puck_server/machines/wire.py`), and a driver can't
+tell the difference from one on the home network. What is on that cable can't reach the home network, nor be reached from
+it: the stick passes on what Puck sends, and nothing else.
 
 ## What it promises
 
@@ -93,6 +120,11 @@ is divided (`flash`). The Wi-Fi chip's own firmware is as it came with the board
   - the stick keeps count of how long it has been lit and how many times, and of how many of those it was found lit with
     nobody having asked. Puck adds that up across restarts into `instruments/<id>/lamp.json` and will say it.
   - the arm's magnet is not held down for more than a minute.
+- The same for a machine on its Ethernet: what Puck asked to have sent to it, if the connection ends ("last"), is sent,
+  after whatever was half on its way. A machine there that is slow, or silent, or talks without end, holds up nothing on
+  the USB: that is what comes first.
+- Should its Ethernet ever be what makes it crash, it leaves it off after the second time in a row, and says so: Puck can
+  still be reached, and can switch it off for good.
 - If its radio or its USB port stops answering, it restarts: it is back within a minute.
 - It comes back by itself: the Wi-Fi, the connection, the machine unplugged and plugged in, a reset.
 - A machine that is slow to start is asked again who it is, until it says. (A NanoDrop takes two seconds, and Espressif's
@@ -111,21 +143,39 @@ The key and the Wi-Fi password are in its flash as they are: whoever has the sti
     main/link.c      the connection to Puck, and doing what it asks
     main/usb_dev.c   the machine on the USB-A port
     main/nanodrop.c  reading a NanoDrop's traffic
+    main/wire.c      the Ethernet socket: its chip, and what the stick is on that cable
+    main/cable.c     what the cable leads to, worked out from what comes in over it
+    main/net.c       TCP connections to the machine there
+    main/ask.h       reading what Puck asks
     main/update.c    a new program for the stick, and its trial
     main/restart.c   starting again, whatever state the rest is in
 
 What `update` sends is what is in this folder; the version it goes by is in `CMakeLists.txt`.
 
-Tests, on this computer, with no stick: the NanoDrop reading against Puck's own on the same bytes; the link (this same
-`link.c`) against Puck's real hub, as far as a blank and a sample through the real driver; the USB port (this same
-`usb_dev.c`) with a machine that is slow, silent, stuck, or unplugged in the middle of it; and updates (this same
-`update.c`) with programs that crash, hang, or never reach Puck, and with the power going at any moment. In the place of
-Espressif's USB library is `test/host/main/host_usb.c`, and in that of its boot loader and flash `host_ota.c`: a new
-version of ESP-IDF or the library has to be held against those.
+Tests, on this computer, with no stick, of the same files that run on the board:
+
+- the NanoDrop reading (`nanodrop.c`) against Puck's own, on the same bytes;
+- the link (`link.c`) against Puck's real hub, as far as a blank and a sample through the real driver;
+- the USB port (`usb_dev.c`) with a machine that is slow, silent, stuck, or unplugged in the middle of it;
+- the Ethernet cable (`cable.c`) with one machine on it, two, a router, a switch, and one that comes late;
+- the connections over it (`net.c`) with machines that hang up, never read, or never stop;
+- those three together (`wire.c`, `cable.c`, `net.c`) on ESP-IDF's own driver, interfaces, lwIP and DHCP server, with every
+  use of memory checked: a router put in a machine's place, a link that is slow to come up, Ethernet turned off while
+  something is under way;
+- updates (`update.c`) with programs that crash, hang, or never reach Puck, and with the power going at any moment.
+
+In the place of Espressif's USB library is `test/host/main/host_usb.c`, in that of its boot loader and flash `host_ota.c`,
+and in that of `wire.c`, where the Ethernet itself is tested, `test/wire/main/chip.c`: a new version of ESP-IDF or the
+library has to be held against those. Each does what the real one does or says where it doesn't; two faults were behind
+stand-ins that did less.
 
     tools/puck-stick build                          # (once: it fetches the USB library, whose headers are needed)
     . tools/idf-env.sh && cd stick/test/host        # builds the stick's code for Linux; needs libbsd-dev
     idf.py --preview -B ~/.cache/puck-stick/host/build -DSDKCONFIG=$HOME/.cache/puck-stick/host/sdkconfig build
+    cd ../wire                                      # the same for its Ethernet
+    IDF_COMPONENT_MANAGER=0 idf.py --preview -B ~/.cache/puck-stick/wire/build -DSDKCONFIG=$HOME/.cache/puck-stick/wire/sdkconfig build
     cd ../../../server && .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+
+They time a lamp to the millisecond: not beside a build, or another heavy job. What isn't built is skipped.
 
 `wifi.c` and `restart.c` need the board.

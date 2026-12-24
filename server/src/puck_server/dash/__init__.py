@@ -11,9 +11,10 @@ that one from the whole internet. Who may come in, and how, is in auth.py: the t
 What it may change: the notebook (each change keeps the version it replaced: notebook.change_entry), the memory, the
 to-do list, the settings that may be tuned (config.TUNABLES, kept in data/settings.json), Puck's personality and
 voice (and, in its Voice tab, the voice tuner -- voice.py), whether it only answers you, and whether it stands down
-from your machines. What it never does: approve a
-fix to Puck's code (only the watch's screen does, signed with its key), start anything on a machine, or ask the box's
-model or NPU for anything -- that is Puck's voice's, which comes first.
+from your machines. And it may ask of a machine with a tab of its own what its panel offers (panels.py): a NanoDrop's
+blanks and measurements, since 2026-12-23. What it never does: approve a fix to Puck's code (only the watch's screen
+does, signed with its key), start a print or a robot's run (a print starts by voice, after "Is the bed clear?"), or ask
+the box's model or NPU for anything -- that is Puck's voice's, which comes first.
 """
 
 import asyncio
@@ -33,6 +34,7 @@ from aiohttp import web
 from .. import changelog, config, fixes, health, machines, memory, notebook, privlog, routines, skills, todo, wishes
 from .. import forget as forget_mod
 from ..brain import text_of
+from ..machines.kinds import kind_of
 from . import auth, look
 
 log = logging.getLogger(__name__)
@@ -1052,19 +1054,23 @@ async def restart(request, who):
 
 def _machine(m: machines.Machine) -> dict:
     return {"id": m.id, "called": m.called, "kind": m.kind, "address": m.address, "scopes": list(m.scopes),
-            "names": list(m.names), "enrolled": look.in_full(m.enrolled)}
+            "names": list(m.names), "enrolled": look.in_full(m.enrolled),
+            "panel": (kind := kind_of(m.kind)) is not None and kind.has_panel}   # (a tab of its own: panels.py)
 
 
 @route("GET", "/api/v1/machines", "Your machines: how Puck reaches each and what it may do, whether it stands "
-                                  "down from them, the Puck sticks connected now (what is plugged into each), and "
+                                  "down from them, the Puck net (each stick connected now and what is on it, and the "
+                                  "ones that are away), and "
                                   "the prints waiting in a printer's queue (started by voice only).")
 async def machines_list(request, who):
     from ..machines import prints, sticks
     found = await asyncio.to_thread(machines.read)
-    kept = await asyncio.to_thread(prints.kept)
+    kept, now = await asyncio.to_thread(prints.kept), sticks.status()
     return {"machines": [_machine(m) for m in found], "standing_down": machines.standing_down(),
-            "sticks": [{"stick": s["stick"], "fw": s["fw"], "since": s["since"], "devices": s["devices"]}
-                       for s in sticks.status()],
+            "sticks": [{"stick": s["stick"], "fw": s["fw"], "since": s["since"], "devices": s["devices"],
+                        "on_it": sticks.on_it(s, found), "ethernet": sticks.wire_said(s["wire"]) if s["wire"] else ""}
+                       for s in now],
+            "sticks_away": sorted(set(await asyncio.to_thread(sticks.stick_keys)) - {s["stick"] for s in now}),
             # (shown, never started from here: a print starts by voice, on your own watch, after "Is the bed clear?")
             "prints_waiting": [{"name": j.name, "called": j.called, "printer": j.printer, "minutes": j.minutes,
                                 "grams": j.grams, "material": j.material, "nozzle": j.nozzle, "model": j.model,
@@ -1276,5 +1282,5 @@ async def bench(request, who):
     return {"runs": await asyncio.to_thread(make)}
 
 
-# Instrument readings (readings.py): its routes join the ones above when it is imported, here, at the end.
-from . import exchanges, readings, voice  # noqa: E402,F401
+# Instrument readings (readings.py) and the rest: their routes join the ones above when they are imported, here, at the end.
+from . import exchanges, panels, readings, voice  # noqa: E402,F401

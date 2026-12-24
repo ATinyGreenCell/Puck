@@ -1,9 +1,10 @@
 # One stick per machine
 
-A Puck stick is an ESP32-P4-NANO that puts one machine on Puck's network: the machine's own cable goes into the
-stick's USB-A port, the stick holds a signed WebSocket to Puck, and Puck's driver for that machine talks to it as if
-the machine were plugged into the box. The NanoDrop ND-1000 is the first. The point of this note is that the second,
-third and tenth should each be a board, a name and one small file -- not a new design.
+A Puck stick is an ESP32-P4-NANO that brings one machine to Puck: the machine's own cable goes into the stick's USB-A
+port or its Ethernet socket, the stick holds a signed WebSocket to Puck, and Puck's driver for that machine talks to it
+as if the machine were plugged into the box. The NanoDrop ND-1000 is the first. All of them together are the Puck net.
+The point of this note is that the second, third and tenth should each be a board, a name and one small file -- not a new
+design. `PUCKIFY.md`, at the top of the repository, is that way step by step; this is what it means for the stick.
 
 ## What is already the same for every machine
 
@@ -13,22 +14,27 @@ Of the firmware, these know nothing about any particular machine, and need no ch
 |---|---|
 | `main/link.c` | the connection to Puck: the challenge, the signed frames, the ops, the device list, the log |
 | `main/usb_dev.c` | the USB host: enumerating, claiming, transfers, timed runs, recovering a port, noticing a hang |
+| `main/wire.c`, `main/cable.c` | the Ethernet socket: what its cable leads to, and an address for a machine that has none |
+| `main/net.c` | TCP connections to the machine there, as Puck asks, each with its "last word" if Puck goes |
 | `main/update.c` | a new program over Wi-Fi, on trial, with the one before it kept to fall back to |
-| `main/config.c` | its name, its key, the Wi-Fi, and which USB devices it serves |
+| `main/config.c` | its name, its key, the Wi-Fi, which USB devices it serves, and whether it uses its Ethernet |
 | `main/wifi.c`, `main/restart.c`, `main/main.c` | the radio, why it last restarted, the tasks |
 
-And on Puck's side: `machines/sticks.py` (the hub and the `StickUsb` transport), `machines/stickware.py` (updates),
-`machines/softstick.py` (a stick made of software, for tests), `machines/usb.py` (`Transport`, `LocalUsb`, runs).
+And on Puck's side: `machines/sticks.py` (the hub, and the transports `StickUsb` and `StickWire`),
+`machines/stickware.py` (updates and settings), `machines/softstick.py` (a stick made of software, for tests),
+`machines/usb.py` (`Transport`, `LocalUsb`, runs) and `machines/wire.py` (`Wire`, for one that speaks TCP).
 
-A driver is written against `usb.Transport` and nothing else, so the same driver works over a stick, over the box's own
-USB, or over the software stick, untouched. `machines/nanodrop.py` is the worked example.
+A driver is written against `usb.Transport`, or `wire.Wire`, and nothing else, so the same driver works over a stick, over
+the box's own USB or the home network, or over the software stick, untouched. `machines/nanodrop.py` is the worked
+example for USB, `machines/skeleton.py` for TCP.
 
-So a new machine of the same sort -- one that speaks raw USB bulk transfers -- already needs only:
+So a new machine that speaks raw USB bulk transfers, or TCP, already needs only:
 
 1. a board: `tools/puck-stick setup NAME` writes its name, its key and the Wi-Fi over the cable, and
-   `tools/puck-stick allow NAME VID:PID` tells it which device to serve (it can be told that later, over Wi-Fi);
-2. a driver module in `machines/`, and a machine kind in `machines/__init__.py`;
-3. an entry in `machines.json` with `address: stick:NAME`.
+   `tools/puck-stick allow NAME VID:PID`, or `tools/puck-stick ethernet NAME on`, tells it what to serve (both can be
+   changed later, over Wi-Fi);
+2. a driver module in `machines/`, with its name in `kinds.DRIVERS`;
+3. `tools/puck machines add ID --kind KIND --called NAME --address stick:NAME`.
 
 Updates already go to any number of sticks by name, each on trial, each with its own fallback.
 
@@ -91,6 +97,7 @@ be done when the first serial machine is actually in hand, against that machine.
 
 ## Machines that need no stick at all
 
-Anything already on the network goes straight into `machines.json` with its own address, and needs no board: the Prusa
-over PrusaLink, the OT-2 and the other computers over their own protocols. A stick is for a machine whose only port is
-a cable.
+Anything already on the network is enrolled with its own address, and needs no board: the Prusa over PrusaLink, the OT-2
+and the other computers over their own protocols. A stick is for a machine whose only port is a USB socket, or one with an
+Ethernet socket that the home network doesn't reach, or that shouldn't be on it: one that takes orders from anybody who
+connects, or that has to be made safe when Puck goes away.
