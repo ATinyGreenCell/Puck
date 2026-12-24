@@ -2249,8 +2249,10 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
                 elif msg.type == WSMsgType.ERROR:
                     log.warning("voice channel error: %s", ws.exception())
                     break
-            except (ConnectionResetError, asyncio.CancelledError):
+            except asyncio.CancelledError:
                 raise
+            except ConnectionResetError:   # (it went while Puck was still answering: that is no error of Puck's)
+                break
             except Exception:  # one bad message must not end the conversation
                 log.exception("error handling a message from %s", device)
     finally:

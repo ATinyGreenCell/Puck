@@ -855,13 +855,25 @@ class Heard(Folder):
                 ("Can you measure the next RNA sample on the nano drop?", "measure_rna", ""),
                 ("Measure single-stranded DNA sample 7.", "measure_ssdna", "sample 7"),
                 ("Measure sample ten as RNA.", "measure_rna", "sample 10"),
-                ("Measure sample 3 as single-stranded DNA on the NanoDrop.", "measure_ssdna", "sample 3")):
+                ("Measure sample 3 as single-stranded DNA on the NanoDrop.", "measure_ssdna", "sample 3"),
+                ("Measure the first sample.", "measure", "sample 1"), ("Measure the third one again.", "measure", "sample 3"),
+                ("Measure the 12th sample.", "measure", "sample 12"), ("Measure the second RNA sample.", "measure_rna", "sample 2"),
+                ("Measure a second sample.", "measure", ""), ("Measure the last sample.", "measure", ""),
+                ("Measure the DNA in sample two.", "measure", "sample 2"), ("Measure the RNA in the fourth sample.", "measure_rna", "sample 4"),
+                ("Measure the concentration of sample two on the NanoDrop.", "measure", "sample 2"),
+                ("Take a reading.", "measure", ""), ("Take another measurement of sample 5.", "measure", "sample 5"),
+                ("Take an RNA reading.", "measure_rna", ""), ("Take a measurement of the RNA.", "measure_rna", ""),
+                ("Quantify my DNA.", "measure", ""), ("Quantify sample to.", "measure", "sample 2"),
+                ("Can you nanodrop this one?", "measure", ""), ("Nano drop RNA sample 6.", "measure_rna", "sample 6")):
             with self.subTest(said):
                 cmd = commands.parse(said)
                 self.assertIsNotNone(cmd)
                 self.assertEqual((cmd.kind, cmd.label.lower(), cmd.text, cmd.called), ("machine_act", "nanodrop", action, called))
         for said in ("Measure 50 mL of water.", "Measure one microliter.", "Measure the OD of sample 2.", "Measure sample 2 and 3.",
-                     "Measure the sample at 600.", "How do I measure a sample?", "Measure sample from Friday.", "Measure twice."):
+                     "Measure the sample at 600.", "How do I measure a sample?", "Measure sample from Friday.", "Measure twice.",
+                     "NanoDrop.", "NanoDrop One.", "Quantify.", "Measure the second hand.", "Measure for a second.",
+                     "Take a temperature reading.", "Take a reading of my heart rate.", "Take the second sample.",
+                     "Take a reading of the incubator.", "Read the sample.", "How do I take a measurement?"):
             with self.subTest(said):
                 self.assertIsNone(commands.parse(said))
 

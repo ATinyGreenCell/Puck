@@ -164,6 +164,24 @@ class Channels(Listeners):
     async def connect(self, device, token=None):
         return await self.lan.ws_connect("/xiaozhi/v1/", headers=self.bearer(token or self.ctx.settings.token, device))
 
+    async def test_one_that_goes_while_it_is_answered_is_no_error(self):
+        """The watch had sent what it measured, and Puck was restarted while it kept that. In its log it stood as an error, and
+        so in the night's report (2026-12-24)."""
+        async def too_late(session, raw):
+            if "hello" not in raw:
+                await session.ws.close()
+                raise ConnectionResetError("puck disconnected")   # (as Session.send_json does)
+
+        with mock.patch.object(FakeSession, "handle_text", too_late), self.assertNoLogs("aiohttp.server", "ERROR"):
+            ws = await self.connect("watch")
+            session = self.live()["watch"]
+            await ws.send_str(json.dumps({"type": "hello"}))
+            await ws.send_str(json.dumps({"type": "body_log"}))
+            self.assertEqual((await asyncio.wait_for(ws.receive(), 3)).type, WSMsgType.CLOSE)
+            self.assertTrue(await self.until(lambda: session.ended), "and all it held is let go of, as always")
+            await asyncio.sleep(0.2)   # (the error came a moment later)
+        self.assertNotIn("watch", self.live())
+
     async def test_from_one_address_only_so_many(self):
         with mock.patch.object(app_mod, "MAX_CHANNELS_PER_ADDRESS", 2), mock.patch.object(app_mod, "MAX_SHARED_CHANNELS", 10):
             socks = [await self.connect("a"), await self.connect("b")]

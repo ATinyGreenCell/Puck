@@ -10,6 +10,17 @@
 
 ---
 
+## [1.31.2] — 2026-12-24
+
+More ways to ask for a measurement, and an error that was none.
+
+### Fixes
+
+- **"Measure the first sample", "take a reading", "measure the DNA in sample two" and "NanoDrop it" still got a chat.** They
+  measure now. "The second sample" is kept as sample 2, as "sample two" is.
+- **The night's report counted an error when a watch was cut off while Puck was answering it**, as when Puck is started again
+  at that moment. Nothing is lost by that: the watch sends again whatever wasn't confirmed. It is no longer counted.
+
 ## [1.31.1] — 2026-12-24
 
 Two things you asked for in plain words yesterday, and Puck didn't do. And its tests take a minute, where they took forty.

@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 
 DRIVERS = ("instruments", "nanodrop", "computers")   # the modules here that drive machines
 
+# "The second sample" (the group (?P<nth>...) in a form: machines._sample).
+NTH = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth")
+
 
 def _none(name: str) -> list[tuple[str, str]]:
     return []
@@ -39,7 +42,7 @@ class Kind:
     never: str = ""
     # Its acts out loud. forms(name): (pattern, act) pairs, the name in the pattern as it is heard, lower case. bare: the
     # same without any name, for when it is the only one of its kind. A group (?P<called>...) in one is the number or the
-    # letter of the sample. says: what is said before an act is done, and how it
+    # letter of the sample, and (?P<nth>...) which one it is (NTH, "12th"). says: what is said before an act is done, and how it
     # is offered when the machine's name was heard wrong ("Did you want me to ..."): {"blank": ("Blanking {}.", "blank {}")}.
     forms: Callable[[str], list[tuple[str, str]]] = _none
     bare: tuple[tuple[str, str], ...] = ()

@@ -71,7 +71,7 @@ from pathlib import Path
 import numpy as np
 
 from . import Machine, Reading, assays, panel
-from .kinds import Kind
+from .kinds import NTH, Kind
 from .usb import Gone, Timeout, Transport, UsbError, device_id, plugged_in
 
 log = logging.getLogger(__name__)
@@ -1761,17 +1761,36 @@ NANODROP = _NanoDrop()
 
 
 # What is asked to be measured, as it is said at the bench with the arm down on it: "it", "the next one", "my DNA", "sample",
-# "RNA sample three". (Until 2026-12-24 "Measure sample." went to the language model, which can measure nothing: only "the
-# sample" was known.) A sample said with its number or its letter is kept under that, in the notebook too.
-_ONE = r"(?:(?:the |my |this |that |a |an |another |(?:one|1) more )?(?:next |new |same |other )?)"
+# "RNA sample three", "the DNA in the second sample". (Until 2026-12-24 "Measure sample." went to the language model, which can
+# measure nothing: only "the sample" was known.) A sample said with its number or its letter is kept under that, in the
+# notebook too.
+_NTH = rf"(?P<nth>{'|'.join(NTH)}|\d{{1,3}}(?:st|nd|rd|th))"
+_ONE = (rf"(?:(?:the |my )?{_NTH} |(?:the |my |this |that |a |an |another |a second |(?:one|1) more )?"
+        r"(?:next |new |same |other |last )?)")
 _SAMPLE = r"samples?(?: (?:number |no\.? ?)?(?P<called>\d{1,4} ?[a-z]?|to|too|for|[a-z] ?\d{0,4}))?"
-_MEASURED = [(rf"measure(?: it| this| that| {_ONE}(?:one|1)| (?:the |its )?concentration)?", "measure")] + [
-    (rf"measure {_ONE}{form}", action) for what, action in (
-        (r"(?:ds ?dna|double[- ]stranded dna|dna)", "measure"), ("rna", "measure_rna"),
-        (r"(?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"))
-    for form in (rf"(?:{what} ){'?' if action == 'measure' else ''}{_SAMPLE}", rf"{what}(?: concentration)?")] + [
-    (rf"measure (?:it|this|that|{_ONE}{_SAMPLE}) as rna", "measure_rna"),
-    (rf"measure (?:it|this|that|{_ONE}{_SAMPLE}) as (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna")]
+
+
+def _measured() -> list[tuple[str, str]]:
+    """(how it is asked for, what is measured then) of every way that is known. Each is a pattern of its own, since a sample
+    can be named only once in one."""
+    do, which = r"(?:measure|quantify)", rf"(?:it|this|that|{_ONE}{_SAMPLE})"
+    take = r"take (?:a |an |another |(?:one|1) more )?(?:new )?"
+    out = [("measure", "measure"),
+           (rf"{do} (?:it|this|that|{_ONE}(?:one|1)|(?:the |its )?concentration)", "measure"),
+           (rf"{do} (?:the )?concentration (?:in|of) {which}", "measure")]
+    for what, action in ((r"(?:ds ?dna|double[- ]stranded dna|dna)", "measure"), ("rna", "measure_rna"),
+                         (r"(?:ss ?dna|single[- ]stranded dna)", "measure_ssdna")):
+        its = rf"(?:{what} ){'?' if action == 'measure' else ''}"   # ("the next RNA sample"; DNA where none is said)
+        out += [(rf"(?:{do}|nano ?drop) {_ONE}{its}{_SAMPLE}", action),
+                (rf"{do} {_ONE}{what}(?: concentration)?", action),
+                (rf"{do} (?:the )?{what}(?: concentration)? (?:in|of) {which}", action),
+                (rf"{do} {which} as {what}", action),
+                (rf"{take}{its}(?:reading|measurement)(?: (?:of|on|from) {which})?", action),
+                (rf"{take}(?:reading|measurement) of {_ONE}{what}", action)]
+    return out + [(r"nano ?drop (?:it|this|that)(?: one| 1)?", "measure")]   # (as a verb. Its name alone asks for nothing)
+
+
+_MEASURED = _measured()
 
 
 def _forms(name: str) -> list[tuple[str, str]]:

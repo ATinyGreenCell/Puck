@@ -48,7 +48,7 @@ from pathlib import Path
 
 from .. import commands, record
 from ..config import DATA_DIR
-from .kinds import kind_of, known_kinds
+from .kinds import NTH, kind_of, known_kinds
 
 log = logging.getLogger(__name__)
 
@@ -415,9 +415,11 @@ _compiled = lru_cache(maxsize=4096)(re.compile)
 
 
 def _sample(hit: re.Match) -> str:
-    """What they call the sample, in a form that lets them say so: "sample 2", "sample B3"."""
-    called = hit.groupdict().get("called") or ""
+    """What they call the sample, in a form that lets them say so: "sample 2" (the second one is that too), "sample B3"."""
+    said = hit.groupdict()
+    called, nth = said.get("called") or "", said.get("nth") or ""
     called = {"to": "2", "too": "2", "for": "4"}.get(called, called)   # ("measure sample two", as it was heard)
+    called = called or (str(NTH.index(nth) + 1) if nth in NTH else nth.rstrip("stndrh"))   # ("12th")
     return f"sample {called.replace(' ', '').upper()}" if called else ""
 
 

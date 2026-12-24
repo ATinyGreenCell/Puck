@@ -1108,7 +1108,8 @@ my machines?", "how are my printers?", "how's the lab PC?". Act: "turn on Jacque
 print" (the one that is printing; Puck asks which if there are two, or if one was printing on a printer it can't reach
 just now, and "the Prusa" is an answer to that). Asked for anything else there ("home Jacques' axes"), Puck says that it
 can't, and what it can do on that machine. After "turn on Jacques' lights", "turn off the lights" and "turn them back on"
-mean his. "Measure sample two" on the NanoDrop says that name, and keeps the reading under it, in the notebook as well.
+mean his. "Measure sample two" (or "the second sample") on the NanoDrop says that name, and keeps the reading under it, in the
+notebook as well.
 An act is said before it is done, and needs the act scope. A
 tap in the second and a half between the two stops it. Whatever else cuts Puck short there (another printer's alert,
 the watch out of range) doesn't: what was said is done, and if a printer didn't do as asked, you are told.
