@@ -282,6 +282,20 @@ class ReadBack(Conversing):
         self.s.conversation.last_said = "The Prusa has finished."   # (Puck has said something since)
         self.assertNotEqual(getattr(self.s.command_for("Go on."), "label", ""), "rest")
 
+    async def test_go_on_once_is_all_of_the_rest(self):
+        """An entry of 177 words took "go on" three times, each time to hear "I'll read the rest" (2026-12-24)."""
+        long = " ".join(f"Plate {n} has four seedlings with long white roots and two green leaves each." for n in range(1, 21))
+        with mock.patch.object(notebook, "last_entry", lambda *a: ("2026-12-24 09:30", long)):
+            first = await self.ask("Read my last note.")
+        self.assertEqual(first[-1], session_mod.READ_BACK_REST)
+        rest = await self.ask("Go on.")
+        self.assertEqual(" ".join([first[0].split(": ", 1)[1], *first[1:-1], *rest]), long)
+        with mock.patch.object(notebook, "last_entry", lambda *a: ("2026-12-24 09:30", " ".join([long] * 3))):   # (five minutes of it)
+            await self.ask("Read my last note.")
+            some = await self.ask("Go on.")
+        self.assertEqual(some[-1], session_mod.READ_BACK_REST)
+        self.assertGreater(sum(len(s.split()) for s in some), 350)
+
     async def test_not_an_hour_later(self):
         await self.ask("Read my last note.")
         self.s.conversation.spoke_at -= session_mod.READ_BACK_GOES_ON_S + 1
@@ -376,7 +390,7 @@ class Online(Conversing):
                          ({"opentrons": True, "prusalink": True, "nanodrop": True},
                           ["Jacques, the Prusa and the plate reader are online."]),
                          ({"opentrons": False, "prusalink": False, "nanodrop": False},
-                          ["None of them: I can't reach Jacques, the Prusa and the plate reader."])):
+                          ["None of them: I can't reach Jacques, the Prusa or the plate reader."])):
             with self.subTest(ok), mock.patch.object(machines, "_adapter", lambda kind, ok=ok: Adapter(ok[kind])):
                 self.assertEqual(await self.ask("Which machines are online?"), said)
 

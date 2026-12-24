@@ -366,7 +366,8 @@ NO_WORDS_CLOSE_S = 45.0   # only noise, never a word, for this long: end the ses
 UNDO_WINDOW_S = 45.0      # after setting a timer, "cancel that" / "make it ten" mean that timer
 READ_BACK_WORDS = 60      # of a long lab entry read back, about this many at a time, in whole sentences...
 READ_BACK_REST = "There's more: say go on, and I'll read the rest."
-READ_BACK_GOES_ON_S = 300.0   # ...and "go on" this soon after is the rest of it
+READ_BACK_GOES_ON_S = 300.0   # ...and "go on" this soon after is the rest of it: all, unless that takes minutes
+READ_BACK_REST_WORDS = 400
 # What they may ask of again with "What about now?", this soon after and with nothing said in between
 READINGS = frozenset({"speech_level", "noise", "sensor", "instrument", "body", "battery", "wifi", "health", "machine_status",
                       "machine_all", "volume_ask"})
@@ -3364,13 +3365,13 @@ class Session:
             return text if not did or did[0].kind in ("think", "lookup", "lookup_own") else "", answer, at
         return None
 
-    def _some_of_it(self, sentences: list[str]) -> list[str]:
+    def _some_of_it(self, sentences: list[str], most: int = READ_BACK_WORDS) -> list[str]:
         """A long lab entry's next sentences, and what is left of it is kept for "go on". It stopped at the sixtieth word,
         in the middle of a sentence, and there was no way to hear the rest (2026-12-24)."""
         words, n = 0, 0
-        while n < len(sentences) and (n == 0 or words + len(sentences[n].split()) <= READ_BACK_WORDS):
+        while n < len(sentences) and (n == 0 or words + len(sentences[n].split()) <= most):
             words, n = words + len(sentences[n].split()), n + 1
-        if sum(len(s.split()) for s in sentences[n:]) <= READ_BACK_WORDS // 4:   # (not "There's more" for one short sentence)
+        if sum(len(s.split()) for s in sentences[n:]) <= most // 4:   # (not "There's more" for one short sentence)
             n = len(sentences)
         self.conversation.entry_left = sentences[n:]
         return [*sentences[:n], *([READ_BACK_REST] if sentences[n:] else [])]
@@ -5217,7 +5218,7 @@ class Session:
             when = f" Your last one is from {commands.say_when(last[0])}." if last else ""
             yield f"I can't delete a note.{when} You can take one out on the dashboard, under Notebook."
         elif cmd.kind == "note_read" and cmd.label == "rest" and self.conversation.entry_left:
-            for line in self._some_of_it(self.conversation.entry_left):
+            for line in self._some_of_it(self.conversation.entry_left, READ_BACK_REST_WORDS):
                 yield line
         elif cmd.kind == "note_read":
             waiting = write_unsaved()

@@ -10,6 +10,16 @@
 
 ---
 
+## [1.31.4] — 2026-12-24
+
+"Go on" reads all the rest.
+
+### Fixes
+
+- **Of a long lab entry read back, "go on" read only the next part, though Puck had said it would read the rest.** An entry of
+  a minute took three of them. It reads all of it now, and stops to ask only after some two or three minutes.
+- **"Which machines are online?" said "I can't reach the Prusa and the NanoDrop".** It says "or" now.
+
 ## [1.31.3] — 2026-12-24
 
 What Puck's own logs of three days showed going wrong at the bench.

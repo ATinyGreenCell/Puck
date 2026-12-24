@@ -898,11 +898,11 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
     if cmd.kind == "machine_all" and cmd.text == "online" and known:
         there = await asyncio.gather(*(status(m) for m in known))
         up, away = ([m.called for m, r in zip(known, there) if r.ok is ok] for ok in (True, False))
-        names = lambda these: these[0] if len(these) == 1 else ", ".join(these[:-1]) + f" and {these[-1]}"   # noqa: E731
+        names = lambda these, last="and": these[0] if len(these) == 1 else f"{', '.join(these[:-1])} {last} {these[-1]}"   # noqa: E731
         if up:
             yield f"{names(up)[:1].upper()}{names(up)[1:]} {'is' if len(up) == 1 else 'are'} online."
         if away:
-            yield f"I can't reach {names(away)}." if up else f"None of them: I can't reach {names(away)}."
+            yield f"{'' if up else 'None of them: '}I can't reach {names(away, 'or')}."
         return
     if cmd.kind == "machine_all":
         which = "machines" if cmd.text == "online" else cmd.text
