@@ -11,10 +11,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from cryptography.exceptions import InvalidTag
+
 from puck_server import app as app_mod
 from puck_server import away as away_mod
 from puck_server.away import Away, unseal
 
+import quick
 from test_updates import NEW, NEW_BYTE, OLD, PUCK, ReleaseDir, make_ctx
 
 logging.getLogger("puck.away").setLevel(logging.ERROR)  # pairing requests are expected here
@@ -151,9 +154,9 @@ class WifiList(unittest.TestCase):
         self.assertEqual(payload["networks"], [{"s": "Lab Net", "p": "labpassword"}])
         self.assertEqual(payload["home"], ["Home Net"])
         self.assertEqual(payload["away"], f"https://{HOST}/xiaozhi/ota/")
-        with self.assertRaises(Exception):
+        with self.assertRaises(InvalidTag):
             unseal(KEY, "02:00:00:00:00:01", reply["box"])  # bound to this puck
-        with self.assertRaises(Exception):
+        with self.assertRaises(InvalidTag):
             unseal(OTHER_KEY, PUCK, reply["box"])
         # up to date: nothing sent; a change, or a puck that couldn't open it, gets a new one
         self.assertNotIn("box", self.away.reply(PUCK, {"sync": payload["sync"]}))
@@ -197,7 +200,7 @@ def away_ctx(root: Path, devices=None):
     return ctx
 
 
-class AwayListener(unittest.IsolatedAsyncioTestCase):
+class AwayListener(quick.Case):
     """The Funnel side, through a real aiohttp server, as the puck (and strangers) would reach it."""
 
     async def asyncSetUp(self):
@@ -409,7 +412,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class NudgeAndAnswers(unittest.IsolatedAsyncioTestCase):
+class NudgeAndAnswers(quick.Case):
     """A puck holding an older Wi-Fi list is asked to check in (once per session); asked how it is
     connected or what it runs, Puck answers from facts instead of making something up."""
 

@@ -4,13 +4,13 @@ On 2026-12-17 a comparison of five brains left Qwen3.8 resident; Puck's Qwen4 co
 twenty minutes every question answered "The Tiiny box is busy right now"."""
 
 import asyncio
-import json
 import types
 import unittest
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+import quick
 from test_brain import FakeBridge, chunk
 
 from puck_server import boxcheck, health, tiiny_brain
@@ -35,7 +35,7 @@ class Words(unittest.TestCase):
         self.assertEqual(boxcheck.short(""), "another model")
 
 
-class TheBox(unittest.IsolatedAsyncioTestCase):
+class TheBox(quick.Case):
     async def serve(self, resident, refuse=()):
         self.loads = []
         self.resident = list(resident)
@@ -144,7 +144,7 @@ class TheBox(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(box.may_take_it_back(None), "nothing has ever worked")
 
 
-class WhatPuckSays(unittest.IsolatedAsyncioTestCase):
+class WhatPuckSays(quick.Case):
     async def brain(self, status=500, text=""):
         self.bridge = FakeBridge()
         self.bridge.status = status
@@ -183,9 +183,8 @@ class WhatPuckSays(unittest.IsolatedAsyncioTestCase):
     async def test_a_timeout_looks_at_the_box_rather_than_calling_it_busy_and_stopping(self):
         """What Puck really saw on 2026-12-17 was a bare timeout while the box could not allocate the model, so
         nothing in the words of the failure could have told it (2026-12-18)."""
-        import asyncio as aio
         brain = await self.brain(text="")
-        brain._stream = lambda *a, **k: (_ for _ in ()).throw(aio.TimeoutError())
+        brain._stream = lambda *a, **k: (_ for _ in ()).throw(asyncio.TimeoutError())
         said = [s async for s in brain.reply(Conversation(), "What time is it in Paris?")]
         self.assertEqual(said, ["The Tiiny box is busy right now. Try me again in a moment."])
         self.assertIsNotNone(brain.box._working, "it never looked at what the box had loaded")

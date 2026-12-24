@@ -10,14 +10,12 @@ What these hold:
 - the dashboard's own page may frame the tuner, and is isolated so the framed tuner is too.
 """
 
-import asyncio
 import hashlib
 import io
 import json
 import shutil
 import sys
 import tempfile
-import time
 import types
 import unittest
 from pathlib import Path

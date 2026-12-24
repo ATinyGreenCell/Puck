@@ -30,6 +30,7 @@ from unittest import mock
 import numpy as np
 
 from fake_nanodrop import COEFFS, FakeND, pack
+import quick
 from puck_server import commands, machines, notebook
 from puck_server.machines import Machine, nanodrop, sticks, softstick
 from puck_server.machines.nanodrop import EP_CMD, EP_DATA, EP_TEXT, ND1000, NanoDropError
@@ -367,7 +368,7 @@ class Folder(unittest.TestCase):
         machines.save(self.m)
 
 
-class Acting(Folder, unittest.IsolatedAsyncioTestCase):
+class Acting(Folder, quick.Case):
     def setUp(self):
         super().setUp()
         self.fake = FakeND(ng_ul=100.0)
@@ -407,6 +408,16 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(summary["ng_ul"], 100.0, delta=3.0)
         # Nothing is reset any more: the lamp is out because every scan puts it out, and the instrument says so.
         self.assertEqual((self.fake.reset_called, self.fake.lamp, self.fake.reads_lit), (0, False, 0))
+
+    async def test_a_sample_said_with_its_number_is_kept_under_it(self):
+        with mock.patch.object(machines, "ACT_GRACE_S", 0):
+            said = [x async for x in machines.speak(commands.parse("Blank."))]
+            self.fake.on_sample = True
+            said = [x async for x in machines.speak(commands.parse("Measure sample two."))]
+        self.assertEqual(said[0], "Sample 2. Measuring DNA on the NanoDrop.")
+        self.assertIn("The NanoDrop, sample 2, dsDNA: ", notebook.last_entry()[1])
+        kept, = (machines.machines_file().with_name("instruments") / "nanodrop").rglob("*-dsdna.json")
+        self.assertEqual(json.loads(kept.read_text())["sample"], "sample 2")
 
     async def test_no_light_on_the_sample_is_no_reading(self):
         """The arm still up, or the lamp not firing, after a good blank: noise over noise was said as a concentration,
@@ -589,7 +600,7 @@ class Acting(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.reset_called, 0)
 
 
-class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
+class Ranging(Folder, quick.Case):
     """Read at 1 mm while it can be, at the short path when it can't, and the short path's length measured on the
     instrument's own samples (here 1 mm over 4.4, not over 5)."""
 
@@ -663,7 +674,7 @@ class Ranging(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Blank the NanoDrop first", said[1])
 
 
-class InTheMiddle(Folder, unittest.IsolatedAsyncioTestCase):
+class InTheMiddle(Folder, quick.Case):
     """The first blank through a stick on a wall charger (2026-12-23): the instrument dropped off its USB as its lamp came
     on, the blank was given up at once, the lamp went on flashing until the cable was pulled, and the arm hadn't pressed
     the drop."""
@@ -831,6 +842,29 @@ class Heard(Folder):
         self.assertEqual(machines.parse("how's the NanoDrop").kind, "machine_status")
         self.assertIsNone(machines.parse("measure the room noise"))
 
+    def test_however_a_sample_is_called(self):
+        """"Measure sample." went to the language model, which measures nothing: only "the sample" was known (2026-12-23)."""
+        for said, action, called in (
+                ("Measure sample.", "measure", ""), ("Measure a sample.", "measure", ""), ("Measure the next sample.", "measure", ""),
+                ("Measure this one.", "measure", ""), ("Measure the next one, please.", "measure", ""),
+                ("Measure it again.", "measure", ""), ("Measure my DNA.", "measure", ""), ("Measure the RNA.", "measure_rna", ""),
+                ("Measure the concentration.", "measure", ""), ("Measure it as RNA.", "measure_rna", ""),
+                ("Measure sample two.", "measure", "sample 2"), ("Measure sample to.", "measure", "sample 2"),
+                ("Measure sample number 12, please.", "measure", "sample 12"), ("Measure sample B 3.", "measure", "sample B3"),
+                ("Measure sample 2b on the NanoDrop.", "measure", "sample 2B"), ("Measure RNA sample four.", "measure_rna", "sample 4"),
+                ("Can you measure the next RNA sample on the nano drop?", "measure_rna", ""),
+                ("Measure single-stranded DNA sample 7.", "measure_ssdna", "sample 7"),
+                ("Measure sample ten as RNA.", "measure_rna", "sample 10"),
+                ("Measure sample 3 as single-stranded DNA on the NanoDrop.", "measure_ssdna", "sample 3")):
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertIsNotNone(cmd)
+                self.assertEqual((cmd.kind, cmd.label.lower(), cmd.text, cmd.called), ("machine_act", "nanodrop", action, called))
+        for said in ("Measure 50 mL of water.", "Measure one microliter.", "Measure the OD of sample 2.", "Measure sample 2 and 3.",
+                     "Measure the sample at 600.", "How do I measure a sample?", "Measure sample from Friday.", "Measure twice."):
+            with self.subTest(said):
+                self.assertIsNone(commands.parse(said))
+
     def test_nothing_taken_without_one(self):
         machines.remove("nanodrop")
         self.assertIsNone(machines.parse("measure"))
@@ -870,7 +904,7 @@ class EchoServed:
         pass
 
 
-class Sticks(Folder, unittest.IsolatedAsyncioTestCase):
+class Sticks(Folder, quick.Case):
     async def asyncSetUp(self):
         from aiohttp import web
         self.hub = sticks.Hub()

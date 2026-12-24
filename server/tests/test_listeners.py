@@ -19,13 +19,15 @@ from puck_server import app as app_mod
 from puck_server import away, bodies, devicelog, weather
 from puck_server.machines import panel
 
+import quick
+
 
 def packed_zeros(mb: int) -> bytes:
     c = zlib.compressobj(9, zlib.DEFLATED, 31)
     return b"".join([c.compress(b"\0" * (1 << 20)) for _ in range(mb)] + [c.flush()])
 
 
-class PackedBodies(unittest.IsolatedAsyncioTestCase):
+class PackedBodies(quick.Case):
     async def test_a_stranger_cannot_freeze_puck_with_one(self):
         import socket
         with socket.socket() as s:
@@ -99,15 +101,14 @@ class TheLog(unittest.TestCase):
             seen: list = []
             device = devicelog.DeviceLog(Path(d) / "puck.log", watch=lambda a, line: seen.append(line))
             self.addCleanup(device.close)
-            t = time.monotonic()
-            with self.assertLogs("puck.device", "INFO") as logged:
-                for _ in range(40):
-                    device.datagram_received(b"silenced\n" * 7000, ("192.168.1.20", 5))
-            self.assertLess(time.monotonic() - t, 1.5, "sixteen of these held everything up for 18 s")
+            with quick.at_most(1.5, "sixteen of these held everything up for 18 s"):
+                with self.assertLogs("puck.device", "INFO") as logged:
+                    for _ in range(40):
+                        device.datagram_received(b"silenced\n" * 7000, ("192.168.1.20", 5))
             self.assertEqual(len(logged.output), devicelog.NOTABLE_PER_10S)
 
 
-class NotFromAWebPage(unittest.IsolatedAsyncioTestCase):
+class NotFromAWebPage(quick.Case):
     async def test_a_page_open_at_home_cannot_check_in_as_a_puck(self):
         app = web.Application()
         app["ctx"] = types.SimpleNamespace(settings=None)
@@ -117,14 +118,14 @@ class NotFromAWebPage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 403)
 
 
-class Stopping(unittest.IsolatedAsyncioTestCase):
+class Stopping(quick.Case):
     async def test_every_conversation_is_ended_at_once(self):
         """One at home and one from away took 12 s, and systemd kills after 10: a dictated entry was lost."""
         class Channel:
             closed = False
 
             async def close(self, code=0, message=b""):
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.8)
                 self.closed = True
         channels = [Channel() for _ in range(5)]
         ctx = types.SimpleNamespace(voice_channels=set(channels))
@@ -132,7 +133,7 @@ class Stopping(unittest.IsolatedAsyncioTestCase):
         t = time.monotonic()
         await app.on_shutdown[-1](app)
         self.assertTrue(all(c.closed for c in channels))
-        self.assertLess(time.monotonic() - t, 0.6)
+        self.assertLess(time.monotonic() - t, 2.4)
 
     async def test_what_is_being_done_on_a_machine_is_stopped_and_it_is_left_safe(self):
         """Its thread kept Puck from ending, until systemd killed the two of them: nobody switched the heater off."""
@@ -157,7 +158,7 @@ class Stopping(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r.ok)
 
 
-class FromAWebService(unittest.IsolatedAsyncioTestCase):
+class FromAWebService(quick.Case):
     async def test_an_answer_that_never_ends_is_not_read_for_ever(self):
         async def endless(request):
             r = web.StreamResponse()

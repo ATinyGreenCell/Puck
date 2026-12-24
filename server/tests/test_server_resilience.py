@@ -11,6 +11,8 @@ from pathlib import Path
 
 from puck_server import app as app_mod
 
+import quick
+
 PUCK = "02:00:00:00:00:0b"
 
 
@@ -86,7 +88,7 @@ class BrainChoice(unittest.TestCase):
         self.assertIsNone(vault("http://127.0.0.1:11434", False), "the user's own Ollama: no vault")
 
 
-class SpeechModelsFailing(unittest.IsolatedAsyncioTestCase):
+class SpeechModelsFailing(quick.Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

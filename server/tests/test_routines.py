@@ -22,6 +22,7 @@ import numpy as np
 from puck_server import bodies, commands, forget, notebook, routines, skills, wishes
 from puck_server.skills import Registry
 
+import quick
 import test_session   # noqa: F401 -- points the notebook and the entry files at a temporary folder
 from test_session import FakeCtx, FakeWS
 from puck_server import session as session_mod
@@ -291,18 +292,16 @@ class WhatTheReviewFound(Notebook):
     def test_teaching_inside_teaching_costs_no_time(self):
         import time
         said = "When I say a, " + ", ".join(f"when I say x{n}, set a timer for {n + 1} minutes" for n in range(12))
-        t = time.perf_counter()
-        commands.parse(said)
-        self.assertLess(time.perf_counter() - t, 0.5)
+        with quick.at_most(0.5):
+            commands.parse(said)
 
     def test_a_line_of_spaces_costs_nothing(self):
         import time
         routines.path().write_text("- a:" + " " * 40000 + "x\n")
         wishes.path().write_text("- [ ] a" + " " * 40000 + "x\n")
-        t = time.perf_counter()
-        routines.read()
-        wishes.read()
-        self.assertLess(time.perf_counter() - t, 0.5)
+        with quick.at_most(0.5):
+            routines.read()
+            wishes.read()
 
     def test_wishes_are_numbered_as_they_are_read_out(self):
         wishes.path().write_text("# Wish list\n- [x] an old one (wished 2026-12-01)\n")
@@ -474,7 +473,7 @@ class WhatTheThirdReviewFound(Notebook):
             self.assertNotIn(getattr(commands.parse(said), "kind", ""), ("routine_teach", "wish_forget"), said)
 
 
-class InTheConversation(unittest.IsolatedAsyncioTestCase):
+class InTheConversation(quick.Case):
     """Taught by voice, then run by voice, down the real reply path."""
 
     def setUp(self):

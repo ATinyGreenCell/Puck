@@ -77,7 +77,7 @@ class Check:
     want: int = DEFAULT_ATTEMPTS
     floor_pct: int = DEFAULT_FLOOR_PCT
     normal_pct: int = 15             # the threshold it goes back to
-    started: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=lambda: time.monotonic())
     started_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     seconds: int = 300
     heard: list[Attempt] = field(default_factory=list)

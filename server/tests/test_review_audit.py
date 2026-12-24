@@ -8,13 +8,13 @@ the ways those fixes were themselves wrong.
 """
 
 import asyncio
-import tempfile
 import time
 import unittest
 from pathlib import Path
 
 import numpy as np
 
+import quick
 import test_protocol_session
 import test_realtime
 from test_realtime import Recorder, setUpModule, tearDownModule  # noqa: F401 (a fake voice detector)
@@ -89,9 +89,8 @@ class APatternThatCouldStopTheServer(unittest.TestCase):
                             ("How loud is my voice" + " right" * 80 + " then", None),
                             ("No " * 200 + "how loud is my voice then", "speech_level"),
                             ("Tell me all your recent updates" + " please" * 80 + " then", "whats_new")):
-            began = time.monotonic()
-            self.assertEqual(getattr(commands.parse(stuck), "kind", None), kind, stuck[:40])
-            self.assertLess(time.monotonic() - began, 0.5, stuck[:40])
+            with quick.at_most(0.5, stuck[:40]):
+                self.assertEqual(getattr(commands.parse(stuck), "kind", None), kind, stuck[:40])
         self.assertEqual(commands.parse("How loud am I right now?").kind, "speech_level")
         self.assertEqual(commands.parse("How loud is my voice right now currently?").kind, "speech_level")
 
@@ -206,7 +205,7 @@ class ThePauseIsJudgedOnTheSameWords(test_realtime.Realtime):
         self.assertIsNone(await self.judged("Hey Buck."), "the question that follows a call was cut off at 0.6 s")
 
 
-class NeverGivenAVoice(unittest.IsolatedAsyncioTestCase):
+class NeverGivenAVoice(quick.Case):
     """`Quietly` is passed over where sentences become sound, so that no caller can speak one by forgetting to
     look. The tests of the flashlight never reached that line: what records the turn takes it out first."""
 

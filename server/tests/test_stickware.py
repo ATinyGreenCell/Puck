@@ -22,6 +22,7 @@ from unittest import mock
 import aiohttp
 from aiohttp import web
 
+import quick
 import test_skeleton
 from fake_block import FakeBlock
 from puck_server import app as puck_app
@@ -156,7 +157,7 @@ class Stick:
         return None
 
 
-class Sticks(unittest.IsolatedAsyncioTestCase):
+class Sticks(quick.Case):
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -804,7 +805,7 @@ class FromTheOutside(Sticks):
             self.assertIn(("POST", "/puck/local/" + path), ways)
 
 
-class BeforeAnyStickHasConnected(unittest.IsolatedAsyncioTestCase):
+class BeforeAnyStickHasConnected(quick.Case):
     async def test_the_puck_that_runs_knows_that_it_does(self):
         """It found out from the first stick to connect. With that one's power off, "it isn't running here" was what it said
         of itself on the NanoDrop's tab (2026-12-23, just after a restart)."""

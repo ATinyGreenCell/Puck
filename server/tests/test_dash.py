@@ -21,6 +21,8 @@ from puck_server import app as app_mod
 from puck_server import config, dash, forget, machines, memory, notebook, privlog
 from puck_server.dash import auth
 
+import quick
+
 SECRETS = ("device-token-0123456789abcdef", "machine-secret-41f9c2", "pairing-key-7e7e7e7e")
 
 
@@ -34,7 +36,7 @@ def fake_ctx(**more):
                                  _conversations={}, **more)
 
 
-class Dash(unittest.IsolatedAsyncioTestCase):
+class Dash(quick.Case):
     async def asyncSetUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -1072,6 +1074,10 @@ class Conversations(Dash):
         r.close()
 
 
+PUCK = Path(__file__).resolve().parents[2] / "tools" / "puck"
+
+
+@unittest.skipUnless(PUCK.exists(), "tools/ isn't here (Puck's box has the server alone)")
 class TheAgentsWay(Dash):
     """tools/puck api: what an agent on the laptop uses, with the token tools/puck dash fetched."""
 
@@ -1082,8 +1088,7 @@ class TheAgentsWay(Dash):
         (conf / "dashboard-token").write_text(self.token + "\n")
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.tmp), "PUCK_CONFIG": str(conf),
                "PUCK_DASH_URL": str(self.client.make_url("")).rstrip("/")}
-        tool = Path(__file__).resolve().parents[2] / "tools" / "puck"
-        proc = await asyncio.create_subprocess_exec(str(tool), "api", *args, env=env, stdout=asyncio.subprocess.PIPE,
+        proc = await asyncio.create_subprocess_exec(str(PUCK), "api", *args, env=env, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(), 60)
         return proc.returncode, out.decode(), err.decode()

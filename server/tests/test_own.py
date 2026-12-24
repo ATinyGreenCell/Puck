@@ -9,7 +9,6 @@ import json
 import sys
 import tempfile
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +19,7 @@ from aiohttp.test_utils import TestServer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import quick
 import test_lookup
 from datetime import date
 
@@ -39,7 +39,7 @@ Tomorrow the middle column, same extract.
 """
 
 
-class Notebook(unittest.IsolatedAsyncioTestCase):
+class Notebook(quick.Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -106,7 +106,7 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.own.search("the melting point of tungsten"), [])
 
 
-class Vault(unittest.IsolatedAsyncioTestCase):
+class Vault(quick.Case):
     async def serve(self, handler):
         app = web.Application()
         app.router.add_post("/tiiny/vault", handler)

@@ -7,6 +7,7 @@ would act on a guess, that every phrase it offers really works, and that a real 
 
 import asyncio
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -19,9 +20,12 @@ from puck_server import abilities, commands, meaning, meant, review  # noqa: E40
 from puck_server import session as session_mod  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 
+import quick  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
 
 HAVE_MODEL = meaning.available()
+_tmp = tempfile.TemporaryDirectory(prefix="puck-test-")
+meaning.FILE = Path(_tmp.name) / "meaning.db"   # (what it works out is kept: not among this machine's own)
 
 
 class WhatItIsAllowedToDo(unittest.TestCase):
@@ -245,7 +249,7 @@ class WhatItMeans(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_MODEL, "the meaning model isn't installed here")
-class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class ThroughTheSession(quick.Case):
     """The spoken side, down the real reply path. These exist because a module used in session.py
     without being imported fails only here: every unit test above would still pass."""
 

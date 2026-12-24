@@ -104,8 +104,7 @@ def read() -> list[Fact]:
     """The facts, oldest first. Read again whenever the file changes."""
     global _cached
     try:
-        stat = file().stat()
-        key = (str(file()), stat.st_mtime_ns, stat.st_size)
+        key = record.looks(file())
         if _cached is None or _cached[0] != key:
             text = file().read_text(encoding="utf-8", errors=notebook.AS_SAVED)
             found = [_FACT.match(line) for line in text.splitlines()]

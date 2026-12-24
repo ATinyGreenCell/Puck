@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import types
 import unittest
 from datetime import date
@@ -20,10 +19,11 @@ from unittest import mock
 from puck_server import commands, fixes
 from puck_server.fixes import _night, guard
 
+import quick
+
 SERVER = Path(__file__).resolve().parents[1]
 REPO = SERVER.parent
 GUARD = SERVER / "src" / "puck_server" / "fixes" / "guard.py"
-IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")
 KEY = "11" * 32
 WATCH = "02:00:00:00:01:01"
 
@@ -387,8 +387,8 @@ class Night(Folder):
 
     def drafting(self, answers: list[str]):
         real = Path(self.tmp.name) / "real"
-        shutil.copytree(SERVER / "src", real / "src", ignore=IGNORE)
-        shutil.copytree(SERVER / "tests", real / "tests", ignore=IGNORE)
+        shutil.copytree(SERVER / "src", real / "src")
+        shutil.copytree(SERVER / "tests", real / "tests")
         asked = []
 
         def ask(settings, messages, think):
@@ -423,6 +423,21 @@ class Night(Folder):
             fix, _, _ = self.drafting(["PATTERN: _ABOUT\nADD: where are you running and what can you reach"])
         kept = [(fixes.folder() / f.id / "after" / "src/puck_server/commands.py").read_text() for f in fixes.all_fixes()]
         self.assertEqual((fix, [k for k in kept if "what a test left behind" in k]), (None, []))
+
+    def test_all_the_tests_are_run_and_those_that_fail_named(self):
+        tree = Path(self.tmp.name) / "tree"
+        (tree / "tests").mkdir(parents=True)
+        (tree / "src").symlink_to(SERVER / "src")
+        for name in ("run.py", "quick.py"):
+            shutil.copy(SERVER / "tests" / name, tree / "tests")
+        for name, body in (("test_one", "self.assertEqual(1, 2)"), ("test_two", "from puck_server import commands")):
+            (tree / "tests" / f"{name}.py").write_text(
+                f"import unittest\n\nclass A(unittest.TestCase):\n    def test_b(self):\n        {body}\n"
+                "    def test_c(self): pass\n")
+        ran = _night.run_tests(tree, [], 100)
+        self.assertEqual((ran.ok, ran.ran, ran.failed), (False, 4, {"test_one.A.test_b"}), ran.text)
+        (tree / "tests" / "test_one.py").unlink()
+        self.assertTrue(_night.run_tests(tree, [], 100).ok)
 
     def test_a_bad_answer_is_shown_why_once_then_dropped(self):
         fix, asked, _ = self.drafting(["PATTERN: _FORGET_LAST\nADD: x", "PATTERN: _ABOUT\nADD: .*"])
@@ -459,7 +474,7 @@ class Said(Folder):
         self.assertEqual(fixes.skill_called("new", drafts[:1]).name, "coin_flip")
 
 
-class OnTheWatch(Folder, unittest.IsolatedAsyncioTestCase):
+class OnTheWatch(Folder, quick.Case):
     """A fix is decided on the watch's screen only, signed with its pairing key over the server's nonce."""
 
     async def asyncSetUp(self):
@@ -643,7 +658,7 @@ class OnTheWatch(Folder, unittest.IsolatedAsyncioTestCase):
                          skills.file_hash((folder / "coin_flip.py").read_bytes()))
 
 
-class Mentioned(Folder, unittest.IsolatedAsyncioTestCase):
+class Mentioned(Folder, quick.Case):
     async def test_not_after_a_reply_done_without_a_word_and_told_only_once_said(self):
         from test_session import FakeCtx, FakeWS
         from puck_server.session import Session
@@ -659,6 +674,7 @@ class Mentioned(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fixes.waiting()[0].told)
 
 
+@unittest.skipUnless((REPO / "tools").is_dir(), "tools/ isn't here (Puck's box has the server alone)")
 class Pulled(unittest.TestCase):
     """tools/puck-fixes-pull, in a repository of its own, with a stand-in for the box (tools/puck fixes ...)."""
 
@@ -668,7 +684,8 @@ class Pulled(unittest.TestCase):
         self.repo = Path(self.tmp.name) / "repo"
         (self.repo / "tools").mkdir(parents=True)
         shutil.copy(REPO / "tools" / "puck-fixes-pull", self.repo / "tools" / "puck-fixes-pull")
-        shutil.copytree(SERVER / "src", self.repo / "server" / "src", ignore=IGNORE)
+        shutil.copytree(SERVER / "src", self.repo / "server" / "src")   # (compiled files too: it runs from here)
+        (self.repo / ".gitignore").write_text("__pycache__/\n")
         (self.repo / "server" / "tests").mkdir()
         shutil.copy(SERVER / "tests" / "test_learned.py", self.repo / "server" / "tests" / "test_learned.py")
         self.box = Path(self.tmp.name) / "box.json"

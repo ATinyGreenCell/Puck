@@ -3,11 +3,9 @@ deletes. Each fault's test failed on the code of that morning; the ones named "b
 
 What a turn leaves in each log is written here as Puck wrote it that day, from real sessions with a stand-in ear."""
 
-import asyncio
 import json
 import os
 import re
-import time
 import types
 import unittest
 from datetime import date, datetime, timedelta
@@ -22,6 +20,7 @@ from puck_server import (app, ask, audio_archive, bigread, commands, config, dev
                          trace, voiceprint, wishes)
 from puck_server.skills import _draft
 from puck_server.text import speakable
+import quick
 from test_dash import fake_ctx
 from test_forget import DAY, World, log_line
 from test_session import FakeCtx, FakeWS
@@ -418,7 +417,7 @@ class OnlyTheRecordingIsLeft(Kept):
                             headers={"Authorization": "Bearer its own"})
         with mock.patch.object(app, "_require_local_debug"), mock.patch.object(app, "own_token", lambda: "its own"), \
                 mock.patch.object(app, "_body", mock.AsyncMock(return_value=body)):
-            r = json.loads(asyncio.run(app.forget_local(request)).body)
+            r = json.loads(quick.run(app.forget_local(request)).body)
         self.assertEqual((r["verdict"], r["deleted"]["count"], r.get("not_found")), ("gone", 1, None))
         self.assertNotIn(name, self.recordings())
 
@@ -498,7 +497,7 @@ class Talked(Kept):
             said = [line async for line in self.session.run_command(cmd)]
             me.finish()
             return said
-        return asyncio.run(turn())
+        return quick.run(turn())
 
 
 class WhatIJustSaid(Talked):
@@ -557,21 +556,21 @@ class WhatWasTyped(Talked):
     then deleted the last thing said to the watch, and said that nothing of it was left."""
 
     def typed(self, words: str, name: str = "phone") -> str:
-        got = asyncio.run(ask.answer(self.session.ctx, words, name))
+        got = quick.run(ask.answer(self.session.ctx, words, name))
         return got["say"].replace("yesterday ", "")
 
     def test_the_second_time_it_asks_about_the_thing_before(self):
         self.say(self.after(0), "Our begonia explants went onto TDZ plates this morning.")
         self.typed("The rack number of the primers is 44W17 this month.")
-        time.sleep(1.1)   # (a turn's time is kept in whole seconds)
+        quick.real_sleep(1.1)   # (a turn's time is kept in whole seconds)
         self.typed("The shelf number of the stock is 99K21 these days.")
-        time.sleep(1.1)
+        quick.real_sleep(1.1)
         said = self.typed(self.ASK)
         self.assertIn("Deleting what you typed at ", said)
         self.assertIn("nothing of it is left", said)
         self.assertNotIn(b"99K21", self.everything())
         self.assertNotIn(self.ASK, [m["content"] for m in self.session.ctx.convo.messages], "as when it is said")
-        time.sleep(1.1)
+        quick.real_sleep(1.1)
         said = self.typed(self.ASK)
         self.assertRegex(said, r"^I still have what you typed at [\d:]+ [AP]M, before that\. From a computer, "
                                r"tools/puck-forget deletes it\.$")
@@ -582,7 +581,7 @@ class WhatWasTyped(Talked):
         self.say(self.after(0), "Our begonia explants went onto TDZ plates this morning.")
         self.say(self.after(20), "The shelf number of the stock is 99K21 these days.", device="")   # (whose, isn't known)
         self.typed("The rack number of the primers is 44W17 this month.", "tablet")
-        time.sleep(1.1)
+        quick.real_sleep(1.1)
         kept = self.everything()
         self.assertEqual(self.typed(self.ASK), "There's nothing typed before this for me to delete.")
         for words in (b"begonia explants", b"99K21", b"44W17"):
@@ -591,7 +590,7 @@ class WhatWasTyped(Talked):
 
     def test_words_that_may_mean_something_else_only_say_how(self):
         self.typed("What do I do after the ethanol step?")
-        time.sleep(1.1)   # (a turn's time is kept in whole seconds)
+        quick.real_sleep(1.1)   # (a turn's time is kept in whole seconds)
         kept = self.everything()
         self.assertRegex(self.typed("Remove it completely."),
                          r"^To delete what you typed at [\d:]+ [AP]M for good, type: forget what I just said\.$")
@@ -779,9 +778,8 @@ class HowTheyAsk(Talked):
         for hard in ("forget " * 60, "what i just said " * 40, "delete that for good " * 40, "you can just " * 40 + "x",
                      "from your memory " * 50, "delete what i just said" + " for good" * 80 + " x", "1" * 60,
                      "don't remember that last thing i said" + " to you just now" * 40 + " x", "half an " * 50):
-            began = time.perf_counter()
-            commands.parse_forget_last(hard, maybe=True)
-            self.assertLess(time.perf_counter() - began, 0.5, hard[:30])
+            with quick.at_most(0.5, hard[:30]):
+                commands.parse_forget_last(hard, maybe=True)
 
 
 class DeleteThisConversation(Talked):
@@ -814,7 +812,7 @@ class DeleteThisConversation(Talked):
             self.assertEqual(self.asks(words), ["Okay, fresh start."])
 
     def test_typed_it_names_only_what_works_there(self):
-        got = asyncio.run(ask.answer(self.session.ctx, "Delete this conversation.", "phone"))
+        got = quick.run(ask.answer(self.session.ctx, "Delete this conversation.", "phone"))
         self.assertTrue(got["say"].startswith("Okay, fresh start. That's only what I have in mind: "), got["say"])
         self.assertTrue(got["say"].endswith(" stay. From a computer, tools/puck-forget deletes all of it."), got["say"])
 
@@ -1002,7 +1000,7 @@ class WhatTheModelWasTold(Kept):
             self.addCleanup(privlog.TURN.set, None)
             self.addCleanup(trace.CURRENT.set, None)
             me.add("heard", text=WHOLE)
-            asyncio.run(brain.one_off(f"You comfort people. They said: {WHOLE}", "What do you say?"))
+            quick.run(brain.one_off(f"You comfort people. They said: {WHOLE}", "What do you say?"))
             me.finish()
         self.assertIn(b"You comfort people. They said: Note that", self.everything(), "the rich log has all of it")
         self.assertFalse((self.data / "rich" / "prompts").exists())
@@ -1371,7 +1369,7 @@ class DeletedOnTheDashboard(Nights):
                     r = await client.post(f"/api/v1/memory/{path}", json=body, headers=headers)
                     out.append((r.status, await r.json()))
             return out
-        return asyncio.run(ask_all())
+        return quick.run(ask_all())
 
     def fact(self, text: str) -> dict:
         return {"text": text, "on": next(f.on for f in memory.read() if f.text == text)}

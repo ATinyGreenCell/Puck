@@ -2,7 +2,7 @@
 the real hub, and the real NanoDrop driver on the server's stand-in for the instrument. What is plugged into it is
 played here packet by packet, below main/usb_dev.c: test_stick_usb.py is about that side.
 
-    cd server && .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+    server/.venv/bin/python server/tests/run.py --in stick/test
 
 Skipped when host/ hasn't been built (stick/README.md says how): STICK_HOST names the program."""
 
@@ -30,7 +30,7 @@ from puck_server.machines import sticks                                    # noq
 from puck_server.machines.usb import Gone, Timeout, UsbError               # noqa: E402
 
 PROGRAM = Path(os.environ.get("STICK_HOST")
-               or Path.home() / ".cache" / "puck-stick" / "host" / "build" / "stick_link_host.elf")
+               or Path(os.environ.get("REAL_HOME") or Path.home()) / ".cache" / "puck-stick" / "host" / "build" / "stick_link_host.elf")
 ND = {"dev": "2457:1002", "serial": "", "product": "NanoDrop Device"}
 ANY = {**ND, "dev": "067b:2303"}                           # some other machine, which is sent whatever Puck sends it
 

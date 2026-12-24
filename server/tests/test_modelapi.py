@@ -8,6 +8,8 @@ import unittest
 from puck_server import modelapi
 from puck_server.brain import Conversation
 
+import quick
+
 
 def sse(obj) -> bytes:
     return b"data: " + json.dumps(obj).encode()
@@ -84,7 +86,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TheBrainEitherWay(unittest.IsolatedAsyncioTestCase):
+class TheBrainEitherWay(quick.Case):
     """The brain itself against an OpenAI-style server (llama.cpp, LM Studio, vLLM): the same answer as from Ollama's."""
 
     async def asyncSetUp(self):
@@ -200,7 +202,7 @@ class Pieces(unittest.TestCase):
         self.assertEqual((done.kind, done.read_tokens, done.read_s, done.wrote_tokens), ("done", 1500, 0.8125, 7))
 
 
-class AServerOfAnyKind(unittest.IsolatedAsyncioTestCase):
+class AServerOfAnyKind(quick.Case):
     """The brain against a server that misbehaves: never a crash, never for ever, and its trouble said as the model
     server's, not the Tiiny box's, off the box."""
 
@@ -313,7 +315,7 @@ class AServerOfAnyKind(unittest.IsolatedAsyncioTestCase):
             await box._http.close()
 
 
-class TheNightlyMemoryEitherWay(unittest.IsolatedAsyncioTestCase):
+class TheNightlyMemoryEitherWay(quick.Case):
     """memory.box, which the nightly memory and the big read ask through: every kind of server, and the Tiiny box sent
     exactly what it always was."""
 
@@ -362,7 +364,7 @@ class TheNightlyMemoryEitherWay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.raw[-1], json.dumps(before).encode(), "byte for byte what 1.14 sent")
 
 
-class SecondAudit(unittest.IsolatedAsyncioTestCase):
+class SecondAudit(quick.Case):
     """What a second audit of the model server's side found (2026-12-20)."""
 
     async def asyncSetUp(self):

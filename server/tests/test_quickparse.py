@@ -1,4 +1,5 @@
 import unittest
+import quick
 
 from puck_server.quickparse import parse_dilution, parse_ligation, parse_mass, words_to_digits
 
@@ -273,10 +274,7 @@ class WhereTheQuantitiesStand(unittest.TestCase):
         self.assertGreater(seen, 50, "these texts have too few of the extra units in them to show anything")
 
     def test_twice_the_text_is_twice_the_time_not_four_times(self):
-        import time
         t = quickparse.normalize(quickparse.as_units(self.RECIPE * 1600)).lower()     # 300,000 characters
-        began = time.perf_counter()
-        found = quickparse._located(t)
-        took = time.perf_counter() - began
+        with quick.at_most(1.0, "it was 3.4 s when every quantity was asked about every unit"):
+            found = quickparse._located(t)
         self.assertGreater(len(found), 9000)
-        self.assertLess(took, 1.0, f"{took:.2f} s: it was 3.4 s when every quantity was asked about every unit")

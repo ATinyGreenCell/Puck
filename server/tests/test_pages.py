@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import pages
 from pages import Pages
+import quick
 
 from puck_server import notebook, todo
 
@@ -56,7 +57,7 @@ class EveryPlaceOpens(Pages):
 
 
 @pages.needs_node
-class TheTunerOpens(unittest.IsolatedAsyncioTestCase):
+class TheTunerOpens(quick.Case):
     async def test_as_the_public_page_and_says_something(self):
         out = await pages.public_tuner("""
           t.start();

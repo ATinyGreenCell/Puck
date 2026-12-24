@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
+import functools
 import json
 import logging
 import os
@@ -55,7 +57,7 @@ DAYS = 3                    # the reviews read back
 STOP_ASKING_BY = (4, 58)    # no question to the model after this (the memory job asks at 05:00)
 STOP_ALL_BY = (7, 30)       # nothing more is started after this: Puck's day
 QUICK_TIMEOUT_S = 600       # test_learned and test_commands
-SUITE_TIMEOUT_S = 2 * 3600  # the whole suite
+SUITE_TIMEOUT_S = 45 * 60   # the whole suite (a minute on the box; a test that hangs is stopped by itself)
 MOST_CONTEXT_LINES = 300
 
 SYSTEM = """You are teaching Puck, a voice assistant at a lab bench, to understand a sentence it missed. When the
@@ -132,24 +134,36 @@ def still_open(case: Case) -> bool:
     return case.meant not in {cmd.kind for cmd in commands.parts(commands.parse(case.heard))}
 
 
+@functools.lru_cache(maxsize=2)
+def _read(source: str) -> tuple[ast.Module, dict[int, ast.AST], dict[str, list[ast.Call]]]:
+    """commands.py, read once for all of a night's cases: its tree, what each part of it is in, and where it makes each
+    kind of command."""
+    tree = ast.parse(source)
+    parents: dict[int, ast.AST] = {}
+    made: dict[str, list[ast.Call]] = {}
+    to_do = collections.deque([tree])
+    while to_do:   # (as ast.walk goes: what is nearest the top first)
+        node = to_do.popleft()
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Command" \
+                and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            made.setdefault(node.args[0].value, []).append(node)
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+            to_do.append(child)
+    return tree, parents, made
+
+
 def context(source: str, kind: str, most: int = MOST_CONTEXT_LINES) -> tuple[list[tuple[int, int]], list[str]]:
     """(the lines of commands.py that decide `kind`, merged 1-based inclusive ranges: each `if` that returns it, the
     patterns it reads, and the first lines of its function, where the sentence is shaped; the patterns a fix may
     widen there). Both empty when commands.py never returns `kind` from a pattern: then the fix isn't one of these."""
-    tree = ast.parse(source)
-    parents: dict[int, ast.AST] = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parents[id(child)] = node
+    tree, parents, made = _read(source)
     compiled = pattern_names(source)
     assigned = {t.id: node for node in tree.body if isinstance(node, ast.Assign)
                 for t in node.targets if isinstance(t, ast.Name)}
     ranges: list[tuple[int, int]] = []
     names: list[str] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Command"
-                and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == kind):
-            continue
+    for node in made.get(kind, ()):
         branch = parents.get(id(node))
         while branch is not None and not isinstance(branch, (ast.If, ast.FunctionDef)):
             branch = parents.get(id(branch))
@@ -302,10 +316,15 @@ def _as_it_was(fix: Fix, ask):
 
 
 def copy_of(root: Path, under: Path) -> Path:
+    """Its code and its tests, with what Python has compiled of them: that goes by a file's size and date, so it holds
+    for a copy, and without it every process started there would read all of Puck anew. And the notes that tests look at."""
     tree = Path(tempfile.mkdtemp(prefix="copy-", dir=under))
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
+    ignore = shutil.ignore_patterns(".pytest_cache")
     shutil.copytree(root / "src", tree / "src", ignore=ignore)
     shutil.copytree(root / "tests", tree / "tests", ignore=ignore)
+    for name in ("README.md", "CHANGELOG.md"):
+        if (root / name).exists():
+            shutil.copy2(root / name, tree / name)
     return tree
 
 
@@ -343,7 +362,9 @@ def _env(tree: Path) -> dict[str, str]:
             "PYTHONPATH": f"{tree / 'src'}:{tree / 'tests'}", "PUCK_DATA_DIR": str(data),
             "PUCK_NOTEBOOK_DIR": str(tree / "notebook"), "PUCK_MACHINES": str(data / "machines.json"),
             "PUCK_FIXES": str(data / "fixes"), "PUCK_UNIT": "puck-fixes-none", "PUCK_RICH_LOG": "off",
-            "LANG": "C.UTF-8"}
+            # (or numpy starts a thread for every processor, which wait for work by spinning: four times the processor
+            # time, for a process that is asked for one sentence)
+            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "LANG": "C.UTF-8"}
 
 
 @dataclass
@@ -355,10 +376,13 @@ class Ran:
     text: str
 
 
-def run_tests(tree: Path, args: list[str], timeout: int) -> Ran:
+def run_tests(tree: Path, files: list[str], timeout: int) -> Ran:
+    """These test files, one after another; or without any all there are, several at once (tests/run.py), which leaves half
+    of the processors to whoever talks to Puck meanwhile."""
+    how = ["-m", "unittest", *files] if files else ["run.py", "-j", str(max(1, (os.cpu_count() or 2) // 2))]
     started = time.monotonic()
     try:
-        r = subprocess.run(["nice", "-n", "15", sys.executable, "-m", "unittest", *args], cwd=tree / "tests",
+        r = subprocess.run(["nice", "-n", "15", sys.executable, *how], cwd=tree / "tests",
                            env=_env(tree), capture_output=True, text=True, timeout=timeout)
         text, ok = r.stdout + r.stderr, r.returncode == 0
     except subprocess.TimeoutExpired:
@@ -494,7 +518,7 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             if base is None:
                 log.error("the untouched copy's suite didn't finish: no fix can be judged tonight")
                 return None
-            suite = run_tests(tree, ["discover", "-s", ".", "-p", "test_*.py"], SUITE_TIMEOUT_S)
+            suite = run_tests(tree, [], SUITE_TIMEOUT_S)
             new = suite.failed - base.failed
             if new or suite.ran == 0:
                 log.info("a case: its wording broke %d other test(s): %s", len(new), sorted(new)[:5])
@@ -549,7 +573,7 @@ def _baseline(root: Path, work: Path):
     def baseline() -> Ran | None:
         if not ran_once:
             log.info("running the whole suite on an untouched copy, to judge the fixes by")
-            ran = run_tests(copy_of(root, work), ["discover", "-s", ".", "-p", "test_*.py"], SUITE_TIMEOUT_S)
+            ran = run_tests(copy_of(root, work), [], SUITE_TIMEOUT_S)
             ran_once.append(ran if ran.ran else None)
             if ran.ran:
                 log.info("the untouched copy: %d tests in %.0f s, %d failing", ran.ran, ran.seconds, len(ran.failed))

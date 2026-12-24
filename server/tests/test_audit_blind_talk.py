@@ -15,14 +15,16 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import quick  # noqa: E402
 import test_session  # noqa: E402,F401  (sets the archive and the lab-entry files aside before anything runs)
+import quick
 from puck_server import commands  # noqa: E402
 from puck_server import session as session_mod  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
 
 
-class Talk(unittest.IsolatedAsyncioTestCase):
+class Talk(quick.Case):
     """A session with a stand-in for the watch, the ear, the voice and the model."""
 
     def setUp(self):
@@ -167,9 +169,8 @@ class AnAnswerToAnOffer(unittest.TestCase):
                      "the bed " * 100, "it's not " * 60 + "clear", "give me just a " * 40,
                      "print the p4 case on " * 30, "(" * 400, "yes, " * 23 + "but"):
             for offer in self.OFFERS.values():
-                began = time.perf_counter()
-                commands.answer_to_offer(text, *offer)
-                self.assertLess(time.perf_counter() - began, 0.1, text[:40])
+                with quick.at_most(0.1, text[:40]):
+                    commands.answer_to_offer(text, *offer)
 
 
 class CutShort(Talk):
@@ -596,9 +597,8 @@ class WhatTheModelClaims(Talk):
                      "it's been now " * 300, "i have now " * 300, " " * 3000, "set " * 1000, "is " * 1000, "a" * 5000,
                      "note that, " * 300 + "list", "can you please " * 300):
             for asked, said in ((hard, "Done."), ("Delete that note.", hard)):
-                t0 = time.monotonic()
-                session_mod._claim_fix(said, asked)
-                self.assertLess(time.monotonic() - t0, 0.5, hard[:20])
+                with quick.at_most(0.5, hard[:20]):
+                    session_mod._claim_fix(said, asked)
 
 
 if __name__ == "__main__":

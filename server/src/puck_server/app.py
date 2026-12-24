@@ -25,7 +25,7 @@ from . import ask as ask_mod
 from . import away as away_mod
 from . import forget as forget_mod
 from . import talking
-from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, trace, voiceprint, voices, wakecheck, weather
+from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, skills
 from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
@@ -173,7 +173,7 @@ def _inspect(path: Path, facts) -> dict | None:
     try:
         with open(path, "rb") as f:
             st = os.fstat(f.fileno())
-            key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            key = (*record.looks(path, st), st.st_ctime_ns)
             cached = _inspected.get(path)
             if cached is not None and cached[0] == key:
                 return cached[1]
@@ -1381,7 +1381,7 @@ def _release_bytes(path: Path) -> tuple[tuple, str, bytes]:
     """A release file's bytes and sha256, read and hashed once per publish (by its stamp): each
     request re-reading 6 MiB and hashing it on the event loop stalled everything else."""
     st = path.stat()
-    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    stamp = record.looks(path, st)
     hit = _VERIFIED.get(path)
     if hit and hit[0] == stamp:
         return hit

@@ -24,6 +24,7 @@ from unittest import mock
 
 import numpy as np
 
+import quick
 import test_audit_blind_machines as conversations
 from fake_nanodrop import SERIAL, FakeND
 from puck_server import commands, machines, notebook
@@ -159,7 +160,7 @@ class Slow(panel.Panel):
         return Reading(["Waited."])
 
 
-class Started(Folder, unittest.IsolatedAsyncioTestCase):
+class Started(Folder, quick.Case):
     def setUp(self):
         super().setUp()
         panel._now.clear()
@@ -257,18 +258,21 @@ class Started(Folder, unittest.IsolatedAsyncioTestCase):
         await panel.let_go()
         self.assertEqual([(j.over, j.stopped) for j in jobs], [(True, True)] * 2)
 
+        done = threading.Event()
+        self.addCleanup(done.set)
+
         class Deaf(Slow):
             def do(self, m, key, control, values, job):
-                time.sleep(0.6)
+                done.wait(60)
                 return Reading(["Done."])
         job = panel.start(self.m, Deaf(), "wait", {})
         await asyncio.sleep(0.1)
-        at = time.monotonic()
         with self.assertLogs(panel.log, "WARNING") as said:
             await panel.let_go(0.2)
-        self.assertLess(time.monotonic() - at, 0.45)
+        self.assertFalse(job.over)   # (it isn't waited for)
         self.assertIn("nanodrop: wait didn't stop in time", said.output[0])
-        await panel.over(job, 2)
+        done.set()
+        await panel.over(job, 10)
 
     async def test_a_look_is_never_told_of_a_machine_that_was_worked_since(self):
         asked = []
@@ -317,7 +321,7 @@ class EveryPanel(unittest.TestCase):
                         before.append(f)
 
 
-class NanoDrop(Folder, unittest.IsolatedAsyncioTestCase):
+class NanoDrop(Folder, quick.Case):
     """Everything its tab can ask of it."""
 
     def setUp(self):

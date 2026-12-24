@@ -3,6 +3,7 @@ import time
 import unittest
 
 from puck_server import power
+import quick
 from test_realtime import setUpModule, tearDownModule  # noqa: F401  (the voice detector stub)
 from puck_server.app import Context, _battery_holds_update
 
@@ -65,7 +66,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TheWatchdog(unittest.IsolatedAsyncioTestCase):
+class TheWatchdog(quick.Case):
     """The only thing that ends a session the puck didn't end: it must never just stop."""
 
     async def test_a_failing_pass_ends_the_session(self):
@@ -105,7 +106,7 @@ class TheWatchdog(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ws.closed)
 
 
-class QuickFollowUp(unittest.IsolatedAsyncioTestCase):
+class QuickFollowUp(quick.Case):
     """After a finished one-shot command the session waits 6 s, not 20: the mic, the radio at full
     power and the screen cost the puck the whole time it is open."""
 

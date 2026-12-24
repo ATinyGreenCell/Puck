@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from puck_server import app as app_mod
 
+import quick
 from test_away import HOST, KEY, away_ctx
 from test_updates import PUCK, ReleaseDir
 
@@ -43,7 +43,7 @@ class FakeSession:
         self.ended = True
 
 
-class Listeners(unittest.IsolatedAsyncioTestCase):
+class Listeners(quick.Case):
     async def asyncSetUp(self):
         self.release = ReleaseDir()   # (devices.json and the rest in a temporary folder)
         self.addCleanup(self.release.close)
@@ -203,7 +203,7 @@ class SimulatorsKeepToThemselves(unittest.TestCase):
         self.assertLessEqual(sum(d.startswith("sim:") for d in ctx._conversations), app_mod.MAX_SIM_CONVERSATIONS)
 
 
-class AnEndedConversationIsNotKept(unittest.IsolatedAsyncioTestCase):
+class AnEndedConversationIsNotKept(quick.Case):
     async def test_not_even_when_a_simulator_is_first_in_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "conversations.json"

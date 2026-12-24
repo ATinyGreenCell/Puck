@@ -16,6 +16,7 @@ from puck_server import audio as audio_mod
 from puck_server import session as session_mod
 from puck_server.session import GREETINGS, Session
 
+import quick
 from test_session import FakeCtx, FakeWS
 
 _saved = {}
@@ -77,7 +78,7 @@ class ClosableWS(FakeWS):
         self.closed = True
 
 
-class Realtime(unittest.IsolatedAsyncioTestCase):
+class Realtime(quick.Case):
     async def asyncSetUp(self):
         self.ws = ClosableWS()
         self.mic = Mic()
@@ -347,7 +348,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class SaidWithoutAQuestion(unittest.IsolatedAsyncioTestCase):
+class SaidWithoutAQuestion(quick.Case):
     """Replies started by the puck or a measurement, not by a question. start() awaits what it is
     given, and these were handed over as async generators: TypeError, "something went wrong", and
     for the battery warning a session left open at low battery (found in the 2026-12-14 audit)."""
@@ -392,7 +393,7 @@ class SaidWithoutAQuestion(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ws.closed)
 
 
-class WakeClip(unittest.IsolatedAsyncioTestCase):
+class WakeClip(quick.Case):
     """The puck sends the audio that woke it before "detect", while the session isn't listening
     yet. It used to be dropped there, so no wake-word clip was ever kept (2026-12-14 audit)."""
 

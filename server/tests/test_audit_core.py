@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import quick  # noqa: E402
 import test_session  # noqa: E402,F401  (sets the archive and the lab-entry files aside before anything runs)
 from puck_server import commands, dictation, memory  # noqa: E402
 from puck_server import session as session_mod  # noqa: E402
@@ -98,7 +99,7 @@ class FollowUpsBelongToTheNextTurn(unittest.TestCase):
             self.assertLess(min(took), 0.2, text[:20])      # (0.06 on a laptop that is saving its battery)
 
 
-class ATurn(unittest.IsolatedAsyncioTestCase):
+class ATurn(quick.Case):
     def setUp(self):
         self._tail = session_mod.TAIL_MARGIN_S
         session_mod.TAIL_MARGIN_S = 0.0

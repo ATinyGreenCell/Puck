@@ -15,12 +15,13 @@ from pathlib import Path
 from unittest import mock
 
 from fake_nanodrop import FakeND
+import quick
 
 from puck_server import machines, notebook
 from puck_server.machines import Machine, alerts, nanodrop, sticks
 
 
-class Lamp(unittest.IsolatedAsyncioTestCase):
+class Lamp(quick.Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="puck-lamp-")
         self.addCleanup(self.tmp.cleanup)

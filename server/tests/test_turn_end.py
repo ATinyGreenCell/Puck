@@ -1,11 +1,11 @@
 """How long a pause on the watch lasts, from the words heard during it (turnend.py, 2026-12-18)."""
 
 import asyncio
-import json
 import unittest
 
 import numpy as np
 
+import quick
 import test_realtime
 from test_commands import PuckWS
 from test_realtime import Recorder, setUpModule, tearDownModule  # noqa: F401 (a fake voice detector)
@@ -134,7 +134,7 @@ class ThePause(unittest.TestCase):
         self.assertIsNone(self.quiet(ep, 500))
 
 
-class OnTheWatch(unittest.IsolatedAsyncioTestCase):
+class OnTheWatch(quick.Case):
     def session(self, words, watch=True):
         self.ws = PuckWS()
         self.ctx = Recorder(text=words)

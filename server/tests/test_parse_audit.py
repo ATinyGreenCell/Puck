@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import quick
 from puck_server import commands, labcalc, molar_masses, notebook, protocols, quickparse, todo, weather
 from puck_server.text import speakable, voice_text
 
@@ -222,10 +223,9 @@ class WhateverComes(unittest.TestCase):
     def test_noise_costs_nothing(self):
         for what in ("Puck, " * 60 + "are you there", ", " * 4000, "tris " * 4000, "1" * 8000, "5" + " " * 8000 + "x", "yeah. " * 2000,
                      "mark" + " " * 4000, "word and more words " * 400):
-            t = time.monotonic()
-            commands.parse(what)
-            quickparse.detect(what)
-            self.assertLess(time.monotonic() - t, 0.5, what[:30])
+            with quick.at_most(0.5, what[:30]):
+                commands.parse(what)
+                quickparse.detect(what)
         self.assertIsNone(commands.parse_duration_answer("9" * 400))
 
     def test_a_long_note_is_still_a_note(self):

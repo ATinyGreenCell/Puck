@@ -583,7 +583,7 @@ class WhatItSays(unittest.TestCase):
         for _ in range(20_000):
             junk = random.randbytes(random.randrange(70))
             C.cable_heard(c.c, junk, len(junk))
-        json.dumps(c.said)
+        self.assertEqual(c.said["peers"], [])
 
 
 class ItsSetting(unittest.TestCase):

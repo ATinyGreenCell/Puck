@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 
 PROGRAM = Path(os.environ.get("STICK_WIRE")
-               or Path.home() / ".cache" / "puck-stick" / "wire" / "build" / "stick_wire_host.elf")
+               or Path(os.environ.get("REAL_HOME") or Path.home()) / ".cache" / "puck-stick" / "wire" / "build" / "stick_wire_host.elf")
 
 
 @unittest.skipUnless(PROGRAM.exists(), f"{PROGRAM} isn't built")

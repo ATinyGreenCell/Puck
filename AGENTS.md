@@ -83,10 +83,17 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 ## Tests
 
 ```sh
-cd server/tests
-../.venv/bin/python -m unittest test_commands               # one module
-../.venv/bin/python -m unittest discover -s . -p "test_*.py" # all, about 2,000, ten minutes
+server/.venv/bin/python server/tests/run.py                  # all of them, about 4,400, in a minute or two
+server/.venv/bin/python server/tests/run.py test_commands    # one file; or test_file.Class, or test_file.Class.test_it
+server/.venv/bin/python server/tests/run.py --models         # also those that need a speech or meaning model
+server/.venv/bin/python server/tests/run.py --in stick/test  # the stick's
 ```
+
+- Each file runs in a process of its own, with folders of its own for what Puck keeps, and several at once. So a test may
+  count on nothing another file did, and on no particular speed: `quick.at_most` limits the processor's time, not the
+  clock's.
+- An async test is a `quick.Case`: its waits are skipped while nothing is going on, and `time.monotonic()` goes along.
+  Write the waits as they are in real life ("ten minutes later"), they cost nothing.
 
 - A fix needs a test that **fails without the fix**. Check it by running the test against the code
   as it was before.
@@ -94,9 +101,9 @@ cd server/tests
   must put the copy's `src` first on `sys.path` and assert `puck_server.__file__`. `python -I`
   ignores `PYTHONPATH`, so it silently tests the installed code instead.
 - Tests must never write into `server/data` or the notebook. Redirect those paths in the test (`test_session` does it
-  for the notebook, the lab-entry files and the training data); `test_zz_wrote_nothing_real`, last in a full run,
-  fails if any test did.
-- Load models in as few test processes at a time as you can: each one takes about 1 GB.
+  for the notebook, the lab-entry files and the training data); `run.py` gives each file folders of its own, and fails
+  when one wrote into the real ones all the same.
+- Load models in as few test processes at a time as you can: each one takes up to 1.7 GB (`--models` runs two at once).
 - The watch: `./gradlew :app:testDebugUnitTest` (JVM tests with Android stand-ins in `app/src/test`).
 
 ## Mistakes that keep coming back here

@@ -3,7 +3,6 @@ pitch curve (box/kokoro/kokoro_f0.py), and how speech.py hands them to whoever s
 its file in server/models; the rest need nothing."""
 
 import importlib.util
-import json
 import os
 import struct
 import sys

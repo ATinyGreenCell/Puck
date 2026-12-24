@@ -463,7 +463,7 @@ class ToldOnce(TheConnectionGoes):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.patch(session_mod, "ALERT_BEGUN_S", 0.2)
+        self.patch(session_mod, "ALERT_BEGUN_S", 0.6)
 
     async def back_and(self, reason, heard_s):
         """They are back, Puck begins to tell them, and so long after its first word it is stopped."""
@@ -477,11 +477,11 @@ class ToldOnce(TheConnectionGoes):
 
     async def test_a_tap_when_they_have_heard_it_is_enough(self):
         await self.gone_after("Note that the gel started.")
-        await self.back_and("user", 0.3)
+        await self.back_and("user", 0.8)
         self.assertEqual(await self.back(), "")
 
     async def test_but_not_one_on_its_way_as_it_began_nor_a_look_away(self):
-        for reason, heard_s in (("user", 0.0), ("out of sight", 0.3)):
+        for reason, heard_s in (("user", 0.0), ("out of sight", 0.8)):
             with self.subTest(reason):
                 self.connect()
                 await self.gone_after("Note that the gel started.")
@@ -492,7 +492,7 @@ class ToldOnce(TheConnectionGoes):
         await self.gone_after("Note that the gel started.")
         await self.back(quiet_s=0)
         await self.gone_after("Set a timer for ten minutes and note that lane two is empty.")
-        await self.back_and("user", 0.3)
+        await self.back_and("user", 0.8)
         self.assertEqual(await self.back(), f"{self.GONE} Noted. I haven't set the timer: ask me again.")
 
 

@@ -20,6 +20,8 @@ from puck_server import app as app_mod
 from puck_server import brain, commands, session as session_mod, voices
 from puck_server.speech import TextToSpeech, speech_level, tone
 
+import quick
+
 KOKORO = {"af_heart", "am_onyx", "am_michael", "bm_george", "am_puck", "bf_emma"}
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "puck-voice"
 # What the voice tuner saves (voice-tuner/tuner.js, exported()): a recipe, and more that only its reader needs.
@@ -202,7 +204,7 @@ class Asking(unittest.TestCase):
                 self.assertFalse(cmd is not None and cmd.kind.startswith("voice"), cmd)
 
 
-class Answering(unittest.IsolatedAsyncioTestCase):
+class Answering(quick.Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.book = book(self.tmp.name)
@@ -273,7 +275,8 @@ class Answering(unittest.IsolatedAsyncioTestCase):
         self.assertIn("I can be TARS or CASE", said)
 
 
-class DesignTool(unittest.IsolatedAsyncioTestCase):
+@unittest.skipUnless(TOOL.exists(), "tools/ isn't here (Puck's box has the server alone)")
+class DesignTool(quick.Case):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.book = book(self.tmp.name)

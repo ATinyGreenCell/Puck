@@ -10,6 +10,31 @@
 
 ---
 
+## [1.31.1] — 2026-12-24
+
+Two things you asked for in plain words yesterday, and Puck didn't do. And its tests take a minute, where they took forty.
+
+### Fixes
+
+- **"Measure sample." got a chat instead of a reading.** Only "measure the sample" was known. "Measure a sample", "the next
+  one", "my RNA" and the like now measure as well, and "measure sample two" keeps the reading under that name, in the
+  notebook too.
+- **"Turn off the lights", right after "turn on the lights on the OT-2", switched nothing.** Puck asked for the flashlight
+  instead. The lights are now the ones it switched last, a machine's or its own, for an hour; "turn them off" right after.
+  Asked with none switched, it says how to ask for a machine's.
+- **At night there was time to try one fix to Puck's own code, and the next one waited a day.** Each is held against all of
+  the tests, which took 40 minutes on the box. They take one now.
+- **A file changed twice within a few milliseconds could be taken for the older one**, on the Tiiny box, whose clock for
+  files goes in steps: a fact taught in the place of another would have stayed as it was. Nobody has seen it happen; the
+  tests did, run on the box for once.
+
+### Test fixes
+
+- **The tests took forty minutes on GitHub, and as long again for every release.** `server/tests/run.py` runs all 4,400 in
+  about a minute on a laptop, several files at once, each with folders of its own. Waits are skipped where nothing is going
+  on, one that fails is tried once more alone, and one that writes into your real notebook is found.
+- **Some tests failed on a computer with a lot to do.** What they check no longer depends on how fast it is.
+
 ## [1.31.0] — 2026-12-23
 
 The NanoDrop has a tab of its own on Puck's dashboard, with everything it can do. A machine that is driven over Ethernet

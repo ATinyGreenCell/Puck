@@ -18,11 +18,12 @@ from fake_block import FakeBlock
 from puck_server import commands, machines
 from puck_server.machines import Machine, kinds, panel, skeleton, softstick, sticks
 from puck_server.machines.__main__ import main
+import quick
 from test_dash import Dash
 from test_nanodrop import Folder
 
 
-class Beside(Folder, unittest.IsolatedAsyncioTestCase):
+class Beside(Folder, quick.Case):
     """The pretend block, among the machines Puck knows, for this test only."""
 
     def setUp(self):

@@ -5,7 +5,6 @@ temporary folder."""
 
 import json
 import tempfile
-import time
 import types
 import unittest
 from datetime import date, datetime
@@ -20,6 +19,8 @@ from puck_server.brain import Conversation
 from puck_server.lookup import Page
 from puck_server.text import speakable
 from puck_server.tiiny_brain import CANT_GUESS, LOOKING, NOT_SURE, TiinyBrain
+
+import quick
 
 
 def _line(text: str, done: bool = False) -> bytes:
@@ -63,7 +64,7 @@ class _Web:
         pass
 
 
-class _Answers(unittest.IsolatedAsyncioTestCase):
+class _Answers(quick.Case):
     """The brain against a scripted box, with no bench file, no memory and a notebook of its own."""
 
     async def asyncSetUp(self):
@@ -320,10 +321,9 @@ class TheReportHidesCodesInTracebacks(unittest.TestCase):
 
 class SideBySideOverALongBlank(unittest.TestCase):
     def test_quick(self):
-        t0 = time.perf_counter()
-        quickparse.side_by_side("1" + " " * 40000 + "mg")
-        quickparse.side_by_side("1" + " \n" * 20000 + "mg")
-        self.assertLess(time.perf_counter() - t0, 0.5)   # was 4 s for the first
+        with quick.at_most(0.5):   # was 4 s for the first
+            quickparse.side_by_side("1" + " " * 40000 + "mg")
+            quickparse.side_by_side("1" + " \n" * 20000 + "mg")
 
     def test_the_same_sentences(self):
         page = "When drying 250 mL of 95% ethanol,   try about 65 g of sieves.\n\n\n  Keep it   sealed."

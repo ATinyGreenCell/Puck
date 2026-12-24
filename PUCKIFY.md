@@ -150,6 +150,8 @@ What a tab never has, whatever the machine: starting a print or a robot's run. T
 - `names` are what it answers to besides its own: "the thermocycler", "the PCR machine". Say each to the recognizer once
   and look at what it makes of it (`tools/puck-log`): that spelling belongs there as well.
 - `forms` are for the few things worth saying with gloves on. What needs three numbers belongs on the tab.
+- What they call what is put in it can be said along: a form with a group `(?P<called>...)`, and the driver's `act` is given
+  it as `sample="sample 2"` (the NanoDrop's "measure sample two").
 - Puck does the rest by itself: an act is said first and done after a breath, in which a tap still calls it off; and "stop
   the ..." with any of its names stops what is under way there, whoever asked for it.
 - `never` is what Puck says it won't do with it. Write it: it is asked.
@@ -170,7 +172,7 @@ at its own pace, says no as it does, and can go away in the middle. Held against
 
 Then break the driver on purpose, one line at a time, and see that a test notices. One that doesn't is missing.
 
-    cd server/tests && PUCK_ANNOUNCE=off PYTHONPATH=../src:. ../.venv/bin/python -m unittest test_NAME
+    server/.venv/bin/python server/tests/run.py test_NAME      # (without a name: every test, about a minute)
 
 ## 8. On the bench
 

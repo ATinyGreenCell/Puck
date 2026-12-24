@@ -13,6 +13,7 @@ import numpy as np
 
 from puck_server import roomnoise, session as session_mod, training
 
+import quick
 import test_realtime
 from test_realtime import ClosableWS, Mic, Recorder
 
@@ -59,7 +60,7 @@ class WatchWS(ClosableWS):
             self.session.handle_text(json.dumps({"type": "mcp", "payload": reply}))))
 
 
-class OnTheWatch(unittest.IsolatedAsyncioTestCase):
+class OnTheWatch(quick.Case):
     """Scripted sound through the real Session, from a watch."""
     session = test_realtime.Realtime.session
     feed = test_realtime.Realtime.feed

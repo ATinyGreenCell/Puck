@@ -1,12 +1,9 @@
 """What the adversarial audit of 2026-12-13 found, pinned so it stays fixed. One test per finding
 (or a few close ones), named for what must hold."""
 
-import asyncio
 import hashlib
 import hmac
 import json
-import math
-import random
 import tempfile
 import types
 import unittest
@@ -21,6 +18,7 @@ from puck_server.brain import Conversation
 from puck_server.personality import Personality
 from puck_server.speech import TextToSpeech
 
+import quick
 import test_brain
 from test_away import KEY, OTHER_KEY, PUCK, new_away
 from test_brain import chunk
@@ -217,7 +215,7 @@ class Personalities(unittest.TestCase):
         self.assertEqual(personality.quip_kind("volume", level=15, change=True), "louder")
 
 
-class Remembering(unittest.IsolatedAsyncioTestCase):
+class Remembering(quick.Case):
     async def test_a_notes_search_is_recorded_once(self):
         convo = Conversation()
 

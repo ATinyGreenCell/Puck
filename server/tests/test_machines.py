@@ -27,8 +27,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from puck_server import commands, homenet, machines
+from puck_server import claims, commands, homenet, machines
 from puck_server.machines import Machine, Reading, computers, instruments
+
+import quick
 
 AGENT = Path(machines.__file__).with_name("agent.py")
 
@@ -147,13 +149,12 @@ class Saying(Folder):
         self.enrol(id="prusa", called="the Prusa", kind="prusalink", aliases=())
         for said in ("start " + "on the " * 21 + "jacque", "home " + "in jacques " * 13 + "is", "run" + " a" * 70,
                      "turn on the lights on " * 6 + "x", "set " + "1" * 60 + " on jacques" + " on" * 9 + " is"):
-            took = time.perf_counter()
-            self.assertIsNone(machines.cannot(said))
-            commands.parse(said)
-            self.assertLess(time.perf_counter() - took, 0.5, said[:30])
+            with quick.at_most(0.5, said[:30]):
+                self.assertIsNone(machines.cannot(said))
+                commands.parse(said)
 
 
-class AskedLive(Folder, unittest.IsolatedAsyncioTestCase):
+class AskedLive(Folder, quick.Case):
     async def test_what_is_on_the_puck_net(self):
         from puck_server.machines import sticks
 
@@ -253,7 +254,7 @@ class AskedLive(Folder, unittest.IsolatedAsyncioTestCase):
 
 
 class FakeAdapter:
-    ACTS = {"pause", "lights_on"}
+    ACTS = {"pause", "lights_on", "lights_off"}
 
     def __init__(self, busy=False, ok=True):
         self.busy, self.ok, self.did = busy, ok, []
@@ -268,7 +269,7 @@ class FakeAdapter:
         return Reading(["Paused."])
 
 
-class Speaking(Folder, unittest.IsolatedAsyncioTestCase):
+class Speaking(Folder, quick.Case):
     def setUp(self):
         super().setUp()
         patch = mock.patch.object(machines, "ACT_GRACE_S", 0.0)
@@ -388,7 +389,7 @@ class WhatTheReviewFound(Speaking):
         self.assertIn("ControlMaster=no", args)
 
 
-class HeardWrong(Folder, unittest.IsolatedAsyncioTestCase):
+class HeardWrong(Folder, quick.Case):
     """A machine's name heard wrong: "Jacques" is written "Jack" by the recognizer on the box (2026-12-20), and the
     model, asked how "Jack" was, answered with another machine's numbers."""
 
@@ -529,7 +530,7 @@ class HeardWrong(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tiiny_brain._machines_rule(), "")
 
 
-class HeardWrongInTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
+class InAConversation(Folder, quick.Case):
     async def asyncSetUp(self):
         import numpy as np
         from test_session import FakeCtx, FakeWS
@@ -558,6 +559,80 @@ class HeardWrongInTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
         return [o["text"] for _, kind, o in s.ws.sent[before:]
                 if kind == "json" and o.get("type") == "tts" and o.get("state") == "sentence_start"]
 
+
+class TheLightsSwitchedLast(InAConversation):
+    """"Turn on the lights on the OT two." "Turn off the lights." -- "I haven't switched anything: say flashlight on, or
+    flashlight off." (Said to Puck on 2026-12-23.)"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.shone = []
+
+        async def device_tool(name, arguments, **kw):
+            self.shone.append(arguments.get("color"))
+            return "ok", {}
+        self.s.device_tool = device_tool
+
+    async def ways(self, *said: str) -> list[str]:
+        """What was switched, by each of these."""
+        out = []
+        for words in said:
+            self.fake.did.clear()
+            self.shone.clear()
+            await self.turn(words)
+            out.append(" ".join([act for _, act in self.fake.did] + [f"flashlight {c}" for c in self.shone]))
+        return out
+
+    async def test_are_the_ones_meant(self):
+        self.assertEqual(await self.turn("Turn on the lights on the OT two."), ["Turning on Jacques's lights.", "Paused."])
+        self.assertEqual(await self.turn("Turn off the lights."), ["Turning off Jacques's lights.", "Paused."])
+        self.assertEqual(await self.ways("Turn them back on.", "Okay, now turn it off.", "Can you turn the lights on again?",
+                                         "Lights off, please.", "Great. Turn the light back on.", "Kill the lights."),
+                         ["lights_on", "lights_off", "lights_on", "lights_off", "lights_on", "lights_off"])
+
+    async def test_also_with_something_else_in_the_same_breath_and_in_the_next_conversation(self):
+        await self.turn("Turn on the lights on the OT two.")
+        self.s.device_tool = mock.AsyncMock(return_value=("ok", {"timers": [], "id": 1}))
+        self.assertEqual([c.kind for c in commands.parts(self.s.command_for("Turn off the lights and set a timer for ten minutes."))],
+                         ["machine_act", "timer_set"])
+        again = self.session_mod.Session(self.s.ws, self.s.ctx, "test")   # (the watch, tapped once more)
+        self.assertEqual(again.command_for("Turn them off."), commands.Command("machine_act", label="jacques", text="lights_off"))
+
+    async def test_but_it_and_them_only_right_after(self):
+        await self.ways("Turn on the lights on the OT two.")
+        self.assertEqual(await self.ways("What time is it?", "How are you?", "Turn it off.", "Turn off the lights."),
+                         ["", "", "", "lights_off"])
+
+    async def test_a_flashlight_switched_on_since_is_the_one(self):
+        self.assertEqual(await self.ways("Turn on the lights on the OT two.", "Red flashlight.", "Turn it off.", "Turn it back on.",
+                                         "Turn off the lights.", "Turn on Jacques' lights.", "Turn off the light.",
+                                         "Flashlight off.", "Turn the lights back on."),
+                         ["lights_on", "flashlight red", "flashlight off", "flashlight red", "flashlight off", "lights_on",
+                          "lights_off", "flashlight off", "flashlight white"])
+
+    async def test_and_with_none_switched_or_long_ago_it_is_said_to_somebody_else(self):
+        for words in ("Turn off the lights.", "Turn it off.", "Lights on."):
+            self.assertIsNone(self.s.command_for(words), words)
+        await self.ways("Turn on the lights on the OT two.")
+        self.assertIsNotNone(self.s.command_for("Turn off the lights."))
+        self.s.conversation.light = (*self.s.conversation.light[:2], time.monotonic() - 3700)
+        self.assertIsNone(self.s.command_for("Turn off the lights."))
+
+    def test_what_is_no_word_about_a_light(self):
+        for words in ("Turn off the hood.", "Turn off the light on the microscope.", "Turn off the red light.", "On it.",
+                      "Is the light on?", "The lights are off.", "It's off.", "Come on.", "Hold on.", "Take it off.",
+                      "Put it on.", "Turn off the flashlight.", "Light.", "Put that on the list."):
+            self.assertIsNone(commands.switches_a_light(words), words)
+
+    def test_asked_of_the_model_puck_says_how_to_ask(self):
+        self.assertEqual(claims.instead("Turn on the lights."),
+                         "I haven't switched anything: say flashlight on, or turn on Jacques's lights.")
+        self.assertEqual(commands.parse("Turn on Jacques's lights.").text, "lights_on")
+        machines.remove("jacques")
+        self.assertEqual(claims.instead("Turn on the lights."), "I haven't switched anything: say flashlight on, or flashlight off.")
+
+
+class HeardWrongInTheConversation(InAConversation):
     async def test_a_machine_gone_before_the_yes_is_never_another_s_act(self):
         """Offered, then the machine removed before the yes: the yes did the unnamed "pause the print" -- on whichever
         printer was printing (the review). Now it is said to be gone, and nothing is done."""
@@ -584,7 +659,7 @@ class HeardWrongInTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.did, [("jacques", "lights_on")])
 
 
-class LookingIn(Folder, unittest.IsolatedAsyncioTestCase):
+class LookingIn(Folder, quick.Case):
     """An OT-2 left alone ten days loses the folder its health check reads, and the check fails from then on (Jacques,
     2026-12-21): Puck reads its health every few hours (machines.tend), and asks nothing else of anything."""
 
@@ -696,7 +771,7 @@ class Server:
         self.httpd.server_close()
 
 
-class Instruments(Folder, unittest.IsolatedAsyncioTestCase):
+class Instruments(Folder, quick.Case):
     def serve(self, handle) -> Server:
         server = Server(handle)
         self.addCleanup(server.close)
@@ -863,7 +938,7 @@ class Instruments(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("don't have a key", (await instruments.RESHAPE.status(m, {})).lines[0])
 
 
-class Computers(Folder, unittest.IsolatedAsyncioTestCase):
+class Computers(Folder, quick.Case):
     def agent(self, asked: str, scopes: str = "read") -> tuple[int, dict, str]:
         home = self.tmp.name
         done = subprocess.run([sys.executable, "-I", str(AGENT), "--name", "labpc", "--scopes", scopes],

@@ -1,7 +1,5 @@
 """The to-do list: todo.md beside the notebook, and what Puck does when asked."""
 
-import asyncio
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +8,7 @@ from unittest import mock
 from puck_server import notebook, todo
 from puck_server.commands import parse
 
+import quick
 import test_realtime
 from test_commands import PuckWS
 from test_realtime import Recorder
@@ -86,7 +85,7 @@ class Parsing(unittest.TestCase):
                 self.assertFalse(cmd is not None and cmd.kind.startswith("todo_"), said)
 
 
-class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class ThroughTheSession(quick.Case):
     session = test_realtime.Realtime.session
     feed = test_realtime.Realtime.feed
     settle = test_realtime.Realtime.settle

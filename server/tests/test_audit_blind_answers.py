@@ -24,6 +24,7 @@ import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+import quick
 from test_session import FakeCtx, FakeWS
 
 from puck_server import (app, ask, beside, bigread, brain, commands, forget, location, meaning, memory, notebook, own,
@@ -81,7 +82,7 @@ class _Web:
         pass
 
 
-class _Puck(unittest.IsolatedAsyncioTestCase):
+class _Puck(quick.Case):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1465,9 +1466,8 @@ class AReadingOfTheOtherOneInItsUnitOrItsList(_Puck):
     def test_and_a_long_day_of_talking_is_read_in_no_time(self):
         for note in (" ".join(f"thing{i} {i + 1} mg/L," for i in range(3000)), ", " * 20000 + "5 mg/L", "1" * 40000,
                      "thing: 5 mg/L, " * 3000, ", thing" * 6000 + ": 5 mg/L", ":" * 40000, ": 1-1" * 9000, "a: " + "1 to 1  in " * 4000 + "!"):
-            t0 = time.process_time()
-            self.held_back(note, "thing5 was 7 mg/L, thing6 8 mg/L, " * 5, "1" * 60 + " mg/L")
-            self.assertLess(time.process_time() - t0, 3)   # (it takes 1 s on a laptop that is saving its battery)
+            with quick.at_most(3):   # (it takes 1 s on a laptop that is saving its battery)
+                self.held_back(note, "thing5 was 7 mg/L, thing6 8 mg/L, " * 5, "1" * 60 + " mg/L")
 
     async def test_nothing_of_it_is_spoken(self):
         await self.puck("Your notes say spectinomycin was at 50 micrograms per milliliter.")

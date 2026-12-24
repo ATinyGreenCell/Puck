@@ -1,11 +1,12 @@
 """Puck on the home network (announce.py): what it says there, and that it says nothing it shouldn't."""
 
-import asyncio
 import os
 import unittest
 from unittest import mock
 
 from puck_server import announce
+
+import quick
 
 
 class WhatItSays(unittest.TestCase):
@@ -24,7 +25,7 @@ class WhatItSays(unittest.TestCase):
         self.assertNotEqual(announce.server_id("a"), announce.server_id("b"))
 
 
-class Starting(unittest.IsolatedAsyncioTestCase):
+class Starting(quick.Case):
     async def test_off_says_nothing(self):
         with mock.patch.dict(os.environ, {"PUCK_ANNOUNCE": "off"}):
             self.assertFalse(await announce.Announcer().start("192.168.1.42", 8000, "t"))
@@ -131,7 +132,7 @@ class HomeNetworks(unittest.TestCase):
             self.assertFalse(self.homenet.FILE.exists())
 
 
-class KeptUp(unittest.IsolatedAsyncioTestCase):
+class KeptUp(quick.Case):
     """The announcement follows the network: made again at a new address, gone off home, and only on the interface of
     the default route (announce.Keeper)."""
 
@@ -207,7 +208,7 @@ class KeptUp(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(a._zc)
 
 
-class SecondAudit(unittest.IsolatedAsyncioTestCase):
+class SecondAudit(quick.Case):
     """What a second audit of the home networks found (2026-12-20)."""
 
     async def test_an_announcement_that_failed_is_tried_again_the_next_minute(self):

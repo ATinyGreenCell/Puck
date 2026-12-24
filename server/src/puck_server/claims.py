@@ -35,6 +35,7 @@ _AN_ORDER = re.compile(
     r"(?:tell me|let me know) (?:in|after|when)|remind me (?:to|in|at|about|after|every|when|that))\b.*)", re.I | re.S)
 _TIMER = "I haven't set anything: to set a timer, say set a timer for, and the time."
 _PRINTER = "I haven't sent the printer anything: say pause the print, or start the print."
+_LIGHT = "I haven't switched anything: say flashlight on, or flashlight off."
 # What the order is about (the first that fits), and what is said instead
 _ABOUT = [(re.compile(rf"(?:{about})\b", re.I | re.S), said) for about, said in (
     (r"(?:note|record|log|jot|save)|write\b.*\b(?:down|notebook|notes?)|"
@@ -48,7 +49,7 @@ _ABOUT = [(re.compile(rf"(?:{about})\b", re.I | re.S), said) for about, said in 
     (r".*\bprint(?:er|ing|s)?", _PRINTER),
     (r"remind|snooze|wake|tell|let|"
      r".*\b(?:timers?|alarms?|reminders?|countdown|clock|seconds?|minutes?|mins?|hours?)", _TIMER),
-    (r".*\b(?:flash)?lights?", "I haven't switched anything: say flashlight on, or flashlight off."),
+    (r".*\b(?:flash)?lights?", _LIGHT),
     (r"(?!.*(?:lit(?:er|re)s?|[mnuµ]l)\b)"   # (that is another volume)
      r".*\b(?:volume|sound|louder|quieter|mute|brightness|brighter|dim|dimmer|screen)|"
      r"turn (?:it|that|yourself) (?:up|down)",
@@ -67,6 +68,14 @@ def _named(text: str) -> tuple[str, str]:
     return "", ""
 
 
+def _with_lights() -> str:
+    """What to say for the lights of a machine of theirs: "turn on Jacques's lights". "" where none has any."""
+    for m in machines.read():
+        if (on := machines.known_kinds()[m.kind].says.get("lights_on")) is not None and m.may("act"):
+            return on[1].format(m.called)
+    return ""
+
+
 def instead(asked: str) -> str:
     """Was the model asked for something only a command of Puck's can do? Then what is said in place of its "Done."."""
     asked = asked.replace("’", "'")
@@ -78,6 +87,8 @@ def instead(asked: str) -> str:
     said = next((said for about, said in _ABOUT if about.match(m["order"])), "")
     if said == _PRINTER and not machines.read():
         return "I can't do that myself. I can only talk."
+    if said == _LIGHT and (theirs := _with_lights()):
+        return f"I haven't switched anything: say flashlight on, or {theirs}."
     if not said and (called := _named(m["order"])[0]):
         return f"I haven't sent {called} anything."
     return said

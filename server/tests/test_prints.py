@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+import quick  # noqa: E402
 from test_machines import Folder, Server  # noqa: E402
 
 from puck_server import commands, machines  # noqa: E402
@@ -206,7 +207,7 @@ class FakePrinter:
         return Reading([f"It's under way: {m.called} is heating up for {job.called}."], printing=True)
 
 
-class Offered(Folder, unittest.IsolatedAsyncioTestCase):
+class Offered(Folder, quick.Case):
     def setUp(self):
         super().setUp()
         self.enrol(id="prusa", called="the Prusa", kind="prusalink", scopes=("read", "act", "start"), aliases=())
@@ -372,7 +373,7 @@ class Offered(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.offers, [])
 
 
-class ThePrusaItself(Folder, unittest.IsolatedAsyncioTestCase):
+class ThePrusaItself(Folder, quick.Case):
     """PrusaLink as the MK4 speaks it: Digest without qop (RFC 2069), the legacy /api/printer for the filament."""
 
     def setUp(self):
@@ -511,7 +512,7 @@ class ThePrusaItself(Folder, unittest.IsolatedAsyncioTestCase):
                          hashlib.md5(f"{ha1}:n:{f['nc']}:{f['cnonce']}:auth:{ha2}".encode()).hexdigest())
 
 
-class OnYourOwnWatch(Folder, unittest.IsolatedAsyncioTestCase):
+class OnYourOwnWatch(Folder, quick.Case):
     """The whole conversation: asked, said back, the yes in the conversation's own words, started."""
 
     async def asyncSetUp(self):

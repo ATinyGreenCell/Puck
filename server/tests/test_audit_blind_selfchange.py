@@ -4,6 +4,7 @@ Each fault's test failed on the code of that day; the ones named "but..." hold t
 skill turned on by voice, and what it can't reach: test_skill_confined.py.)"""
 
 import asyncio
+import functools
 import io
 import json
 import os
@@ -30,6 +31,7 @@ from puck_server.session import Session
 from puck_server.situation import Situation
 from puck_server.skills import _draft
 
+import quick
 from test_session import FakeCtx, FakeWS   # (first: it points the notebook and the entry files at a temporary folder)
 from test_fixes import WATCH, Folder, next_run
 from test_forget import A_HEARD, DAY, World
@@ -57,10 +59,25 @@ def draft_of(name: str, said: str, example: str, answer: str = "Done.", pattern:
 
 
 COIN = draft_of("coin_flip", "flip a coin", "flip a coin", "Heads.")
+
+
+@functools.lru_cache(maxsize=1)
+def puck() -> Path:
+    """Puck's code, and of its tests the one a fix adds to: what a night makes a copy of for each case, hashes, and a
+    deletion looks through. (With all the others that was 25 MB each time.)"""
+    folder = tempfile.TemporaryDirectory(prefix="puck-code-")
+    root = Path(folder.name)
+    puck.folder = folder   # (kept until the end)
+    shutil.copytree(SERVER_ROOT / "src", root / "src")
+    (root / "tests").mkdir()
+    shutil.copy2(SERVER_ROOT / fixes.LEARNED_TEST, root / fixes.LEARNED_TEST)
+    return root
+
+
 HOME = Situation(machine="your Tiiny box", on_box=True, model="Qwen 4", model_where="on its NPU", body="watch")
 
 
-class Here(unittest.IsolatedAsyncioTestCase):
+class Here(quick.Case):
     """Folders of its own for the skills, the fixes, the notes and the lists, and the server's skills as app.py starts
     them; the night's model answers with what the test gives it."""
 
@@ -106,7 +123,7 @@ class Here(unittest.IsolatedAsyncioTestCase):
             asked.append(messages[-1]["content"])
             return answers[min(len(asked), len(answers)) - 1]
         with tempfile.TemporaryDirectory(dir=self.root) as work:
-            return _night.draft(case, SERVER_ROOT, Path(work), types.SimpleNamespace(tiiny_model="m"), model), asked
+            return _night.draft(case, puck(), Path(work), types.SimpleNamespace(tiiny_model="m"), model), asked
 
     async def say(self, s: Session, text: str) -> str:
         """One thing said aloud, start to finish: what Puck said back."""
@@ -251,7 +268,7 @@ class NothingHoldsUpPuck(Here):
 
     AVERAGE = draft_of("average_numbers", "average a few numbers", "what is the average of 12 15 and 18", "15.",
                        r"what is the average of (?:(?:and )?\d\d?\d? ?)+")
-    HARD = "What is the average of 101 102 103 104 105 106 107 108 109 grams?"
+    HARD = "What is the average of 101 102 103 104 105 106 107 108 109 110 111 grams?"   # (a minute, unless it is stopped)
 
     def loaded(self) -> skills.Registry:
         (self.folder / "average_numbers.py").write_text(self.AVERAGE)
@@ -265,7 +282,7 @@ class NothingHoldsUpPuck(Here):
         reg = self.loaded()
         began = time.monotonic()
         self.assertIsNone(reg.match(self.HARD))
-        self.assertLess(time.monotonic() - began, 0.5)
+        self.assertLess(time.monotonic() - began, 5)
         self.assertEqual(reg.match("What is the average of 12, 15 and 18?".replace(",", "")).name, "average_numbers")
 
     async def test_nor_does_one_from_a_thread_beside_the_conversations(self):
@@ -875,10 +892,9 @@ class WhatIsTheirs(Here):
 class Nights(Here):
     """Nights of drafting fixes, from the reviews of the days before; Puck's own tests find nothing wrong with any."""
 
-    tree = SERVER_ROOT   # the Puck they are drafted for
-
     def setUp(self):
         super().setUp()
+        self.tree = puck()   # the Puck they are drafted for
         passes = mock.patch.object(_night, "run_tests", lambda *a: _night.Ran(True, 1, set(), 0.1, ""))
         passes.start()
         self.addCleanup(passes.stop)
@@ -960,8 +976,7 @@ class CheckedAgain(Nights):
     def setUp(self):
         super().setUp()
         self.tree = self.root / "server"
-        for part in ("src", "tests"):
-            shutil.copytree(SERVER_ROOT / part, self.tree / part, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(puck(), self.tree)
         here = mock.patch.object(fixes, "SERVER_ROOT", self.tree)
         here.start()
         self.addCleanup(here.stop)
@@ -1041,7 +1056,7 @@ class TwoAtOnce(Nights):
     """The night's run, and tools/puck fixes try beside it: each draft takes minutes."""
 
     def one(self, heard: str, kind: str, model) -> fixes.Fix | None:
-        return _night.run_one(_night.Case(heard, kind, "", ""), whole_suite=False, ask=model,
+        return _night.run_one(_night.Case(heard, kind, "", ""), self.tree, whole_suite=False, ask=model,
                               settings=types.SimpleNamespace(tiiny_model="m"))
 
     def test_two_drafts_begun_in_the_same_minute_are_two_fixes(self):
@@ -1095,13 +1110,13 @@ class DeletedMeanwhile(World):
         self.addCleanup(machines.stop)
 
     def tonight(self, asked=lambda: None, tested=lambda: None, case=CASE, answer=ANSWER,
-                root=SERVER_ROOT) -> fixes.Fix | None:
+                root: Path | None = None) -> fixes.Fix | None:
         """A fix drafted for it: `asked` is done while the model thinks, `tested` while the tests run."""
         def run_tests(tree, *args):
             tested()
             return _night.Ran(tree.exists(), 1, set(), 0.1, "")
         with mock.patch.object(_night, "run_tests", run_tests):
-            return _night.run_one(case, root, whole_suite=False, ask=lambda *a: asked() or answer,
+            return _night.run_one(case, root or puck(), whole_suite=False, ask=lambda *a: asked() or answer,
                                   settings=types.SimpleNamespace(tiiny_model="m"))
 
     def left(self) -> list[str]:
@@ -1200,14 +1215,13 @@ class DeletedMeanwhile(World):
 
     def test_nor_are_words_that_an_earlier_fix_taught_called_left_behind_in_the_copy(self):
         """Deleted while another sentence is tried: the copy holds them as Puck's own tests do. The night goes on."""
-        puck = Path(self._tmp.name) / "server"
-        for name in ("src", "tests"):
-            shutil.copytree(SERVER_ROOT / name, puck / name, ignore=shutil.ignore_patterns("__pycache__"))
-        learned = puck / fixes.LEARNED_TEST
+        server = Path(self._tmp.name) / "server"
+        shutil.copytree(puck(), server)
+        learned = server / fixes.LEARNED_TEST
         learned.write_text(fixes.with_case(learned.read_text(), A_HEARD, "about", "20261219-0442-1"))
         receipts = []
-        with mock.patch.object(fixes, "SERVER_ROOT", puck):
-            fix = self.tonight(tested=lambda: receipts.append(forget.forget([self.a()])), root=puck,
+        with mock.patch.object(fixes, "SERVER_ROOT", server):
+            fix = self.tonight(tested=lambda: receipts.append(forget.forget([self.a()])), root=server,
                                case=_night.Case("Put the screen back to normal.", "screen_mode", "2026-12-20", "02:40"),
                                answer="PATTERN: _BLACKOUT_OFF\nADD: put the screen back to normal")
         self.assertEqual(receipts[0]["verdict"], "gone", receipts[0]["left_behind"])
@@ -1219,7 +1233,7 @@ class DeletedMeanwhile(World):
         self.assertFalse(forget.forgotten(DAY, "", self.a_at + timedelta(seconds=40)))
 
 
-class InAndOutAgain(Folder, unittest.IsolatedAsyncioTestCase):
+class InAndOutAgain(Folder, quick.Case):
     """A fix on its way into Puck's own code, and out of it again."""
 
     COMMANDS, LEARNED = fixes.MAY_EDIT[0], fixes.LEARNED_TEST

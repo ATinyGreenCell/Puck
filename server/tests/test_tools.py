@@ -4,7 +4,6 @@ which a box's /bin/sh may be), and so is sudo. What a second audit (2026-12-20) 
 password left it for sh to run as a command; printf %q quoted for bash alone; commands typed as the README printed
 them wrote to data/ beside the code instead of where an installed Puck keeps its tokens and home networks."""
 
-import os
 import re
 import shutil
 import stat
@@ -58,6 +57,7 @@ for a in "$@"; do printf '[%s]\n' "$a"; done
 """
 
 
+@unittest.skipUnless(TOOLS.is_dir(), "tools/ isn't here (Puck's box has the server alone)")
 class Tools(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="puck tools "))

@@ -3,7 +3,6 @@ numbers thrown away and wrong ones let through, and facts learned wrong, refused
 
 import asyncio
 import json
-import types
 import unittest
 from datetime import date, datetime, timedelta
 from unittest import mock

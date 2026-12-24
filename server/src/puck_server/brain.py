@@ -8,14 +8,16 @@ import weakref
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import datetime
-
-import anthropic
+from typing import TYPE_CHECKING
 
 from . import lab
 from .config import Settings
 from .lookup import SEARCH, keywords
 from .personality import DEFAULT_MANNER
 from .text import numbers_an_item
+
+if TYPE_CHECKING:   # (its package takes longer to load than all of Puck, 1.6 s, and only this brain needs it: _connect)
+    import anthropic
 
 log = logging.getLogger(__name__)
 
@@ -307,6 +309,8 @@ class Conversation:
         # it deletes something they said for good.
         self.unasked = ""
         self.other_papers: tuple[str, list] = ("", [])   # what was asked for, and the papers left for "another one"
+        # The light Puck switched last: a machine's (its id), or its own ("", and its colour). And when (Session._that_light)
+        self.light: tuple[str, str, float] = ("", "", float("-inf"))
         # The first two are part of how every prompt begins, so they hold only what stays the same from one
         # question to the next: a word changed up there and the box reads it all again. Kept on disk with the
         # messages (app.PROMPT_LINES), so the first prompt after a restart begins as the last one did.
@@ -641,9 +645,10 @@ class Conversation:
         self._touched = time.monotonic()
 
 
-def _connect() -> anthropic.AsyncAnthropic | None:
+def _connect() -> "anthropic.AsyncAnthropic | None":
     """A client if this machine has credentials (ANTHROPIC_API_KEY, or an `ant auth login` profile)."""
     try:
+        import anthropic
         client = anthropic.AsyncAnthropic()
     except Exception:
         return None
@@ -674,6 +679,7 @@ class Brain:
             yield "My Claude brain isn't signed in yet, so that's all I can do for now."
             return
 
+        import anthropic   # (loaded since _connect)
         convo = convo.asked({"role": "user", "content": user_text})
         buf, counted = "", []
         t0 = time.monotonic()

@@ -15,6 +15,8 @@ from puck_server import commands, personality, session as session_mod
 from puck_server.personality import DEFAULT_MANNER, Personality
 from puck_server.tiiny_brain import ANSWER_PROMPT, TiinyBrain
 
+import quick
+
 
 def tiiny(p: Personality | None) -> TiinyBrain:
     b = TiinyBrain(types.SimpleNamespace(tiiny_url="http://box", tiiny_model="tiiny/Qwen/Qwen4-35B-A3B"), None)
@@ -105,7 +107,7 @@ class Said(unittest.TestCase):
                 self.assertFalse(cmd is not None and cmd.kind.startswith("persona"), cmd)
 
 
-class Answering(unittest.IsolatedAsyncioTestCase):
+class Answering(quick.Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.persona = Personality.load(Path(self.tmp.name) / "personality.json")
@@ -150,7 +152,7 @@ class Answering(unittest.IsolatedAsyncioTestCase):
                              ["Sorry, I couldn't set the timer."])
 
 
-class Endpoint(unittest.IsolatedAsyncioTestCase):
+class Endpoint(quick.Case):
     async def test_set_from_the_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = web.Application()

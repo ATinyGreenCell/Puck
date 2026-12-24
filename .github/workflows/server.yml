@@ -5,6 +5,7 @@ name: server
 # Without the speech models (not in this repository) the tests that need them skip, and say so.
 on:
   push:
+    branches: [main]   # (not again for a release's tag, which GitHub looks at no paths for)
     paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
   pull_request:
     paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
@@ -21,12 +22,12 @@ jobs:
   tests:
     name: Server tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2   # (this action publishes no moving major tag)
       # opuslib finds the Opus library at run time; it is not a wheel
       - name: System libraries
@@ -34,10 +35,7 @@ jobs:
       - name: Python and the server's packages, as locked
         run: uv sync --frozen --python 3.12
       - name: Tests
-        env:
-          PYTHONPATH: src:tests
-          PUCK_ANNOUNCE: 'off'
-        run: .venv/bin/python -m unittest discover -s tests -t tests
+        run: .venv/bin/python tests/run.py --slowest 25
       # (its link to Puck needs ESP-IDF to build, and is skipped here: stick/README.md)
       - name: The stick's reading of a NanoDrop
-        run: .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+        run: .venv/bin/python tests/run.py --in ../stick/test

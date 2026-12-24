@@ -15,7 +15,9 @@ from pathlib import Path
 SERVER_ROOT = Path(__file__).resolve().parents[2]
 # Where Puck keeps what it hears and learns: PUCK_DATA_DIR (tools/install sets ~/.local/share/puck), or beside the code.
 DATA_DIR = Path(os.environ.get("PUCK_DATA_DIR") or SERVER_ROOT / "data").expanduser()
-MODELS_DIR = SERVER_ROOT / "models"
+# The speech models, and the one that finds by meaning: PUCK_MODELS_DIR, or beside the code. (The tests are run with an
+# empty one: tests/run.py.)
+MODELS_DIR = Path(os.environ.get("PUCK_MODELS_DIR") or SERVER_ROOT / "models").expanduser()
 
 
 def _lan_ip() -> str:

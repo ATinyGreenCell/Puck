@@ -33,6 +33,7 @@ from unittest import mock
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
+import quick  # noqa: E402
 from test_machines import Folder  # noqa: E402
 from test_prints import META  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
@@ -142,7 +143,7 @@ class Printer:
         self.state, self.job = "PRINTING", name
 
 
-class Lab(Folder, unittest.IsolatedAsyncioTestCase):
+class Lab(Folder, quick.Case):
     """A Prusa that may print, by its own interface, and what Puck says of it; quick where Puck would wait."""
 
     def setUp(self):
@@ -519,9 +520,11 @@ class SaidToBeDoing(OnAWatch):
         self.prusa.start("rack.gcode")
         self.watch.hears("Pause the Prusa.")
         await self.watch.until("Pausing the print on the Prusa.")
+        pause = self.watch._act
         await self.finishes(self.mini)
         await self.watch.until("The Mini finished gear.")
-        self.assertEqual(self.prusa.pauses, 1)
+        self.assertTrue(pause.begun.is_set())
+        await self.watch.until(lambda: self.prusa.pauses == 1)   # (on its way to the printer until then)
 
     async def test_out_of_range_the_pause_is_made_all_the_same(self):
         self.prusa.start("rack.gcode")
@@ -741,6 +744,7 @@ class OnItsWayToThePrinter(OnAWatch):
                 await watch.leave()
                 self.assertNotIn("stopped sending", await Watch(self.ctx).ask(words))
                 await watch.until(lambda: self.prusa.printed == ["p4_case.gcode"])
+                await watch.until(lambda: not machines._going)   # (Puck looks whether it runs: at this print, not the next)
 
     async def test_a_ringing_timer_is_what_stop_stops_first(self):
         await self.on_its_way()
@@ -1395,7 +1399,7 @@ class WhatTheFileSays(Lab):
                 self.assertEqual(await self.notes(), note)
 
 
-class AComputer(Folder, unittest.IsolatedAsyncioTestCase):
+class AComputer(Folder, quick.Case):
     """How one of your computers is, from what its agent sends -- the agent of today, and one from before."""
     SENT = {"ok": True, "uptime_s": 90000, "load": [0.1], "cpus": 8, "mem_total_kb": 8 << 20,
             "mem_available_kb": 4 << 20, "disks": [{"path": "/", "total": 100, "free": 40}],

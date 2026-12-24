@@ -4,12 +4,13 @@ What matters here: the right paper comes first, only plain https links are ever 
 inside the lab's own network is ever fetched, and Puck says what really happened to the PDF.
 """
 
-import asyncio
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from puck_server import commands, papers
+
+import quick
 
 
 def paper(title, **over):
@@ -78,7 +79,7 @@ class Links(unittest.TestCase):
             for host in ("localhost", "127.0.0.1", "192.168.1.10", "10.0.0.5", "169.254.169.254",
                          "metadata.google.internal", "no-such-host.invalid"):
                 self.assertIsNone(await papers.public_address(host), host)
-        asyncio.run(check())
+        quick.run(check())
 
     def test_a_file_name_comes_from_the_paper(self):
         name = papers.slug(paper("Specific synthesis of DNA in vitro via a polymerase-catalyzed chain reaction",

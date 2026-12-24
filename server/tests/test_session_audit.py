@@ -11,6 +11,7 @@ from unittest import mock
 
 import numpy as np
 
+import quick
 import test_realtime
 from test_commands import PuckWS
 from test_realtime import Recorder, setUpModule, tearDownModule  # noqa: F401 (a fake voice detector)
@@ -33,7 +34,7 @@ class Room(test_realtime.Mic):
         return self.enc.encode(np.random.default_rng(self.n).normal(0, 33, 960).astype(np.int16).tobytes(), 960)
 
 
-class Talk(unittest.IsolatedAsyncioTestCase):
+class Talk(quick.Case):
     def session(self, ctx, ws=None, watch=False):
         self.ws = ws or PuckWS()
         self.s = s = Session(self.ws, ctx, "test")
@@ -352,7 +353,7 @@ class TakenBack(unittest.TestCase):
         self.assertEqual(len(c.messages), 4)
 
 
-class TheOfferToRunIt(unittest.IsolatedAsyncioTestCase):
+class TheOfferToRunIt(quick.Case):
     async def test_it_outlives_the_guess_made_during_the_pause(self):
         s = Session(PuckWS(), Recorder(), "test")
         s._protocol_suggested = ("Colony Cracking", time.monotonic())

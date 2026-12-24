@@ -32,6 +32,7 @@ cp "$SERVED/$(basename "$url")" "$out"
 RECORD = '#!/bin/bash\necho "$(basename "$0") $*" >> "$CALLS"\n'
 
 
+@unittest.skipUnless(INSTALL.exists(), "tools/ isn't here (Puck's box has the server alone)")
 @unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("bzip2"), "needs bash, tar, bzip2")
 class Installing(unittest.TestCase):
     def setUp(self):

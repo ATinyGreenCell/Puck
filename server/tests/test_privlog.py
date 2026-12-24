@@ -22,6 +22,8 @@ import numpy as np
 
 from puck_server import privlog, review, trace
 
+import quick
+
 SRC = Path(__file__).resolve().parent.parent / "src" / "puck_server"
 
 
@@ -158,7 +160,7 @@ class OwnLog(unittest.TestCase):
 
         async def two():   # (each in a task of its own, as two devices are)
             await asyncio.gather(hear("turn-a", "Sure."), hear("turn-b", "Skip."))
-        asyncio.run(two())
+        quick.run(two())
         self.assertEqual([(e["MESSAGE"].split()[-1], e.get("turn"), e.get("device")) for e in self.lines()],
                          [("'Sure.'", "turn-a", "puck-1"), ("'Skip.'", "turn-b", "puck-1")])
 

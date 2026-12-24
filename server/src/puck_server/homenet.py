@@ -189,7 +189,7 @@ def current() -> Network:
 
 def on_the_box() -> bool:
     """Puck on the Tiiny box (tools/box-install puts it under /data/puck): always at home."""
-    return SERVER_ROOT.parts[:3] == ("/", "data", "puck")
+    return SERVER_ROOT == Path("/data/puck/server")   # (not a copy of it that a night's fix is tried in)
 
 
 def always() -> bool:

@@ -19,6 +19,7 @@ from puck_server.commands import Command
 from puck_server.session import Session
 from puck_server.text import speakable
 
+import quick
 import test_brain
 import test_realtime
 from test_commands import PuckWS
@@ -28,7 +29,7 @@ setUpModule = test_realtime.setUpModule
 tearDownModule = test_realtime.tearDownModule
 
 
-class FastTalk(unittest.IsolatedAsyncioTestCase):
+class FastTalk(quick.Case):
     """A conversation in words, with timers on the puck and a notebook of its own: each sentence comes in as if it had just
     been written down. Without the model that finds things by meaning."""
 
@@ -75,9 +76,8 @@ class HummingAlong(unittest.TestCase):
     def test_no_amount_of_humming_holds_anything_up(self):
         for text in ("Mm-hmm. " * 18 + "Okay, so.",    # (first the ones that only took seconds: the rest never came back)
                      "Mmm, " * 60 + "so good.", "Mmmmmm, " * 60 + "so good.", "Mm-hmm, yeah, " * 80 + "bye.", "Hmm. " * 200 + "What?"):
-            t0 = time.perf_counter()
-            self.assertFalse(commands.is_backchannel(text))
-            self.assertLess(time.perf_counter() - t0, 0.2, text[:40])
+            with quick.at_most(0.2, text[:40]):
+                self.assertFalse(commands.is_backchannel(text))
 
     def test_but_what_counts_as_agreeing_is_as_it_was(self):
         for text in ("Yeah, yeah.", "Mm-hm, right.", "mmhm", "Uh-huh.", "Hmm.", "Mmm, okay, sure.",
@@ -1478,7 +1478,7 @@ class MovingInAProtocol(unittest.TestCase):
                 self.assertIsNone(commands.parse_protocol_step(said, after_step=True))
 
 
-class ANumberThatIsTheAnswer(unittest.IsolatedAsyncioTestCase):
+class ANumberThatIsTheAnswer(quick.Case):
     """"How many wells are there on a standard plate?" "96. That's the standard plate." was said without the 96: every
     number on its own was taken for the number of something in a list."""
     asyncSetUp, asyncTearDown, ask = test_brain.Brain.asyncSetUp, test_brain.Brain.asyncTearDown, test_brain.Brain.ask

@@ -30,6 +30,7 @@ class Kind:
     id: str                               # "nanodrop": in machines.json, and after --kind
     said: str                             # "Nanny is your NanoDrop": what it is, to its owner
     adapter: object                       # drives it: status(m, secret), and act(m, secret, action) where it can act
+    #                                       (and act(..., sample="sample 2") where a form of its own has a `called`)
     names: tuple[str, ...] = ()           # it answers to these too, as the only one of its kind ("the spectrophotometer")
     # What Puck says it can do with one (machines.can_say), after "I can"; and what it says it never does
     reads: str = "check how it is"
@@ -37,7 +38,8 @@ class Kind:
     starts: str = ""                      # (a printer's prints: prints.py)
     never: str = ""
     # Its acts out loud. forms(name): (pattern, act) pairs, the name in the pattern as it is heard, lower case. bare: the
-    # same without any name, for when it is the only one of its kind. says: what is said before an act is done, and how it
+    # same without any name, for when it is the only one of its kind. A group (?P<called>...) in one is the number or the
+    # letter of the sample. says: what is said before an act is done, and how it
     # is offered when the machine's name was heard wrong ("Did you want me to ..."): {"blank": ("Blanking {}.", "blank {}")}.
     forms: Callable[[str], list[tuple[str, str]]] = _none
     bare: tuple[tuple[str, str], ...] = ()

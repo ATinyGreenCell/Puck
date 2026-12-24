@@ -174,7 +174,7 @@ stand-ins that did less.
     idf.py --preview -B ~/.cache/puck-stick/host/build -DSDKCONFIG=$HOME/.cache/puck-stick/host/sdkconfig build
     cd ../wire                                      # the same for its Ethernet
     IDF_COMPONENT_MANAGER=0 idf.py --preview -B ~/.cache/puck-stick/wire/build -DSDKCONFIG=$HOME/.cache/puck-stick/wire/sdkconfig build
-    cd ../../../server && .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+    cd ../../.. && server/.venv/bin/python server/tests/run.py --in stick/test
 
 They time a lamp to the millisecond: not beside a build, or another heavy job. What isn't built is skipped.
 

@@ -14,6 +14,7 @@ from unittest import mock
 
 import numpy as np
 
+import quick
 import test_realtime
 from test_commands import PuckWS
 from test_realtime import Recorder, setUpModule, tearDownModule  # noqa: F401 (a fake voice detector)
@@ -27,7 +28,7 @@ from puck_server.session import GO_ON_OFFER, Session
 GO_AHEAD = "Go ahead, I'm writing. Say end entry when you're done."
 
 
-class Entry(unittest.IsolatedAsyncioTestCase):
+class Entry(quick.Case):
     """What they say is a list: (words, seconds of speech, seconds of silence after it). The recognizer hears the words
     whose sound it is given, however the sound was cut, so that a word lost on the way is missing in the notebook."""
 
@@ -336,11 +337,10 @@ class Seams(unittest.TestCase):
     def test_a_seam_made_to_be_hard(self):
         hard = ["9" * 60, "one hundred and " * 40, "twenty-five " * 40, "point five " * 40, "two and " * 50,
                 "1.2,3:4" * 30, "half an " * 50, "point " * 60 + "x"]
-        start = time.perf_counter()
-        for a in hard:
-            for b in hard:
-                join(f"We added {a}.", f"{b} grams", f"We added {a} {b} grams")
-        self.assertLess(time.perf_counter() - start, 2.0)
+        with quick.at_most(2.0):
+            for a in hard:
+                for b in hard:
+                    join(f"We added {a}.", f"{b} grams", f"We added {a} {b} grams")
 
 
 class ItsEnd(Entry):
@@ -548,9 +548,8 @@ class InOneBreath(Entry):
                      "end entry " * 200 + "x", "set a timer and then " * 200, ", then" * 1000 + ".",
                      " " * 500 + "then", "remind me in " * 300 + "timer",
                      "end " * 1000 + "entries. " * 20, "set the " + "gel " * 1000 + "tim", "end entry. " * 300):
-            t0 = time.monotonic()
-            self.s._entry_parts(entry, hard)
-            self.assertLess(time.monotonic() - t0, 1.0, hard[:40])
+            with quick.at_most(1.0, hard[:40]):
+                self.s._entry_parts(entry, hard)
 
 
 class CutOff(Entry):

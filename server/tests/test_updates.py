@@ -4,13 +4,17 @@ its assets after it; the debug endpoints stay local."""
 
 import hashlib
 import json
+import os
 import struct
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
 
 from puck_server import app as app_mod
+
+import quick
 
 OLD_BYTE, NEW_BYTE, NEWER_BYTE = 0xAA, 0xBB, 0xCC
 OLD, NEW, NEWER = "aa" * 32, "bb" * 32, "cc" * 32
@@ -131,7 +135,7 @@ def local_request(ctx, query=None, **headers):
     return types.SimpleNamespace(app={"ctx": ctx}, remote="127.0.0.1", headers=headers, query=query or {})
 
 
-class UpdateOffers(unittest.IsolatedAsyncioTestCase):
+class UpdateOffers(quick.Case):
     def setUp(self):
         self.release = ReleaseDir()
         self.addCleanup(self.release.close)
@@ -377,6 +381,8 @@ class ReleaseChecks(unittest.TestCase):
         app_mod._assets_facts = counting
         self.addCleanup(setattr, app_mod, "_assets_facts", saved)
         self.release.publish(NEW_BYTE)
+        for file in self.release.root.glob("release/*"):   # (a while ago: one of just now is read again, record.looks)
+            os.utime(file, (time.time() - 60,) * 2)
         for _ in range(3):
             self.assertIsNotNone(app_mod.current_release())
         self.assertEqual(len(reads), 1)
@@ -385,7 +391,7 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(len(reads), 2)
 
 
-class Downloads(unittest.IsolatedAsyncioTestCase):
+class Downloads(quick.Case):
     """The HTTP side, through a real aiohttp server on a random local port."""
 
     async def asyncSetUp(self):
@@ -494,7 +500,7 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(app_mod.DEVICES_FILE.parent.glob("*.tmp")), [])
 
 
-class QueuedTools(unittest.IsolatedAsyncioTestCase):
+class QueuedTools(quick.Case):
     async def test_debug_tool_queue_takes_only_allowlisted_well_typed_calls(self):
         from aiohttp.test_utils import TestClient, TestServer
         from puck_server.app import build_app

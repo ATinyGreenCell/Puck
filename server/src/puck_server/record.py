@@ -9,9 +9,11 @@ capped (audio_archive.MAX_BYTES). This is written from the log each night (memor
 reading of it as the review's. Private: this machine only, readable by this user only.
 """
 
+import itertools
 import json
 import os
 import tempfile
+import time
 from datetime import date
 from pathlib import Path
 
@@ -61,6 +63,22 @@ def write(day: date, turns: list, root: Path | None = None) -> Path | None:
     to.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_private(to, "".join(json.dumps(exchange(t), ensure_ascii=False) + "\n" for t in turns))
     return to
+
+
+JUST_NOW_NS = 50_000_000
+_like_nothing = itertools.count()
+
+
+def looks(file: Path, st: os.stat_result | None = None) -> tuple:
+    """Which file this is, how long it is and when it was changed: as long as that stays the same, what was read of it holds.
+    OSError where there is none, as from Path.stat.
+
+    Changed only just now, it looks like nothing else, itself included. The clock that files are dated by goes in steps, of
+    4 ms on the Tiiny box, and whoever read one between two changes within a step kept the first for good: a fact taught in
+    the place of another wasn't there (the tests found it, run on the box itself, 2026-12-24)."""
+    st = file.stat() if st is None else st
+    seen = (str(file), st.st_ino, st.st_size, st.st_mtime_ns)
+    return (*seen, next(_like_nothing)) if abs(time.time_ns() - st.st_mtime_ns) < JUST_NOW_NS else seen
 
 
 def write_private(to: Path, text: str, mode: int = 0o600) -> None:

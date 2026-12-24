@@ -42,6 +42,7 @@ class Command:
     then: "Command | None" = None  # a second command said in the same breath
     level: float = 0    # volume: percent; mic_gain: dB (a change of one step is +1 or -1)
     change: bool = False  # level is how much to change by, not what to set
+    called: str = ""    # machine_act: what they call what is put in it ("sample 2")
 
 
 # ---- durations -------------------------------------------------------------------------------
@@ -2131,6 +2132,25 @@ _FLASHLIGHT_ON = re.compile("(?:" + _FLASHLIGHT_ON.pattern + ")|(?:" + '(?:so|we
 _FLASHLIGHT_OFF = re.compile(rf"(?:(?:turn off|switch off|stop|kill|end|cancel) (?:the |your )?)(?:{_LIGHT}|light)|"
                              rf"(?:turn|switch) (?:the |your )?(?:{_LIGHT}|light) off|"
                              rf"(?:{_LIGHT}|lights?) off|(?:that'?s|ok(?:ay)?,? that'?s) enough light")
+
+# "Turn off the lights.", "Turn them back on.": which ones, only the conversation knows (Session._that_light).
+_THE_LIGHTS = re.compile(
+    r"(?:(?:turn|switch|put|shut|flip) )?(?:back )?(?P<a>on|off) (?:again )?LIGHTS|"
+    r"(?:(?:turn|switch|put|shut|flip) )?LIGHTS(?: back)? (?P<b>on|off|out)|(?:kill|cut) LIGHTS".replace(
+        "LIGHTS", r"(?:all )?(?:the |its |those |these |that |all )?(?:deck )?lights?(?: (?:there|in there|on it|inside))?"))
+_TURN_IT = re.compile(r"(?:turn|switch|shut|flip) (?:(?:back )?(?P<a>on|off) IT|IT(?: back)? (?P<b>on|off))|"
+                      r"(?:back )?(?P<c>on|off)".replace("IT", r"(?:it|them|that|those|these)(?: all)?"))
+
+
+def switches_a_light(text: str) -> tuple[str, bool] | None:
+    """Told to switch a light, said without whose: ("on" or "off", whether they call it a light). None for anything else.
+    ("Turn it off" is one too, right after a light: that is for the conversation to know.)"""
+    for said in (text, *_undressed(text, False)):
+        said = re.sub(r"(?: again| now)+$", "", _POLITE_END.sub("", _strip_lead(_clean(said))).strip(" ,.!?;:"))
+        for pattern in (_THE_LIGHTS, _TURN_IT):
+            if (m := pattern.fullmatch(said)) is not None:
+                return "on" if "on" in m.groups() else "off", pattern is _THE_LIGHTS
+    return None
 
 
 # ---- Its voice: "change your voice to TARS", "what voices do you have", "speak slower". The name

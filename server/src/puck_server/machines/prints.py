@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from .. import record
+
 SUFFIXES = (".bgcode", ".gcode")
 MOST_BYTES = 128 * 1024 * 1024      # a print file bigger than this isn't one Puck sends over the network
 SEARCHED_BYTES = 1024 * 1024        # of its head, and of its tail: where what it says about itself is (read_meta)
@@ -182,7 +184,7 @@ def read_meta(path: Path) -> dict:
     first, all of it within 6 kB of the start; a .gcode's numbers and settings are its last 16 kB (2.9.7's files, both
     kinds, 2026-12-21). Searched whole, a 100 MB file took 4.7 s to describe (the review)."""
     st = path.stat()
-    key = (str(path), st.st_mtime_ns, st.st_size)
+    key = record.looks(path, st)
     with _meta_lock:
         kept = _meta_cache.get(key)
     if kept is not None:

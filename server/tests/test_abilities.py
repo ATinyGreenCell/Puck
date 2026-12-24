@@ -17,6 +17,8 @@ from pathlib import Path
 
 from puck_server import abilities, commands
 
+import quick
+
 COMMANDS_PY = Path(commands.__file__)
 
 
@@ -119,7 +121,7 @@ class NothingGoesStale(unittest.TestCase):
             self.assertLess(len(line), 240, "one breath each")
 
 
-class TheDifferencesAreTheCodes(unittest.IsolatedAsyncioTestCase):
+class TheDifferencesAreTheCodes(quick.Case):
     """What Puck says its bodies can't do is what they refuse to do. A feature carried over to the watch
     (blackout mode, 2026-12-19) must come off the bench's side of the answer, and this is what makes it."""
 

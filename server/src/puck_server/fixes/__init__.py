@@ -377,7 +377,8 @@ def combined_problem(compiled_pattern, wording: str) -> str:
     return ""
 
 
-def pattern_names(source: str) -> set[str]:
+@functools.lru_cache(maxsize=2)   # (commands.py takes a third of a second to read, and a night reads it for every case)
+def pattern_names(source: str) -> frozenset[str]:
     """The patterns commands.py compiles at its top level (NAME = re.compile(...)): what a fix may widen."""
     out = set()
     for node in ast.parse(source).body:
@@ -385,7 +386,7 @@ def pattern_names(source: str) -> set[str]:
                 and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "re.compile" \
                 and PATTERN.fullmatch(node.targets[0].id):
             out.add(node.targets[0].id)
-    return out
+    return frozenset(out)
 
 
 def learned_line(pattern: str, alternative: str, fix_id: str) -> str:

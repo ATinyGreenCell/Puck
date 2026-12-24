@@ -6,7 +6,6 @@ temporary folder.
 """
 
 import tempfile
-import time
 import unittest
 from datetime import date, timedelta
 from pathlib import Path

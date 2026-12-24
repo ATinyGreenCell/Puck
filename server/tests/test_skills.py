@@ -27,6 +27,7 @@ from puck_server import commands, skills
 from puck_server.situation import Situation
 from puck_server.skills import Ask, Refused, Registry, Skill, perform, plain
 
+import quick
 import test_session   # noqa: F401 -- points the notebook and the entry files at a temporary folder
 from test_session import FakeCtx, FakeWS
 from puck_server import session as session_mod
@@ -83,7 +84,7 @@ class Contract(unittest.TestCase):
         self.assertIsNone(sk.matches("so how many minutes is 2 hours of shaking going to be"))
 
 
-class Running(unittest.IsolatedAsyncioTestCase):
+class Running(quick.Case):
     def tearDown(self):
         # A skill a test left running on purpose ends once its test's cleanup lets it; then nothing is stuck for the next.
         for _ in range(300):
@@ -290,7 +291,7 @@ class Running(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(line) == skills.LONGEST_LINE for line in out))
 
 
-class Doors(unittest.IsolatedAsyncioTestCase):
+class Doors(quick.Case):
     async def test_a_skill_that_says_it_changes_nothing_cant_have_puck_do_anything(self):
         done = []
 
@@ -597,7 +598,7 @@ class Yours(unittest.TestCase):
         self.assertEqual([s.name for s in reg.all()], ["whereabouts"])
 
 
-class _Processes(unittest.IsolatedAsyncioTestCase):
+class _Processes(quick.Case):
     """A folder of your skills of its own, and a registry that stops their processes when the test is done."""
 
     def setUp(self):
@@ -1014,7 +1015,7 @@ class PucksOwn(unittest.TestCase):
         sk = reg.get("whereabouts")
         sit = Situation(machine="your Tiiny box", on_box=True, model="Qwen 4", model_where="on its NPU",
                         npu=("my brain", "my voice"), body="watch", away=True)
-        answers = {q: asyncio.run(said(sk, q, sit)) for q in
+        answers = {q: quick.run(said(sk, q, sit)) for q in
                    ("where are you running", "what can you reach", "what can't you do from here", "what's on your NPU")}
         self.assertIn("I'm running on your Tiiny box", answers["where are you running"][0])
         self.assertTrue(answers["what can you reach"][0].startswith("From here I can"))
@@ -1027,7 +1028,7 @@ class Limits(unittest.TestCase):
     def test_a_shortcut_hears_what_a_shortcut_can_t_do(self):
         reg = Registry()
         sk = reg.get("whereabouts")
-        out = asyncio.run(said(sk, "what can't you do from here", Situation(body="phone")))
+        out = quick.run(said(sk, "what can't you do from here", Situation(body="phone")))
         self.assertIn("Shortcut", out[0])
         self.assertEqual(out[-1], "And I can't reach any other machine: none is enrolled yet.")
 
@@ -1038,7 +1039,7 @@ class Limits(unittest.TestCase):
         self.assertEqual(out, ["I can't reach any other machine: none is enrolled yet."])
 
 
-class InTheConversation(unittest.IsolatedAsyncioTestCase):
+class InTheConversation(quick.Case):
     """Down the real reply path: what is said, which wins, and what a refused skill says."""
 
     def setUp(self):

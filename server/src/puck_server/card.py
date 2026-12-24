@@ -17,11 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as Late
 from pathlib import Path
 
-from .config import MODELS_DIR
+from .config import SERVER_ROOT
 
 log = logging.getLogger(__name__)
 
-PYTHON = MODELS_DIR.parent / ".venv-cohere" / "bin" / "python"
+PYTHON = SERVER_ROOT / ".venv-cohere" / "bin" / "python"
 LOAD_S = 180                    # from a cold disk, then onto the card
 RETRY_S = (5, 30, 120, 600)     # after a failure, then again and again
 MAX_ANSWER = 1 << 20

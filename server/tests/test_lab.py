@@ -1,8 +1,10 @@
 """The bench file: what Puck knows about this lab, in front of every answer."""
 
 import logging
+import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -67,6 +69,7 @@ class BenchFile(unittest.TestCase):
 
     def test_the_file_is_read_once_until_it_changes(self):
         self.write("- Orchids.\n")
+        os.utime(lab.path(), (time.time() - 60,) * 2)   # (one of just now is read again: record.looks)
         lab.read()
         with mock.patch.object(Path, "read_text", side_effect=AssertionError("read again")):
             self.assertIn("Orchids", lab.read())

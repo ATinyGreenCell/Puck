@@ -11,6 +11,7 @@ import types
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+import quick
 from test_brain import FakeBridge, chunk
 from test_lookup import FakeWeb
 
@@ -169,7 +170,7 @@ class KeptWhole(unittest.TestCase):
         self.assertEqual(out, [])
 
 
-class InAnswers(unittest.IsolatedAsyncioTestCase):
+class InAnswers(quick.Case):
     async def asyncSetUp(self):
         self.bridge = FakeBridge()
         app = web.Application()

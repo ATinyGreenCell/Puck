@@ -2,7 +2,7 @@
 bytes: the driver measures on the tests' stand-in for the instrument, and the C sees every packet of it go by, as it does
 on the stick. And which commands it lets through.
 
-    cd server && .venv/bin/python -m unittest discover -s ../stick/test -t ../stick/test
+    server/.venv/bin/python server/tests/run.py --in stick/test
 """
 
 import ctypes

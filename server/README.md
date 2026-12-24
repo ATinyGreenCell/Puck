@@ -95,8 +95,9 @@ Only the Tiiny box's, written by `tools/box-install`:
 Where a file is, if not where it usually is (all of them are for tests, or a machine laid out in its own way):
 `PUCK_MACHINES` (`data/machines.json`), `PUCK_PROTOCOLS_DIR` (`protocols/` in the notebook), `PUCK_FIXES`
 (`data/fixes/`), `PUCK_SKILLS_APPROVED` (`data/skills-approved.json`), `PUCK_VOICE_TUNER` (`voice-tuner/`),
-`PUCK_BENCH_DIR` (the results the dashboard's benchmark page shows) and `PUCK_CONFIG` (`~/.config/puck`, for the tools and
-the sticks' keys). `PUCK_SIM_LATE` makes the simulator (`devsim`) connect that many seconds late, as a slow watch does.
+`PUCK_MODELS_DIR` (`models/`), `PUCK_BENCH_DIR` (the results the dashboard's benchmark page shows) and `PUCK_CONFIG`
+(`~/.config/puck`, for the tools and the sticks' keys). `PUCK_SIM_LATE` makes the simulator (`devsim`) connect that many
+seconds late, as a slow watch does.
 
 If a speech model fails to load, the server still starts: config checks and updates keep working (so
 a fix can reach the puck), voice connections are refused with 503, and the models are retried every
@@ -184,7 +185,7 @@ changes with it.
 
 ```
 uv run python -m puck_server.devsim "How do I make 2 liters of 1X TAE from 10X?"
-uv run python -m unittest discover -s tests      # calculators and routing
+uv run python tests/run.py                       # every test, in about a minute (--help: some of them, those with models)
 uv run python tests/eval_tiiny_math.py           # live check against the Tiiny box
 ```
 
@@ -1106,7 +1107,9 @@ Ask: "how's Jacques?", "what's the Prusa printing?", "how long left on Branzino?
 my machines?", "how are my printers?", "how's the lab PC?". Act: "turn on Jacques' lights", "pause the Prusa", "pause the
 print" (the one that is printing; Puck asks which if there are two, or if one was printing on a printer it can't reach
 just now, and "the Prusa" is an answer to that). Asked for anything else there ("home Jacques' axes"), Puck says that it
-can't, and what it can do on that machine. An act is said before it is done, and needs the act scope. A
+can't, and what it can do on that machine. After "turn on Jacques' lights", "turn off the lights" and "turn them back on"
+mean his. "Measure sample two" on the NanoDrop says that name, and keeps the reading under it, in the notebook as well.
+An act is said before it is done, and needs the act scope. A
 tap in the second and a half between the two stops it. Whatever else cuts Puck short there (another printer's alert,
 the watch out of range) doesn't: what was said is done, and if a printer didn't do as asked, you are told.
 

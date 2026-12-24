@@ -228,8 +228,8 @@ conversation, so keep that on your own machine too.
 ## Extending it
 
 [AGENTS.md](AGENTS.md) is written for a coding agent or a person adding to Puck. It covers where things
-live, how to add a command, how the checks on numbers and on deleting work, and how to run the tests (about 2,000
-of them, ten minutes).
+live, how to add a command, how the checks on numbers and on deleting work, and how to run the tests (about 4,400
+of them, a minute or two).
 
 ## Licence
 

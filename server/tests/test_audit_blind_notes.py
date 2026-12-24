@@ -6,7 +6,6 @@ import datetime
 import itertools
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +13,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "src"), str(HERE)]
 
+import quick
 import test_lookup
 import test_machines
 from puck_server import beside, commands, forget, lookup, machines, memory, own, quickparse, tiiny_brain
@@ -90,13 +90,12 @@ class WhatTheyDid(unittest.TestCase):
                      "what " + "a-b " * 3000, "what was the " + "x " * 3000, "how much " + "is " * 3000,
                      "tell me what " + "i ed " * 2000, "when was the " + "the of " * 2000, "did my " + "a " * 4000):
             with self.subTest(text[:20]):
-                t0 = time.perf_counter()
-                commands.about_before(text)
-                commands.may_be_theirs(text)
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                with quick.at_most(0.5):
+                    commands.about_before(text)
+                    commands.may_be_theirs(text)
 
 
-class Asked(unittest.IsolatedAsyncioTestCase):
+class Asked(quick.Case):
     """The model that answers has seen the bench file and the end of the conversation, never the notebook."""
 
     ask, prompt = test_lookup.Lookups.ask, test_lookup.Lookups.prompt
@@ -316,9 +315,8 @@ class InWhateverForm(unittest.TestCase):
     def test_a_year_of_notes_takes_no_time(self):
         lookup.root.cache_clear()
         text = " ".join(f"{w}{i % 97} {w}" for i, w in enumerate((" ".join(self.ENTRIES.values()) + " ").split() * 2000))
-        t0 = time.perf_counter()
-        lookup.shared({"infiltrate", "od", "plant"}, text)
-        self.assertLess(time.perf_counter() - t0, 2.0)
+        with quick.at_most(2.0):
+            lookup.shared({"infiltrate", "od", "plant"}, text)
 
     def test_what_is_new_is_no_question_to_a_notebook(self):
         for text in ("What's new in the transformation of begonias?", "What's the latest on the transformation of wheat?"):
@@ -630,7 +628,7 @@ class IsItWell(test_machines.Folder):
                 self.assertNotIn(getattr(commands.parse(text), "kind", ""), ("machine_status", "machine_all"))
 
 
-class TheSameAgain(unittest.IsolatedAsyncioTestCase):
+class TheSameAgain(quick.Case):
     """"And for a liter?", after an answer of the calculator's, was the chat model's to work out: it searched online, or its
     numbers were held back as nobody's."""
 
@@ -696,9 +694,8 @@ class TheSameAgain(unittest.IsolatedAsyncioTestCase):
     def test_and_hard_input_takes_no_time(self):
         for text in ("and " * 30, "what about " + "1" * 100, "and for 1" + " of it" * 18, "so " * 39 + "1", "1 " * 60,
                      "and for 5 " + "x " * 50, "what's " + "10 percent " * 9 + "more", "ok, " * 25 + "twice"):
-            t0 = time.perf_counter()
-            quickparse.another(text[:120])
-            self.assertLess(time.perf_counter() - t0, 0.05, text[:30])
+            with quick.at_most(0.05, text[:30]):
+                quickparse.another(text[:120])
 
 
 class WhatIsKnownAlready(unittest.TestCase):
@@ -738,9 +735,26 @@ class ANameIsGivenOnce(unittest.TestCase):
         twice = []
         for path in sorted(p for part in ("src", "tests") for p in (HERE.parent / part).rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            for body in (tree.body, *(c.body for c in ast.walk(tree) if isinstance(c, ast.ClassDef))):
+            for body in (tree.body, *(c.body for c in self.classes(tree))):
                 twice += [f"{path.name}:{line}: {name}, as in line {before}" for name, before, line in self.given_twice(body)]
         self.assertEqual(twice, [])
+
+    def test_and_it_would_see_one(self):
+        two = ("A = 1\nclass C:\n    B = 2\n    def f(self):\n        if 1:\n            class D:\n                def g(self): 0\n"
+               "                def g(self): 1\n    B, X = 3, 4\nA = A + 1\nfor A in (): pass\nA: int = 5\ndef C(): 0\n")
+        tree = ast.parse(two)
+        self.assertEqual([(name, line) for body in (tree.body, *(c.body for c in self.classes(tree)))
+                          for name, _, line in self.given_twice(body)], [("A", 12), ("C", 13), ("B", 9), ("g", 8)])
+
+    @classmethod
+    def classes(cls, node: ast.AST):
+        """Every class in it, one in a function too. (Statements only: a class is never inside an expression, and those
+        are most of a file.)"""
+        for part in ("body", "orelse", "handlers", "finalbody", "cases"):
+            for x in getattr(node, part, None) or ():
+                if isinstance(x, ast.ClassDef):
+                    yield x
+                yield from cls.classes(x)
 
     @staticmethod
     def given_twice(body: list[ast.stmt]):
@@ -750,10 +764,9 @@ class ANameIsGivenOnce(unittest.TestCase):
             names = {x.id for target in targets for x in ast.walk(target) if isinstance(x, ast.Name)}
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names = {node.name}
-            made_of = {x.id for x in ast.walk(node) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load)}
-            for name in names - made_of:   # (one made of itself adds to it; so does a property's setter)
-                if name in given:
-                    yield name, given[name], node.lineno
+            if again := names & given.keys():   # (one made of itself adds to it; so does a property's setter)
+                made_of = {x.id for x in ast.walk(node) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load)}
+                yield from ((name, given[name], node.lineno) for name in sorted(again - made_of))
             given |= dict.fromkeys(names, node.lineno)
 
     def test_think_about_that_one(self):

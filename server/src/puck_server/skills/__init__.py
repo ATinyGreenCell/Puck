@@ -96,10 +96,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .. import commands
 from ..config import DATA_DIR
 from ..situation import Situation, need_ok
+
+if TYPE_CHECKING:   # (loaded where they are used: a skill's own process, which loads this file, never needs Puck's
+    from .. import commands   # commands, and they took three quarters of the time it needs to be ready)
 
 log = logging.getLogger(__name__)
 
@@ -173,6 +176,7 @@ _TAIL = re.compile(r"(?:[\s,]+(?:right now|(?<!\ball )right|at the moment|curren
 def plain(text: str) -> str:
     """The sentence as patterns see it: lower case, without the wake word, the politeness or "tell me", and without
     punctuation at the end. "Hey Puck, can you tell me where you're running right now?" -> "where you're running"."""
+    from .. import commands
     s = commands.strip_wake(commands.sane(text)) or ""
     s = commands._POLITE_END.sub("", commands._strip_lead(commands._clean(s)))
     s = _TAIL.sub("", _LEAD.sub("", s.strip(" ,.!?;:")))
@@ -499,6 +503,7 @@ class Skill:
             out.append("it needs at least one example of how to ask for it")
         if out:
             return out   # (nothing below is safe to try on a skill with the wrong kinds of things in it)
+        from .. import commands
         for example in self.examples:
             if not isinstance(example, str) or not example.strip():
                 out.append("an example is empty, or not words")
@@ -565,6 +570,7 @@ class Ask:
             raise Refused(f"{self.skill.name} says it changes nothing (does=False), so it can't have Puck do things")
         if isinstance(words, str) and len(words) > LONGEST_ASKED:
             raise Refused(_TOO_LONG)
+        from .. import commands
         cmd = commands.parse_one(words) if isinstance(words, str) else None
         if cmd is None:
             raise Refused(f"Puck has no command in {words!r}")

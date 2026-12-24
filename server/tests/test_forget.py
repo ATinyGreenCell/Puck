@@ -4,7 +4,6 @@ copy planted anywhere -- under another name, inside a JSON escape, in a database
 words said again, or before, or kept in your own notebook, are told apart and never counted as left behind. The
 check is only worth what it can find: these tests are what it can find."""
 
-import asyncio
 import hashlib
 import hmac
 import io
@@ -24,6 +23,7 @@ from puck_server import app as app_mod
 from puck_server import audio_archive, commands, forget, meaning, memory, notebook, privlog, record, review, trace
 # (imported here, before any test points the notebook at a world of its own: importing it points the notebook and the
 # training folder at folders of its own, which would otherwise land in the middle of a test)
+import quick  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
 import test_brain  # noqa: E402
 
@@ -533,7 +533,7 @@ class TheRequest(World):
         async def ask():
             s = Session(FakeWS(), FakeCtx(), "dev-a")
             return [line async for line in s.run_command(commands.Command("forget_last"))]
-        said = asyncio.run(ask())
+        said = quick.run(ask())
         me.done = True
         self.assertIn("nothing of it is left", said[-1])
         everything = self.everything()
@@ -549,7 +549,7 @@ class TheRequest(World):
                          ["20261220-024000-cccccc"])
 
 
-class TheVoiceCommand(unittest.IsolatedAsyncioTestCase):
+class TheVoiceCommand(quick.Case):
     async def test_it_deletes_the_last_of_this_device_and_keeps_its_own_turn_to_itself(self):
         from puck_server.session import Session
         s = Session(FakeWS(), FakeCtx(), "watch:mine")
@@ -563,7 +563,7 @@ class TheVoiceCommand(unittest.IsolatedAsyncioTestCase):
         t.done = True
 
 
-class EachUtteranceItsOwnTurn(unittest.IsolatedAsyncioTestCase):
+class EachUtteranceItsOwnTurn(quick.Case):
     async def test_new_speech_after_a_turn_has_ended_is_a_turn_of_its_own(self):
         from puck_server.session import Session
         s = Session(FakeWS(), FakeCtx(), "watch:mine")
@@ -1143,9 +1143,9 @@ class Hardening(World):
             app={"ctx": ctx})
         with mock.patch.object(app_mod, "_body", mock.AsyncMock(return_value=body)), \
                 mock.patch.object(app_mod, "own_token", return_value="tok"):
-            r = json.loads(asyncio.run(app_mod.forget_local(req)).body)
+            r = json.loads(quick.run(app_mod.forget_local(req)).body)
         with self.assertRaises(app_mod.web.HTTPForbidden):          # (the token every body is told isn't that)
-            asyncio.run(app_mod.forget_local(req))
+            quick.run(app_mod.forget_local(req))
         self.assertEqual((r["deleted"]["count"], r.get("not_found")), (520, None))
         self.assertNotIn("sample number", privlog.path(DAY).read_text())
 
@@ -1198,7 +1198,7 @@ class TheDeviceItWasSaidTo(World):
             from puck_server.session import Session
             s = Session(FakeWS(), FakeCtx(), "watch:A")
             return [line async for line in s.run_command(commands.Command("forget_last"))]
-        said = asyncio.run(ask())
+        said = quick.run(ask())
         me.done = True
         self.assertIn("can't tell", said[-1])
         self.assertEqual(self.everything(), before)

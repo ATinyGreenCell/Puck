@@ -15,6 +15,7 @@ from unittest import mock
 from puck_server import commands, notebook, session as session_mod, training
 from puck_server.commands import Command, parse, parse_duration_answer, parse_followup
 
+import quick
 import test_realtime
 from test_commands import PuckWS
 from test_realtime import Recorder
@@ -171,7 +172,7 @@ class Durations(unittest.TestCase):
             self.assertTrue(commands.is_dictation_end(said), said)
 
 
-class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class ThroughTheSession(quick.Case):
     session = test_realtime.Realtime.session
     feed = test_realtime.Realtime.feed
     settle = test_realtime.Realtime.settle

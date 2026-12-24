@@ -46,7 +46,7 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
-from .. import commands
+from .. import commands, record
 from ..config import DATA_DIR
 from .kinds import kind_of, known_kinds
 
@@ -125,8 +125,7 @@ _cache: tuple[tuple, list[Machine]] | None = None
 
 def _signature(path: Path) -> tuple:
     try:
-        st = path.stat()
-        return str(path), st.st_mtime_ns, st.st_size, st.st_ino
+        return record.looks(path)
     except OSError:
         return str(path), None, None, None
 
@@ -415,6 +414,13 @@ def _stop_forms(name: str) -> str:
 _compiled = lru_cache(maxsize=4096)(re.compile)
 
 
+def _sample(hit: re.Match) -> str:
+    """What they call the sample, in a form that lets them say so: "sample 2", "sample B3"."""
+    called = hit.groupdict().get("called") or ""
+    called = {"to": "2", "too": "2", "for": "4"}.get(called, called)   # ("measure sample two", as it was heard)
+    return f"sample {called.replace(' ', '').upper()}" if called else ""
+
+
 def parse(text: str) -> commands.Command | None:
     """A sentence about your machines, or None. With none enrolled, only "how are my machines?" and "stand down"
     (which says there is nothing to act on) are taken."""
@@ -467,14 +473,14 @@ def parse(text: str) -> commands.Command | None:
         mine = [k for k in known if k.kind == kind.id] if kind.bare else []
         if len(mine) == 1:
             for pattern, action in kind.bare:
-                if _compiled(pattern).fullmatch(said):
-                    return commands.Command("machine_act", label=mine[0].id, text=action)
+                if hit := _compiled(pattern).fullmatch(said):
+                    return commands.Command("machine_act", label=mine[0].id, text=action, called=_sample(hit))
     for machine in known:
         for name in _names_for(machine, known):
             esc = r"\s+".join(re.escape(w) for w in name.split())
             for pattern, action in _act_forms(esc, machine.kind):
-                if _compiled(pattern).fullmatch(said):
-                    return commands.Command("machine_act", label=machine.id, text=action)
+                if hit := _compiled(pattern).fullmatch(said):
+                    return commands.Command("machine_act", label=machine.id, text=action, called=_sample(hit))
             if known_kinds()[machine.kind].has_panel and _compiled(_stop_forms(esc)).fullmatch(said):
                 return commands.Command("machine_act", label=machine.id, text="cancel")
             if machine.kind in PRINTERS:   # (any printer: one that may not start prints says so, not the model)
@@ -1289,7 +1295,9 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
             this = expected[m.id]
         started = time.monotonic()
         try:
-            reading = await asyncio.wait_for(adapter.act(m, secret(m.id), action), getattr(adapter, "ACT_S", ASK_S))
+            reading = await asyncio.wait_for(
+                adapter.act(m, secret(m.id), action, **({"sample": cmd.called} if cmd.called else {})),
+                getattr(adapter, "ACT_S", ASK_S))
         except asyncio.TimeoutError:
             reading = Reading([f"{m.said} didn't answer in time, so I can't say whether it happened."], ok=False,
                               unsure=True)
@@ -1308,7 +1316,8 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
         return reading
     act = Act(m, f"pause the print on {m.called}" if action == "pause" else action, do)
     with _announcing(act, doing):   # (said before it is done, with a moment to say "stop" in: Act)
-        yield known_kinds()[m.kind].says.get(action, ("Doing that on {}.",))[0].format(m.called)
+        yield (f"{cmd.called[:1].upper()}{cmd.called[1:]}. " if cmd.called else "") + \
+            known_kinds()[m.kind].says.get(action, ("Doing that on {}.",))[0].format(m.called)
         if heard is not None:
             await heard()
         act.announced.set()

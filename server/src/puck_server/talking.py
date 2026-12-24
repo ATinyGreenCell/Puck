@@ -34,7 +34,7 @@ class GaveWay(Exception):
 
 def _real_under_test(p: Path) -> bool:
     """The test suite runs real sessions and real voice channels: they must not tell the real night's jobs that someone
-    is talking, nor write into the real data folder (test_zz_wrote_nothing_real found it did). As trace.enabled()."""
+    is talking, nor write into the real data folder (tests/run.py looks whether any did). As trace.enabled()."""
     return p == _REAL and getattr(sys.modules.get("__main__"), "__package__", None) == "unittest"
 
 
@@ -87,7 +87,7 @@ class Watch:
     """For a job reading a long answer: `check()` between its pieces raises GaveWay once someone is talking, looking at
     the file at most every LOOK_EVERY_S."""
 
-    def __init__(self, path: Path | None = None, looks=time.monotonic) -> None:
+    def __init__(self, path: Path | None = None, looks=lambda: time.monotonic()) -> None:
         self.path, self._clock, self._next = path, looks, 0.0
 
     def check(self) -> None:

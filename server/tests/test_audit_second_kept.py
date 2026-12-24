@@ -1,7 +1,6 @@
 """What a second review found on 2026-12-22 in what Puck keeps and what it deletes, in the changes of that day: each
 fault's test failed on the code it was found in; the ones named "but not..." hold the fixes back."""
 
-import asyncio
 import json
 import resource
 import shutil
@@ -15,6 +14,7 @@ from puck_server import (bigread, commands, dictation, forget, memory, notebook,
                          trace)
 from puck_server.fixes import _night
 from puck_server.text import speakable
+import quick
 from test_audit_blind_records import Talked
 from test_commands import PuckWS
 from test_forget import log_line
@@ -54,7 +54,7 @@ class Heard(Talked):
             self.session.remember_command(cmd, words, lines)
             me.finish()
             return lines
-        return asyncio.run(turn())
+        return quick.run(turn())
 
     def forgotten(self) -> str:
         """What Puck says once what was said last has been deleted."""

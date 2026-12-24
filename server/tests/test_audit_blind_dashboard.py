@@ -21,6 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import pages
+import quick
 import test_voices
 from aiohttp.test_utils import TestClient, TestServer
 from pages import Pages
@@ -1693,7 +1694,7 @@ class GivingAVoiceToPuck(WithVoices):
 
 
 @pages.needs_node
-class AnotherModelWhileOneIsOnItsWay(unittest.IsolatedAsyncioTestCase):
+class AnotherModelWhileOneIsOnItsWay(quick.Case):
     """"Runs from" changed while the first one was being fetched (92 or 326 MB): that one spoke and was measured, under the
     name of the one chosen, and the next visit fetched the other by itself."""
 
@@ -1752,7 +1753,7 @@ class AnotherModelWhileOneIsOnItsWay(unittest.IsolatedAsyncioTestCase):
 
 
 @pages.needs_node
-class TheTunersDials(unittest.IsolatedAsyncioTestCase):
+class TheTunersDials(quick.Case):
     TOOLS = """
       t.start(); t.$('auto').click();
       const bands = () => t.json().eq.map((b) => `${b.f} Hz`);
@@ -2170,7 +2171,7 @@ class FromTheCommandLine(TalkedTo):
 
     async def line(self, p) -> dict:
         try:
-            return json.loads(await asyncio.wait_for(p.stdout.readline(), 5))
+            return json.loads(await asyncio.wait_for(p.stdout.readline(), 30))
         except TimeoutError:
             self.fail("it printed nothing")
 
@@ -2183,7 +2184,7 @@ class FromTheCommandLine(TalkedTo):
         self.assertEqual((got["event"], got["data"]["heard"]), ("turn", "What is the boiling point of ethanol?"))
         self.assertIn("Émile", json.dumps(got["data"], ensure_ascii=False))
         p.send_signal(signal.SIGINT)
-        out, err = await asyncio.wait_for(p.communicate(), 5)
+        out, err = await asyncio.wait_for(p.communicate(), 30)
         self.assertEqual((p.returncode, err), (130, b""))
 
     async def test_and_it_ends_when_whoever_reads_them_has_enough(self):
@@ -2191,7 +2192,7 @@ class FromTheCommandLine(TalkedTo):
         await self.line(p)
         p.stdout._transport.close()   # (as "| head -1")
         self.exchange(datetime.now(), "What time is it?", "Noon.")
-        self.assertEqual(await asyncio.wait_for(p.wait(), 5), 0)
+        self.assertEqual(await asyncio.wait_for(p.wait(), 30), 0)
         self.assertEqual(await p.stderr.read(), b"")
 
     async def test_but_any_other_answer_is_printed_whole(self):
@@ -2211,8 +2212,7 @@ class PuckOnTheMachineOneIsAt(Pages):
         (self.repo / "tools").mkdir(parents=True)
         for name in ("puck", "puck-dash"):
             shutil.copy2(TOOLS / name, self.repo / "tools" / name)
-        shutil.copytree(Path(dash.__file__).parents[1], self.repo / "server" / "src" / "puck_server",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(Path(dash.__file__).parents[1], self.repo / "server" / "src" / "puck_server")
         (self.repo / "server" / ".venv").symlink_to(sys.prefix)
         self.conf.mkdir()
         self.env = f'PUCK_DATA_DIR="{self.data}"\nPUCK_NOTEBOOK_DIR="{self.nb}"\nPUCK_DASH_PORT="{self.client.port}"\n'
@@ -2405,8 +2405,8 @@ class AnAnswerThatComesLate(TalkedTo):
         seen = await self.page("""
           page.net.after = () => page.sleep(400);
           const wake = setInterval(() => page.doc.fire(new page.Ev('visibilitychange')), 150);
-          await page.sleep(1000); clearInterval(wake);
-          return page.$$('.line').length;
+          const seen = await page.until(() => page.$$('.line').length); clearInterval(wake);
+          return seen;
         """, at="#/logs")
         self.assertEqual(seen, 1)
 

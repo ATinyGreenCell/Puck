@@ -88,7 +88,7 @@ class Hearing(unittest.TestCase):
                 stt.command = [sys.executable, "-c", FAKE % (READY, 'say({"text": "back again"})')]
                 t = time.monotonic()
                 self.assertEqual(stt.transcribe(SECOND), "what parakeet heard")
-                self.assertLess(time.monotonic() - t, 1.5)
+                self.assertLess(time.monotonic() - t, 10)   # (not the minute that one of them takes)
                 self.until(lambda: first.proc.poll() is not None)   # the old one goes, before the next
                 self.until(lambda: stt.worker is not None)
                 self.assertEqual(stt.transcribe(SECOND), "back again")

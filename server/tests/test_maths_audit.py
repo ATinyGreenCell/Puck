@@ -17,6 +17,8 @@ from puck_server.brain import Conversation
 from puck_server.text import speakable, voice_text
 from puck_server.tiiny_brain import CANT_GUESS, TiinyBrain, check_extraction
 
+import quick
+
 
 def spoken(text: str) -> str | None:
     """What Puck says for `text` straight from the calculators, or None if it declines."""
@@ -410,7 +412,7 @@ class Bridge:
         return resp
 
 
-class Conversations(unittest.IsolatedAsyncioTestCase):
+class Conversations(quick.Case):
     async def asyncSetUp(self):
         self.bridge = Bridge()
         app = web.Application()

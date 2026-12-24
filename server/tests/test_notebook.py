@@ -9,6 +9,7 @@ from unittest import mock
 from puck_server import audio_archive, commands, notebook
 from puck_server.commands import is_dictation_end, parse
 
+import quick
 import test_realtime
 from test_realtime import Mic, Recorder
 from test_commands import PuckWS
@@ -58,7 +59,7 @@ class Phrases(unittest.TestCase):
         self.assertEqual(commands.say_when("2026-12-01 13:00", now), "December 1st at 1:00 PM")
 
 
-class Dictation(unittest.IsolatedAsyncioTestCase):
+class Dictation(quick.Case):
     session = test_realtime.Realtime.session
     feed = test_realtime.Realtime.feed
     settle = test_realtime.Realtime.settle
@@ -124,7 +125,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class Training(unittest.IsolatedAsyncioTestCase):
+class Training(quick.Case):
     """Training mode: recordings saved by kind for training Puck later; nothing is answered by the model."""
 
     session = test_realtime.Realtime.session
@@ -190,7 +191,7 @@ class Training(unittest.IsolatedAsyncioTestCase):
         del first
 
 
-class BackgroundNoise(unittest.IsolatedAsyncioTestCase):
+class BackgroundNoise(quick.Case):
     """'Record background noise': one continuous clip into training/noise; nothing in it is answered."""
 
     session = test_realtime.Realtime.session

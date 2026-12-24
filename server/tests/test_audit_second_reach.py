@@ -19,6 +19,7 @@ from puck_server.machines import Reading, alerts
 
 from aiohttp import ClientSession
 from pages import Pages
+import quick
 from test_audit_blind_network import CAFE_ROUTER, HOME_ROUTER, Connections, Network, by
 from test_machines import Folder
 
@@ -57,7 +58,7 @@ class Clock:
         self.now = end
 
 
-class AfterTheRouterRestarted(Connections, unittest.IsolatedAsyncioTestCase):
+class AfterTheRouterRestarted(Connections, quick.Case):
     """A network that can't be told isn't home, and Puck looked at it after 5 s, 10 s, 20 s and so on up to a minute:
     the network was back, and whoever isn't paired (no watch app built from GitHub is) was refused for a minute more."""
 
@@ -84,7 +85,7 @@ class AfterTheRouterRestarted(Connections, unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(waited, 10, f"s of being refused at home, after {outage} s without a network")
 
 
-class APrinterWhileTheNetworkIsGone(Connections, Folder, unittest.IsolatedAsyncioTestCase):
+class APrinterWhileTheNetworkIsGone(Connections, Folder, quick.Case):
     """A network nobody can tell counts as away from home, and there what was seen of the printers and not yet heard is
     forgotten, on purpose. So it was at every restart of the router, too: the Prusa went on waiting at its screen, and
     the watch was never told of it again."""

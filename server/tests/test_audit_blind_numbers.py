@@ -2,7 +2,6 @@
 Each fault's test failed on the code of that day; the ones named "but..." hold the fixes back, and passed then too."""
 
 import json
-import time
 import types
 import unittest
 
@@ -12,6 +11,8 @@ from aiohttp.test_utils import TestServer
 from puck_server import labcalc, molar_masses, quickparse
 from puck_server.brain import Conversation
 from puck_server.tiiny_brain import TiinyBrain
+
+import quick
 
 THE_MODEL = "The model answered."
 
@@ -38,7 +39,7 @@ class _Box:
         return resp
 
 
-class Talk(unittest.IsolatedAsyncioTestCase):
+class Talk(quick.Case):
     """What is said to one question after another, the way they come from the microphone; only the model is scripted."""
 
     async def asyncSetUp(self):
@@ -764,9 +765,8 @@ class AQuarterLiter(Talk):
 
 class ALongTextFullOfNames(unittest.TestCase):
     def test_puck_isnt_deaf_while_it_looks_them_up(self):
-        began = time.perf_counter()
-        self.assertEqual(molar_masses.lookup(("tris " * 300)[:quickparse.LONGEST_QUESTION]).name, "Tris")
-        self.assertLess(time.perf_counter() - began, 0.4)       # was about a second
+        with quick.at_most(0.4):   # was about a second
+            self.assertEqual(molar_masses.lookup(("tris " * 300)[:quickparse.LONGEST_QUESTION]).name, "Tris")
 
 
 if __name__ == "__main__":

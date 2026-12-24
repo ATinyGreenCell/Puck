@@ -17,7 +17,6 @@ import json
 import os
 import socket
 import sys
-import tempfile
 import time
 import types
 import unittest
@@ -25,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+import quick  # noqa: E402
 from test_away import HOST, OTHER_KEY, away_ctx  # noqa: E402
 from test_updates import ReleaseDir  # noqa: E402
 from test_machines import Folder, Server  # noqa: E402
@@ -251,7 +251,7 @@ class Ids(unittest.TestCase):
         self.assertLess(after._next, 2 ** 31, "an Int on the watch")
 
 
-class FromThePrinters(Folder, unittest.IsolatedAsyncioTestCase):
+class FromThePrinters(Folder, quick.Case):
     async def test_the_prusa_s_states_and_its_print_by_the_name_it_had_in_the_queue(self):
         st = {"state": "ATTENTION"}
 
@@ -349,7 +349,7 @@ class FromThePrinters(Folder, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(alerts.WATCHER._was_expected("prusa", "paused"))
 
 
-class ToTheWatch(unittest.IsolatedAsyncioTestCase):
+class ToTheWatch(quick.Case):
     """Through the away listener (Funnel), as the watch's background check comes in."""
     WATCH = "02:00:00:00:01:01"
     BODY = {"application": {"version": "1.7.0", "name": "puck-watch"}, "board": {"type": "puck-watch", "name": "puck-watch"}}
@@ -433,7 +433,7 @@ class ToTheWatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alerts.WATCHER.pending(self.WATCH)[0].text, "The Prusa needs you.")
 
 
-class InTheConversation(Folder, unittest.IsolatedAsyncioTestCase):
+class InTheConversation(Folder, quick.Case):
     async def asyncSetUp(self):
         import numpy as np
         from test_session import FakeCtx, FakeWS

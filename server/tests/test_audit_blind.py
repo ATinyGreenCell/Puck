@@ -3,12 +3,12 @@ of that morning; the ones named "but not..." hold the fixes back, and passed the
 
 import re
 import sys
-import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import quick
 from puck_server import bodies, commands
 
 
@@ -118,9 +118,8 @@ class AStutterIsReadOnce(unittest.TestCase):
                      "speak " + "a bit " * 40 + "softly", "what was " + "been " * 60 + "x"):
             with self.subTest(text[:40]):
                 commands.parse("What time is it?")   # (compiled by now)
-                t0 = time.perf_counter()
-                commands.parse(text)
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                with quick.at_most(0.5):
+                    commands.parse(text)
 
 
 class EverySettingIsInTheReadme(unittest.TestCase):

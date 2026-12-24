@@ -29,6 +29,7 @@ from puck_server import away as away_mod
 from puck_server import homenet, location, privlog
 from puck_server.dash import auth
 
+import quick
 import test_audit_net
 import test_dash
 from test_audit_net import WATCH, WATCH_HELLO, WATCH_KEY, FakeSession, Listeners
@@ -809,7 +810,7 @@ class ANetworkThatCannotBeTold(Connections):
         self.assertEqual([n.interface for n in net.others], ["utun4"])
 
 
-class JustStarted(Connections, unittest.IsolatedAsyncioTestCase):
+class JustStarted(Connections, quick.Case):
     async def test_the_network_is_looked_at_again_soon(self):
         """Puck starts with the computer, before its Wi-Fi is up: what is at home isn't refused for a whole minute."""
         homenet.remember(homenet.Network("192.168.0.1", HOME_ROUTER), "a test")
@@ -964,7 +965,7 @@ class AskedByTheOtherNetwork(Connections, Network):
         self.assertEqual((await self.check(self.there, "0a:00:00:00:00:99"))[0], 200)
 
 
-class NamesOnTheNetwork(Connections, unittest.IsolatedAsyncioTestCase):
+class NamesOnTheNetwork(Connections, quick.Case):
     """Puck says on the home network where it is, under a name nobody there has. A device that said of every name that
     it was taken kept Puck looking for one, and it opened none of its listeners before it had it."""
 
@@ -1244,7 +1245,7 @@ class WhatAStrangerHasPuckWriteDown(Network):
         self.assertEqual(json.loads(app_mod.DEVICES_FILE.read_text())["0a:00:00:00:00:01"]["offer"]["tries"], 1)
 
 
-class InAnotherTown(Connections, unittest.IsolatedAsyncioTestCase):
+class InAnotherTown(Connections, quick.Case):
     """Where Puck itself is, looked up once, was kept for twelve hours of being awake. A laptop taken from one home to
     another noticed the other network within a minute, and went on with the first town's time and weather."""
 

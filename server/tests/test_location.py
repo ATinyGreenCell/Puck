@@ -14,6 +14,7 @@ from puck_server import commands, location, session as session_mod
 from puck_server.brain import Conversation
 from puck_server.location import Locator, Place, parse_ipapi, parse_ipwhois, public
 
+import quick
 import test_brain
 from test_brain import chunk
 
@@ -52,7 +53,7 @@ class Addresses(unittest.TestCase):
         self.assertEqual(Place("Singapore", "Singapore", "Singapore", "SG", "").spoken(), "Singapore")
 
 
-class Looking(unittest.IsolatedAsyncioTestCase):
+class Looking(quick.Case):
     async def asyncSetUp(self):
         self.calls = []
         self.answers = {"ipwho": {"success": True, "city": "Paris", "region": "Ile-de-France", "country": "France",
@@ -133,7 +134,7 @@ class Asking(unittest.TestCase):
                          "It's 9:00 PM in Tokyo.")
 
 
-class Answering(unittest.IsolatedAsyncioTestCase):
+class Answering(quick.Case):
     def session(self, place, enabled=True, via="93.184.216.34"):
         async def where(ip):
             self.asked.append(ip)

@@ -27,6 +27,8 @@ from puck_server import abilities, bodies, changelog, commands, memory, talking
 from puck_server import fixes
 from puck_server.fixes import _night
 
+import quick
+
 
 def parsed(text: str):
     cmd = commands.parse(commands.without_the_call(text))
@@ -180,7 +182,7 @@ NOTES = """# Puck Changelog
 """
 
 
-class Updates(unittest.IsolatedAsyncioTestCase):
+class Updates(quick.Case):
     """Its updates from its own notes, summed up by the model in plain words: never the web, and never 27 headlines."""
 
     async def asyncSetUp(self):
@@ -243,7 +245,7 @@ class Updates(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "I'm Puck 9.1.0, and your watch app is version 1.6.22.")
 
 
-class Voices(unittest.IsolatedAsyncioTestCase):
+class Voices(quick.Case):
     async def asyncSetUp(self):
         from puck_server import voices
         tmp = tempfile.TemporaryDirectory(prefix="puck-voices-")
@@ -348,7 +350,7 @@ class Talking(unittest.TestCase):
 
     def test_an_answer_read_as_it_comes_stops_when_someone_talks(self):
         from puck_server.skills import _draft
-        lines_sent, closed = [], threading.Event()
+        lines_sent, closed, talks_at = [], threading.Event(), []
 
         class Stream(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -365,6 +367,8 @@ class Talking(unittest.TestCase):
                         self.wfile.write(piece.encode())
                         self.wfile.flush()
                         lines_sent.append(i)
+                        if i in talks_at:
+                            talking.touch()
                         time.sleep(0.05)
                     self.wfile.write((json.dumps({"message": {"content": ""}, "done": True}) + "\n").encode())
                 except OSError:
@@ -378,12 +382,10 @@ class Talking(unittest.TestCase):
         self.assertEqual(_draft.ask_model(settings, [{"role": "user", "content": "x"}]),
                          "".join(f"w{i} " for i in range(40)), "read whole, nobody talking")
         lines_sent.clear()
-        threading.Timer(0.4, talking.touch).start()
-        started = time.monotonic()
+        talks_at.append(8)
         with self.assertRaises(talking.GaveWay):
             _draft.ask_model(settings, [{"role": "user", "content": "x"}])
-        self.assertLess(time.monotonic() - started, 1.6, "it stops within a moment of someone talking")
-        self.assertLess(len(lines_sent), 35)
+        self.assertLess(len(lines_sent), 35, "it stops within a moment of someone talking")
         talking.touch()
         with self.assertRaises(talking.GaveWay):   # (someone talking already: not asked at all)
             _draft.ask_model(settings, [{"role": "user", "content": "x"}])
@@ -487,7 +489,7 @@ class NightFixes(unittest.TestCase):
             self.assertIsNone(_night.run_one(_night.Case("x", "about", "", ""), root=root, settings=object(), ask=object()))
 
 
-class RichLog(unittest.IsolatedAsyncioTestCase):
+class RichLog(quick.Case):
     async def test_a_turn_left_open_for_the_rest_of_a_question_is_written_when_the_connection_goes(self):
         from puck_server import trace
         f = Fake()
@@ -514,7 +516,7 @@ class Quiet(unittest.TestCase):
         self.assertEqual(slept, [60], "and not at all once the night's time for it is over")
 
 
-class FixScreen(unittest.IsolatedAsyncioTestCase):
+class FixScreen(quick.Case):
     """A fix said to be on the watch's screen is opened there, and one put in is said to be in."""
 
     async def asyncSetUp(self):

@@ -10,6 +10,7 @@ import types
 import unittest
 from unittest import mock
 
+import quick
 import test_brain
 from test_brain import chunk
 from test_lookup import ECLIPSE
@@ -192,7 +193,7 @@ class BehindTheScenes(Reads):
 
 
 
-class OnConnect(unittest.IsolatedAsyncioTestCase):
+class OnConnect(quick.Case):
     """A connection, its hello, and the tap that comes with it. The tap used to read ahead at once, before the place
     was known, and the connection again with it: the box read everything twice, 2-3 s each, and the first question
     waited for the second (2026-12-19)."""

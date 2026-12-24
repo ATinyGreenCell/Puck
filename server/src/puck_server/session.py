@@ -364,6 +364,8 @@ TO_AN_ALERT = frozenset({"machine_act", "machine_status", "machine_all", "stand_
 NO_WORDS_LONG_S = 180.0   # ...and while dictating, training or recording on purpose
 NO_WORDS_CLOSE_S = 45.0   # only noise, never a word, for this long: end the session anyway
 UNDO_WINDOW_S = 45.0      # after setting a timer, "cancel that" / "make it ten" mean that timer
+LIGHT_FOR_S = 3600.0      # so long "the lights" are the ones Puck switched last...
+LIGHT_BY_IT_S = 120.0     # ...and "it" or "them", said next
 CORRECTION_WITHIN_S = 180.0   # "no, it's ..." this soon after the model's answer puts that answer right
 GREETING_TOOL_WAIT_S = 1.0  # checking for a ringing timer before greeting (old firmware: no answer)
 JUST_WOKE_S = 12.0        # "the first thing said after the wake word" (or a tap on the watch) lasts at most this long
@@ -941,6 +943,7 @@ class Session:
         self._model_answered_at: float | None = None   # when the model last answered them (a correction follows one)
         self._turn_no = 0   # turns heard with words in them; and the turn each follow-up below was made in:
         self._last_timer_turn = self._protocol_suggested_turn = self._protocol_offer_turn = -9
+        self._light_turn = 0   # (a conversation that begins right after one knows it too: conversation.light)
         self._greeting_text = ""  # what the greeting said (to recognize it leaking into the mic)
         self._woke_at: float | None = None  # the wake word, until the first thing said after it
         self._tapped_at: float | None = None   # ...and the same for a tap to talk on the watch, which has no wake word
@@ -3849,6 +3852,9 @@ class Session:
         if self.conversation.other_papers[1] and self.conversation.last_said.endswith(papers.ANOTHER_ONE) \
                 and commands.is_another_one(text):
             return commands.Command("paper", label="another")
+        if (cmd := self._that_light(text) or
+                ("light" in text.lower() and commands.in_one_breath(text, self._that_light) or None)) is not None:
+            return cmd
         cmd = self._parsed(text)
         if cmd is not None and cmd.kind == "repeat" and open_run is not None and self._protocol_turn \
                 and not self.conversation.unasked:
@@ -3870,6 +3876,24 @@ class Session:
             # (not only what parsed to nothing here: "look it up" with lookups off is Puck's own, declined by the model)
             cmd = self._to_an_alert(text) or self._skill_for(text) or machines_mod.cannot(text)
         return cmd
+
+    def _that_light(self, text: str) -> commands.Command | None:
+        """"Turn off the lights.", "Turn them back on.": those Puck switched last, a machine's or its own. Said right after
+        "Turn on the lights on the OT two", it was answered "I haven't switched anything: say flashlight on, or flashlight
+        off." (2026-12-23). Where Puck has switched none, it is said to somebody in the room."""
+        machine, color, at = self.conversation.light
+        ago = time.monotonic() - at
+        if ago > LIGHT_FOR_S or (asked := commands.switches_a_light(text)) is None:
+            return None
+        way, by_name = asked
+        if not by_name and (ago > LIGHT_BY_IT_S or not self._next_turn(self._light_turn)):
+            return None
+        return commands.Command("machine_act", label=machine, text=f"lights_{way}") if machine else \
+            commands.Command("flashlight", label="off" if way == "off" else color)
+
+    def _switched(self, machine: str, color: str = "") -> None:
+        """A light was, just now."""
+        self.conversation.light, self._light_turn = (machine, color, time.monotonic()), self._turn_no
 
     def _skill_for(self, text: str) -> commands.Command | None:
         """A skill that answers this (skills/), tried only once none of Puck's own commands took it: a skill never takes
@@ -5182,6 +5206,8 @@ class Session:
         elif cmd.kind in ("machine_print", "machine_print_go") and not self.own_key:
             yield PRINT_ONLY_YOURS
         elif cmd.kind.startswith("machine_") or cmd.kind in ("stand_down", "stand_up"):
+            if cmd.kind == "machine_act" and cmd.text.startswith("lights_"):
+                self._switched(cmd.label.lower())
             # (doing: not for a typed question, whose lines are no reply a tap could stop or an alert cut short: ask.py)
             async for line in machines_mod.speak(cmd, show=self._show_reading, offer=self._offer,   # (machines/)
                                                  doing=self._doing if self.busy else None, heard=self._heard,
@@ -5558,6 +5584,7 @@ class Session:
             if status != "ok":
                 yield "That comes with my next update." if status == "unknown" else "Sorry, I couldn't do that."
             else:
+                self._switched("", color if color != "off" else self.conversation.light[1] or "white")
                 # Not said: they can see it, and a light is asked for where it is dark and often where
                 # it is quiet. Only a light that did not come on needs words.
                 yield Quietly({"off": "Flashlight off.", "red": "Red light on."}.get(color, "Flashlight on."))

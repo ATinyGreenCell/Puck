@@ -8,6 +8,7 @@ import unittest
 from puck_server import commands
 from puck_server.commands import Command, _clean, parse, parse_duration_answer
 
+import quick
 import test_realtime
 from test_realtime import ClosableWS, Mic, Recorder
 
@@ -248,7 +249,7 @@ class PuckWS(ClosableWS):
         return {"cancelled": hit}
 
 
-class TimersThroughThePuck(unittest.IsolatedAsyncioTestCase):
+class TimersThroughThePuck(quick.Case):
     """Scripted mic audio through the real Session (loudness stands in for the voice detector)."""
 
     async def asyncSetUp(self):
@@ -402,7 +403,7 @@ class TheWakePhraseInFront(unittest.TestCase):
         self.assertEqual(cmd.kind, "todo_add")
 
 
-class TheWakePhraseThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class TheWakePhraseThroughTheSession(quick.Case):
     async def test_a_buck_sets_the_timer(self):
         from test_realtime import setUpModule as quiet_vad
         quiet_vad()

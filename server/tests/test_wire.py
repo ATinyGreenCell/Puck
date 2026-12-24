@@ -21,6 +21,7 @@ from aiohttp import web
 from fake_block import FakeBlock
 from puck_server.machines import softstick, sticks, stickware, wire
 from puck_server.machines.wire import Address, Gone, Lines, Timeout, WireError, address, connect, knock
+import quick
 from test_nanodrop import Folder
 
 
@@ -171,7 +172,7 @@ class Reaching:
         self.block._talk = talk
 
 
-class FromHere(Reaching, unittest.IsolatedAsyncioTestCase):
+class FromHere(Reaching, quick.Case):
     async def asyncSetUp(self):
         self.block = FakeBlock()
         self.addCleanup(self.block.close)
@@ -187,7 +188,7 @@ class FromHere(Reaching, unittest.IsolatedAsyncioTestCase):
             await self.do(connect, "192.0.2.5:80")
 
 
-class ThroughAStick(Folder, Reaching, unittest.IsolatedAsyncioTestCase):
+class ThroughAStick(Folder, Reaching, quick.Case):
     async def asyncSetUp(self):
         self.block = FakeBlock()
         self.addCleanup(self.block.close)

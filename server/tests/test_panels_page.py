@@ -23,6 +23,7 @@ from pages import Pages
 
 from puck_server import machines, notebook
 from puck_server.machines import Machine, Reading, kinds, nanodrop, panel, sticks
+import quick
 from test_panels import Slow
 
 DO = """
@@ -522,7 +523,7 @@ class OtherReadings(Tab):
         self.assertEqual([p.name for p in f.parent.iterdir() if p.name.startswith(".")], [])
 
 
-class NamesThatCount(unittest.IsolatedAsyncioTestCase):
+class NamesThatCount(quick.Case):
     async def test_the_next_name(self):
         import re
         import subprocess

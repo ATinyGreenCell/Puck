@@ -75,7 +75,7 @@ class Speaking(unittest.TestCase):
                 v.command = [sys.executable, "-c", FAKE % 'say({"samples": 1}, np.ones(1, "<f4").tobytes())']
                 t = time.monotonic()
                 self.assertEqual(v.run(None, PHRASE)[0].tolist(), [-1, -1, -1])
-                self.assertLess(time.monotonic() - t, 1.0)
+                self.assertLess(time.monotonic() - t, 10)   # (not the minute that one of them takes)
                 self.until(lambda: v.worker)
                 self.assertEqual(v.run(None, PHRASE)[0].tolist(), [1])
                 v.close()

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import quick
 import test_brain
 from test_realtime import ClosableWS, setUpModule, tearDownModule  # noqa: F401
 from test_session import FakeCtx
@@ -127,7 +128,7 @@ class OneConversation(unittest.TestCase):
         self.assertIsNot(ctx.conversation_for("sim:1"), ctx.conversation_for("02:00:00:00:00:0b"))
 
 
-class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class ThroughTheSession(quick.Case):
     def said(self, ws):
         return " ".join(o["text"] for _, k, o in ws.sent
                         if k == "json" and o.get("type") == "tts" and o.get("state") == "sentence_start")
@@ -269,7 +270,7 @@ class TheWatchesBatch(unittest.TestCase):
         self.assertIn("they are exercising", bodies.describe_state(log.recent(now)))
 
 
-class OnlyThePuckHasARing(unittest.IsolatedAsyncioTestCase):
+class OnlyThePuckHasARing(quick.Case):
     async def test_the_watch_is_not_asked_for_the_puck_s_memory_ring(self):
         ctx = FakeCtx()
         ctx.settings.memory_ring = True
@@ -335,7 +336,7 @@ class NothingOfABatchIsLost(unittest.TestCase):
         self.assertEqual(bodies.clean_batch([{"t": 10 ** 400, "metric": "heart_rate", "value": 70}]), [])
 
 
-class TheWatchHearsItWasKept(unittest.IsolatedAsyncioTestCase):
+class TheWatchHearsItWasKept(quick.Case):
     async def test_acknowledged_only_once_on_disk(self):
         now = time.time()
         msg = {"type": "body_log", "id": "seg-1", "entries": [{"t": now * 1000, "metric": "heart_rate", "value": 70}]}
@@ -357,7 +358,7 @@ class TheWatchHearsItWasKept(unittest.IsolatedAsyncioTestCase):
             await s.close()
 
 
-class TheWatchIsNotThePuck(unittest.IsolatedAsyncioTestCase):
+class TheWatchIsNotThePuck(quick.Case):
     async def watch(self):
         ctx = FakeCtx()
         ctx.body_log = bodies.BodyLog(None)

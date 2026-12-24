@@ -12,6 +12,7 @@ from puck_server import bigread, commands, meaning, meant, memory, notebook, rec
 from puck_server.commands import Command, parse
 from puck_server.brain import Conversation
 
+import quick
 import test_lookup
 from test_session import FakeCtx, FakeWS
 from puck_server.session import Session
@@ -77,7 +78,7 @@ class TheFile(Scratch, unittest.TestCase):
         self.assertIn("dropped", (self.dir / "state/log.jsonl").read_text())
 
 
-class ByVoice(Scratch, unittest.IsolatedAsyncioTestCase):
+class ByVoice(Scratch, quick.Case):
     def test_the_words(self):
         for text, want in {
             "Remember that my lettuce is in tray 4.": Command("remember", text="My lettuce is in tray 4"),

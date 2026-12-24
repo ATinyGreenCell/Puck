@@ -23,6 +23,7 @@ from puck_server import audio_archive, commands, review, voiceprint  # noqa: E40
 from puck_server import session as session_mod  # noqa: E402
 from puck_server.session import ANYONE_MAY, Session  # noqa: E402
 
+import quick  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
 
 RATE = voiceprint.RATE
@@ -229,7 +230,7 @@ class WithTheModel(unittest.TestCase):
         self.assertLessEqual(len(saved["clips_kept"]), voiceprint.KEPT_CLIPS)
 
 
-class ThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class ThroughTheSession(quick.Case):
     """The gate on the real reply path, with a print that calls every voice a stranger. The log
     lines are pinned to the nightly review's patterns: it is the only record of how often this
     happens, and the only evidence for whether the gate is worth switching on."""
@@ -390,7 +391,7 @@ class WhereTheirVoiceIsKept(unittest.TestCase):
         self.assertEqual([c.name for c in p._clips_worth_learning_from(self.root / "audio")], ["101500-005.0s.wav"])
 
 
-class AVoiceCheckThroughTheSession(unittest.IsolatedAsyncioTestCase):
+class AVoiceCheckThroughTheSession(quick.Case):
     """Someone else says the sentences: kept apart, never answered, and what it came to said at the end."""
 
     def setUp(self):

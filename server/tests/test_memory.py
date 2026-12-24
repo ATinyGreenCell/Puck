@@ -1,7 +1,6 @@
 """A conversation is remembered whole, from the first "Hey Puck" until it ends: what goes along with
 every question, what comes back when it's needed, dictated entries, and server restarts."""
 
-import asyncio
 import json
 import tempfile
 import time
@@ -14,6 +13,7 @@ from puck_server import app as app_mod
 from puck_server import brain, commands, dictation
 from puck_server.brain import Conversation, pop_speech_chunks
 
+import quick
 import test_lookup
 from test_session import FakeCtx, FakeWS
 from puck_server.session import Session
@@ -121,7 +121,7 @@ def conversation_after(c, *exchanges):
     return c
 
 
-class SayThatAgain(unittest.IsolatedAsyncioTestCase):
+class SayThatAgain(quick.Case):
     def test_what_counts_as_asking(self):
         for text in ("Can you repeat that? I didn't hear you.", "Can you repeat that?", "Say that again.", "Repeat that, please.",
                      "What did you say?", "Sorry, what did you just say?", "I didn't catch that.", "Pardon?", "What was that?",
@@ -207,7 +207,7 @@ class InThePrompt(test_lookup.Lookups):
         self.assertNotIn("Earlier in this conversation", self.prompt(message=0))
 
 
-class Entries(unittest.IsolatedAsyncioTestCase):
+class Entries(quick.Case):
     async def test_a_dictated_entry_is_remembered(self):
         ctx = FakeCtx()
         ctx.saved = []
@@ -221,7 +221,7 @@ class Entries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.saved, ["test"])
 
 
-class WhatIsWrittenDown(unittest.IsolatedAsyncioTestCase):
+class WhatIsWrittenDown(quick.Case):
     async def test_the_claude_brain_s_history_can_be_written(self):
         """Its assistant turns hold API blocks, not text: json.dumps raised, every answer became
         "something went wrong", and nothing was ever saved."""
@@ -253,7 +253,7 @@ class WhatIsWrittenDown(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(c.window(with_found=True)), 2)
 
 
-class Restarts(unittest.IsolatedAsyncioTestCase):
+class Restarts(quick.Case):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

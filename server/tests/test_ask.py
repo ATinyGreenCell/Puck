@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
 
+import quick
 from test_session import FakeCtx
 
 from puck_server import ask, commands, memory, notebook, protocols, review, todo
@@ -36,7 +37,7 @@ class Tokens(unittest.TestCase):
         self.assertIsNone(ask.who(f"Bearer {token}"))
 
 
-class Answers(unittest.IsolatedAsyncioTestCase):
+class Answers(quick.Case):
     async def test_a_timer_comes_back_for_the_phone_to_start(self):
         got = await ask.answer(FakeCtx(), "set a timer for 20 minutes for the gel", "phone")
         self.assertEqual(got["timer"], {"seconds": 1200, "label": "gel"})
@@ -173,7 +174,7 @@ class Names(unittest.TestCase):
         self.assertEqual(ask.clean_name("Lab\n12:00:00 INFO puck_server.ask: typed by"), "Lab 12:00:00 INFO puck_server.ask: typed by")
 
 
-class OneAnswerAtATime(unittest.IsolatedAsyncioTestCase):
+class OneAnswerAtATime(quick.Case):
     """The one conversation: a typed question and a voice answer (or two typed ones) never interleave (an audit,
     2026-12-20: [Q1, Q2, A1, A2] had the model read answers under the wrong questions)."""
 
@@ -261,10 +262,9 @@ class OneAnswerAtATime(unittest.IsolatedAsyncioTestCase):
             ctx = FakeCtx(replies=("Typed answer.",), delay=0.05)
             watch = types.SimpleNamespace(conversation=ctx.convo, busy=False, _spec=None)
             ctx.live_sessions = {"watch": watch}
-            t0 = time.monotonic()
             voice = asyncio.ensure_future(self.voice_answer(ctx, watch, stop_half_way))
             got = await ask.answer(ctx, "typed question", "My iPhone")
-            self.assertLess(time.monotonic() - t0, 0.5, "the Shortcut waited for the voice answer to end")
+            self.assertFalse(voice.done(), "the Shortcut waited for the voice answer to end")
             self.assertEqual(got["say"], "Typed answer.")
             await voice
             await ask.settled()
@@ -359,7 +359,7 @@ class OneAnswerAtATime(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await r.json())["say"], ask.BUSY)
 
 
-class TheListeners(unittest.IsolatedAsyncioTestCase):
+class TheListeners(quick.Case):
     """What reaches /puck/ask on either listener: its door, odd headers and charsets, never a server error."""
 
     async def asyncSetUp(self):
@@ -420,7 +420,7 @@ class TheListeners(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"401", line)
 
 
-class TheBodyItNeeds(unittest.IsolatedAsyncioTestCase):
+class TheBodyItNeeds(quick.Case):
     async def test_what_needs_a_screen_a_microphone_or_the_watch_s_sensors(self):
         ctx = FakeCtx()
         ctx.voiceprint = types.SimpleNamespace(available=lambda: True, known=True)
@@ -429,7 +429,7 @@ class TheBodyItNeeds(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got["say"], ask.NEEDS_A_BODY_SAID, asked)
 
 
-class WhatPuckAskedThem(unittest.IsolatedAsyncioTestCase):
+class WhatPuckAskedThem(quick.Case):
     """"Do you mean: My tomatoes are Moneymaker? Say yes, and I'll forget it." -- "Yes" -- "Forgotten.", said the model, and
     it was still kept: each typed request is a conversation of its own, and no question outlived it (2026-12-22)."""
 
@@ -545,7 +545,7 @@ class TheRecordWithAnyName(unittest.TestCase):
         old = logger.level
         logger.setLevel(logging.INFO)
         try:
-            asyncio.run(ask.answer(FakeCtx(replies=("Fifty-eight.",)), "what is the Tm of my primer", "Sam’s iPhone"))
+            quick.run(ask.answer(FakeCtx(replies=("Fifty-eight.",)), "what is the Tm of my primer", "Sam’s iPhone"))
         finally:
             logger.removeHandler(handler)
             logger.setLevel(old)

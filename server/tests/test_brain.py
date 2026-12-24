@@ -12,6 +12,8 @@ from puck_server import quickparse, tiiny_brain
 from puck_server.brain import Conversation
 from puck_server.tiiny_brain import MORE, TiinyBrain, check_extraction
 
+import quick
+
 
 def chunk(text, done=False, reason=None, thinking=False):
     obj = {"message": {"role": "assistant", **({"thinking": text} if thinking else {"content": text})}, "done": done}
@@ -45,7 +47,7 @@ class FakeBridge:
         return resp
 
 
-class Brain(unittest.IsolatedAsyncioTestCase):
+class Brain(quick.Case):
     async def asyncSetUp(self):
         self.bridge = FakeBridge()
         app = web.Application()

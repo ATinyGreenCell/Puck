@@ -18,7 +18,7 @@ changes, so there is nothing to restart.
 import logging
 from pathlib import Path
 
-from . import notebook
+from . import notebook, record
 
 log = logging.getLogger(__name__)
 
@@ -37,11 +37,10 @@ def read() -> str:
     """The file's text, capped, or "" if there isn't one. Re-read whenever the file changes."""
     global _cached
     try:
-        stat = path().stat()
+        key = record.looks(path())
     except OSError:
         _cached = None
         return ""
-    key = (stat.st_mtime_ns, stat.st_size)
     if _cached is not None and _cached[0] == key:
         return _cached[1]
     try:

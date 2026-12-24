@@ -64,7 +64,7 @@ import logging
 import time
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1312,9 +1312,10 @@ class _NanoDrop:
         import asyncio
         return await asyncio.to_thread(self._status, m)
 
-    def _act(self, m: Machine, action: str) -> Reading:
+    def _act(self, m: Machine, action: str, sample: str = "") -> Reading:
         """Out loud. The instrument is one job's at a time, a voice's or the dashboard's (panel.py)."""
-        return panel.now(m, panel.Job(m.id, action, LABELS[action]), lambda job: self.do(m, ASKED[action], job))
+        return panel.now(m, panel.Job(m.id, action, LABELS[action]),
+                         lambda job: self.do(m, replace(ASKED[action], sample=sample), job))
 
     def do(self, m: Machine, ask: Ask, job: "panel.Job") -> Reading:
         """Does it, start to end. The job is begun already, and is ended by whoever began it."""
@@ -1751,23 +1752,36 @@ class _NanoDrop:
                 "base_nm": r.base_nm, "r280": r.r280, "give_or_take": None if r.give is None else round(r.give, 4),
                 "peaks": [round(p) for p in r.peaks], "rows": assays.rows(r)}
 
-    async def act(self, m: Machine, secret: dict, action: str) -> Reading:
+    async def act(self, m: Machine, secret: dict, action: str, sample: str = "") -> Reading:
         import asyncio
-        return await asyncio.to_thread(self._act, m, action)
+        return await asyncio.to_thread(self._act, m, action, sample)
 
 
 NANODROP = _NanoDrop()
+
+
+# What is asked to be measured, as it is said at the bench with the arm down on it: "it", "the next one", "my DNA", "sample",
+# "RNA sample three". (Until 2026-12-24 "Measure sample." went to the language model, which can measure nothing: only "the
+# sample" was known.) A sample said with its number or its letter is kept under that, in the notebook too.
+_ONE = r"(?:(?:the |my |this |that |a |an |another |(?:one|1) more )?(?:next |new |same |other )?)"
+_SAMPLE = r"samples?(?: (?:number |no\.? ?)?(?P<called>\d{1,4} ?[a-z]?|to|too|for|[a-z] ?\d{0,4}))?"
+_MEASURED = [(rf"measure(?: it| this| that| {_ONE}(?:one|1)| (?:the |its )?concentration)?", "measure")] + [
+    (rf"measure {_ONE}{form}", action) for what, action in (
+        (r"(?:ds ?dna|double[- ]stranded dna|dna)", "measure"), ("rna", "measure_rna"),
+        (r"(?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"))
+    for form in (rf"(?:{what} ){'?' if action == 'measure' else ''}{_SAMPLE}", rf"{what}(?: concentration)?")] + [
+    (rf"measure (?:it|this|that|{_ONE}{_SAMPLE}) as rna", "measure_rna"),
+    (rf"measure (?:it|this|that|{_ONE}{_SAMPLE}) as (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna")]
 
 
 def _forms(name: str) -> list[tuple[str, str]]:
     n = rf"(?:the |my )?{name}(?:'s|s|')?"
     on = rf"(?:on|with|using) {n}"
     return [(rf"blank {n}|blank (?:it |the sample |this )?{on}|{n} blank|take a blank {on}", "blank"),
-            (rf"measure {n}|measure (?:the |my |this )?(?:sample |dna |ds ?dna |double[- ]stranded dna )?{on}|"
-             rf"{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
-            (rf"measure (?:the |my |this )?rna {on}|{n} measure rna", "measure_rna"),
-            (rf"measure (?:the |my |this )?(?:ss ?dna|single[- ]stranded dna) {on}|"
-             rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"),
+            (rf"measure {n}|{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
+            *((rf"(?:{form}) {on}", action) for form, action in _MEASURED),
+            (rf"{n} measure rna", "measure_rna"),
+            (rf"{n} measure (?:ss ?dna|single[- ]stranded dna)", "measure_ssdna"),
             (rf"(?:is|are) {n} clean|(?:check|see|test) (?:if |whether )?{n} is clean|{n} clean check|"
              rf"clean check {on}|(?:check|test) (?:the )?pedestals? {on}", "clean")]
 
@@ -1780,10 +1794,7 @@ KINDS = (Kind(
     forms=_forms, its_words=r"\bblank|\bmeasur",
     # (without a name: a NanoDrop, its arm down on the sample, both hands busy)
     bare=((r"blank|blank it|take a blank|blank (?:the )?nano ?drop", "blank"),
-          (r"measure|measure (?:it|this|that|the sample|my sample|dna|ds ?dna|double[- ]stranded dna)|"
-           r"measure (?:the |my )?(?:dna|ds ?dna) (?:sample|concentration)", "measure"),
-          (r"measure (?:the |my )?rna(?: sample| concentration)?|measure it as rna", "measure_rna"),
-          (r"measure (?:the |my )?(?:ss ?dna|single[- ]stranded dna)(?: sample)?", "measure_ssdna"),
+          *_MEASURED,
           (r"clean check|check (?:if |whether )?(?:it'?s? |the pedestals? (?:is |are )?)?clean|"
            r"is (?:it|the pedestal) clean|did i get it clean|check the pedestals?", "clean"),
           (r"(?:stop|cancel|abort) (?:the |this |that )?(?:measurement|measuring|blank|blanking|flashing)", "cancel")),
