@@ -195,17 +195,29 @@ class Reagents(Case):
 
     def test_several_reagents_are_asked_about(self):
         for text, ask in [
-            ("How much IPTG for 10 mL of 100 mM in sodium chloride buffer?", "Which reagent is it: IPTG or sodium chloride?"),
-            ("How much glucose do I need for 100 mL of 1 M in potassium phosphate dibasic buffer?",
-             "Which reagent is it: glucose or potassium phosphate dibasic?"),
-            ("How much sucrose do I need for 100 mL of 1 M dissolved in tris hydrochloride?",
-             "Which reagent is it: sucrose or Tris?"),
+            ("How much sucrose or glucose for 100 mL of 1 M?", "Which reagent is it: sucrose or glucose?"),
             ("What's the molarity of 5 g of sucrose in 100 mL of tris hydrochloride buffer?",
              "Which reagent is it: sucrose or Tris?"),
         ]:
             with self.subTest(text=text):
                 self.assertIsNone(spoken(text))
                 self.assertEqual(quickparse.form_question(text), ask)
+
+    def test_but_what_it_is_dissolved_in_is_the_solvent(self):
+        """A hormone stock goes into a drop of sodium hydroxide, a salt into a buffer: the reagent asked for is the
+        one weighed, and until 2026-12-25 each of these asked which of the two it was about."""
+        self.says([
+            ("How much IPTG for 10 mL of 100 mM in sodium chloride buffer?",
+             "Weigh out 238 milligrams, using 238.3 grams per mole for IPTG."),
+            ("How much sucrose do I need for 100 mL of 1 M dissolved in tris hydrochloride?",
+             "Weigh out 34.2 grams, using 342.3 grams per mole for sucrose."),
+            ("How much kinetin do I need for 10 mL of 10 mM in NaOH?",
+             "Weigh out 21.5 milligrams, using 215.21 grams per mole for kinetin."),
+        ])
+        # ...and where the form is in doubt, that is the only thing left to ask.
+        self.assertEqual(quickparse.form_question("How much glucose do I need for 100 mL of 1 M in potassium "
+                                                  "phosphate dibasic buffer?"),
+                         "Which glucose is it: anhydrous or monohydrate? It's on the bottle.")
 
 
 class Forms(Case):
@@ -442,9 +454,10 @@ class Conversations(quick.Case):
                          ["Weigh out 20.3 grams, using 203.3 grams per mole for magnesium chloride hexahydrate."])
 
     async def test_which_reagent_then_which_form(self):
+        # What it is dissolved in is the solvent, so the only question left is the form (2026-12-25): this asked
+        # which of the two reagents it was about first, and "Glucose." was the answer to that.
         self.assertEqual(await self.ask("How much glucose for 100 mL of 1 M in sodium chloride?"),
-                         ["Which reagent is it: glucose or sodium chloride?"])
-        self.assertEqual(await self.ask("Glucose."), ["Which glucose is it: anhydrous or monohydrate? It's on the bottle."])
+                         ["Which glucose is it: anhydrous or monohydrate? It's on the bottle."])
         self.assertEqual(await self.ask("Monohydrate."),
                          ["Weigh out 19.8 grams, using 198.17 grams per mole for glucose monohydrate."])
         self.assertEqual(self.bridge.requests, [], "the model is never asked")

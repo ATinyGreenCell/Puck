@@ -204,6 +204,61 @@ class Brain(quick.Case):
                                 "Check which is on your bottle."])
         self.assertEqual(self.bridge.requests, [])
 
+    async def test_an_exact_answer_is_stood_by_when_they_ask_it_to_be_checked(self):
+        # Asked to check its own arithmetic, the model said "I made a mistake. Let me redo that properly" and then
+        # answered another question of ten minutes before (a replay of 2026-12-17, run 2026-12-25).
+        said = await self.ask("How much mannitol do I need for half a liter of 0.2 molar?")
+        self.assertEqual(said, ["Weigh out 18.2 grams, using 182.17 grams per mole for mannitol."])
+        self.bridge.requests.clear()
+        for again in ("Double check that.", "Are you quite sure?", "Is that right?"):
+            said = await self.ask(again)
+            self.assertEqual(said, ["Same answer, from my calculator. Weigh out 18.2 grams, "
+                                    "using 182.17 grams per mole for mannitol."], again)
+            self.assertEqual(self.bridge.requests, [], f"the model is never asked ({again})")
+
+    async def test_the_tables_answers_are_stood_by_too(self):
+        said = await self.ask("What's the molar mass of mannitol?")
+        self.assertEqual(said, ["Mannitol is 182.17 grams per mole."])
+        said = await self.ask("Are you sure?")
+        self.assertEqual(said, ["Same answer, from the chemistry table. Mannitol is 182.17 grams per mole."])
+        self.assertEqual(self.bridge.requests, [])
+
+    async def test_a_conversion_is_not_called_the_chemistry_table(self):
+        await self.ask("What's 5 parts per million in milligrams per liter?")
+        said = await self.ask("Are you sure?")
+        self.assertTrue(said[0].startswith("Same answer, from the definition of the units. 5 parts per million"), said)
+
+    async def test_but_the_model_still_answers_for_what_it_said_itself(self):
+        self.bridge.lines = [chunk("Friable callus is crumbly. "), chunk("", True, "stop")]
+        await self.ask("What does friable mean?")
+        self.bridge.lines = [chunk("Yes, that's right: it crumbles under a spatula. "), chunk("", True, "stop")]
+        self.bridge.requests.clear()
+        said = await self.ask("Are you sure?")
+        self.assertEqual(said, ["Yes, that's right: it crumbles under a spatula."])
+        self.assertTrue(self.bridge.requests, "a question of the model's own is checked by the model")
+
+    async def test_a_conversion_is_worked_out_here(self):
+        # "What's 5 ppm in mg/L?" went to a web search, and the model's own answer for it was wrong (convert.py).
+        said = await self.ask("What's 5 parts per million in milligrams per liter?")
+        self.assertEqual(len(said), 1)
+        self.assertIn("5 parts per million is 5 milligrams per liter.", said[0])
+        self.assertEqual(self.bridge.requests, [], "the model is never asked for a conversion")
+
+    async def test_a_conversion_can_be_asked_again_in_another_unit(self):
+        # "And in micromolar for 2,4-D?" reached a calculator, which asked for a mass and a volume nobody had said.
+        await self.ask("What's 5 parts per million in milligrams per liter?")
+        self.bridge.requests.clear()
+        said = await self.ask("And in micromolar for 2,4-D?")
+        self.assertIn("5 milligrams per liter is 22.62 micromolar, at 221.04 grams per mole.", said[0])
+        self.assertEqual(self.bridge.requests, [])
+        # ...and again from that one, which is now what was last converted.
+        self.assertIn("22.62 micromolar is 0.02262 millimolar.", (await self.ask("What about in millimolar?"))[0])
+
+    async def test_but_not_every_in_something_is_that_question(self):
+        self.bridge.lines = [chunk("The hood is fine for that. "), chunk("", True, "stop")]
+        await self.ask("What's 5 parts per million in milligrams per liter?")
+        self.assertEqual(await self.ask("What about in the hood?"), ["The hood is fine for that."])
+
     async def test_unreadable_molarity_is_asked_for_then_calculated(self):
         said = await self.ask("What's the molarity of 6 grams of unobtainium per liter?")
         self.assertEqual(said, [quickparse.WEIGHT_ASK])      # (the mass and the volume were said)

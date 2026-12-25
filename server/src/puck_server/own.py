@@ -221,7 +221,9 @@ def _said(text: str) -> set[str]:
 
 def subject(query: str) -> str:
     """What a question about their own things is about: "what do my notes say about the column?" -> "column"."""
-    return " ".join(w for w in without_when(query).split() if _said(w) - _OF_COURSE).strip(" ,.:;!?")
+    # The same words `says_what_about` leaves out: "tell me more about the silica" was searched for as "more silica".
+    return " ".join(w for w in without_when(query).split()
+                    if _said(w) - _OF_COURSE - _JUST_ASKING - _WHEN).strip(" ,.:;!?")
 
 
 def _words(query: str) -> set[str]:
@@ -243,7 +245,16 @@ _POINTS_BACK = re.compile(r"\b(?:that|those|it|its|this|these|them|they|their)\b
 # Words that are part of asking, not part of the subject, beyond _OF_COURSE: without these, "search our
 # conversations" looked as though its subject was the word "our" and was searched for literally.
 _JUST_ASKING = {"our", "through", "try", "again", "instead", "then", "too", "back", "there", "here", "also",
-                "quickly", "maybe", "bit", "see"}
+                "quickly", "maybe", "bit", "see",
+                # Asking for the rest of what Puck was saying names no subject at all: after "There's more. Say go
+                # on", a bare "Go on." was taken for a question of its own, their notebook searched for the words
+                # "go on", and the answer was a callus entry from another day (a replay of 2026-12-17, run 2026-12-25).
+                "go", "going", "goes", "on", "ahead", "more", "else"}
+# ...and these as well, for whether the question names a subject at all. Not for what to search for: "the deeper
+# wells" and "the elaborate protocol" are things of theirs, and dropping those words widened a search to nothing
+# (found in review, 2026-12-25).
+_NOTHING_BUT_ASKING = _JUST_ASKING | {"continue", "keep", "carry", "deeper", "elaborate", "expand", "further",
+                                      "rest", "yeah", "yes", "sure", "okay", "ok"}
 
 
 def says_what_about(question: str) -> bool:
@@ -253,7 +264,7 @@ def says_what_about(question: str) -> bool:
     conversation can say what they mean."""
     if _POINTS_BACK.search(question):
         return False
-    return bool(_said(question) - _OF_COURSE - _WHEN - _JUST_ASKING)
+    return bool(_said(question) - _OF_COURSE - _WHEN - _NOTHING_BUT_ASKING)
 
 
 def on_subject(pages: list[Page], query: str) -> list[Page]:

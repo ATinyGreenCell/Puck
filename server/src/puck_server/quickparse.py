@@ -321,7 +321,9 @@ def _stray(t: str, used: list[tuple[int, int]]) -> bool:
     """A number the calculation wouldn't use: then it isn't the calculation they asked for."""
     if _NUMBER_IN_WORDS.search(t):
         return True
-    spans = list(used) + (molar_masses.waters(t) if "h2o" in t else [])     # "MgCl2 6H2O"
+    # A digit inside a reagent's name is part of the name, not a number of theirs: "2,4-D" and "GA3" made every
+    # calculation they were in look like one with a stray number in it (2026-12-25). ("MgCl2 6H2O": its waters too.)
+    spans = list(used) + molar_masses.name_spans(t) + (molar_masses.waters(t) if "h2o" in t else [])
     for pattern in _ALLOWED_NUMBERS:
         spans += [m.span(1) for m in pattern.finditer(t)]
     return any(not any(a <= m.start() < b for a, b in spans) for m in _NUM.finditer(t))
@@ -334,8 +336,17 @@ _ON_TOP = re.compile(
 
 
 def _unreadable(t: str) -> bool:
-    """Numbers that can't be read safely: '0,5' (a decimal comma?), '1 point 5', '10 percent extra'."""
-    return bool(re.search(r"\d,\d|\d\s+point\b|\bpoint\s+(?:oh?\s+)*\d", t) or _ON_TOP.search(t))
+    """Numbers that can't be read safely: '0,5' (a decimal comma?), '1 point 5', '10 percent extra'.
+
+    A comma between digits inside a reagent's own name is part of the name: "How much 2,4-D do I weigh for 500 mL of
+    5 micromolar?" was refused as unreadable and went to the model, while "two four D" was weighed (2026-12-25)."""
+    if re.search(r"\d\s+point\b|\bpoint\s+(?:oh?\s+)*\d", t) or _ON_TOP.search(t):
+        return True
+    commas = [m for m in re.finditer(r"\d,\d", t)]
+    if not commas:
+        return False
+    names = molar_masses.name_spans(t)
+    return any(not any(a <= m.start() and m.end() <= b for a, b in names) for m in commas)
 
 
 def _sentence_before(t: str, i: int) -> str:
@@ -878,6 +889,11 @@ def parse_dilution(text: str) -> dict | None:
     if parts is None:
         return None
     t, qs, vol, factor = parts
+    # A strength that belongs to what something is dissolved in is not a stock of theirs: "How much 2,4-D for 500 mL
+    # of 5 micromolar in 1 M potassium hydroxide?" was answered "Use 2.5 microliters of stock, plus 500 milliliters of
+    # diluent", and there is no stock -- they weigh 0.55 mg into a drop of the base (found in review, 2026-12-25).
+    if (solvents := molar_masses.solvent_spans(t)):
+        qs = [q for q in qs if not any(a <= q.start < b for a, b in solvents)]
     # Not parts per million: labcalc works in molar, mass per volume, fold and percent, and a ppm
     # dilution reached it only to be told the units weren't caught, every time it was said (2026-12-17).
     concs = [q for q in qs if q.family.startswith("conc") and q.family != "conc_ppm"]
@@ -1017,9 +1033,12 @@ def parse_mass(text: str, *, reagent: molar_masses.Reagent | None = None, mw: fl
         return None
     span = span or (-1, -1)
     qs = [q for q in _quantities(t) if not (span[0] <= q.start < span[1])]
-    concs = [q for q in qs if q.family == "conc"]
-    vols = [q for q in qs if q.family == "vol"]
-    if len(concs) != 1 or len(vols) != 1 or len(qs) != 2:
+    # What they are dissolving it in may carry a strength of its own ("in 1 M potassium hydroxide"), and that is
+    # neither the strength they want nor a stray number: it is the vehicle's (molar_masses.solvent_spans).
+    theirs = [q for q in qs if not any(a <= q.start < b for a, b in molar_masses.solvent_spans(t))]
+    concs = [q for q in theirs if q.family == "conc"]
+    vols = [q for q in theirs if q.family == "vol"]
+    if len(concs) != 1 or len(vols) != 1 or len(theirs) != 2:
         return None
     if _stray(t, [(q.start, q.end) for q in qs] + [span]):
         return None
@@ -1465,6 +1484,31 @@ LIGHTEST = 17       # g/mol, ammonia: less than that is "one second" or "give me
 _WAIT = re.compile(
     r"(?:(?:ok|okay|sure|um|uh|just|wait|hold on|hang on|give me)\W+)*(?:(?:one|a|1)\W(?:second|sec|moment|minute)|"
     r"wait|hold on|hang on|(?:let me|i'll) (?:go )?(?:check|look|see|find|get|grab)\b.{0,40})[.!, ]*", re.I)
+
+
+# "Double check that.", "Are you sure?", "Is that right?": asking for the last answer to be gone over again, and
+# nothing else. Where that answer came from a calculator or a table, there is nothing to go over: Puck says it again
+# and where it is from. The model, asked, said "I made a mistake. Let me redo that properly" and then worked out a
+# different question's answer (a replay of 2026-12-17, run 2026-12-25).
+_CHECK_IT = re.compile(
+    r"^\W*(?:(?:can|could|would|will) you |please |and |so |but |ok(?:ay)? |hey )*"
+    r"(?:(?:double|triple)[- ]?check(?: that| this| it| again| your (?:answer|math|maths|work|number))?"
+    r"|check (?:that|this|it|your (?:answer|math|maths|work|number))(?: again)?"
+    r"|are you (?:really |quite |absolutely )?(?:sure|certain|positive)"
+    r"(?: about (?:that|this|it))?(?: that(?:'s| is| was)? (?:right|correct|true|accurate))?"
+    r"|is that (?:really )?(?:right|correct|true|accurate)"
+    r"|was that (?:right|correct)"
+    r"|you'?re (?:sure|certain)"
+    r"|(?:run|work) (?:that|it) (?:out )?again"
+    r"|(?:do|work) (?:that|it|the math|the maths) again)"
+    r"(?: (?:that|this|it|your )?(?:answer|number|math|maths|sum|figure|result|calculation))?"
+    r"(?: (?:is|was) (?:right|correct|accurate|true))?"
+    r"[\s,.!?]*(?:for me|please|puck|though|again|right)?[\s,.!?]*$", re.I)
+
+
+def asks_to_check(text: str) -> bool:
+    """Whether they ask for the last answer to be gone over again, and nothing more."""
+    return bool(_CHECK_IT.match(sane(text)))
 
 
 def another_question(answer: str) -> bool:

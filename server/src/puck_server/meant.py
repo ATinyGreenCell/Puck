@@ -245,13 +245,22 @@ _ABOUT_PUCK = re.compile(r"\b(?:you|you'?re|your|yours|yourself|puck|pucks)\b", 
 # ...except these, which nothing else at this bench is: Puck's own parts, and what it is asked for.
 _ITS_OWN = re.compile(r"\b(?:wi[- ]?fi|firmware|puck ?os|flashlight|blackout|context window|"
                       r"what time is it|what'?s the time|the date|weather|forecast|humou?r setting|"
+                      # Measured on the box 2026-12-25: without these words the gate held back "How's the battery?"
+                      # (0.64 for the battery, 0.42 for anything else), "Is it raining?" (0.69), "What's it like
+                      # outside?" (0.66) and "How's the signal?" (0.74), and each went to the model, which has no
+                      # battery meter and no weather. What should not be caught stays under the bar anyway: a gel
+                      # outside the fridge is 0.35, and the battery on their shaker 0.49.
+                      r"battery|charge (?:left|is|remaining)|how much charge|the signal|signal strength|"
+                      r"outside|rain(?:ing)?|"
                       r"language model|parakeet|kokoro|qwen|cohere|"
                       r"screen|display|voice|whisper(?:ing)? mode|volume|brightness|mic|mike|microphone|gain|noise|"
                       r"speed|the pace|how loud|"
                       r"(?:my|the) (?:last |latest |first )?(?:note|notes|entry|notebook))\b", re.I)
 # A command said as an order, with nothing in it about Puck at all: "talk slowly", "louder",
 # "dim the screen", "flashlight on", "blackout mode". Short, and starting with something Puck does.
-_ORDER = re.compile(r"^(?:talk|speak|whisper|slow down|speed up|louder|quieter|softer|dim|brighten|darken|lighten|"
+# ("turn"/"switch": "Turn off the lights." parsed as nothing and went to the model, which said to say "flashlight
+# on" -- 2026-12-22. What is offered still has to parse, and a change is only ever offered, never done.)
+_ORDER = re.compile(r"^(?:turn|switch|talk|speak|whisper|slow down|speed up|louder|quieter|softer|dim|brighten|darken|lighten|"
                     r"calibrate|flashlight|light|blackout|normal mode|double|halve|mute|be quiet|"
                     r"be (?:more|less|much|a bit|a little|funnier|nicer|blunter|serious)|"
                     r"read (?:my|the) (?:last )?(?:note|entry)|take (?:a|the) (?:lab )?note)\b", re.I)
@@ -260,7 +269,13 @@ _ORDER = re.compile(r"^(?:talk|speak|whisper|slow down|speed up|louder|quieter|s
 _WANTS_TALK = re.compile(r"\b(?:say something|says something|demo|read something|describe something|"
                          r"tell me something)\b", re.I)
 # Their instruments, their samples, their rooms: never this module's business, however it is worded.
+# ("turn"/"switch" let short orders through the gate, so every instrument that can be turned on or off has to be
+# here by name: "Turn the vacuum down" was offered Puck's own volume, quieter -- found in review, 2026-12-25.)
 _THEIRS = re.compile(r"\b(?:incubator|autoclave|centrifuge|shaker|hood|fridge|freezer|gel|plate|dish|"
+                     r"stir(?:rer|ring)?|stir plate|hot ?plate|water ?bath|vacuum|pump|compressor|lamp|bulb|"
+                     r"u\.?v\.?|laminar|flow bench|balance|scale|oven|furnace|chamber|greenhouse|growth room|"
+                     r"nitrogen|n2|argon|helium|gas|tank|valve|regulator|gun|nano ?drop|spec(?:trophotometer)?|"
+                     r"thermocycler|pcr machine|microscope|rotator|rocker|vortex|sonicator|chiller|"
                      r"flask|tube|well|culture|buffer|medium|media|agar|sample|plasmid|primer|dna|rna|"
                      r"pcr|reagent|hygromycin|explant|callus|"
                      r"embryo|leaf|leaves|experiment|protocol|notebook entry)\b", re.I)

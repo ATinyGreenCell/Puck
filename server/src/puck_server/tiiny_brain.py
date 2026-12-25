@@ -22,7 +22,7 @@ from datetime import date
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
 
-from . import beside, boxcheck, modelapi, commands, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing, trace
+from . import beside, boxcheck, modelapi, commands, convert, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing, trace
 from . import talking
 from .brain import Conversation, pop_speech_chunks, text_of, without_theirs
 from .personality import DEFAULT_MANNER
@@ -294,7 +294,8 @@ from by name, not web address, like "It's 72 degrees Celsius, according to NEB."
 something, such as the primers, the strain or the size, say how instead of giving one number. Give a \
 recipe's final volume. Say what a paper found, not only that there is one. Write numbers, dates and codes \
 as digits. If the results don't answer it, say you couldn't find it. If they don't bear out what the \
-question takes for granted, say that plainly instead of explaining why it is so."""
+question takes for granted, say that plainly instead of explaining why it is so. If the results are plainly about a \
+word that sounds like one they said, say that word and ask whether that is the one they meant."""
 
 # Which calculator a question needs, judged from its words, for questions the instant parsers
 # couldn't read on their own. Checked on normalized text (number words -> digits).
@@ -1591,6 +1592,43 @@ class TiinyBrain:
             return None
         return quickparse.just_a_sequence(user_text)
 
+    def _converted_again(self, convo: Conversation, user_text: str) -> str | None:
+        """"And in micromolar for 2,4-D?", right after a conversion: the same amount, in the unit they now ask for.
+
+        Without this the sentence reached a calculator, which asked for a mass and a volume nobody had mentioned
+        (a trial on the box, 2026-12-25)."""
+        said = convo.settled()
+        last = said[-1] if said and said[-1].get("role") == "assistant" else None
+        if last is None or not last.get("converted"):
+            return None
+        if not (put := convert.again(user_text, *last["converted"])):
+            return None
+        return self._remember(convo, user_text, put, from_here="the definition of the units",
+                              converted=convert.amount_of(put))
+
+    def _check_again(self, convo: Conversation, user_text: str) -> str | None:
+        """"Double check that.", after something Puck worked out itself: the same answer, and where it came from.
+
+        An exact answer has nothing for the model to go over, and asked to, it goes over something else: after "What's
+        5.43 divided by 2?" -- "That's 2.715." -- a trial on the box answered "Double check that answer." with "I made
+        a mistake. Let me redo that properly", and then the amounts of a question from ten minutes before (a replay of
+        2026-12-17, run 2026-12-25). What a page or the model said is not this: that is gone over as ever."""
+        if not quickparse.asks_to_check(user_text):
+            return None
+        said = convo.settled()
+        last = said[-1] if said and said[-1].get("role") == "assistant" else None
+        if last is None or not any(k in last for k in ("calc", "weighed", "from_here")):
+            return None
+        # Asked twice, it says the same thing twice, not "same answer, from my calculator: same answer, from..."
+        answer = text_of(last.get("stood_by") or last["content"]).strip()
+        if not answer or answer.endswith("?"):   # (a question back of its own: there is no answer to stand by)
+            return None
+        where = "my calculator" if "calc" in last or "weighed" in last else last["from_here"]
+        log.info("asked to check an answer of %s: saying it again", where)
+        marks = {k: last[k] for k in ("calc", "weighed", "from_here", "converted") if k in last}
+        # (not lowercased: an answer can begin with a reagent's name, and "kinetin is 215.21" is not how it is written)
+        return self._remember(convo, user_text, f"Same answer, from {where}. {answer}", stood_by=answer, **marks)
+
     def _once_more(self, convo: Conversation, user_text: str, t0: float) -> str | None:
         """"And for a liter?", after something that was worked out here: that again, for a liter, and it says so."""
         said = convo.settled()
@@ -1622,13 +1660,15 @@ class TiinyBrain:
                 yield self._remember(convo, user_text, follow)
                 return
             found = follow
-            if found is None and (answer := self._put_in(convo, user_text, t0) or self._once_more(convo, user_text, t0)):
+            if found is None and (answer := self._put_in(convo, user_text, t0) or self._once_more(convo, user_text, t0)
+                                  or self._check_again(convo, user_text)
+                                  or self._converted_again(convo, user_text)):
                 yield answer
                 return
         if found is None and (known := molar_masses.describe(user_text) or (
                 asked := self._still_answering(convo, user_text)) and quickparse.asks_for_a_constant(asked) == "mw" and
                 molar_masses.describe(f"{asked.rstrip(' ?.!')} of {user_text}")):   # "...of what?" "Kinetin."
-            yield self._remember(convo, user_text, known)  # from the table, not the model's memory
+            yield self._remember(convo, user_text, known, from_here="the chemistry table")  # not the model's memory
             return
         # How and why something works: the model's weakest ground, and it does not know it (commands
         # .asks_mechanism). A strength from memory already goes to the web; so does a mechanism.
@@ -1651,7 +1691,7 @@ class TiinyBrain:
             return
         if found is None and (element := elements.answer(user_text)):
             log.info("elements: %s", element)   # an element, or a formula weighed from the table
-            yield self._remember(convo, user_text, element)
+            yield self._remember(convo, user_text, element, from_here="the periodic table")
             return
         if found is None and (weighed := weighing.answer(user_text, convo.settled())):
             log.info("weighing: %s", weighed)   # several reagents, or pieces from the last few turns
@@ -1659,7 +1699,7 @@ class TiinyBrain:
             return
         if found is None and (read_back := density.answer(user_text)):
             log.info("density: %s", read_back)   # a weighed millilitre, read back as a strength
-            yield self._remember(convo, user_text, read_back)
+            yield self._remember(convo, user_text, read_back, from_here="the density table")
             return
         if found is None:
             ask = quickparse.form_question(user_text) or \
@@ -1667,6 +1707,14 @@ class TiinyBrain:
             if ask:  # a calculation it can't do yet: ask for what's missing, never let the model guess
                 yield self._remember(convo, user_text, ask)
                 return
+        if found is None and (put := convert.answer(user_text)):
+            # The same amount in other units, worked out here, exactly: "What's 5 ppm in mg/L?" was sent to a web
+            # search, and in a trial on the box the model multiplied it by a molar mass (convert.py, 2026-12-25).
+            # Last of the calculators, so that everything they own -- what to weigh, how to dilute, what is missing
+            # from either -- is asked and answered as before, and this only takes what none of them wanted.
+            yield self._remember(convo, user_text, put, from_here="the definition of the units",
+                                 converted=convert.amount_of(put))
+            return
         if found:
             yield self._calc(convo, user_text, *found, t0)
             return

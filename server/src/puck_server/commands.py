@@ -200,6 +200,11 @@ _NOT_A_STUTTER = frozenset(
     "thousand point oh a half quarter had that very so bye night no yes now then more less out up down "
     "long way far much many well right left".split())
 _STUTTER = re.compile(r"\b([^\W\d]{1,12})\b[\s,]+\1\b(?![\'\u2019\w])", re.I)
+# "how loud's my voice", "how far's the shaker": after "how", an adjective's "'s" can only be an "is" the recognizer
+# wrote short. Anywhere else it may be a possessive or a name -- "Long's protocol", "the cold's getting to the plates"
+# -- and rewriting those put "cold is done" on a timer they had named "the cold's done" (found in review, 2026-12-25).
+_IS_SAID_SHORT = re.compile(r"\bhow (loud|quiet|soft|noisy|bright|dark|dim|fast|slow|far|long|big|small|hot|cold|warm|"
+                            r"full|empty|old|new|close|deep|high|low|strong|weak|clear)'s\b", re.I)
 
 
 # A length of time written in one piece, "one-and-a-half hours", "a two-and-a-half minute timer": with its hyphens in, it was
@@ -228,6 +233,10 @@ def _clean(text: str) -> str:
             break
         text = said_twice
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    # An adjective owns nothing, so its "'s" is an "is" the recognizer wrote short: "How loud's my voice?" fell
+    # through to the model, which answered for Puck (a replay of their own sentences, 2026-12-25). Only these words:
+    # a noun's "'s" is a possessive ("the puck's volume"), and taking that apart would break what reads it.
+    text = _IS_SAID_SHORT.sub(r"how \1 is", text)
     # (?<!\d): without it \d+ starts again at every digit of a long number, and a recognizer makes those
     # out of noise -- 16,000 digits took 1.1 s here, on the thread that also carries the voice (2026-12-17).
     text = re.sub(r"(?<!\d)(\d+)\s+(?:and\s+)?1/2\b", r"\1.5", text)   # "2 1/2 minutes"
@@ -1823,7 +1832,10 @@ _ASKED_NICELY = re.compile(r"^" + _LOOKUP_LEAD, re.I)
 # lane?". The model answered these with a number of its own, where their notes have another (an audit, 2026-12-22).
 _WHICH_NUMBER = re.compile(
     r"\b(?:what|which)\b(?: [\w'-]+){0,4}? (?:pressures?|psi|vacuum|inches|volume|amount|dose|mass|weight|settings?|"
-    r"number|size|length|percent(?:age)?|concentration|strength|temperature|speed)\b|"
+    r"number|size|length|percent(?:age)?|concentration|strength|temperature|speed|"
+    # "What are the ranges of TDZ, 2,4-D, BAP and NAA?" was answered "It depends on the species, but a few papers
+    # give useful starting points." and nothing else, because a range was not a number to this list (2026-12-25).
+    r"ranges?|ratios?|levels?|molarity|dilutions?)\b|"
     r"\bhow (?:much|many|far|long|high|hard|strong|deep|low|hot|fast)\b|\bwhat'?s (?:my|our)\b", re.I)
 _ASK_OF_BEFORE = re.compile(r"\b(?:did|have|had|was|were) (?:i|we)\b", re.I)
 _ASK_OF_THEIRS = re.compile(r"\b(?:i|we|my|our)\b", re.I)
@@ -1831,12 +1843,18 @@ _FOR_ADVICE = re.compile(r"\b(?:should|would|could|can|may|might|need to|have to
                          r"different|next|other|wrong|safe|allowed|maximum|minimum|max|min|at (?:most|least))\b", re.I)
 
 
+# "What's the range?" is "what is the range": without this the "'s" ate the space the pattern wants after "what",
+# so only "what range" was ever a question about numbers (2026-12-25).
+_WHATS = re.compile(r"\b(what|which)(?:'|\u2019)s\b", re.I)
+
+
 def asks_a_number(text: str) -> bool:
-    return bool(_WHICH_NUMBER.search(text))
+    return bool(_WHICH_NUMBER.search(_WHATS.sub(r"\1 is", text)))
 
 
 def asks_their_number(text: str) -> str:
     """"did" when they ask which number they used, "do" when it is the one they use, or "". Not for advice."""
+    text = _WHATS.sub(r"\1 is", text)
     if not _WHICH_NUMBER.search(text) or _FOR_ADVICE.search(text):
         return ""
     return "did" if _ASK_OF_BEFORE.search(text) else "do" if _ASK_OF_THEIRS.search(text) else ""
@@ -2064,6 +2082,11 @@ _VOICE_LEVEL = re.compile(
     r"|how (?:loud|loudly) (?:am i coming|did i come|do i come) (?:in|through|across)"
     r"|am i (?:(?:talking|speaking) )?(?:loud|loudly) enough(?: for you)?"
     r"|am i (?:(?:talking|speaking|being) )?too (?:loud|loudly|quiet|quietly|soft|softly)"
+    # In decibels, which is the answer either way: "How many decibels am I at?"
+    r"|how many (?:decibels|dbs?) (?:am i|is my voice|was i|was my voice)(?: (?:at|coming in at|speaking at|talking at))?"
+    r"|(?:what'?s|what is|what was) my (?:voice )?(?:level|loudness|volume) (?:coming )?(?:in|through) at"
+    r"|(?:what'?s|what is|what was) my (?:level|loudness)"
+    r"|how (?:loud|loudly|quiet|quietly|soft|softly) is my (?:own )?voice (?:coming|getting) (?:in|through|across|over)"
     # ("right": _POLITE_END has taken the "now" off "right now" by the time this is asked. And never
     # "right now" beside "right" and "now": two ways to read the same words is 2**n ways to fail on n of
     # them, and a recognizer stuck on a phrase stopped the whole server for it: 0.8 s at 22, found in review)
@@ -2979,6 +3002,14 @@ _NOISE_ASK = re.compile(
     r"|what(?:'?s| is)\s+(?:the\s+)?(?:background\s+|room\s+|ambient\s+)?"
     r"(?:noise|sound|room)\s*(?:level|floor)?"
     r"|(?:background\s+|room\s+)?noise\s+level"
+    # The level in decibels, which is what Puck answers with anyway: "Can you read the decibels in the room right
+    # now?" went to the model, which said it had no microphone (a replay of 2026-12-22, run 2026-12-25).
+    r"|(?:(?:can|could|will|would)\s+you\s+)?(?:read|tell\s+me|give\s+me|check|measure|take)\s+(?:me\s+)?"
+    r"(?:the\s+|a\s+)?(?:decibels?|dbs?|db\s*a|sound|noise)(?:\s+(?:level|reading|meter))?"
+    r"(?:\s+(?:in|of)\s+(?:the\s+|this\s+)?(?:room|lab|here|bench))?"
+    r"|what(?:'?s| is| are)\s+(?:the\s+)?(?:decibels?|dbs?|db\s*a)(?:\s+(?:level|reading))?"
+    r"(?:\s+(?:in|of)\s+(?:the\s+|this\s+)?(?:room|lab|here|bench))?"
+    r"|how\s+many\s+decibels?(?:\s+(?:is|are)\s+(?:it|the\s+room))?(?:\s+in\s+here)?"
     r"|how\s+much\s+(?:background\s+)?noise(?:\s+is\s+there)?)"
     + _TAIL + r"\s*[?.!]*", re.I)
 # The watch's sensors as instruments: how fast a shaker or a stir plate really goes, how much light there is.

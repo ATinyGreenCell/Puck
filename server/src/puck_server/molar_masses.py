@@ -125,6 +125,38 @@ _TABLE: list[_Entry] = [
     _e("calcium nitrate", ("calcium nitrate",), {"tetrahydrate": 236.15, "anhydrous": 164.09}),
     _e("potassium sulfate", ("potassium sulfate", "potassium sulphate", "k2so4"), {"": 174.26}),
     _e("silver nitrate", ("silver nitrate", "agno3"), {"": 169.87}),
+    # The auxins, cytokinins and the rest of the growth regulators a tissue-culture bench lives on. None of them
+    # was here until 2026-12-25, so a question about 5 parts per million of 2,4-D had no molar mass to work from:
+    # the model offered one out of its memory, the guard withheld the answer, and Puck said it wasn't sure of the
+    # number. Each value is the formula weight the suppliers print; the formula beside it is what elements.py
+    # weighs it as, and the two agree to a hundredth (for the chlorinated three, where chlorine's own weight is
+    # rounded differently, the bottle's figure is the one here).
+    # ("2 4 d" and "ga 3" are not aliases: they swallow "incubate for 2.4 d" and "ga 3 mg", whose digits then stop
+    # being numbers of theirs -- found in review, 2026-12-25.)
+    _e("2,4-D", ("2 4-d", "2-4-d", "24-d", "24d", "two four d", "2 4-dichlorophenoxyacetic acid",
+                 "dichlorophenoxyacetic acid"), {"": 221.04}),                      # C8H6Cl2O3
+    _e("dicamba", ("dicamba",), {"": 221.04}),                                      # C8H6Cl2O3
+    _e("picloram", ("picloram",), {"": 241.46}),                                    # C6H3Cl3N2O2
+    _e("NAA", ("naa", "naphthaleneacetic acid", "1-naphthaleneacetic acid", "alpha-naphthaleneacetic acid",
+               "napthaleneacetic acid"), {"": 186.21}),                             # C12H10O2
+    _e("IAA", ("iaa", "indole-3-acetic acid", "indole 3-acetic acid", "indoleacetic acid",
+               "indole acetic acid"), {"": 175.18}),                                # C10H9NO2
+    _e("IBA", ("iba", "indole-3-butyric acid", "indole 3-butyric acid", "indolebutyric acid",
+               "indole butyric acid"), {"": 203.24}),                               # C12H13NO2
+    _e("BAP", ("bap", "6-bap", "benzylaminopurine", "6-benzylaminopurine", "benzyl aminopurine",
+               "benzyladenine", "6-benzyladenine"), {"": 225.25}),                  # C12H11N5
+    _e("kinetin", ("kinetin",), {"": 215.21}),                                      # C10H9N5O
+    _e("thidiazuron", ("thidiazuron", "tdz"), {"": 220.25}),                        # C9H8N4OS
+    _e("zeatin", ("zeatin", "trans-zeatin", "trans zeatin"), {"": 219.24}),         # C10H13N5O
+    _e("zeatin riboside", ("zeatin riboside", "trans-zeatin riboside"), {"": 351.36}),   # C15H21N5O5
+    _e("2iP", ("2ip", "2-ip", "isopentenyladenine", "n6-2-isopentenyl adenine"), {"": 203.24}),   # C10H13N5
+    _e("gibberellic acid", ("gibberellic acid", "ga3", "ga-3", "gibberellin a3"), {"": 346.37}),   # C19H22O6
+    _e("abscisic acid", ("abscisic acid", "aba", "s-abscisic acid"), {"": 264.32}),  # C15H20O4
+    _e("putrescine", ("putrescine",), {"dihydrochloride": 161.07, "free base": 88.15}),
+    # What keeps the Agrobacterium down, and what selects against it: both weighed as their usual salt.
+    _e("cefotaxime", ("cefotaxime",), {"sodium salt": 477.45}),                     # C16H16N5NaO7S2
+    _e("glufosinate", ("glufosinate", "glufosinate-ammonium", "basta", "ppt",
+                       "phosphinothricin"), {"ammonium salt": 198.16}),             # C5H15N2O4P
     _e("boric acid", ("boric acid",), {"": 61.83}),
     _e("ascorbic acid", ("ascorbic acid",), {"": 176.12}),
     _e("citric acid", ("citric acid",), {"monohydrate": 210.14, "anhydrous": 192.12}),
@@ -151,6 +183,15 @@ _ADJUST_BEFORE = re.compile(rf"(?:\bph\b|\badjust\w*|\btitrat\w*|\bneutrali[sz]\
                             r"\bwith\s+(?:[\w.]+\s+){0,2}$")
 _ADJUST_AFTER = re.compile(r"^\s*(?:[\w.]+\s+){0,2}?(?:to|for)\s+(?:adjust|titrate|set|bring|correct)\w*\b"
                            rf"{_DECIMAL_OK}{{0,20}}\bph\b")
+# What something is dissolved in is not what is being weighed: a hormone stock goes into a drop of sodium hydroxide
+# or into ethanol, and "How much kinetin do I need for 10 mL of 10 mM in NaOH?" was answered "Which reagent is it:
+# kinetin or sodium hydroxide?" (2026-12-25). Only a name with no amount of its own: "1 M Tris in 10 mM EDTA" names
+# two solutions, and neither is a solvent for the other.
+_DISSOLVED_IN = re.compile(r"(?:dissolv\w*|suspend\w*|resuspend\w*|made up|make it up|diluted?|taken? up|"
+                           r"solubili[sz]\w*)?\s*\b(?:in|into|with|using)\s+"
+                           r"(?:a |an |one |the |some )?(?:drop|drops|few drops|little|bit|minimum|min|small volume)?"
+                           r"\s*(?:of\s+)?(?:warm |hot |cold |sterile |absolute |dilute |concentrated |1 n |0\.1 n |"
+                           r"1 m |a little )*$")
 
 
 # "Not the anhydrous", "Tris HCl, not Tris base", "NaCl instead of KCl": the one they rule out was the one it weighed
@@ -212,15 +253,56 @@ def _matches(text: str, longer: bool = False) -> tuple[str, str, list[_Hit]]:
     return low, clean, sorted(chosen, key=lambda h: h.start)
 
 
+def solvent_spans(text: str) -> list[tuple[int, int]]:
+    """From "in" to the end of the name, where a reagent is named as what something is dissolved in: a strength
+    inside that span is the vehicle's ("in 1 molar potassium hydroxide") and not a stock of theirs. The strength in
+    front of the "in" is the one they are making, and must stay (found in review, 2026-12-25)."""
+    low, _, hits = _matches(text)
+    out = []
+    for h in hits:
+        if not _adjuster(low, h, hits):
+            continue
+        before = low[max(0, h.start - 60):h.start]
+        m = _DISSOLVED_IN.search(before)
+        out.append(((h.start - len(before)) + m.start() if m else h.start, h.end))
+    return out
+
+
+def name_spans(text: str) -> list[tuple[int, int]]:
+    """Where in the lowercase text a reagent of the table is named. A digit inside one of these is part of the name
+    ("MgCl2", "2,4-D", "GA3") and not a number in the question."""
+    return [(h.start, h.end) for h in _matches(text)[2]]
+
+
 def names_another(text: str) -> bool:
     """Whether `text` names a compound that isn't here by a name that ends or begins with one that is."""
     low, _, hits = _matches(text, longer=True)
     return any(_in_a_longer_name(low, h) for h in hits)
 
 
-def _adjuster(low: str, h: _Hit) -> bool:
-    return bool(_ADJUST_BEFORE.search(low[max(0, h.start - 60):h.start]) or
-                _ADJUST_AFTER.search(low[h.end:h.end + 50]))
+def _adjuster(low: str, h: _Hit, hits: list[_Hit] = ()) -> bool:
+    before = low[max(0, h.start - 60):h.start]
+    if _ADJUST_BEFORE.search(before) or _ADJUST_AFTER.search(low[h.end:h.end + 50]):
+        return True
+    # What something is dissolved in comes *after* what is dissolved: "how much kinetin ... in sodium hydroxide".
+    # Without that, "How much do I weigh for 500 mL of 10 micromolar with kinetin and 2,4-D?" dropped whichever of
+    # the two was named first and weighed the other one -- a confident milligram figure for a reagent they may not
+    # have meant (found in review, 2026-12-25). With no solute before it, nothing here is a solvent.
+    if not _DISSOLVED_IN.search(before) or not any(o.start < h.start for o in hits):
+        return False
+    # A strong base or acid named after another reagent is what that reagent is dissolved in, strength and all: a
+    # hormone stock goes into a drop of 1 molar potassium hydroxide, and nobody makes a solution of the two at once.
+    # Without this, "How much 2,4-D for 500 mL of 5 micromolar in 1 M KOH?" was read as a dilution of a stock they
+    # haven't got: "Use 2.5 microliters of stock, plus 500 milliliters of diluent" (found in review, 2026-12-25).
+    return h.entry.name in _TO_DISSOLVE_IN or not _its_own_amount(low, h)
+
+
+_TO_DISSOLVE_IN = frozenset({"sodium hydroxide", "potassium hydroxide"})
+
+
+def _its_own_amount(low: str, h: _Hit) -> bool:
+    """Whether this name has a strength or an amount of its own right in front of it ("in 10 mM EDTA")."""
+    return bool(re.search(r"\d\s*[\w%/]*\s*$", low[max(0, h.start - 24):h.start]))
 
 
 def _phrases(text: str, mark: str = "") -> set[str]:
@@ -310,7 +392,7 @@ def _resolve(entry: _Entry, said: set[str], implied: set[str | None], ruled: set
 def _main_hits(low: str, hits: list[_Hit]) -> list[_Hit]:
     """The reagents a sentence is about: none it rules out, nor those it adjusts the pH with (unless that's all)."""
     hits = [h for h in hits if not h.mark]
-    return [h for h in hits if not _adjuster(low, h)] or hits
+    return [h for h in hits if not _adjuster(low, h, hits)] or hits
 
 
 def _entries(hits: list[_Hit]) -> list[_Entry]:
@@ -429,8 +511,12 @@ def spoken(r: Reagent) -> str:
     return f"{_num(r.mw)} grams per mole for {what}"
 
 
-def _num(mw: float) -> str:
+def as_said(mw: float) -> str:
+    """A molar mass as it is spoken: to the hundredth, as the bottle prints it, with no trailing zeros."""
     return f"{mw:.2f}".rstrip("0").rstrip(".")
+
+
+_num = as_said   # (its old name, used throughout this module)
 
 
 _ASKS_MOLAR_MASS = re.compile(r"\b(?:molar mass|molecular weight|formula weight|molecular mass|mw)\b")
@@ -457,9 +543,15 @@ def describe(text: str) -> str | None:
     """'What's the molar mass of meropenem?' answered from the table, every common form listed
     (the model said 383.44 for a reagent usually sold as the 437.52 trihydrate)."""
     low = text.lower()
-    if not _ASKS_MOLAR_MASS.search(low) or re.search(r"(?<![a-z])\d", low):
-        return None  # with numbers it's a calculation (digits in "MgCl2" are part of the name)
+    if not _ASKS_MOLAR_MASS.search(low):
+        return None
     low, clean, hits = _matches(text)
+    # With numbers in it, it is a calculation and not a question about the table -- but a digit inside the name
+    # itself is part of the name ("MgCl2", "2,4-D", "GA3"), and "what's the molar mass of 2,4-D?" was refused for it.
+    named = {i for a, b in [(h.start, h.end) for h in hits] for i in range(a, b)}
+    outside = "".join(" " if i in named else c for i, c in enumerate(low))
+    if re.search(r"(?<![a-z])\d", outside):
+        return None
     entries = _entries([h for h in hits if not h.mark])
     if not entries or len(entries) > 3:
         return None

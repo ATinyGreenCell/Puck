@@ -284,6 +284,15 @@ BOTTLES = {
     ("tetracycline", "hydrochloride"): "C22H24N2O8.HCl", ("meropenem", "anhydrous"): "C17H25N3O5S",
     ("meropenem", "trihydrate"): "C17H25N3O5S.3H2O", ("kanamycin", "sulfate"): "C18H36N4O11.H2SO4",
     ("spectinomycin", "dihydrochloride pentahydrate"): "C14H24N2O7.2HCl.5H2O",
+    # The growth regulators (2026-12-25). The three with chlorine in them are the bottle's figure, which uses a
+    # less rounded atomic weight for chlorine than CIAAW's abridged table: 0.01 apart, well inside the delta here.
+    ("2,4-D", ""): "C8H6Cl2O3", ("dicamba", ""): "C8H6Cl2O3", ("picloram", ""): "C6H3Cl3N2O2",
+    ("NAA", ""): "C12H10O2", ("IAA", ""): "C10H9NO2", ("IBA", ""): "C12H13NO2",
+    ("BAP", ""): "C12H11N5", ("kinetin", ""): "C10H9N5O", ("thidiazuron", ""): "C9H8N4OS",
+    ("zeatin", ""): "C10H13N5O", ("zeatin riboside", ""): "C15H21N5O5", ("2iP", ""): "C10H13N5",
+    ("gibberellic acid", ""): "C19H22O6", ("abscisic acid", ""): "C15H20O4",
+    ("putrescine", "free base"): "C4H12N2", ("putrescine", "dihydrochloride"): "C4H12N2.2HCl",
+    ("cefotaxime", "sodium salt"): "C16H16N5NaO7S2", ("glufosinate", "ammonium salt"): "C5H15N2O4P",
 }
 
 

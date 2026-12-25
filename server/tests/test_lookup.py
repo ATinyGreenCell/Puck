@@ -953,18 +953,29 @@ class Strengths(Lookups):
         self.assertEqual(self.web.asked, [])
 
     async def test_a_molecular_weight_is_looked_up_and_never_given_with_only_a_warning(self):
-        """"Kinetin is 205.2 grams per mole", said from memory, is what they weigh with next. It is 215.21."""
-        kinetin = [lookup.Page("PubChem", "Kinetin", "Kinetin, molecular weight 215.21 g/mol.", "2024")]
-        for memory in ("Kinetin is 205.2 grams per mole.", "It's about 205.", "Its molecular weight is 205.2."):
-            await self.start([memory], ["kinetin molecular weight"], ["It's 215.21 grams per mole, says PubChem."],
-                             pages=kinetin)
-            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"),
-                             [LOOKING, "It's 215.21 grams per mole, says PubChem."])
-            await self.start([memory], ["kinetin molecular weight"], pages=[])
-            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"),
+        """"Kinetin is 205.2 grams per mole", said from memory, is what they weigh with next. It is 215.21.
+
+        Kinetin itself went into the chemistry table on 2026-12-25 and is answered from there now (below); this is
+        the same question for a reagent the table hasn't got."""
+        found = [lookup.Page("PubChem", "Phloroglucinol", "Phloroglucinol, molecular weight 126.11 g/mol.", "2024")]
+        for memory in ("Phloroglucinol is 205.2 grams per mole.", "It's about 205.", "Its molecular weight is 205.2."):
+            await self.start([memory], ["phloroglucinol molecular weight"],
+                             ["It's 126.11 grams per mole, says PubChem."], pages=found)
+            self.assertEqual(await self.ask("What's the molecular weight of phloroglucinol?"),
+                             [LOOKING, "It's 126.11 grams per mole, says PubChem."])
+            await self.start([memory], ["phloroglucinol molecular weight"], pages=[])
+            self.assertEqual(await self.ask("What's the molecular weight of phloroglucinol?"),
                              [LOOKING, tiiny_brain.NOT_FOUND])
             await self.start([memory], lookups=False)
-            self.assertEqual(await self.ask("What's the molecular weight of kinetin?"), [tiiny_brain.CANT_GUESS])
+            self.assertEqual(await self.ask("What's the molecular weight of phloroglucinol?"),
+                             [tiiny_brain.CANT_GUESS])
+
+    async def test_but_a_reagent_the_table_knows_is_never_looked_up(self):
+        """The growth regulators went into the table on 2026-12-25: no search, no model, no waiting."""
+        await self.start(["Kinetin is 205.2 grams per mole."], ["kinetin molecular weight"], pages=[])
+        self.assertEqual(await self.ask("What's the molecular weight of kinetin?"),
+                         ["Kinetin is 215.21 grams per mole."])
+        self.assertEqual(self.web.asked, [])
 
     async def test_but_how_big_a_protein_is_is_still_answered_from_memory(self):
         for size in ("Cas9 is about 160 kilodaltons.", "Cas9 is about 158,000 daltons."):

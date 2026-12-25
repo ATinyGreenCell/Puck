@@ -386,6 +386,19 @@ class SaysWhatItIsAbout(unittest.TestCase):
                   "look through my notes", "go through my notes", "look through my files", "try my notes"):
             self.assertFalse(own.says_what_about(q), q)
 
+    def test_asking_for_the_rest_names_no_subject_at_all(self):
+        """After "There's more. Say go on", a bare "Go on." was a question of its own: their notebook was searched for
+        the words of it, and the answer was a callus entry from another day (a replay of 2026-12-17, run 2026-12-25)."""
+        for q in ("Go on.", "Continue.", "Keep going.", "Tell me more.", "What else?", "Go deeper into that.",
+                  "Go ahead.", "Yeah.", "Yes.", "Carry on.", "Elaborate.", "And the rest?"):
+            self.assertFalse(own.says_what_about(q), q)
+
+    def test_but_asking_for_more_about_something_still_names_it(self):
+        for q, about in (("Tell me more about the silica.", "silica"), ("What else is in my freezer?", "freezer"),
+                         ("Go on about the callus.", "callus"), ("What more do my notes say about tobacco?", "tobacco")):
+            self.assertTrue(own.says_what_about(q), q)
+            self.assertEqual(own.subject(q), about, q)
+
     def test_what_is_searched_for_is_the_subject_not_the_sentence(self):
         """"notes", "search" and "tonight" would help choose which 600 characters of a day the model is shown,
         which is how the number asked for goes missing (2026-12-18)."""

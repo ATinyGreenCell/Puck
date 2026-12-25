@@ -10,6 +10,48 @@
 
 ---
 
+## [1.36.0] — 2026-12-25
+
+Puck knows the hormones on your shelf, converts units itself, and stands by what it worked out.
+
+### Getting it right
+
+- **The growth regulators are in Puck's chemistry table.** Every question about 2,4-D, BAP, kinetin, TDZ, NAA, IAA,
+  IBA, zeatin, GA3, picloram, dicamba, abscisic acid, 2iP, cefotaxime or Basta used to end in "What's the molecular
+  weight? It's on the bottle." Now Puck weighs them straight away, and says which molar mass it used. Each one's
+  formula weight is checked against the periodic table it already carries.
+- **A reagent with a number in its name no longer stops the maths.** "How much 2,4-D for 500 millilitres of 5
+  micromolar?" went to the model, which can't do lab maths; "two four D" was weighed. Both are weighed now.
+- **What something is dissolved in is not what you weigh.** "How much kinetin for 10 millilitres of 10 millimolar in
+  sodium hydroxide?" asked back which of the two reagents you meant. The hormone is weighed; the drop of base is
+  where it goes, and its own strength ("in 1 molar potassium hydroxide") is the vehicle's, not a stock of yours to
+  dilute. Two reagents in a list are still two, and Puck still asks which you mean.
+- **Puck converts units itself, exactly.** "What's 5 parts per million in milligrams per litre?" was looked up online,
+  and the model's own answer for it was wrong. Puck now answers that, and molar to millimolar, millilitres to
+  microlitres, Celsius to Fahrenheit, base pairs to kilobases and the rest, from the definitions. Between molar and
+  milligrams per litre it uses the molar mass you gave or the table's, and asks for one rather than guess — by name,
+  where it is the form that is in doubt: "Which magnesium chloride is it: hexahydrate or anhydrous?"
+- **"And in micromolar for 2,4-D?"**, right after a conversion, is the same amount again in the unit you now ask
+  for. It used to reach a calculator, which asked for a mass and a volume nobody had mentioned.
+- **"Double check that." stands by the answer.** Asked to go over a sum it had worked out exactly, Puck said "I made
+  a mistake" and then answered a different question. Now it says the same answer, and where it came from.
+- **"Go on." no longer answers something else.** After "There's more. Say go on", a bare "go on" was treated as a
+  question of its own, searched in your notebook, and answered with an unrelated entry from a past day.
+- **A question about ranges is a question about numbers.** "What are the ranges of TDZ, 2,4-D, BAP and NAA?" was
+  answered "It depends on the species" with no number at all and nothing to say where one might be found.
+- **Asking how loud it is, in decibels.** "Can you read the decibel level in here?" and "How many decibels am I at?"
+  went to the model, which says it has no microphone. So did "How loud's my voice?", for the shortened "is".
+- **"Turn off the lights."** is offered as the flashlight when Puck has switched no machine's light.
+- **"How's the battery?", "Is it raining?", "How's the signal?"** went to the model, which has no battery meter and
+  no weather, because none of them says "your". A question about somebody else's battery, or a gel outside the
+  fridge, still isn't Puck's to answer.
+- **"What's the range?" was never a question about numbers** at all: the "'s" was eating the space the rule needed,
+  so only "what range" counted.
+- Where a search turns up a word that sounds like the one you said, Puck says that word and asks whether it is the
+  one you meant.
+
+---
+
 ## [1.35.0] — 2026-12-25
 
 Puck can whisper, and you can whisper to it. Say "whisper mode", and "normal voice" to end it.

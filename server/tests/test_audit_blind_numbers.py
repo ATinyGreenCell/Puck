@@ -109,7 +109,6 @@ class OnlyWhatWasAskedForIsWeighed(Talk):
             "How much NaOH do I need to bring 1 liter of 1 M Tris to pH 8?",
             "How much do I need to bring 1 liter of 1 M Tris to pH 8?",
             "How much ethanol do I need to precipitate 500 µL of 1 M NaCl?",
-            "How much kinetin do I need for 10 mL of 10 mM in NaOH?",
             "How long do I need to autoclave 500 mL of 1 M NaCl?",
             "How many times can I freeze 1 mL of 1 M DTT?",
             "Do I need a 0.22 µm filter for 500 mL of 1 M Tris?",
@@ -131,7 +130,11 @@ class OnlyWhatWasAskedForIsWeighed(Talk):
             ("I want 1 L of 1 M Tris. How much do I weigh, and how much HCl to bring it to pH 8?", "121 grams"),
             ("How much Tris do I need to get 1 L of 1 M at pH 8?", "121 grams"),
             ("How much kinetin do I need for 10 mL of 10 mM in NaOH? The molecular weight is 215.21.",
-             "21.5 milligrams")))
+             "21.5 milligrams"),
+            # What it is dissolved in is not what is weighed: a hormone stock goes into a drop of sodium hydroxide
+            # or into ethanol. This asked "Which reagent is it: kinetin or sodium hydroxide?" until 2026-12-25.
+            ("How much kinetin do I need for 10 mL of 10 mM in NaOH?", "21.5 milligrams"),
+            ("How much 2,4-D for 100 mL of 5 micromolar dissolved in ethanol?", "111 micrograms")))
 
 
 class WhichStrengthIsTheStock(Talk):
@@ -250,7 +253,9 @@ class ARecipeIsWeighed(Talk):
 class TheMolecularWeightTheySay(Talk):
     """Asked for the molecular weight on the bottle, they said "One second." and it was weighed with 1 gram per mole."""
 
-    BAP = "How much BAP do I weigh for 10 mL of 10 mM?"
+    # Phloroglucinol, which the chemistry table hasn't got: BAP stood here until it was added to the table
+    # (2026-12-25), and then Puck knew its 225.25 and never asked. 126.11 is this one's, said by them below.
+    BAP = "How much phloroglucinol do I weigh for 10 mL of 10 mM?"
     ASKED = "What's the molecular weight? It's on the bottle."
 
     async def test_anything_else_with_a_number_in_it_is_not_one(self):
@@ -262,12 +267,24 @@ class TheMolecularWeightTheySay(Talk):
                 self.assertEqual(await self.ask(text), THE_MODEL)
 
     async def test_the_weight_is_taken_and_said_back(self):
-        for text in ("225.25", "It's 225.25.", "The Sigma one says 225.25", "Okay, it's 225.25 grams per mole.",
-                     "The molecular weight's 225.25", "two hundred twenty five point two five"):
+        for text in ("126.11", "It's 126.11.", "The Sigma one says 126.11", "Okay, it's 126.11 grams per mole.",
+                     "The molecular weight's 126.11", "one hundred twenty six point one one"):
             with self.subTest(text):
                 self.convo = Conversation()
                 await self.ask(self.BAP)
-                self.assertEqual(await self.ask(text), "Weigh out 22.5 milligrams, using 225.25 grams per mole.")
+                self.assertEqual(await self.ask(text), "Weigh out 12.6 milligrams, using 126.11 grams per mole.")
+
+    async def test_a_growth_regulator_the_table_knows_is_never_asked_about(self):
+        """The auxins and cytokinins went into the table on 2026-12-25: before that, every one of them was this
+        question, and an answer of theirs away."""
+        for text, want in (("How much BAP do I weigh for 10 mL of 10 mM?", "22.5 milligrams"),
+                           ("How much 2,4-D for 500 mL of 5 micromolar?", "553 micrograms"),
+                           ("How much TDZ do I weigh for 100 mL of 10 micromolar?", "220 micrograms")):
+            with self.subTest(text):
+                self.convo = Conversation()
+                said = await self.ask(text)
+                self.assertIn(want, said)
+                self.assertNotIn("on the bottle", said)
 
     async def test_after_a_look_at_the_bottle(self):
         for text in ("One second.", "Let me look at the bottle.", "Hang on."):
@@ -275,8 +292,8 @@ class TheMolecularWeightTheySay(Talk):
                 self.convo = Conversation()
                 await self.ask(self.BAP)
                 await self.ask(text, says="Take your time.")
-                self.assertEqual(await self.ask("It's 225.25"),
-                                 "Weigh out 22.5 milligrams, using 225.25 grams per mole.")
+                self.assertEqual(await self.ask("It's 126.11"),
+                                 "Weigh out 12.6 milligrams, using 126.11 grams per mole.")
 
     async def test_but_a_protein_in_kilodaltons_is_one(self):
         await self.ask("How much lysozyme do I weigh for 10 mL of 1 mM?")
@@ -568,23 +585,35 @@ class APercentageOnTop(Talk):
 
 
 class TheSameInAnotherUnit(Talk):
-    """"How many millimolar is 0.15 molar?" was refused its answer, with a sum or without one: "I won't guess"."""
+    """"How many millimolar is 0.15 molar?" was refused its answer, with a sum or without one: "I won't guess".
+
+    Since 2026-12-25 Puck converts an amount itself (convert.py), so these never reach the model at all. The model's
+    own conversions still have to pass the guard, which is what the second half of this is about."""
+
+    async def test_puck_converts_it_itself(self):
+        for text, want in (("How many millimolar is 0.15 molar?", "0.15 molar is 150 millimolar."),
+                           ("What's 50 micromolar in millimolar?", "50 micromolar is 0.05 millimolar."),
+                           ("What's 2 kilobases in base pairs?", "2 kilobases is 2,000 base pairs."),
+                           ("What's 5 ppm in milligrams per liter?", "5 parts per million is 5 milligrams per liter.")):
+            with self.subTest(text):
+                self.convo = Conversation()
+                said = await self.ask(text, says="0.15 molar is 15 millimolar.")   # (the model, wrong, and unasked)
+                self.assertIn(want, said)
+                self.assertNotIn("15 millimolar", said.replace("150 millimolar", ""))
 
     async def test_what_they_said_may_be_given_again_in_another_unit(self):
+        """Where the question is not one Puck converts (it is about two amounts being the same), the model may say it,
+        if the numbers check out."""
         for text, says, sum_worked_out in (
-                ("How many millimolar is 0.15 molar?", "0.15 molar is 150 millimolar.", ""),
-                ("How many millimolar is 0.15 molar?", "That's [= 0.15 * 1000] millimolar.", "That's 150 millimolar."),
-                ("What's 50 micromolar in millimolar?", "That's [= 50 / 1000] millimolar.", "That's 0.05 millimolar."),
                 ("Is 50 mg/mL the same as 50 g/L?", "Yes: 50 mg/mL, which is 50 g/L.", ""),
-                ("What's 2 kilobases in base pairs?", "2 kilobases is 2000 base pairs.", "")):
+                ("I have 0.15 molar. Is that a lot?", "That's [= 0.15 * 1000] millimolar.", "That's 150 millimolar.")):
             with self.subTest(says):
                 self.convo = Conversation()
                 self.assertEqual(await self.ask(text, says=says), sum_worked_out or says)
 
     async def test_but_a_wrong_one_is_not_said(self):
-        for text, says in (("How many millimolar is 0.15 molar?", "0.15 molar is 15 millimolar."),
-                           ("How many millimolar is 0.15 molar?", "That's [= 0.15 * 100] millimolar."),
-                           ("Is 50 mg/mL the same as 50 g/L?", "No: 50 mg/mL, which is 5 g/L."),
+        for text, says in (("Is 50 mg/mL the same as 50 g/L?", "No: 50 mg/mL, which is 5 g/L."),
+                           ("I have 0.15 molar. Is that a lot?", "That's [= 0.15 * 100] millimolar."),
                            ("I have 50 mg/mL kanamycin. What do plates need?", "Use 25 micrograms per milliliter.")):
             with self.subTest(says):
                 self.convo = Conversation()
