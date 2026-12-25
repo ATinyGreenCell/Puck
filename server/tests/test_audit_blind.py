@@ -56,7 +56,7 @@ class SpeakingSoftly(unittest.TestCase):
     """"Can you whisper?" got "No, I can't change how I speak." (2026-12-21), from a Puck with a volume."""
 
     def test_it_turns_itself_down(self):
-        for text in ("Can you whisper?", "Whisper.", "Speak softly.", "Talk quietly, please.", "Can you speak more softly?",
+        for text in ("Speak softly.", "Talk quietly, please.", "Can you speak more softly?",
                      "Lower your voice.", "Keep your voice down.", "Keep it down.", "Could you talk a bit more quietly?"):
             with self.subTest(text):
                 cmd = commands.parse(text)
@@ -64,8 +64,9 @@ class SpeakingSoftly(unittest.TestCase):
                 self.assertTrue(cmd.change)
                 self.assertLess(cmd.level, 0)
 
-    def test_and_a_whisper_is_a_big_step(self):
-        self.assertLess(commands.parse("Can you whisper?").level, commands.parse("Speak softer.").level)
+    def test_and_a_whisper_is_a_whisper(self):   # (whisper.py; for three days it was a lower volume)
+        for text in ("Can you whisper?", "Whisper."):
+            self.assertEqual(commands.parse(text), commands.Command("whisper_on"))
 
     def test_but_not_what_is_only_talked_about(self):
         for text in ("What's a whisper?", "Whisper is a speech recognizer.", "Keep it down to 4 degrees.",

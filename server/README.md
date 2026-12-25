@@ -1573,6 +1573,31 @@ word to check, so both come to this measurement or point to it.
 A ringing timer raises the volume to at least 85 percent and puts it back afterwards. It also opens a
 conversation by itself, so a plain "stop" works between the beeps, without the wake word.
 
+### Whispering
+
+"Whisper mode", and Puck whispers until you say "normal voice". It also listens more closely, so you can whisper to it.
+On the watch you can whisper "whisper mode" as well, or anything else: whispered to, Puck whispers its answer, and
+speaks normally again when you do ("don't whisper back" switches that off, "whisper back when I whisper" on). "Whisper
+louder", or just "louder", makes it a louder whisper, in steps of 5 dB. "Are you whispering?" tells which of these it
+is. If it doesn't notice that you have finished, tap: in whisper mode a tap hands over everything since the last
+sentence, noticed or not (not in a lab entry, where nothing may be written down that nobody said).
+
+It stays on until you end it, through restarts too, and is kept for each device (`data/whisper.json`: whether it is on,
+how loud, when it was last used). After four hours without a question Puck says that it is still whispering.
+
+There is no second voice behind it. `whisper.py` takes the tone out of whatever voice Puck has and leaves the shape of
+the mouth, 24 ms at a time, so what is voiced ahead stays of use and a voice of your own whispers too. On the watch it is
+about 14 dB below the voice. Timers there only buzz anyway; the bench puck's alarm is as loud as ever.
+
+A whisper is hard to hear for a detector made for voices: it notices half of them, and has all of one in twenty. With a
+second, closer ear beside it Puck notices nine in ten and has all of more than eight in ten, measured with real people's
+whispers in rooms the watch has listened in. What it hears is understood about as well as the clean recordings (4.7% of the
+words wrong), and "normal voice" too when it comes out as "normal vice". With whisper mode off the closer ear only takes
+what was plainly whispered (no tone in it, a lot of hiss, and a quiet room), so there it has all of nearly eight in ten, and
+a normal voice is heard as it was without it, also beside a flow hood or from across the room. Where others are talking it
+can't tell when you have finished whispering: tap. A whisper is no voice to be known by: "only answer me" lets it pass, and
+nothing is learned from it. What you record for the wake word's training is taken by the usual ear, in whisper mode too.
+
 ## Done, and not said
 
 The flashlight (on, red, off) and blackout mode (on, off) are carried out without a word when they work:

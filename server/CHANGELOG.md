@@ -10,6 +10,21 @@
 
 ---
 
+## [1.35.0] — 2026-12-25
+
+Puck can whisper, and you can whisper to it. Say "whisper mode", and "normal voice" to end it.
+
+### Whispering
+
+- **Whisper mode, for where you have to be quiet.** Asked to whisper, Puck only turned its volume down. Now it really
+  whispers, in the voice it has and far softer, until you say "normal voice". "Louder" makes it a louder whisper. It stays
+  on until you end it, and says so if you may have forgotten.
+- **It hears you when you whisper.** Of a whisper it caught the loudest word, or nothing. Now it catches eight out of ten
+  from beginning to end. If it doesn't notice that you've finished, or others are talking, tap the watch.
+- **On the watch, a whisper gets a whisper back,** also with whisper mode off. If you don't want that, say "don't whisper back".
+
+---
+
 ## [1.34.0] — 2026-12-24
 
 Puck has a bug list: say what went wrong, and it looks at each one overnight. On a night with nothing to fix, it practises.

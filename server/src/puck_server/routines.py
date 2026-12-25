@@ -229,7 +229,7 @@ _QUESTION = re.compile(r"^(?:how|what|what'?s|why|when|where|who|which|whose|wil
 _TALK = re.compile(r"^you (?:never|don't|do not|didn't|did not|always|keep|won't|will not|can't|cannot|just)\b", re.I)
 _VERB = re.compile(r"^(?:set|start|begin|make|put|give|cancel|stop|delete|remove|clear|kill|end|note|take|jot|add|"
                    r"write|log|record|remind|turn|switch|flash ?light|torch|light|dim|brighten|lower|raise|go|"
-                   r"blackout|black out|red|night|dark|volume|louder|quieter|mute|screen|brightness|mark)\b", re.I)
+                   r"blackout|black out|red|night|dark|volume|louder|quieter|mute|whisper|screen|brightness|mark)\b", re.I)
 # (between steps: a comma or a semicolon, "and", "then", or the end of a sentence: "...a 45 minute timer. Also
 # note that the gel started." was two steps, kept as one, and the note never written: the review)
 _SEP = re.compile(r"\s*,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+|\s*;\s*|(?<=[a-z0-9])[.!]\s+",
@@ -434,6 +434,8 @@ def described(cmd: commands.Command, step: str) -> str:
         if cmd.change:
             return "dim the screen" if cmd.level < 0 else "brighten the screen"
         return f"set the screen to {cmd.level:g} percent"
+    if kind in ("whisper_on", "whisper_off"):
+        return "whisper" if kind == "whisper_on" else "stop whispering"
     if kind == "volume":
         if cmd.change:
             return "turn the volume down" if cmd.level < 0 else "turn the volume up"

@@ -44,7 +44,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, usual
+from . import bugs, entries, followup, usual, whisper
 from . import brain as brain_mod
 from . import forget as forget_mod
 from . import privlog
@@ -73,6 +73,7 @@ CARRY_TIMEOUT_S = 1.0     # a "continuation" that never became speech (a cough):
 # While thinking, a sound only counts as the question carrying on once it has this much speech;
 # until then the reply's first word is held (at most HOLD_MAX_S), and a cough just lets it go on.
 MIN_CONTINUATION_S = 0.25
+MIN_CONTINUATION_CLOSER_S = 0.6
 READ_AGAIN_AFTER_S = 0.35  # this much more speech after a pause: a guess at the answer has used the box; it reads ahead again
 HOLD_MAX_S = 1.0
 # With nothing said for this long after a reply (or the greeting), the session ends and the puck
@@ -191,7 +192,7 @@ SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop",
                 "remember", "unremember", *commands.POINTS,
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
                 "reminder_set", "reminder_cancel", "reminder_move", "reminder_again", "entry_fix", "entry_right", "entry_later",
-                "entry_back", "entry_checks", "usual_forget", "volume", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
+                "entry_back", "entry_checks", "usual_forget", "volume", "whisper_on", "whisper_off", "whisper_back", "whisper_louder", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
                 "screen_style", "instrument",
                 "flashlight", "voice_set", "voice_speed", "persona_set", "persona_step",
                 "paper",   # (its words go to the catalogues, and it is put on the reading list: like a look-up, below)
@@ -769,7 +770,7 @@ class Speculation:
         self.convo_len = len(session.fresh_conversation().settled())
         self.heard_s = len(audio) / IN_RATE
         loop = asyncio.get_running_loop()
-        self.stt = loop.run_in_executor(session.ctx.stt_pool, privlog.carried(session.ctx.stt.transcribe), audio)
+        self.stt = loop.run_in_executor(session.ctx.stt_pool, privlog.carried(session._recognizer(still_talking=True)), audio)
         self.stt.add_done_callback(self._on_transcript)
 
     def _on_transcript(self, fut: asyncio.Future) -> None:
@@ -825,7 +826,7 @@ def _fields(cmd: commands.Command) -> dict:
     return {k: v for k, v in dataclasses.asdict(cmd).items() if v not in (None, "", 0, False, [], ())} | {"kind": cmd.kind}
 
 
-class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
+class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.AboutWhispering):
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
@@ -1147,7 +1148,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         """What they had said as the connection went, or an alert couldn't wait for any longer. What may be done without
         them (WRITTEN_ANYWAY), or behind an alert (DONE_BEHIND_AN_ALERT), is done now, and told later. True if that was
         the beginning of a lab entry, which is cut off now."""
-        heard = left.heard or await self.ctx.run_blocking(self.ctx.stt.transcribe, left.sound)
+        heard = left.heard or await self.ctx.run_blocking(self._recognizer(), left.sound)
         text = self._asked(heard) if heard else ""
         cmd = self._command_then(text, left.asked) if text else None
         if self._locked and not self._may_while_locked(cmd) or cmd is None or await self._someone_else(cmd, left.sound):
@@ -1241,7 +1242,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
             await self.send_json({"type": "note", "state": state})
 
     def _transcribe(self, audio: np.ndarray):
-        return self.ctx.run_blocking(self.ctx.stt.transcribe, audio)
+        return self.ctx.run_blocking(self._recognizer(), audio)
 
     def _take_down(self, pcm: np.ndarray) -> None:
         """They are dictating: every sound is kept, whatever else goes on here, and written down while they talk on."""
@@ -1918,7 +1919,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         except Exception:  # noqa: BLE001
             log.exception("couldn't read what is waiting")
             return
-        lines = [x for x in (fixes_mod.said_done(done), fixes_mod.said_stopped(stopped),
+        lines = [x for x in (self._still_whispering(), fixes_mod.said_done(done), fixes_mod.said_stopped(stopped),
                              fixes_mod.said_waiting(waiting), on_bugs, fixes_mod.said_skills(drafts)) if x]
         if not lines:
             return
@@ -2188,6 +2189,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
             if self._on_watch():
                 self.endpointer = Endpointer(end_silence_ms=WATCH_END_SILENCE_MS,
                                              max_ms=WATCH_MAX_UTTERANCE_MS)
+            self.endpointer = self._ears(self.endpointer)
             if self.body.kind != "puck":
                 log.info("this body: %s %s, sensors %s, readings %s", self.body.kind, self.body.model,
                          list(self.body.sensors), self.body.readings)
@@ -2292,10 +2294,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                     self._spawn(self._say_it_is_over())
                     return
                 self._stop_noise_capture("a tap")
-                utt = self.endpointer.flush()
-                carry, self._carry = self._carry, None
-                if carry is not None:  # the first half of a question they paused in
-                    utt = carry if utt is None else np.concatenate([carry, CARRY_GAP, utt])
+                utt = self._both_halves(self._that_was_all(), CARRY_GAP)
                 if utt is not None:
                     # They tapped to say they had finished: there is no pause to wait out and no sentence to
                     # carry on, so a command acts at once.
@@ -2501,6 +2500,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         if thinking:
             await self._watch_for_continuation(pcm)
             return
+        if self._ear_as_ever != self._recording():   # (a tap picks up a training that was interrupted, say)
+            self._listen_as_set()
         # Idle, or greeting: "Hi Puck, how much..." in one breath keeps the question (the puck's
         # echo cancellation removes the greeting from the mic).
         was_speaking = ep.in_speech
@@ -2517,9 +2518,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
             if greeting:
                 await self._end_greeting()
             spec, self._spec = self._spec, None
-            if self._carry is not None:  # second half of a paused question (a speculation heard both)
-                utt = np.concatenate([self._carry, CARRY_GAP, utt])
-                self._carry = None
+            utt = self._both_halves(utt, CARRY_GAP)   # (a speculation heard both)
             if spec and spec.version != ep.last_speech_version:
                 spec.drop()  # they spoke again after the snapshot
                 spec = None
@@ -2549,7 +2548,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                 self._drop_speculation()
             if self._carry is not None and time.monotonic() - self._carry_since > CARRY_TIMEOUT_S:
                 # The "continuation" was a cough or a click, not words: answer the original question.
-                utt, self._carry = self._carry, None
+                utt = self._both_halves(None, CARRY_GAP)
                 self.start(self.reply_to_audio(utt, endpoint_s=CARRY_TIMEOUT_S))
 
     async def _watch_for_continuation(self, pcm: np.ndarray) -> None:
@@ -2558,11 +2557,13 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         and keep listening. A cough or a click isn't: the held reply just goes on."""
         ep = self.endpointer
         was_speaking = ep.in_speech
-        ep.feed(pcm)
+        (ep.carrying_on if isinstance(ep, whisper.Ears) else ep.feed)(pcm)
         if ep.in_speech and not was_speaking:
             self._hold.clear()  # don't start speaking over them while we find out
             self._hold_since = time.monotonic()
-        if ep.in_speech and ep.speech_version * Endpointer.WINDOW_MS / 1000 >= MIN_CONTINUATION_S:
+        # (the closer ear, for whispers, takes a breath or a sleeve for one sooner: whisper.py)
+        enough_s = MIN_CONTINUATION_CLOSER_S if getattr(ep, "closer", False) else MIN_CONTINUATION_S
+        if ep.in_speech and ep.speech_version * Endpointer.WINDOW_MS / 1000 >= enough_s:
             await self._continue_question()
         elif not self._hold.is_set() and (
                 not ep.in_speech or ep.silence_s >= 0.15
@@ -2599,7 +2600,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         # the lab note?" went to the model, not into the note; "Ten minutes." to "For how long?" too (2026-12-22).
         self._ask_as_before()
         self._meant_taken = None
-        self._carry, self._carry_since = carry, time.monotonic()
+        self._carry, self._carry_since, self._carry_whispered = carry, time.monotonic(), self._was_whispered
         self.ctx.warm_brain(self.conversation)   # the dropped reply took its place on the box
         await self.stop_tts(go_on=True)  # puck back to listening; it keeps streaming the mic meanwhile
 
@@ -2707,6 +2708,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         """Nothing half-heard belongs to what comes next. In a lab entry it does, and is written down."""
         if self._dictation is not None and not self._dictation.over:
             self._flush_into_entry()
+        self._listen_as_set()
         self.endpointer.reset()
 
     async def _run(self, coro) -> None:
@@ -2790,6 +2792,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         prepared, speculative, written, unsure = None, False, text is not None, False
         said: list[str] = []
         self._current_utt, self._as_heard, self._first_audio_sent = utt, "", False
+        self._was_whispered = whispered = getattr(self.endpointer, "whispered", False)   # (now: it listens on)
         self._understood = None
         self._committed = written   # (what they say next belongs to the entry, not to this)
         self._hold.set()
@@ -2804,7 +2807,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                     text = None
                 prepared = spec.prepared
             if text is None:
-                text = await self.ctx.run_blocking(self.ctx.stt.transcribe, utt)
+                text = await self.ctx.run_blocking(self._recognizer(), utt)
             if not text and not written and self._guest is None and self._training is None:
                 text = await self._one_word_after_all(utt)
             turn.mark("stt")
@@ -2820,7 +2823,10 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                 level = audio_archive.level_dbfs(utt)
                 log.info("heard %.1fs of speech at %.0f dBFS: %r", turn.speech_s, level, text)
                 trace.add("heard", text=text, seconds=round(turn.speech_s, 2), dbfs=round(level, 1),
-                          endpoint_s=round(endpoint_s, 2), speculated=spec is not None)
+                          endpoint_s=round(endpoint_s, 2), speculated=spec is not None,
+                          **({"whispered": True} if whispered else {}))
+                if text:
+                    self._said_so(whispered)
                 # kept for diagnosing the mics and as wake word training data (off a thread: never delays)
                 saved = asyncio.get_running_loop().run_in_executor(None, functools.partial(
                     audio_archive.save, utt, text or "", device=self._archive_device()))
@@ -3927,6 +3933,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                 ("light" in text.lower() and commands.in_one_breath(text, self._that_light) or None)) is not None:
             return cmd
         if (cmd := self._that_again(text)) is not None:
+            return cmd
+        if (cmd := self._about_whispering(text)) is not None:
             return cmd
         cmd = self._parsed(text)
         if cmd is not None and cmd.kind == "repeat" and open_run is not None and self._protocol_turn \
@@ -5450,6 +5458,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                     question, self.ctx.brain.look_up_own(self.conversation, question, cmd.text or "")):
                 yield line
             self._keep_conversation()
+        elif cmd.kind.startswith("whisper_"):
+            async for line in self._whisper(cmd):
+                yield line
         elif cmd.kind.startswith(("volume", "mic_")):
             async for line in self._sound(cmd):
                 yield line
@@ -5755,6 +5766,10 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         if cmd.kind == "mic_gain_range":
             yield "My mic gain goes from 24 to 37.5 decibels."
             return
+        if cmd.kind == "volume" and cmd.change and self._whispers():
+            async for line in self._whisper(commands.Command("whisper_louder", level=cmd.level)):
+                yield line   # (a louder whisper, not the voice)
+            return
         status, now = await self.device_tool("self.audio.status", {})
         if status != "ok" or not isinstance(now, dict):
             yield "That comes with my next update." if status == "unknown" else "Sorry, I couldn't reach my settings."
@@ -5952,7 +5967,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
         self._next_frame_at = None
         lead = [(first, await self.ctx.synthesize(voice_text(first)))] if first else []
         while (item := lead.pop() if lead else await self._next_piece(prepared)) is not None:
-            piece, pcm = item
+            piece, pcm = item[0], await self._in_its_voice(item[1])
             if played == 0:
                 if not self._hold.is_set():  # they may be carrying on with the question
                     try:
@@ -5967,7 +5982,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs):
                     turn.mark("first_audio")
                 await self.send_json({"type": "llm", "emotion": "talking"})
             log.info("say: %s", piece)
-            trace.add("say", text=str(piece))
+            trace.add("say", text=str(piece), **({"whispered": True} if self._whispers() else {}))
             if self._on_watch() and (piece == LOOKING or piece in LOOKING_HERE.values()):   # the cloud shows where
                 await self.send_json({"type": "search", "where": "online" if piece == LOOKING else "own"})
             self.conversation.spoke_at, self.conversation.last_said = time.monotonic(), str(piece)

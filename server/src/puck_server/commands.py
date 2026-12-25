@@ -31,7 +31,7 @@ class Command:
     # timer_set | timer_ask | timer_cancel | timer_query | timer_change | timer_too_long |
     # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_leave |
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
-    # volume | volume_ask | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
+    # volume | volume_ask | whisper_on, _off, _ask, _back, _louder (whisper.py) | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
     # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py) |
     # bug_* (bugs.py)
     kind: str
@@ -1971,8 +1971,6 @@ _VOLUME_STEP = [re.compile(p) for p in (
     rf"(?:(?:be|speak|talk|get|go|make it|make yourself) )?(?:(?P<bit>{_A_BIT}) )?(?P<dir>louder|quieter|softer)(?: (?P<bit2>{_A_BIT}))?",
     r"(?P<dir>speak up|i can'?t hear you)(?: (?P<bit>very well|at all))?",
     r"(?:you'?re|you are|that'?s|it'?s) (?:(?P<bit>way|much|a (?:little|bit)) )?(?P<dir>too (?:quiet|soft|loud))",
-    # ("Can you whisper?" got "No, I can't change how I speak", 2026-12-21. A whisper is as far down as "a lot quieter".)
-    rf"(?:(?:speak|talk|say it|answer) (?:to me )?)?(?:in )?(?:a )?(?P<dir>whisper(?:ing)?)",
     rf"(?:speak|talk) (?:to me )?(?:(?P<bit>{_A_BIT}) )?(?:more )?(?P<dir>softly|quietly|loudly)",
     r"(?P<dir>(?:lower|drop|soften) your voice|keep (?:it|your voice) down)(?: (?P<bit>a (?:little|bit)|a lot))?",
 )]
@@ -1991,6 +1989,60 @@ _VOLUME_BY = re.compile(rf"(?:(?:turn|bring|put) )?(?:{_VOLUME}|yourself) (?P<di
 _VOLUME_NAMED = re.compile(rf"(?:(?:set|turn|put|go to|crank|bring) )?(?:{_VOLUME} (?:up |down )?(?:to |at )?(?:the )?"
                            r"(?P<name>max(?:imum)?|full|half|min(?:imum)?)|(?P<name2>max(?:imum)?|full|half|min(?:imum)?) volume|"
                            rf"(?:{_VOLUME}|yourself) (?:all the way (?P<all>up|down)|(?P<all2>up|down) all the way))")
+# Whispering (whisper.py). "Can you whisper?" got "No, I can't change how I speak" (2026-12-21), and then a lower volume.
+# (whispered themselves, these come out as "Whisper ball." and "Normal thoughts.": a whisper has no v, no z and no d)
+_WHISPER_MISHEARD = re.compile(r"\b(?:wh?isper|whisker)s? (?:mode|mood|mold|mod|mo|moat|mowed|mole|ball|bowl|mall|moan|mope)\b")
+_NORMAL_VOICE_MISHEARD = re.compile(r"\bnormal (?:voices|vice|thoughts?|boys?|choices?|forces?|poise|noise|toys|house|twice|fours|royce|advice)$")
+_WHISPERING = r"(?:(?:the |your |a )?(?:whisper(?:s|ing)?(?: (?:mode|voice))?|(?:inside|indoor|library) voice))"
+_FOR_NOW = (r"(?: (?:to me|at me|back|again|now|only|instead|here|in here|from now on|any ?more|any longer|already|please|"
+            r"for (?:now|a (?:bit|while|minute|moment|sec(?:ond)?))|when you (?:talk|speak|answer)))*")
+_WHISPER_WHY = (r"(?: (?:(?:because|since|as|cause) )?(?:people|every(?:one|body)|some(?:one|body)|they|he|she|it|we|i|the \w+|my \w+)"
+                r"(?:'s|'re|'m| is| are| am) (?:\w+ ){0,3}(?:asleep|sleeping|quiet|late|night|working|studying|talking|recording|"
+                r"library|meeting|seminar|lecture|bed|bedroom|theat(?:er|re)|cinema))?")
+_WHISPER_UNTIL = re.compile(r" (?:until|till|while|as long as) .{2,60}$")   # "Whisper mode until I leave the library": its end isn't Puck's to see
+_WHISPER_ON = [re.compile(p) for p in (
+    rf"(?:(?:(?:turn|switch|put|set|go|get|change|move|be)(?: (?:it|yourself|that|back|over))?(?: (?:on|to|into|in))?|"
+    rf"start|begin|use|enter|enable|activate|engage|try|do|keep(?: on)?|(?:(?:would|do) you )?mind) )?{_WHISPERING}(?: on)?{_FOR_NOW}{_WHISPER_WHY}",
+    r"(?:(?:speak|talk|say (?:it|that)|tell me|answer|reply|respond|read (?:it|that))(?: (?:to me|me|back))* )?(?:in )?(?:a )?"
+    rf"whisper(?:s|ing)?{_FOR_NOW}{_WHISPER_WHY}",
+    rf"(?:we|i)(?:'ll|'ve)? (?:have to|need to|got to|gotta|want to|should|must|better) whisper{_FOR_NOW}{_WHISPER_WHY}",
+)]
+_WHISPER_OFF = [re.compile(p) for p in (
+    rf"(?:turn|switch|shut) off {_WHISPERING}{_FOR_NOW}|(?:(?:turn|switch|shut) )?{_WHISPERING} off{_FOR_NOW}",
+    r"(?:you (?:can|may|should) )?(?:stop|quit|end|exit|leave|cancel|disable|deactivate|finish|drop|(?:get|come|go) out of|no more|"
+    rf"no|enough(?: of| with)?) {_WHISPERING}{_FOR_NOW}",
+    r"(?:don'?t|do not|you (?:don'?t|do not) (?:have|need) to(?: be)?|you needn'?t|(?:there'?s )?no need to|no need for|no need for the) "
+    rf"whisper(?:ing)?{_FOR_NOW}",
+)]
+# What ends it while it is on, and is about Puck's voice or its pace otherwise ("Normal voice." is its own voice again).
+_USUAL = r"(?:normal|regular|usual|full|speaking|real|own|default|original)"
+_OUT_LOUD = re.compile(
+    rf"(?:(?:you (?:can|may) )?(?:use|go(?: back)? to|back to|switch(?: back)? to|return to|in|with) )?(?:your |the |a )?{_USUAL} voice{_FOR_NOW}|"
+    rf"(?:(?:you|we|i) (?:can|may|could) )?(?:speak|talk)(?: to me)? (?:{_USUAL}(?:ly)?|freely|loudly|like (?:normal|usual)|"
+    rf"(?:at|in|with) (?:a |your )?{_USUAL} (?:volume|voice)){_FOR_NOW}|"
+    r"(?:i|we|you) can (?:talk|speak)(?: up)?(?: (?:again|now|freely))*|(?:go )?back to normal|normal mode|normal volume|"
+    rf"(?:you (?:can|may) )?(?:speak|talk|answer)(?: (?:to me|me))? (?:out loud|aloud){_FOR_NOW}")
+# ("What's in LB? Read it out loud." is about the answer)
+_IT_OUT_LOUD = re.compile(rf"(?:(?:can|could|would|will) you )?(?:say|read|tell me)(?: (?:it|that|this))? (?:out loud|aloud){_FOR_NOW}")
+_NOT_LIKE_THAT = re.compile(r"\s*(?:no|nope|stop|enough|quit|wait|don'?t)\s*[,.!;:\u2014-]+\s*(?=\w)", re.I)   # "No, whisper."
+_WHISPER_ASK = re.compile(
+    r"(?P<why>why|how come)(?: (?:are|do|did) you| you(?:'re| are))(?: (?:still|always|even|now))* (?:whisper(?:ing)?|in whisper mode)"
+    r"(?: (?:to me|that|now|right now|at the moment))*|(?P<why2>why) is whisper mode (?:still )?on|"
+    r"(?:are you|do you|you're|you are)(?: (?:still|always|even|now|not))* (?:whispering|in whisper mode)(?: (?:to me|now|right now|at the moment|again))*|"
+    r"(?:is (?:the )?)?whisper mode (?:is )?(?:still |already |not )?(?:on|off|active)(?: now| right now)|"
+    r"is (?:the )?whisper mode (?:still |already )?(?:on|off|active)|"
+    r"(?P<what>(?:what(?:'s| is)|what does|how does|how do i use|tell me about|explain|is there|do you have|have you got)(?: (?:the|your|a))? "
+    r"whisper mode(?: (?:do|work|for|mean))?|"
+    r"(?:(?:can|do|will|would) you )?(?:hear|understand|notice)(?: me)?(?: (?:if|when) i)?(?: a)? whisper(?:s|ing)?(?: to you)?|(?:can|may) i whisper(?: to you)?)")
+_WHISPER_BACK = re.compile(
+    r"(?:(?P<no>don'?t|do not|never|stop) (?:whisper(?:ing)? back|(?:whisper(?:ing)?|answer(?:ing)?(?: me)? in a whisper)(?= (?:when|if)))|"
+    r"(?:always |you can )?(?:whisper back|(?:whisper|answer(?: me)? in a whisper)(?=(?: to me| back)* (?:when|if))))"
+    r"(?: (?:to|at) me)?(?P<when> (?:when(?:ever)?|if) i(?:'m| am)?(?: whisper(?:ing)?)?(?: to you)?)?")
+_WHISPER_STEP = re.compile(
+    rf"whisper(?:ing)? (?:(?P<bit>{_A_BIT}) )?(?:(?P<up>louder|more loudly|up)|quieter|softer|more (?:quietly|softly))|"
+    rf"(?:a )?(?:(?P<bit2>{_A_BIT}) )?(?:(?P<up2>louder)|quieter|softer) whisper(?:ing)?|"
+    r"(?:(?:you're|you are) whispering|(?:your|the) whisper(?:ing)? is) (?:(?P<much>way|much) )?too (?:(?P<up3>quiet(?:ly)?|soft(?:ly)?|low)|loud(?:ly)?)|"
+    r"(?P<up4>i (?:can'?t|cannot|can hardly|can barely) (?:hear|understand)(?: you)? (?:(?:when|if) you )?(?:your )?whisper(?:ing)?)")
 # Right behind the volume, asked for or changed: "turn it up to 50%", "make it 7", "a bit more", "50 percent"
 _IT_IS_THE_VOLUME = re.compile(r"\b(?P<verb>turn|crank|bring|put|set|make|change|raise|lower|increase|decrease|reduce) (?:it|that)\b")
 _MORE_OF_IT = re.compile(rf"(?:(?P<bit>{_A_BIT}) )?(?P<way>more|higher|up|less|lower|down)|(?:to |at )?(?P<n>\d{{1,3}}) ?(?:%|percent)")
@@ -2593,6 +2645,36 @@ def about_the_volume(text: str) -> Command | None:
     return cmd if cmd is not None and cmd.kind == "volume" else None
 
 
+def parse_whisper(text: str) -> Command | None:
+    """Whisper mode: Command("whisper_on"), Command("whisper_off"), Command("whisper_ask", label="why", "what" or ""),
+    Command("whisper_back", label="on" or "off"): whether a whisper is answered in one, Command("whisper_louder", level=15 or
+    -15, 30 or -30 for a lot)."""
+    text = _NOT_LIKE_THAT.sub("", text, count=1) if _NOT_LIKE_THAT.match(text) else text
+    s = _WHISPER_MISHEARD.sub("whisper mode", _POLITE_END.sub("", _strip_lead(_clean(text))))
+    if (m := _WHISPER_BACK.fullmatch(s)) and (m["no"] or m["when"]):   # ("whisper back" is only: whisper)
+        return Command("whisper_back", label="off" if m["no"] else "on")
+    if any(p.fullmatch(s) for p in _WHISPER_OFF):
+        return Command("whisper_off")
+    if (m := _WHISPER_STEP.fullmatch(s)):
+        size = 30 if re.search(r"\b(?:lot|way|much)\b", m["bit"] or m["bit2"] or m["much"] or "") else 15
+        up = m["up"] or m["up2"] or m["up3"] or m["up4"]
+        return Command("whisper_louder", level=size if up else -size)
+    if (m := _WHISPER_ASK.fullmatch(s)):
+        return Command("whisper_ask", label="why" if m["why"] or m["why2"] else "what" if m["what"] else "")
+    so_long = _WHISPER_UNTIL.search(s)
+    return Command("whisper_on", label="until" if so_long else "") if any(
+        p.fullmatch(s[:so_long.start()] if so_long else s) for p in _WHISPER_ON) else None
+
+
+def out_loud(text: str, alone: bool = True) -> bool:
+    """While Puck whispers: "normal voice", "you can talk normally again". alone: nothing else was asked with it."""
+    for said in (text, *_undressed(text, True)):
+        s = _POLITE_END.sub("", _strip_lead(_clean(said)))
+        if _OUT_LOUD.fullmatch(_NORMAL_VOICE_MISHEARD.sub("normal voice", s)) or alone and _IT_OUT_LOUD.fullmatch(s):
+            return True
+    return False
+
+
 def parse_sound(text: str) -> Command | None:
     """Puck's own speaker and microphone: "louder", "volume 50", "turn your mic down", "calibrate
     your mic"."""
@@ -2603,7 +2685,7 @@ def parse_sound(text: str) -> Command | None:
     if (m := next((m for p in _VOLUME_STEP if (m := p.fullmatch(s))), None)):
         said = m.groupdict()
         bit = said.get("bit") or said.get("bit2") or ""
-        size = 30 if re.search(r"\b(?:lot|way|much)\b", bit) or m["dir"].startswith("whisper") else 8 if bit and "well" not in bit and "all" not in bit else 15
+        size = 30 if re.search(r"\b(?:lot|way|much)\b", bit) else 8 if bit and "well" not in bit and "all" not in bit else 15
         return Command("volume", level=size if m["dir"] in _UP else -size, change=True)
     if (m := _VOLUME_BY.fullmatch(s)):   # "volume down ten percent": that much less, not ten; "up two": two of ten steps
         n = int(m["n"])   # ("up ten" is all the way, as "up to ten" is; "up by ten" is ten percent)
@@ -4157,7 +4239,8 @@ _CAN_FOLLOW = _ONLY_TOLD | {*POINTS, "note_delete",
     "timer_set", "timer_cancel", "timer_extend", "timer_clock", "timer_too_long", "note", "remember", "unremember",
     "todo_add", "todo_done", "todo_remove", "reminder_set", "reminder_cancel", "reminder_move", "reminder_once",
     "entry_fix", "entry_right", "entry_later", "entry_back", "entry_checks", "usual_forget",
-    "flashlight", "screen_mode", "screen_brightness", "volume", "machine_act"}
+    "flashlight", "screen_mode", "screen_brightness", "volume", "whisper_on", "whisper_off", "whisper_back",
+    "whisper_louder", "machine_act"}
 # ...and of these, what asks nothing back, nor offers anything, and what asks before it does anything (behind_a_yes)
 _DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo_done", "todo_remove", "reminder_cancel",
                                "reminder_move"} | {"not_done"}
@@ -4182,7 +4265,8 @@ _BEGINS = (r"(?:set|start|make|put|cancel|stop|delete|remove|clear|kill|turn|swi
            r"(?:report|file) an?(?:other)? bug|"
            r"volume|brightness|louder|quieter|dim|brighten|lower|raise|increase|decrease|reduce|mute|unmute|"
            r"pause|resume|print|run|begin|restart|get rid of|walk me through|let me know (?:how|what)|"
-           r"go to|skip|next|repeat|say|speak|change|open|read|look|search|google|find|explain|"
+           r"go to|skip|next|repeat|say|speak|talk|change|open|read|look|search|google|find|explain|"
+           r"whisper(?:ing)?|(?:back to |use )?(?:your |the )?(?:normal|regular|usual|full|inside) voice|"
            r"calculate|convert|"
            r"what(?:'?s)?|how(?:'?s)?|when(?:'?s)?|where(?:'?s)?|who(?:'?s)?|which|why|is|are|do|does|did|should|"
            r"(?:can|could|would|will) you|"
@@ -4519,16 +4603,20 @@ def _seams(text: str, read) -> list[re.Match]:
     return kept
 
 
-def in_one_breath(text: str, first=None) -> Command | None:
+def in_one_breath(text: str, first=None, means=None) -> Command | None:
     """Several things asked for at once, one behind the other. "Set a timer for 45 minutes and note that it started" set
     the timer, and the note was dropped without a word (2026-12-22). What isn't done of it is said (LEFT_OUT). None when
     it asks for one thing: whatever doesn't read as a request of its own is part of the one before it.
     first: what the first of them means where it was said ("Next. And set a timer ...": parse_protocol_step); None
-    without it."""
-    read = functools.cache(parse_one)   # (the same words are read more than once on the way)
+    without it. means: the same of any of them, before it is read as anywhere else ("..., and normal voice": whisper.py)."""
+    # (the same words are read more than once on the way)
+    read = functools.cache(parse_one if means is None else lambda said: means(said) or parse_one(said))
     seams, begun = _seams(text, read), None
     if seams and not seams[0]["mark"] and _HOLD_ON.fullmatch(text[:seams[0].start()]):
         seams = seams[1:]   # ("Wait, what's the time?" is a question. "Wait!" stops a print that is just being sent)
+    if seams and (m := _NOT_LIKE_THAT.match(text)) and m.end() == seams[0].end() and \
+            parse_whisper(text[:seams[1].start()] if len(seams) > 1 else text) is not None:
+        seams = seams[1:]   # ("Stop, whisper mode." is one thing)
     if first is not None:   # (as far as it goes: "No, make it ten. And note ...")
         begins = [(meant, n) for n, m in enumerate(seams) if (meant := first(text[:m.start()])) is not None]
         begun, n = begins[-1] if begins else (None, len(seams))
@@ -4845,8 +4933,8 @@ def _parse_whole(text: str) -> Command | None:
 def understood(text: str) -> Command | None:
     """What the patterns alone make of it, read as one request."""
     cmd = parse_forget_last(text) or parse_fix(text) or parse_bug(text) or parse_reminder(text) or parse_usual(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
-        or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
-        or parse_personality(text) \
+        or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) \
+        or parse_whisper(text) or parse_voice(text) or parse_personality(text) \
         or parse_sound(text) \
         or parse_screen(text) or parse_protocol(text) or parse_hearing(text) \
         or _put_right(text) or _parse(_clean(text)) \

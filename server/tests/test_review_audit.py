@@ -162,7 +162,7 @@ class ThePauseIsJudgedOnTheSameWords(test_realtime.Realtime):
         said = "Hey Buck, set a timer."
         self.assertEqual(turnend.finished(commands.without_the_call(said)), "done", "or the rule under test never applies")
         s = await self.watch(Recorder(text=said))
-        ep = s.endpointer
+        ep = s.endpointer.usual
         ep.in_speech = True
         spec = object.__new__(Speculation)
         spec.session, spec.version, spec.heard_s = s, ep.speech_version, 1.5
@@ -178,7 +178,7 @@ class ThePauseIsJudgedOnTheSameWords(test_realtime.Realtime):
 
     async def judged(self, said: str):
         s = await self.watch(Recorder(text=said))
-        ep = s.endpointer
+        ep = s.endpointer.usual
         ep.in_speech = True
         spec = object.__new__(Speculation)
         spec.session, spec.version, spec.heard_s = s, ep.speech_version, 1.0

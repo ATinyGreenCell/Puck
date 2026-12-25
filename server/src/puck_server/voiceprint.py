@@ -286,6 +286,9 @@ class VoicePrint:
         model = self._model()
         if model is None or audio.size == 0:
             return None
+        from .whisper import no_voice_in_it   # (it brings the speech detector along, which nothing else here needs)
+        if no_voice_in_it(audio, rate):
+            return None   # (a whisper, or so far off that none is left: nothing to know them by, nor to learn from)
         try:
             if audio.dtype != np.float32:
                 audio = audio.astype(np.float32)

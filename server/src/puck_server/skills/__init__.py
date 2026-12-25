@@ -128,7 +128,7 @@ LONGEST_QUESTION = 4000   # characters of a question or a system prompt for the 
 # What a skill may have Puck do (Ask.do): Puck's own commands that act once and are done -- no "For how long?", no
 # dictation, no protocol to step through, nothing that forgets or deletes.
 DOABLE = frozenset({"timer_set", "timer_cancel", "note", "todo_add", "flashlight", "screen_mode",
-                    "screen_brightness", "volume"})
+                    "screen_brightness", "volume", "whisper_on", "whisper_off"})
 # Everyday talk at a bench, for the model with the conversation before it: a pattern that matches any of these is made
 # for anything, not for one kind of request. No drafted skill may have one, nor a fix (fixes.wording_problem): a skill
 # drafted to define words took every "What is ...?", "the annealing temperature we settled on" too (an audit,

@@ -205,6 +205,8 @@ WAYS: dict[str, tuple[tuple[str, str], ...]] = {
                ("turn your volume down", "quieter"), ("quieter", "quieter"),
                ("you're too loud", "quieter"),
                ("set your volume to fifty percent", "set your volume to 50 percent")),
+    "whisper_on": (("whisper mode", "whisper mode"), ("you should be whispering", "whisper mode"),
+                   ("talk in a whisper, somebody is asleep", "whisper mode")),
     "mic_gain": (("turn your mic up", "turn your mic up"),
                  ("make your microphone more sensitive", "turn your mic up"),
                  ("increase your mic gain to maximum", "turn your mic up"),
@@ -244,12 +246,12 @@ _ABOUT_PUCK = re.compile(r"\b(?:you|you'?re|your|yours|yourself|puck|pucks)\b", 
 _ITS_OWN = re.compile(r"\b(?:wi[- ]?fi|firmware|puck ?os|flashlight|blackout|context window|"
                       r"what time is it|what'?s the time|the date|weather|forecast|humou?r setting|"
                       r"language model|parakeet|kokoro|qwen|cohere|"
-                      r"screen|display|voice|volume|brightness|mic|mike|microphone|gain|noise|"
+                      r"screen|display|voice|whisper(?:ing)? mode|volume|brightness|mic|mike|microphone|gain|noise|"
                       r"speed|the pace|how loud|"
                       r"(?:my|the) (?:last |latest |first )?(?:note|notes|entry|notebook))\b", re.I)
 # A command said as an order, with nothing in it about Puck at all: "talk slowly", "louder",
 # "dim the screen", "flashlight on", "blackout mode". Short, and starting with something Puck does.
-_ORDER = re.compile(r"^(?:talk|speak|slow down|speed up|louder|quieter|softer|dim|brighten|darken|lighten|"
+_ORDER = re.compile(r"^(?:talk|speak|whisper|slow down|speed up|louder|quieter|softer|dim|brighten|darken|lighten|"
                     r"calibrate|flashlight|light|blackout|normal mode|double|halve|mute|be quiet|"
                     r"be (?:more|less|much|a bit|a little|funnier|nicer|blunter|serious)|"
                     r"read (?:my|the) (?:last )?(?:note|entry)|take (?:a|the) (?:lab )?note)\b", re.I)
@@ -363,7 +365,7 @@ def _own_words() -> frozenset[str]:
 # doesn't know which way a sentence goes: "Shut off blackout mode" was offered as "blackout mode", "You're too quiet" as
 # "quieter", "The screen is too bright" as "brighten the screen", and the yes did it (2026-12-22).
 _MORE_OR_LESS = {
-    "volume": (("louder", "quieter", r"loud\w*|shout\w*|yell\w*", r"quiet\w*|soft\w*|whisper\w*"),),
+    "volume": (("louder", "quieter", r"loud\w*|shout\w*|yell\w*", r"quiet\w*|soft\w*"),),
     "screen_brightness": (("brighten the screen", "dim the screen", r"bright(?!ness)\w*|light\w*", r"dim\w*|dark\w*"),),
     "voice_speed": (("talk faster", "talk slower", r"fast\w*|quick\w*", r"slow\w*"),),
     "mic_gain": (("turn your mic up", "turn your mic down", r"sensitive", r"deaf"),),
@@ -372,7 +374,7 @@ _MORE_OR_LESS = {
                      ("turn your humor up", "turn your humor down", r"funn\w*|playful\w*|silly|humou?r\w*|jok\w*",
                       r"serious\w*")),
 }
-_ON_OR_OFF = {"flashlight": ("flashlight on", "flashlight off"),
+_ON_OR_OFF = {"flashlight": ("flashlight on", "flashlight off"), "whisper_on": ("whisper mode", "whisper mode off"),
               "screen_mode": ("blackout mode", "back to normal colours")}
 _UP = r"up|raise|high(?:er|est)?|increase\w*|boost|bump|max\w*"
 _DOWN = r"down|low(?:er|est)?|decrease\w*|reduce\w*|min(?:imum)?"
@@ -546,8 +548,16 @@ def guess(text: str, on_watch: bool = False) -> tuple[str, str, float, str] | No
     return _found(said, kind, "meaning", score)
 
 
+_OF_WHISPERING = re.compile(r"\b(?:i (?:really |just )?(?:hate|love|like|prefer|dislike|don'?t like|can'?t stand)|annoying|creepy|weird|sucks|"
+                            r"(?:is|was|'s) (?:so |really |pretty |very )?(?:nice|great|cool|good|bad|funny|useless|awful))\b", re.I)
+
+
 def _found(said: str, kind: str, why: str, score: float) -> tuple[str, str, float, str] | None:
+    if kind == "whisper_on" and _OF_WHISPERING.search(said):   # ("I hate whisper mode." was offered it)
+        return None
     offer = _offer_for(said, kind)
+    if kind == "whisper_on" and offer == _ON_OR_OFF[kind][1]:
+        kind = "whisper_off"   # (on and off are one command everywhere else)
     if kind in DOES and not offer:
         log.info("%r is about %s, but it doesn't say which way: nothing offered", said[:60], kind)
         return None

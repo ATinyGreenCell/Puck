@@ -31,7 +31,7 @@ _AN_ORDER = re.compile(
     r"(?:(?:^|[.,;:!?])\s*(?:(?:and|then|also|just|now|so|okay|ok|puck|thanks|great|right|yes|no|please)\b[\s,]*)*|"
     r"\b(?:(?:can|could|would|will) you|(?:you|me|want|like|need) to|(?:shall|should) i|let'?s|go ahead and|please)\s+"
     r"(?:(?:please|just|also|now)\s+)*)"
-    rf"(?P<order>(?:{_DO}|keep|make|give (?:it|the)|get rid|scratch|another|wake me|"
+    rf"(?P<order>(?:{_DO}|whisper|(?:talk|speak|answer)(?=.*\bwhisper)|keep|make|give (?:it|the)|get rid|scratch|another|wake me|"
     r"(?:tell me|let me know) (?:in|after|when)|remind me (?:to|in|at|about|after|every|when|that))\b.*)", re.I | re.S)
 _TIMER = "I haven't set anything: to set a timer, say set a timer for, and the time."
 _PRINTER = "I haven't sent the printer anything: say pause the print, or start the print."
@@ -54,6 +54,8 @@ _ABOUT = [(re.compile(rf"(?:{about})\b", re.I | re.S), said) for about, said in 
      r".*\b(?:volume|sound|louder|quieter|mute|brightness|brighter|dim|dimmer|screen)|"
      r"turn (?:it|that|yourself) (?:up|down)",
      "I haven't changed anything: say louder, quieter, brighter or dimmer."),
+    (r"(?:(?:start|stop|begin|quit|end|keep|switch|turn|talk|speak|answer)\b.*\b)?whisper\w*",
+     "I haven't changed how I speak: say whisper mode, or normal voice."),
 )]
 _UNITS = frozenset("second seconds minute minutes min mins hour hours".split())
 _WITH_A_TIME = _UNITS | frozenset("a an and half of about another more for make it just um uh please".split())

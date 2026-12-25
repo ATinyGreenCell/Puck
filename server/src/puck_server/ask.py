@@ -57,7 +57,7 @@ TIMER_SET = {"timer_set"}
 # What needs the watch or the puck in front of you -- its screen, light, speaker, microphone or sensors: said so,
 # never pretended.
 NEEDS_A_BODY = {"flashlight", "screen_brightness", "screen_brightness_range", "screen_mode", "screen_style",
-                "volume", "volume_ask", "mic_gain", "mic_gain_ask", "mic_gain_range", "mic_calibrate", "mic_sample",
+                "volume", "volume_ask", "whisper_on", "whisper_off", "whisper_ask", "whisper_back", "whisper_louder", "mic_gain", "mic_gain_ask", "mic_gain_range", "mic_calibrate", "mic_sample",
                 "speech_level", "instrument", "battery", "wifi", "body", "hearing_start", "hearing_stop",
                 "hearing_report", "hearing_apply", "training_start", "training_end", "training_switch",
                 "training_sample", "record_noise", "calibrate_room", "voiceprint_start", "voiceprint_guest_sample",
