@@ -214,7 +214,7 @@ class Entries(quick.Case):
         ctx.save_conversation = ctx.saved.append
         s = Session(FakeWS(), ctx, "test")
         s._dictation = dictation.Dictation(None, "Step one, prepare the Agrobacterium culture. Step two, cut out fresh leaves.")
-        with mock.patch.object(s, "_write_note", return_value=("saved", None)):
+        with mock.patch.object(s, "_write_note", return_value=("saved", None, False)):
             s.save_dictation("they said so")
         self.assertEqual(ctx.convo.messages[0]["content"],
                          "My lab entry: Step one, prepare the Agrobacterium culture. Step two, cut out fresh leaves.")

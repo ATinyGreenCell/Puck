@@ -247,6 +247,41 @@ def _rows(listed: dict | None, name: str) -> list[dict]:
     return [r for r in got if isinstance(r, dict)][:20] if isinstance(got, list) else []
 
 
+# ---- what the model says it copied, against what the entry says -------------------------------
+# (The amounts above are held to the entry by `places`, which reads them out of their own words. Everything else a
+# model is asked to copy -- a name, a medium, a sentence about how something looks -- is held to it by these, which
+# cultures.py and recipes.py are built on: a register of things that were never said would be worse than no register.)
+
+def flat(text: str) -> str:
+    """Words and numbers only, so what the model writes back can be compared with what they said whatever it does to
+    the spacing, the case and the punctuation."""
+    return re.sub(r"[^a-z0-9]+", " ", quickparse.normalize(text).lower()).strip()
+
+
+def _haystacks(words: str) -> tuple[str, str]:
+    """The entry as it was dictated, and as it reads without its "um"s: a model told to copy leaves those out."""
+    return flat(words), flat(notebook.aloud(words))
+
+
+def quoted(words: str, wrote: object, most: int = 400, least: int = 3, sentences: int = 1) -> str:
+    """What the model says it copied out of this entry, where that run of words really does stand there; "" where it
+    wrote them itself, and "" for the very short strings that would stand in anything.
+
+    `sentences`: how many of theirs the run may cross. One by default, because a run of their words can be a true run
+    and still be nonsense as an answer: "on MS with BAP now. The fennel plate is on MS with gelrite" stands word for
+    word in an entry that moves on from one culture to the next, and read back as one culture's medium it is a
+    statement about two (2026-12-25). `least`: a name may be shorter than a sentence of theirs -- a plate called B2
+    is a name an entry can use, and three characters refused every one of them.
+    """
+    said = quickparse.trimmed(" ".join(str(wrote or "").split())[:most], " .,;:!?-\"'")
+    want = flat(said)
+    if len(want) < least:
+        return ""
+    if len(re.findall(r"[.!?](?:\s|$)", said)) >= sentences:
+        return ""
+    return said if any(want in hay for hay in _haystacks(words)) else ""
+
+
 def has_sums(text: str) -> bool:
     """Is there enough in it to hold against each other? Most entries have not, and the model isn't asked."""
     kinds = [p.amount.kind for p in places(text)]

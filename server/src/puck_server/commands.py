@@ -29,11 +29,11 @@ MAX_LABEL_CHARS = 32
 @dataclass(frozen=True)
 class Command:
     # timer_set | timer_ask | timer_cancel | timer_query | timer_change | timer_too_long |
-    # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_leave |
+    # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_add_to | note_leave |
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | whisper_on, _off, _ask, _back, _louder (whisper.py) | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
     # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py) |
-    # bug_* (bugs.py)
+    # bug_* (bugs.py) | culture_* (cultures.py) | recipe_* (recipes.py)
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
@@ -515,6 +515,24 @@ _NOTE_OPEN = re.compile(r"^" + _ASK + r"(?:let'?s |i want to |i'?d like to |can 
                         r"(?P<which>.*)$")
 # The same in what was really said, commas, stutters and all: what comes after it is the entry's first sentence.
 _ENTRY_SAID = re.compile(r"^.*?\b(?:lab |notebook )?(?:notebook entry|lab entry|entry|notes?|log)\b" + _MARK + "*", re.I | re.S)
+# More for a note that is already saved, said in one breath: "add to the note that the pH came out at 5.9". Puck used
+# to answer that it couldn't edit notes, only save new ones, and the thought was lost (2026-12-24). Said bare, with
+# nothing to add, it is _NOTE_GO_ON's: that reopens the dictation and reads back where they were.
+_NOTE_ADD_TO = re.compile(r"^\W*" + _ASK + r"(?:also )?(?:add|append|put|tack)\s+(?:(?:this|that|the following|in)\s+)?"
+                          r"(?:on)?to\s+(?:the|my|our|that|this)\s+(?:very\s+)?(?:(?:last|latest|previous|same|current)\s+)?"
+                          r"(?:lab\s+|notebook\s+)?(?:notebook entry|lab entry|note|entry)\b"
+                          rf"(?:{_MARK}*(?:that|saying|and say|and add)\b)?{_MARK}*(?P<rest>.*)$", re.I | re.S)
+# ...and the other way round: "add that the pH came out at 5.9 to my last note".
+_ADD_TO_NOTE_AFTER = re.compile(r"^\W*" + _ASK + r"(?:also )?(?:add|append|put|tack)\s+(?:that\s+)?(?P<rest>.+?)\s+"
+                                r"(?:on)?to\s+(?:the|my|our|that|this)\s+(?:very\s+)?(?:(?:last|latest|previous|same|current)\s+)?"
+                                r"(?:lab\s+|notebook\s+)?(?:notebook entry|lab entry|note|entry)\b\W*$", re.I | re.S)
+# "add more to my note" asks to go on with it, and is no note of the word "more".
+_NOTHING_TO_ADD = re.compile(r"^(?:some\s+)?(?:more|it|this|that|them|those|stuff|something)$", re.I)
+# ...and what follows the noun may say WHICH note they mean, which Puck cannot honour -- it only ever adds to the
+# last. Taken as the words to write, "Add that to the notebook entry from yesterday." put "From yesterday" into
+# today's entry as though it were lab data (2026-12-25). _NOTE_OPEN reads the same tail as "which one".
+_WHICH_NOTE = re.compile(r"^(?:from|of|for|in)\s+(?:yesterday|today|this (?:morning|afternoon|evening)|last \w+|"
+                         r"earlier|before|the \w+day|\w+day|the \d{1,2}(?:st|nd|rd|th)?)\b", re.I)
 # An entry that was cut off (a call, the crown), or the last one: "go on with the lab note".
 _NOTE_GO_ON = re.compile(r"^" + _ASK + r"(?:let'?s |let me |i want to |i'?d like to |i need to |can we |could we |shall we )?"
                          r"(?:(?:continue|resume|reopen|finish|go on|carry on|keep going|go back|get back|pick up|pick back up)"
@@ -719,6 +737,18 @@ def parse_note(text: str) -> Command | None:
         return Command("record_noise")
     if _NOTE_GO_ON.match(t):
         return Command("note_go_on")
+    for pattern in (_NOTE_ADD_TO, _ADD_TO_NOTE_AFTER):
+        if (m := pattern.match(text.strip())) is not None:
+            more = trimmed(m["rest"], " .,:;-")
+            if re.match(r"\W*(?:can|could|would|will|may)\s+(?:you|i|we)\b", text, re.I):
+                more = trimmed(more.rstrip("?").rstrip(), " .,:;-")   # the request's question mark, not the note's
+            if not re.search(r"[A-Za-z0-9]", more):
+                return Command("note_go_on")        # nothing to add: reopen it and read back where they were
+            if _NOTHING_TO_ADD.fullmatch(more):
+                return Command("note_go_on")
+            if _WHICH_NOTE.match(more):
+                return None                         # they say which note: not one Puck can pick, so not its command
+            return Command("note_add_to", text=more[0].upper() + more[1:])
     if (m := _NOTE_OPEN.match(t)) is not None:
         which = _POLITE_END.sub("", m["which"]).strip()     # "... from yesterday": looked for among all of them
         return Command("lookup_own", text=text.strip()) if which else Command("note_read")
@@ -4088,7 +4118,8 @@ def is_backchannel(text: str) -> bool:
 # the web for the time and was eight hours out. Only for questions that change nothing: "Dave, stop the
 # timer" may well be meant for Dave.
 _A_NAME = re.compile(r"^\W*(?:(?:hey|hi|hay|yo|eh|oh|okay|ok|a|so|um|uh)[\s,]+)*[a-z][\w'’-]*\s*[,.!?:;]+\s*(?P<rest>\w.*)$", re.I | re.S)
-ONLY_ASKS = {"time", "date", "battery", "weather", "wifi", "health", "about", "about_net", "about_firmware",
+ONLY_ASKS = {"culture_ask", "culture_moved", "culture_list", "culture_due", "recipe_ask", "recipe_list",
+             "time", "date", "battery", "weather", "wifi", "health", "about", "about_net", "about_firmware",
              "location", "volume_ask", "voice_ask", "persona_ask", "memory", "timer_query", "abilities"}
 
 
@@ -4179,9 +4210,9 @@ def _undressed(text: str, read: bool) -> list[str]:
 
 
 # What these write down, look for or delete is in their own words: of those, only what is nothing but politeness goes.
-_IN_THEIR_WORDS = frozenset({"note", "note_start", "remember", "unremember", "todo_add", "todo_done", "todo_remove",
+_IN_THEIR_WORDS = frozenset({"note", "note_start", "note_add_to", "remember", "unremember", "todo_add", "todo_done", "todo_remove",
                              "wish_add", "bug_add", "routine_teach", "lookup", "lookup_own", "think", "paper", "forget_last"})
-_TAKES_THEIR_WORDS = ("note", "remember", "unremember", "todo_add", "todo_done", "todo_remove", "lookup", "lookup_own",
+_TAKES_THEIR_WORDS = ("note", "note_add_to", "remember", "unremember", "todo_add", "todo_done", "todo_remove", "lookup", "lookup_own",
                       "paper", "think")
 _RATHER = {("lookup_own", "remembered"), ("note_start", "note"), ("noise", "volume_ask")}
 
@@ -4264,7 +4295,8 @@ _OF_ITSELF = frozenset({"about", "about_net", "about_firmware", "abilities", "he
                         "speech_level", "voice_ask", "voice_list", "persona_ask", "volume_ask", "mic_gain_ask",
                         "note_read", "remembered", "whats_new"})
 _ONLY_TOLD = _OF_ITSELF | {"time", "date", "battery", "weather", "location", "sensor", "sensors", "timer_query",
-                           "todo_read", "reminder_list", "machine_status", "machine_all"}
+                           "todo_read", "reminder_list", "machine_status", "machine_all",
+                           "culture_ask", "culture_moved", "culture_list", "culture_due", "recipe_ask", "recipe_list"}
 # What can be done behind something else. The rest (a search, a protocol, a new voice) takes a turn of its own.
 _CAN_FOLLOW = _ONLY_TOLD | {*POINTS, "note_delete",
     "timer_set", "timer_cancel", "timer_extend", "timer_clock", "timer_too_long", "note", "remember", "unremember",
@@ -4278,7 +4310,7 @@ _DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo
 _ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask")
 _RUNS_ON = ("note", "todo_add", "remember")   # ("note that X and Y": Y is the note's too, unless it's plainly an order)
 _SEARCHES = ("lookup", "lookup_own", "think", "paper")
-_ALL_OF_IT = ("routine_", "wish_", "bug_", "note_start", "note_go_on", "fix_", "skill_", "training_sample")   # (to the end)
+_ALL_OF_IT = ("routine_", "wish_", "bug_", "note_start", "note_go_on", "note_add_to", "fix_", "skill_", "training_sample")   # (to the end)
 
 _POLITELY = (r"(?:(?:please|puck|now|also|then|just|and|so|(?:can|could|would|will) you|i (?:need|want) you to|"
              r"go ahead and)[\s,]+){0,6}")
@@ -4918,6 +4950,20 @@ def parse_bug(text: str) -> Command | None:
     return bugs.parse(text)
 
 
+def parse_culture(text: str) -> Command | None:
+    """A question about what is growing on the bench (cultures.py): Command("culture_ask"), Command("culture_moved"),
+    Command("culture_list"), Command("culture_due")."""
+    from . import cultures
+    return cultures.parse(text)
+
+
+def parse_recipe(text: str) -> Command | None:
+    """A question about a medium they have made before (recipes.py): Command("recipe_ask"),
+    Command("recipe_list")."""
+    from . import recipes
+    return recipes.parse(text)
+
+
 def parse_fix(text: str) -> Command | None:
     """What is waiting for you, a yes or no to a fix of Puck's own code or a drafted skill, or an undo (fixes/):
     Command("fix_list"), Command("fix_undo"), Command("fix_approve"), Command("fix_decline"), Command("skill_approve"),
@@ -4964,7 +5010,8 @@ def _parse_whole(text: str) -> Command | None:
 def understood(text: str) -> Command | None:
     """What the patterns alone make of it, read as one request."""
     cmd = parse_forget_last(text) or parse_fix(text) or parse_bug(text) or parse_reminder(text) or parse_usual(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
-        or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) \
+        or parse_voiceprint(text) or parse_weather(text) or parse_culture(text) or parse_recipe(text) \
+        or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) \
         or parse_whisper(text) or parse_voice(text) or parse_personality(text) \
         or parse_sound(text) \
         or parse_screen(text) or parse_protocol(text) or parse_hearing(text) \

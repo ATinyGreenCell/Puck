@@ -41,9 +41,15 @@ ABILITIES: tuple[Ability, ...] = (
     Ability("do lab maths: dilutions, how much to weigh out, ligations, melting temperatures",
             "how do I make 2 litres of 1X TAE from 10X",
             (), group="bench"),   # the brain's calculators, not a command: see labcalc.py and quickparse.py
-    Ability("write in your lab notebook, go on with an entry that was cut off, and read the last one back",
+    Ability("write in your lab notebook, go on with an entry that was cut off, add to the last one, and read it back",
             "note that the gel ran at 120 volts",
-            ("note", "note_that", "note_start", "note_go_on", "note_read"), group="bench"),
+            ("note", "note_that", "note_start", "note_go_on", "note_add_to", "note_read"), group="bench"),
+    Ability("keep track of what is growing: what each plate is on, how long since you moved it on, and what you said "
+            "about it last",
+            "what needs moving on",
+            ("culture_ask", "culture_moved", "culture_list", "culture_due"), group="bench"),
+    Ability("remember the media you make, so I can read back how you made one last time",
+            "list my media", ("recipe_ask", "recipe_list"), group="bench"),
     Ability("look over a lab entry once you've dictated it: I ask about amounts that don't add up, offer to remind you of "
             "what comes later, and learn from your answers what you usually use",
             "what have you learned from me", ("usual_list", "usual_forget", "entry_checks"), group="bench"),

@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import audio_archive, notebook, privlog, record, trace, training, usual, which
+from . import audio_archive, cultures, notebook, privlog, record, recipes, trace, training, usual, which
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -1681,27 +1681,47 @@ _TEXT_FILES = (".md", ".txt", ".json", ".jsonl", ".tsv", ".csv")
 def _from_pucks_notes(gone: list[Exchange], finder: Plain, grams: dict) -> int:
     """The other notes Puck writes into the notebook itself (_PUCKS_NOTEBOOK, but for the memory and the reports): a
     paper asked for in its words leaves the reading list, entry and all; any other run of its words in the room's and
-    the hearing checks' reports is taken out. Never a word of a paper, nor of an entry another exchange asked for:
-    the sentence a question was answered with was cut out of the paper itself, there for weeks (2026-12-22)."""
+    the hearing checks' reports, and in the registers of cultures and recipes, is taken out. Never a word of a paper,
+    nor of an entry another exchange asked for: the sentence a question was answered with was cut out of the paper
+    itself, there for weeks (2026-12-22).
+
+    The registers are built from their lab entries, which stay; what is taken out here is the run of words a deleted
+    exchange also holds. A register with a hole in it is the right answer: deleting comes before tidiness."""
     n = _from_reading_list(gone)
+    with cultures.writing(), recipes.writing():
+        n += _from_registers(grams)
     for folder in ("puck-room", "puck-hearing"):
         root = notebook.NOTEBOOK_DIR / folder
-        for p in sorted(root.rglob("*")) if root.is_dir() else []:
-            if not p.is_file() or p.suffix.lower() not in _TEXT_FILES:
-                continue
-            try:
-                text = p.read_bytes().decode("utf-8", "surrogateescape")
-            except OSError:
-                continue
-            k = 0
-            lines = []
-            for line in text.splitlines(keepends=True):
-                line, m = _redact(line, grams)
-                k += m
-                lines.append(line)
-            if k:
-                _replace(p, "".join(lines).encode("utf-8", "surrogateescape"))
-                n += k
+        files = sorted(root.rglob("*")) if root.is_dir() else []
+        n += _redact_files(files, grams)
+    return n
+
+
+def _from_registers(grams: dict) -> int:
+    """The registers of cultures and of recipes. Held under each module's own lock: they are read, changed and
+    written back there, so a lab entry filling one at this moment would write the file it read before the deletion
+    and bring every deleted word in it back, after the receipt had been given (2026-12-25)."""
+    return _redact_files([notebook.NOTEBOOK_DIR / name for name in (cultures.FILE_NAME, recipes.FILE_NAME)], grams)
+
+
+def _redact_files(files: list[Path], grams: dict) -> int:
+    n = 0
+    for p in files:
+        if not p.is_file() or p.suffix.lower() not in _TEXT_FILES:
+            continue
+        try:
+            text = p.read_bytes().decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        k = 0
+        lines = []
+        for line in text.splitlines(keepends=True):
+            line, m = _redact(line, grams)
+            k += m
+            lines.append(line)
+        if k:
+            _replace(p, "".join(lines).encode("utf-8", "surrogateescape"))
+            n += k
     return n
 
 
@@ -2165,7 +2185,8 @@ def _is_audio(head: bytes) -> bool:
 # What Puck writes into the notebook by itself -- what it learned, its reports, the room's and the hearing checks', the
 # papers it found and the reading list with what each was asked for in -- as against what is yours: your day's notes
 # (dictated or typed), the bench file (lab.md), the to-do list, the protocols.
-_PUCKS_NOTEBOOK = ("memory.md", "memory-map.md", "puck-review", "puck-room", "puck-hearing", "papers")
+_PUCKS_NOTEBOOK = ("memory.md", "memory-map.md", cultures.FILE_NAME, recipes.FILE_NAME, "puck-review", "puck-room",
+                   "puck-hearing", "papers")
 
 
 UNSAVED = "unsaved-notes.md"   # (session.UNSAVED_NOTES: a full disk, or a notebook that couldn't be written)
@@ -2899,7 +2920,8 @@ BRAIN = {   # what Puck heard, worked out and learned; the rest of the data fold
              "review-flags", "entry-checks.json",
              "body", "logs", "asr", "archive", "conversations.json", "protocol-runs.json", "voiceprint.json",
              "voiceprint_history.jsonl", "voiceprint.learned-*.json", "server.log"],
-    "notebook": ["memory.md", "memory-map.md", "usual.md", "puck-review", "puck-room", "puck-hearing"],
+    "notebook": ["memory.md", "memory-map.md", "usual.md", cultures.FILE_NAME, recipes.FILE_NAME,
+                 "puck-review", "puck-room", "puck-hearing"],
 }
 
 

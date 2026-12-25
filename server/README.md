@@ -478,6 +478,7 @@ computer it runs on, which models it loads); Puck switches that off before it lo
 | Where you are in a protocol: its name and the step | `protocol-runs.json` | until it is finished |
 | Which lab entries of the last two days Puck has looked over, by day and time of day, and whether its last questions about them were of any use (no words) | `entry-checks.json` | two days; the answers, the last 60 |
 | What it learned from your lab entries and your answers: how strong you make things, what is right as it stands, your hour for reminders | `notebook/usual.md` | until deleted: a line each, yours to change |
+| What is growing, and the media you make, taken from your lab entries | `notebook/cultures.md`, `notebook/recipes.md` | until deleted: yours to change |
 | What you had Puck write for you: notes, lab entries, to-dos, reminders, wishes, bug reports, routines, saved papers, and what each was before you changed it | `notebook/` | yours: until you take it out |
 | Material from older installs or benchmarks | `archive/` | until deleted |
 | Receipts of what was deleted (no words in them) | `receipts/` | kept |
@@ -698,6 +699,8 @@ or about something.
   off on the lab note?" Puck never speaks up by itself after a call: it can't know who is there. "Go on with the lab
   note" works for the day's last entry at any time. What you say then is the next paragraph of the same entry, or, if
   another was written since, an entry of its own that says which one it belongs to.
+- **"Add to the note that the pH came out at 5.9"** puts one more thought on the note you have just saved, without
+  opening a dictation for it. Puck used to answer that it couldn't edit notes, only save new ones.
 - A note, a fact ("remember that ...") or a to-do that was said when the connection went, before "Noted.", is written
   all the same. You hear so at your next tap or "Hey Puck": "I heard you before the connection went. Noted." If you may
   not have been finished, it ends in "(maybe cut off)". Nothing else is carried out for a connection that has gone: if
@@ -732,6 +735,36 @@ entry count.
 
 The entry goes to the model that answers you anyway, and nowhere else. All of this waits whenever you ask Puck something, and
 none of Puck's own lines are searched, learned from or read out as if you had said them.
+
+### What is growing, and what you made it on
+
+The same entries fill two registers beside your notebook, both plain markdown and both yours to change: Puck reads
+them as they stand from the next question (`cultures.py`, `recipes.py`; 2026-12-25).
+
+`~/puck/notebook/cultures.md` — one heading a culture: what it is, what it is sitting on, the day you last moved it
+on, and what you have said about it, dated, in your own words.
+
+- "How's the mint callus?" → "Mint callus, on MS with BAP, moved on 19 days ago. On the 23rd you said: two clean
+  shoots at the base, no browning." **Puck never says how a culture is doing.** It reads back what you said, with the
+  day you said it; the judgement stays yours.
+- "What needs moving on?" names what has sat longest, three weeks or more first. Nothing is called overdue: only you
+  know the interval for a line, so Puck says how long it has been and leaves it to you. "What have I got in culture?"
+  reads the register; "when did I last move the mint on?" answers from the day.
+- **Where the words fit more than one, Puck asks instead of picking.** Three plates of one callus line, told apart in
+  the telling by "the one from the 29th", are three things: a note read back off the wrong plate would be a lie about
+  an experiment. Say which, or name the day, and it finds the one.
+- A culture gets in only where the entry really says so: the box's model copies the name, what it is, what it is on
+  and what you said, every one of them checked word for word against the entry, and the day read by rule. What the
+  model wrote and the entry does not hold is dropped. A long entry is read a paragraph at a time — asked about six
+  hundred words at once, the model answered with nothing at all.
+
+`~/puck/notebook/recipes.md` — one heading a medium, its batches newest first, with the volume, the pH and what went
+in. "What's in my wash buffer?", "how do I make the rooting mix?" and "list my media" are answered from it.
+
+- **One thing Puck says by itself:** where a medium was set with something other than the last batch of it was, a line
+  goes on top of that entry ("Last time: you set the wash buffer with gelrite, on the 23rd"). Nothing else — whether a
+  number fits its weight is the entry's own check, and whether it is your usual strength is `usual.md`'s, and both of
+  those already ask.
 
 ### What it learns from your answers
 

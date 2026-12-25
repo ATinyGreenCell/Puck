@@ -13,6 +13,11 @@ entry that is right gets no question, and one that says nothing of later no offe
 What they answer is learned from (usual.py): what they make how strong, what is right as it stands though it doesn't look it, the
 hour they like to be reminded at. And a kind of question that was for nothing most of the time isn't asked any more.
 
+The same entry also fills the two registers that make the bench askable (`_register`, 2026-12-25): what is growing
+(cultures.py) and what they made it on (recipes.py). Those ask them nothing at all -- a register is built quietly or
+not at all -- and earn a line on top of the entry in one case only, a medium set with something other than the last
+batch of it was.
+
 Which entries still wait for that is in data/entry-checks.json, by day and time of day, and how the last questions were
 answered: not a word of what is in them.
 """
@@ -30,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import commands, entrycheck, memory, notebook, record, reminders, talking, times, usual
+from . import commands, cultures, entrycheck, memory, notebook, recipes, record, reminders, talking, times, usual
 from .commands import Command
 from .config import DATA_DIR
 from .entrycheck import Amount, Doubt, Later
@@ -54,6 +59,7 @@ TAKEN_BACK_S = 60.0          # "change it back", this soon after a number was pu
 FOR_NOTHING, OF_THE_LAST = 4, 6   # so many of the last questions of a kind were about something right: no more of them...
 FOR_NOTHING_DAYS = 60             # ...for as long as they are not older than this
 MOST_ANSWERS = 60                 # kept
+MOST_NOTES = 2                    # lines on top of an entry about what it made up
 
 
 @dataclass(eq=False)
@@ -76,6 +82,10 @@ class Check:
     to_check: list[Doubt] = field(default_factory=list)   # asked about, and not put right (yet)
     comes: list[Later] = field(default_factory=list)      # what they said they will do later
     right: list[str] = field(default_factory=list)        # what was put right: "4.26 grams per liter, not 3.26"
+    notes: list[str] = field(default_factory=list)        # a word about what it made up, against the last batch of it (recipes.differs)
+    registered: bool = False       # what is growing in it, and what it made up, are in their registers
+    piece: int = 0                 # ...up to which piece of it (cultures.in_pieces), kept so a give-way costs nothing
+    found: list = field(default_factory=list)             # the cultures those pieces have given so far
     stale: bool = True             # Puck's lines on top of it are still to be written
     block: str = ""                # ...and those it wrote there last (their hash)
 
@@ -91,12 +101,15 @@ class Check:
         return self.looked and bool(self.doubts or self.laters) and now - self.at < ASK_WITHIN_S
 
     def waits(self, now: float) -> bool:
+        """Whether there is something to do about this entry *now*. Filling the registers is not in it: that waits
+        for nobody to be talking, and saying it waits would have the looking-over loop wake every second for as long
+        as a conversation is open, which is exactly when it must not."""
         return not self.looked or self.stale or self.may_ask(now)
 
     def public(self) -> dict:
         return {"day": self.day, "heading": self.heading, "nth": self.nth, "at": round(self.at), "device": self.device,
                 "quick": self.quick, "asked": self.asked or bool(self.about), "done": self.looked and not self.stale,
-                "block": self.block}
+                "block": self.block, "registered": self.registered, "notes": self.notes}
 
 
 def _key(d: Doubt) -> tuple:
@@ -137,6 +150,10 @@ class Checker:
         was = self.checks.pop(check.key, None)
         if was is not None and went_on:
             check.about, check.asked, check.right, check.block = was.about, was.asked, was.right, was.block
+            # ...and the word about what it made up. Without it, _on_top believed its own block was untouched and
+            # wrote it again from nothing, rubbing out the line it had just put there -- and it cannot be worked out
+            # a second time, the batch it was about having been written down by then (2026-12-25).
+            check.notes = was.notes
         self.checks[check.key] = check
         for old in [*self.checks][:-MOST_KEPT]:
             del self.checks[old]
@@ -167,15 +184,26 @@ class Checker:
                 at = float(r["at"])
                 check = Check(date.fromisoformat(r["day"]).isoformat(), str(r["heading"]), int(r["nth"]), at,
                               datetime.fromtimestamp(at), str(r["device"]), quick=bool(r["quick"]), asked=bool(r["asked"]),
-                              looked=bool(r["done"]), stale=not r["done"], block=str(r["block"]))
+                              looked=bool(r["done"]), stale=not r["done"], block=str(r["block"]),
+                              registered=bool(r.get("registered")),
+                              notes=[x for x in r.get("notes") or [] if isinstance(x, str)][:MOST_NOTES])
             except (KeyError, TypeError, ValueError, OverflowError, OSError):
                 continue
             self.checks[check.key] = check
 
     def let_go(self) -> None:
-        """Something was deleted for good (forget.AFTER_DELETING), and may have been one of these: nothing more is asked."""
+        """Something was deleted for good (forget.AFTER_DELETING), and may have been one of these: nothing more is
+        asked, and nothing more is written down about it either.
+
+        The registers matter most here. An entry's own words stay -- the notebook is theirs -- but a register built
+        out of them is Puck's own note, and the deletion has just taken those words out of it. An entry waiting to be
+        looked over would have put them back minutes later, with the receipt already given: a cut-off entry waits ten
+        minutes for its first look (CUT_OFF_WAITS_S), which is long enough to say "forget what I just said" in
+        (2026-12-25)."""
         for c in [*self.checks.values()]:
             c.doubts, c.laters, c.comes = [], [], []
+            c.registered, c.found, c.notes = True, [], []
+        self.keep()
 
     def ask_nothing(self) -> None:
         """"Stop asking me about my lab entries.": nor what was still to be asked just now. It is only written down."""
@@ -245,7 +273,28 @@ class Checker:
             for c in [*self.checks.values()]:
                 if c.looked and c.stale and now >= c.not_before:
                     await self._try(c, self._on_top)
+                    return
+            for c in [*self.checks.values()][::-1]:
+                if c.looked and not c.registered and not c.quick and now >= c.not_before \
+                        and not any(s.busy or s.endpointer.in_speech for _, s in sessions):
+                    await self._try(c, self._registering)
                     break
+
+    async def _registering(self, c: Check) -> None:
+        """The registers' own step: nothing that goes wrong in it is the entry's (see `_register`), and nothing in it
+        is ever asked of them, so it is simply given up on after MOST_TRIES like the rest."""
+        try:
+            await self._register(c)
+        except talking.GaveWay:
+            raise
+        except (RuntimeError, OSError, asyncio.TimeoutError, ValueError, notebook.Unreadable) as e:
+            c.tries += 1
+            if c.tries >= MOST_TRIES:
+                c.registered = True
+                self.keep()
+            log.warning("a lab entry's registers couldn't be filled (%s), try %d of %d",
+                        type(e).__name__, c.tries, MOST_TRIES)
+            raise
 
     async def _try(self, c: Check, do) -> None:
         try:
@@ -313,6 +362,62 @@ class Checker:
             if warm is not None:
                 warm(open_now[0][1].conversation)
 
+    async def _register(self, c: Check) -> None:
+        """What this entry says about the cultures on the bench (cultures.py) and about anything it made up
+        (recipes.py), into their registers.
+
+        Neither of these ever asks them a question: a register is built quietly or not at all. The one thing that
+        earns a line on top of the entry is a medium set with something other than the last batch of it was, which is
+        a mistake they have made and caught themselves a week late.
+
+        **It is a step of its own, and its failures are its own.** It used to run inside the look at the entry, before
+        that was written down as done, so a register nobody asked for could take the entry's own amount check down
+        with it: the box answering the amounts and then failing on the cultures threw the amounts away too, six times
+        over, and what came of it was no question, no "To check" line and no short version -- of an entry with a
+        strength that did not match its weight (2026-12-25). Now the entry is through before this begins, and
+        anything that goes wrong here is logged and dropped.
+        """
+        e = await asyncio.to_thread(self.find, c)
+        if e is None:
+            c.registered = True
+            return
+        words = notebook.parted(e.text)[1]
+        day = date.fromisoformat(c.day)
+        asked = False
+        if cultures.spoken_of(words):
+            # A piece at a time, because the box's model answers a whole bench evening with nothing; each piece's
+            # cultures are held against the whole entry, since a name may be given in one piece and the culture
+            # spoken of again in the next. What the pieces have given so far is kept on the entry, so that giving way
+            # to a word of theirs does not throw it away and pay for it again.
+            pieces = cultures.in_pieces(words)
+            while c.piece < len(pieces):
+                listed = await self._listed(cultures.CULTURES, pieces[c.piece], cultures.CULTURES_SCHEMA,
+                                            cultures.cultures_most(pieces[c.piece]))
+                asked = True
+                read = await asyncio.to_thread(cultures.read, words, listed, day)   # (~0.3 s of pure work a piece)
+                c.found = cultures.together(c.found, read)
+                c.piece += 1
+                self.keep()
+            if c.found:
+                unsure = await asyncio.to_thread(cultures.note, c.found, day)
+                log.info("a lab entry's cultures: %d into the register, %d left for them to say which",
+                         len(c.found) - len(unsure), len(unsure))
+        if recipes.making(words):
+            listed = await self._listed(recipes.RECIPE, words, recipes.RECIPE_SCHEMA, recipes.RECIPE_MOST)
+            asked = True
+            made = await asyncio.to_thread(recipes.read, words, listed, day)
+            if made is not None:
+                if word := await asyncio.to_thread(recipes.note, made):
+                    c.notes = [*c.notes, word][-MOST_NOTES:]
+                    c.stale = True            # (its line goes on top of the entry, even if that was written already)
+                log.info("a lab entry made up %s: %d parts of it written down", made[0], len(made[1].parts))
+        c.registered = True
+        self.keep()
+        if asked and (open_now := self._sessions()):   # (the box has read something else since)
+            warm = getattr(self.ctx, "warm_brain", None)
+            if warm is not None:
+                warm(open_now[0][1].conversation)
+
     # ---- 3: on top of it ----
 
     async def _on_top(self, c: Check) -> None:
@@ -346,9 +451,10 @@ class Checker:
     def _lines(self, c: Check, short: list[str] | None, waiting: list) -> str:
         """What goes on top: "" where there is nothing to say."""
         doubts = [*c.to_check, *(d for d in c.doubts if d not in c.to_check)]
-        if not (short or c.right or doubts):
+        if not (short or c.right or c.notes or doubts):
             return ""
-        notes = [*(f"**Put right:** {x}" for x in c.right), *(f"**To check:** {d.to_check()}" for d in doubts)]
+        notes = [*(f"**Put right:** {x}" for x in c.right), *(f"**Last time:** {x}" for x in c.notes),
+                 *(f"**To check:** {d.to_check()}" for d in doubts)]
         for x in c.comes:
             told = next((r for r in waiting if reminders.has_one(x.what, x.at, [r])), None)
             notes.append(f"**Later:** {x.what}, {x.at:%A} {x.at.day} {x.at:%B}" +

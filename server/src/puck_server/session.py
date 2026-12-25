@@ -28,14 +28,15 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
 from aiohttp import web
 
-from . import (abilities, audio_archive, bodies, commands, dictation, health, memory, miccheck, notebook, papers, power,
-               protocols, roomnoise, routines, todo, trace, training, voiceprint, wakecheck, weather, wishes)
+from . import (abilities, audio_archive, bodies, commands, cultures, dictation, health, memory, miccheck, notebook,
+               papers, power, protocols, recipes, roomnoise, routines, todo, trace, training, voiceprint, wakecheck,
+               weather, wishes)
 from . import fixes as fixes_mod
 from . import lookup as lookup_mod
 from . import machines as machines_mod
@@ -186,7 +187,7 @@ COMMAND_SETTLE_S = 0.6
 # think..." before the answer to that: Puck's question is still open, and "Take your time." was said over "Ten minutes."
 ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "reminder_ask", "reminder_once", "entry_ask", "bug_ask", "protocol_ask", "machine_print",
              "hold_on"}
-SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on",
+SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on", "note_add_to",
                 "routine_teach", "routine_forget", "wish_add", "wish_forget", "bug_add", "bug_should", "bug_gone", "machine_act", "machine_print_go",
                 "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                 "remember", "unremember", *commands.POINTS,
@@ -226,7 +227,8 @@ PUCK_ONLY = {
                 "nothing to measure. Ask me on the bench puck.",
 }
 # What these say is read from their own notebook, list, protocols or memory.
-READS_THEIRS = {"note_read", "remembered", "unremember", "todo_read", "todo_add", "todo_done", "todo_remove", "protocol_about",
+READS_THEIRS = {"culture_ask", "culture_moved", "culture_list", "culture_due", "recipe_ask", "recipe_list",
+                "note_read", "remembered", "unremember", "todo_read", "todo_add", "todo_done", "todo_remove", "protocol_about",
                 "routine_list", "routine_teach", "routine_forget", "wish_list", "wish_add", "wish_forget",
                 "bug_list", "bug_add", "bug_should", "bug_gone",
                 "protocol_list", "protocol_start", "protocol_stop", "protocol_timer",   # (its title, a step's words)
@@ -402,7 +404,7 @@ UNSAVED_NOTES = DATA_DIR / "unsaved-notes.md"  # where a note goes if the notebo
 UNSAVED = "Your last note isn't in the notebook: I couldn't write to it. I kept it on the server, and I'll try again."
 # What they had said when the connection went is written all the same if it is one of these, and they hear so when they
 # are back. Nothing else is done for somebody who has gone: a timer they know nothing of, a print least of all.
-WRITTEN_ANYWAY = {"note", "remember", "todo_add", "reminder_set", "note_start", "note_go_on", *commands.POINTS}
+WRITTEN_ANYWAY = {"note", "remember", "todo_add", "reminder_set", "note_start", "note_go_on", "note_add_to", *commands.POINTS}
 HEARD_BEFORE = "I heard you before the connection went."
 HEARD_SOME = "I heard you before the connection went, maybe not to the end."
 MAYBE_CUT = " (maybe cut off)"
@@ -3059,7 +3061,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         thing once the one before has its voice, so a note behind a timer was lost there: it is written now."""
         begun, rest = self._to_do[:self._begun], self._to_do[self._begun:]
         if gone:
-            for c in [c for c in rest if c.kind in ("note", "remember", "todo_add", "reminder_set")]:
+            for c in [c for c in rest if c.kind in ("note", "note_add_to", "remember", "todo_add", "reminder_set")]:
                 said += [str(line) async for line in self._run_one(c)]
                 rest.remove(c)
         self._to_do = [c for c in [*begun, *rest] if self._acts(c)]
@@ -3127,7 +3129,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         # the model reads it, and no word of it words a web search unless they say it aloud ("look that
         # up" after "note that the Rivera isolate JX117..." searched for the isolate: audit, 2026-12-19).
         self._remember_turn(text, said, theirs=bool(kinds & READS_THEIRS),
-                            dictated=dictated or bool(kinds & {"note", "todo_add", "remember", "routine_teach",
+                            dictated=dictated or bool(kinds & {"note", "note_add_to", "todo_add", "remember", "routine_teach",
                                                                "wish_add", "bug_add", "bug_should", "reminder_set", "reminder_once", *commands.POINTS})
                             or ("skill" in kinds and self._skill_wrote), quiet=quiet)
 
@@ -4058,7 +4060,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         if self.body.kind == "phone" and (cmd.kind in ask_mod.NEEDS_A_BODY or cmd.kind in ask_mod.TIMER_SET):
             return [ask_mod.NEEDS_A_BODY_SAID]   # (a Shortcut has nothing to ring, light or show: as when it is typed)
         log.info("the %s skill has Puck do: %s", skill.name, cmd)
-        if cmd.kind in ("note", "todo_add"):
+        if cmd.kind in ("note", "note_add_to", "todo_add"):
             self._skill_wrote = True   # their words, on record: no word of this turn words a web search
         return [line async for line in self.run_command(cmd)]
 
@@ -4494,7 +4496,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
             elif after is not None:
                 dictation.done()
             return "empty"
-        saved, left = self._write_note(entry.text, why, after)
+        saved, left, _ = self._write_note(entry.text, why, after)
         if saved == "kept":
             self.ctx.note_untold = True   # (until it is said: _end_entry, _tell_of_unsaved)
         if saved != "lost":
@@ -4513,29 +4515,149 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         self._keep_conversation()
         return saved
 
-    def _write_note(self, text: str, why: str, after: dictation.Left | None = None) -> tuple[str, dictation.Left | None]:
+    def _write_note(self, text: str, why: str, after: dictation.Left | None = None) -> tuple[str, dictation.Left | None, bool]:
         """A note must never be lost: the notebook, else a file beside the server's data, else the log.
-        `after`: the entry it goes on from. Also where it went, should it have to go on from there."""
+        `after`: the entry it goes on from. Also where it went, should it have to go on from there, and whether it
+        did go onto that entry rather than into one of its own.
+
+        That last one has to be said here, because nothing outside can tell: an entry of its own is headed by the
+        minute it was made, which is the very minute of the entry it was added to whenever the two are said in the
+        same one -- the usual case. Puck said "Added to it." for a note that stood apart (2026-12-25)."""
         now = datetime.now()
         write_unsaved()   # (first those that wait: in the order they were made)
         alone = text if after is None else f"(More on {after.heading}.) {text}"
         try:
             if after is not None and notebook.go_on(Path(after.file), after.heading, text, after.text):
-                path, heading = Path(after.file), after.heading
+                path, heading, went_on = Path(after.file), after.heading, True
             else:
-                path, heading = notebook.add_entry(alone, now), f"{now:%H:%M}"
+                path, heading, went_on = notebook.add_entry(alone, now), f"{now:%H:%M}", False
             log.info("lab entry saved (%s) -> %s", why, path)
-            return "saved", dictation.Left(text, time.time(), str(path), heading)
+            return "saved", dictation.Left(text, time.time(), str(path), heading), went_on
         except (OSError, ValueError) as e:
             log.error("couldn't write the lab notebook (%s): %s", why, e)
-        return ("kept" if keep_note(alone, now) else "lost"), None
+        return ("kept" if keep_note(alone, now) else "lost"), None, False
 
     def _quick_note(self, text: str) -> str:
         """Noted in one breath: written down, and its amounts looked at if they can be held against each other."""
-        saved, left = self._write_note(text, "note")
+        saved, left, _ = self._write_note(text, "note")
         if entries.entrycheck.has_sums(text):
             self._look_over(left, quick=True)
         return saved
+
+    # ---- the bench's own registers (cultures.py, recipes.py) ---------------------------------
+
+    def _their_day(self) -> date:
+        """Today where they are, which is what "19 days ago" is counted from."""
+        return self._their_now().date()
+
+    async def _about_a_culture(self, cmd) -> AsyncIterator[str]:
+        """One culture they asked after. Where the words fit more than one, Puck names them and asks rather than
+        picking: a note read back off the wrong plate would be a lie about an experiment."""
+        known = await asyncio.to_thread(cultures.all)
+        fits = cultures.find(cmd.text, known, self._their_day())
+        if not fits:
+            yield f"I don't have {cmd.text} in your cultures."
+        elif len(fits) > 1:
+            # The choices are held open, or the question cannot be answered: "the one from the 6th" and "the second
+            # one" went to the model, which has no register, and Puck had asked something it could not hear the
+            # answer to (2026-12-25). commands.Which is what protocol_about uses for the same thing.
+            self._ask_which({c.name: replace(cmd, text=c.name) for c in fits[:cultures.MOST_ALOUD]},
+                            [c.name for c in fits[:cultures.MOST_ALOUD]])
+            yield cultures.which_one(fits)
+        elif cmd.kind == "culture_moved":
+            c, today = fits[0], self._their_day()
+            days = c.days_since(today)
+            if days is None:
+                yield f"I don't have a day for when {c.name} was last moved on."
+            else:
+                on = f", onto {c.medium}" if c.medium else ""
+                yield f"{c.name[0].upper() + c.name[1:]} was moved on {cultures.how_long(days)}{on}."
+        else:
+            yield cultures.aloud(fits[0], self._their_day())
+
+    def _the_cultures(self) -> list[str]:
+        known = cultures.all()
+        if not known:
+            return ["I don't have any cultures written down yet. They come from your lab entries: say start a lab "
+                    "entry and tell me what you moved on."]
+        today = self._their_day()
+        dated = cultures.due(today, known)                       # the longest-sitting first, and only those with a day
+        undated = [c for c in known if c.days_since(today) is None]
+        said = dated[:cultures.MOST_ALOUD]
+        lines = ["You have one in culture." if len(known) == 1 else f"You have {len(known)} in culture."]
+        lines += [f"{c.name}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
+        left = len(dated) - len(said)
+        if left:
+            lines.append(f"And {left} more with a day I haven't read out.")
+        if undated:
+            names = [c.name for c in undated[:cultures.MOST_ALOUD]]
+            more = f", and {len(undated) - len(names)} more" if len(undated) > len(names) else ""
+            lines.append(f"{len(undated)} without a day: " + ", ".join(names) + more + ".")
+        return lines
+
+    def _cultures_due(self) -> list[str]:
+        """What has sat longest since it was moved on. Puck never calls anything overdue: only they know the interval
+        for a line, so it says how long it has been and lets them say."""
+        today = self._their_day()
+        known = cultures.all()
+        waiting = cultures.due(today, known)
+        if not known:
+            return ["I don't have any cultures written down yet. They come from your lab entries: say start a lab "
+                    "entry and tell me what you moved on."]
+        if not waiting:
+            return ["I don't have a day for any of your cultures, so I can't say what has been sitting longest."]
+        longest = [c for c in waiting if (c.days_since(today) or 0) >= cultures.LONG_ENOUGH_AGO]
+        if not longest:
+            c = waiting[0]
+            return [f"Nothing has been sitting long. The oldest is {c.name}, moved on {cultures.how_long(c.days_since(today))}."]
+        said = longest[:cultures.MOST_ALOUD]
+        lines = ["One has been sitting three weeks or more." if len(longest) == 1 else
+                 f"{len(longest)} have been sitting three weeks or more."]
+        lines += [f"{c.name}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
+        if len(longest) > len(said):
+            lines.append(f"And {len(longest) - len(said)} more.")
+        return lines
+
+    def _a_recipe(self, asked: str) -> tuple[list[str], dict]:
+        """What to say, and the choices to hold open where more than one medium fits (`_ask_which`)."""
+        fits = recipes.find(asked)
+        if not fits:
+            return [f"I don't have a recipe written down for {asked}."], {}
+        if len(fits) > 1:
+            names = [r.name for r in fits[:recipes.MOST_ALOUD]]
+            more = f", and {len(fits) - len(names)} more" if len(fits) > len(names) else ""
+            return ([f"I have {len(fits)}: " + ", ".join(names) + more + ". Which one?"],
+                    {name: commands.Command("recipe_ask", text=name) for name in names})
+        return [recipes.aloud(fits[0])], {}
+
+    def _the_recipes(self) -> list[str]:
+        known = recipes.all()
+        if not known:
+            return ["I haven't written down any media yet. They come from your lab entries, as you make them up."]
+        names = [r.name for r in known[:recipes.MOST_ALOUD]]
+        more = f", and {len(known) - len(names)} more" if len(known) > len(names) else ""
+        return [f"I have {len(known)} written down: " + ", ".join(names) + more + "."]
+
+    def _add_to_note(self, text: str) -> tuple[str, bool]:
+        """More for the note that was saved last: onto the end of it, where it is still the last of its day and
+        nothing has been written under it; else a note of its own saying which it belongs to (notebook.go_on, which
+        _write_note falls back from). What they say is never lost either way -- that is the whole of the rule here.
+
+        Back: how it was saved ("none" where there is no note of today to add to), and whether it did go onto it."""
+        left = self._entry_to_go_on_with()
+        if left is None:
+            return "none", False
+        was_left_off = dictation.left_off() is not None
+        saved, now, went_on = self._write_note(text, "added to a note", after=left)
+        if saved != "lost":
+            # Gone onto the entry, all of it is held together again; on its own, only what was just said.
+            self._look_over(now, went_on=went_on, quick=not went_on)
+        if was_left_off and now is not None:
+            # An entry that was cut off is where they left off no longer: what they have just added is. The old words
+            # were the anchor notebook.go_on checks, so a second thing added landed in a note of its own, and "go on
+            # with the lab note" read back a paragraph that was no longer the last (2026-12-25).
+            now.keep()
+        return saved, went_on
 
     def _entry_was_last(self) -> bool:
         """Nothing else has been talked about since: "go on" is then the entry's, not the last long answer's."""
@@ -5276,6 +5398,16 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
                 if not cmd.text:   # (else they are talking already)
                     yield f"The last I have is: {_ends(left.last_words)}"
                     yield "Go ahead."
+        elif cmd.kind == "note_add_to":
+            saved, went_on = self._add_to_note(cmd.text)
+            if saved == "none":
+                yield "There's no note from today to add to. Say note that, and what."
+            elif saved != "saved":
+                yield NOTE_WRITTEN[saved]
+            elif went_on:
+                yield "Added to it."
+            else:
+                yield "Something was written under that one, so I've saved it as its own note, saying which it's about."
         elif cmd.kind == "note_leave":
             dictation.done()
             await self._tell_note("none")
@@ -5317,6 +5449,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
                         yield line
             if ringing != "":
                 yield ringing or "Okay."
+        elif cmd.kind.startswith(("culture_", "recipe_")):
+            async for line in self._bench(cmd):
+                yield line
         elif cmd.kind.startswith(("routine_", "wish_")):
             async for line in self._taught(cmd):
                 yield line
@@ -5760,6 +5895,31 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
             return
         what = "Blackout" if value.get("mode") == "blackout" else "Screen"
         yield f"{what} at {value['brightness']} percent."
+
+    async def _bench(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """What is growing on the bench, and what they have made up before: cultures.py and recipes.py, both taken
+        from their own lab entries."""
+        if cmd.kind in ("culture_ask", "culture_moved"):
+            async for line in self._about_a_culture(cmd):
+                yield line
+        elif cmd.kind == "culture_list":
+            for line in await asyncio.to_thread(self._the_cultures):
+                yield line
+        elif cmd.kind == "culture_due":
+            for line in await asyncio.to_thread(self._cultures_due):
+                yield line
+        elif cmd.kind == "recipe_ask":
+            lines, choices = await asyncio.to_thread(self._a_recipe, cmd.text)
+            if choices:
+                self._ask_which(choices, [*choices])
+            for line in lines:
+                yield line
+        elif cmd.kind == "recipe_list":
+            for line in await asyncio.to_thread(self._the_recipes):
+                yield line
+        else:   # (a kind of this family added and not handled: never say nothing at all)
+            log.error("no answer for %s", cmd.kind)
+            yield "Sorry, I couldn't look that up."
 
     async def _sound(self, cmd: commands.Command) -> AsyncIterator[str]:
         """Puck's own volume and microphone gain. Both are kept on the puck, so they last."""

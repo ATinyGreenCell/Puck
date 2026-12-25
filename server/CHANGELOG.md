@@ -10,6 +10,34 @@
 
 ---
 
+## [1.37.0] — 2026-12-25
+
+Puck keeps track of what is growing, remembers the media you make, and can add to a note you have already saved.
+
+### At the bench
+
+- **What is growing on your bench is a thing Puck can be asked about.** Every plate, callus line, flask and lot of
+  seed you speak of in a lab entry goes into a register of its own: what it is, what it is sitting on, the day you
+  last moved it on, and what you said about it, in your own words. So "how's the mint callus?" is answered with
+  "on MS with BAP, moved on 19 days ago", and what you said about it the last time you looked. Puck never
+  says how a culture is *doing* — that is yours to say; it reads your own words back with the date you said them.
+  Until now a bench evening's entry became a line a day in Puck's memory, and nothing could be asked of it.
+- **"What needs moving on?"** names what has sat longest since you last moved it on, three weeks or more first.
+  Puck does not call anything overdue: only you know the interval for a line, so it says how long it has been.
+- **It never guesses which plate you mean.** Where the words fit more than one — three plates of the same callus
+  line, told apart in the telling by "the one from the 29th" — Puck names them and asks. A note read back off the
+  wrong plate would be a lie about an experiment.
+- **The media you make are remembered as whole recipes.** What you called it, the volume, the pH and what went in,
+  batch by batch, so "what's in my wash buffer?" and "how do I make the rooting mix?" are answered from the last time you
+  made it. A single thing Puck says by itself: where a medium was set with something other than the last batch of it
+  was, a line goes on top of that entry saying so — the mistake you caught a week late when a plate came out hard
+  with agar in place of gelrite.
+- **"Add to the note that the second flask was cloudy too."** Puck used to answer that it couldn't edit notes, only save
+  new ones, and the thought was lost. Now it goes onto the note you just saved; where something has been written
+  under that one since, it is saved as its own note saying which it belongs to.
+- Both registers are plain markdown beside your lab notebook — `cultures.md` and `recipes.md` — and they are yours:
+  change or take out any line, and Puck reads it as it stands from the next question.
+
 ## [1.36.0] — 2026-12-25
 
 Puck knows the hormones on your shelf, converts units itself, and stands by what it worked out.

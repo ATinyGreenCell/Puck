@@ -750,6 +750,20 @@ class LetGo(Conversation):
             forget._let_go()
         self.assertEqual(await self.gap(), "")
 
+    async def test_nothing_is_written_into_the_registers_about_it_either(self):
+        """The deletion has just taken those words out of the registers; an entry still waiting to be looked over
+        would have written them back minutes afterwards, the receipt already given (2026-12-25)."""
+        await self.entry(SALTS)
+        with mock.patch.object(forget, "AFTER_DELETING", [self.checker.let_go]):
+            forget._let_go()
+        for c in self.checker.checks.values():
+            self.assertTrue(c.registered)
+        was = len(self.listed)
+        for _ in range(3):
+            await self.checker.look()
+        self.assertNotIn("cultures", self.listed[was:])
+        self.assertNotIn("name", self.listed[was:])
+
 
 class OnTheSide(quick.Case):
     """TiinyBrain.listed: the box writes for one at a time, and they come first."""
