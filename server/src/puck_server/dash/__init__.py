@@ -431,7 +431,7 @@ def _bodies(ctx) -> list[dict]:
 def _counts() -> dict:
     """What is waiting or kept, counted: files read, off the loop."""
     out = {}
-    for name, count in (("machines", lambda: len(machines.read())), ("fixes_waiting", lambda: len(fixes.waiting())),
+    for name, count in (("machines", lambda: len(machines.read())), ("fixes_waiting", lambda: len(fixes.ready())),
                         ("todo_open", lambda: len(todo.open_items())), ("reminders", lambda: len(reminders.waiting())),
                         ("bugs_open", lambda: len(bugs.waiting())), ("facts", lambda: len(memory.read())),
                         ("routines", lambda: len(routines.read())),
@@ -1156,14 +1156,15 @@ async def wishes_list(request, who):
     return {"wishes": await asyncio.to_thread(make)}
 
 
-@route("GET", "/api/v1/fixes", "Fixes Puck drafted to its own code, newest first. Approving one happens on the "
-                               "watch's screen only, signed with its key: never here.")
+@route("GET", "/api/v1/fixes", "Fixes Puck drafted to its own code, newest first. fits: a yes puts it in now (else its code "
+                               "changed since, and it is checked again first). Approving one happens on the watch's "
+                               "screen only, signed with its key: never here.")
 async def fixes_list(request, who):
     def make() -> list[dict]:
-        out = []
+        out, ready = [], {f.id for f in fixes.ready()}
         for f in reversed(fixes.all_fixes()):
             seen = f.for_watch()
-            out.append({"id": f.id, "state": f.state, "title": f.title, "heard": f.heard, "does": f.does,
+            out.append({"id": f.id, "state": f.state, "fits": f.id in ready, "title": f.title, "heard": f.heard, "does": f.does,
                         "meant": f.meant, "said_on": f.day, "why": f.why, "changed": seen.get("changed"),
                         "checked": seen.get("checked"),
                         **{k: look.in_full(getattr(f, k)) for k in ("made", "decided", "shipped", "undone")}})

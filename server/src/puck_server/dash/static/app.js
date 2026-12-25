@@ -1242,7 +1242,7 @@ function puckView(main) {
   get('/api/v1/fixes').then((r) => fill(fixesCard, h('h2', { text: 'Fixes to its own code' }),
     h('p', { class: 'small dim', text: 'Drafted at night. Approving one happens on the watch screen only, signed with its key: never here.' }),
     r.fixes.length ? r.fixes.slice(0, 30).map((f) => h('div', { class: `row dot${f.state === 'drafted' ? ' warn' : f.state === 'shipped' ? '' : ' off'}` }, h('div', { class: 'grow' },
-      f.title, h('div', { class: 'tiny dim', text: `${f.state}${f.state === 'drafted' ? ': waiting for you on the watch' : ''} · ${f.changed || ''} · ${when(f.made)}${f.why ? ` · ${f.why}` : ''}` })))) :
+      f.title, h('div', { class: 'tiny dim', text: `${f.state}${f.state !== 'drafted' ? '' : f.fits ? ': waiting for you on the watch' : ': to pass its tests again first, as the code has changed since'} · ${f.changed || ''} · ${when(f.made)}${f.why ? ` · ${f.why}` : ''}` })))) :
       h('p', { class: 'empty', text: 'None drafted yet.' }))).catch((e) => fail(fixesCard, e));
   get('/api/v1/skills').then((r) => fill(skillsCard, h('h2', { text: `Skills (${r.skills.length})` }),
     r.skills.map((s) => h('div', { class: `row dot${s.origin === 'yours' ? '' : ' off'}` }, h('div', { class: 'grow' }, s.name, h('div', { class: 'tiny dim', text: `I can ${s.said}${s.origin === 'yours' ? ` · yours, approved ${when(s.approved)}` : s.origin === 'routine' ? ' · a routine' : ''}${s.does ? ' · changes things' : ''}` })))),

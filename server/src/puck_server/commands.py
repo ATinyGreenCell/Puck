@@ -4977,6 +4977,8 @@ def parse_fix(text: str) -> Command | None:
 # Learned by fixes (fixes.learned_line), a line each: (a wording, the sentence Puck understands that it means the same as).
 # For any command there is, also where no pattern above could be widened: a machine's, the weather, the list of fixes.
 _SAME_AS: list[tuple[str, str]] = []
+_SAME_AS.append(('what (?:can|do) (?:you (?:help me with|help with|help|do|handle|cover|offer|do for me|be useful for)|i (?:ask you for|use you for|get out of you|get from you|ask for))', 'what can you do'))   # learned: fix 20261225-0443-1
+_SAME_AS.append(("faster(?: please| than that)?|quicker|talk faster|speak faster|talk quicker|speak quicker|pick up the pace|pick up the speed|hurry up|hurry it up|don't drag on|stop dragging|you're dragging|you are dragging|ramp up the speed|speed up", 'talk faster'))   # learned: fix 20261225-0446-1
 
 
 def words_of(text: str) -> str:

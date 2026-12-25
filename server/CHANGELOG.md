@@ -10,6 +10,31 @@
 
 ---
 
+## [1.38.1] — 2026-12-25
+
+A fix Puck drafts to its own code is offered only while it can really go in, and several from one night can all go in.
+
+### Fixes
+
+- **Puck said two fixes were waiting for you, and then turned down your yes to both.** A fix goes in only onto the code
+  it was tested with, and newer versions of Puck had been installed since the night those were drafted. Puck asked itself
+  that only after the yes. Now it looks before it offers: a fix that its code has changed under isn't announced and
+  isn't on the watch. Half a minute after Puck has started with new code it runs its tests on it again, as soon as nobody
+  is talking, and offers it once they pass. Until now that waited for the next night, and by then there was often a newer
+  version again.
+- **Of two fixes offered together, only one could ever go in.** The first one changes the very file the second was tested
+  with. After a yes to one of them, Puck says that the other comes back to your watch once it has passed with this one
+  in, sees to that by itself, and tells you when it's there.
+- **Asked what was waiting for you, Puck sent you to the watch for a fix you couldn't approve.** It says now when one has
+  to pass the tests again first. The bug list and the dashboard say so too.
+- **A fix that was tested again no longer mentioned the other ways to say it that it covers.** They were still in it.
+
+### New features
+
+- **Puck understands "What can you help me with?" and "Faster, please".** Those are the two fixes from that night, and
+  they are in now. The first does what "What can you do?" does. The second makes Puck talk faster, and so do "hurry up"
+  and "speed up".
+
 ## [1.38.0] — 2026-12-25
 
 What a register keeps is now your words, letter for letter; both registers are a tab on the dashboard; and you can take one thing out by saying so.

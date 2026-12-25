@@ -306,6 +306,21 @@ def waiting() -> list[Fix]:
     return [f for f in all_fixes() if f.state == "drafted"]
 
 
+def ready(root: Path | None = None) -> list[Fix]:
+    """Those of them that a yes puts in: what is offered. The others Puck's code has changed under since they were checked --
+    a deploy, or another fix that went in first -- and they go through its tests again before they are (_night.again). Two
+    were said to be waiting and to pass every test, and a yes to each was turned down (2026-12-25)."""
+    root, out = root or SERVER_ROOT, waiting()
+    code = code_hash(root) if out else ""
+    return [f for f in out if f.code == code and not _changed_since(f, root, "before")]
+
+
+def not_ready(root: Path | None = None) -> list[Fix]:
+    """...and those others."""
+    fit = {f.id for f in ready(root)}
+    return [f for f in waiting() if f.id not in fit]
+
+
 def for_heard(heard: str, meant: str) -> Fix | None:
     """The fix already made for these words and this command: a declined one isn't drafted again, nor one that failed.
     A stale one is (Puck's code changed under it), so it isn't counted."""
@@ -321,8 +336,8 @@ def outdated(fix: Fix, root: Path | None = None) -> str:
 
 def to_check_again(root: Path | None = None) -> list[Fix]:
     """The fixes Puck's code changed under: first those you approved when it was too late ("I'll draft it again
-    tonight"), then those still waiting, which can't go in as they are. One of them for the same words, the last; none
-    whose words you deleted (they are nowhere any more)."""
+    tonight"), then those still waiting, which can't go in as they are and aren't offered meanwhile (ready). One of them for
+    the same words, the last; none whose words you deleted (they are nowhere any more)."""
     if active() is not None:
         return []   # (one is on its way in, or out: the code isn't yet what it will be)
     out = {(_key(f.heard), f.meant): f for f in all_fixes() if f.alternative and (
@@ -570,6 +585,7 @@ def ship(fix_id: str, root: Path | None = None) -> str:
         fix.state, fix.why = "failed", f"its files can't be read back: {e}"
         save(fix)
         return "That fix's files are damaged, so I've set it aside."
+    beside = [f for f in ready(root) if f.id != fix.id]
     # (said first: if Puck stops in the middle, guard.py puts the rest in before the next start, and the old files
     # back if Puck can't start with them)
     _write(active_file(), _active(fix, "ship", new))
@@ -600,6 +616,12 @@ def ship(fix_id: str, root: Path | None = None) -> str:
         except Exception:  # noqa: BLE001
             log.exception("fix %s: couldn't record that it failed", fix.id)
         return "I couldn't write that fix's files, so I've left my code as it was."
+    try:   # (those offered beside it don't fit any more: it is news when they are back, tested with this one in)
+        for other in beside:
+            other.told = False
+            save(other)
+    except Exception:  # noqa: BLE001 -- they are back on the watch all the same, only not said to be
+        log.exception("couldn't note the fixes that wait beside %s", fix.id)
     log.info("fix %s: in (%s); restarting to take it in", fix.id, ", ".join(new))
     return ""
 
@@ -787,7 +809,7 @@ def does_as(cmd) -> str:
 
 
 def untold() -> list[Fix]:
-    return [f for f in waiting() if not f.told]
+    return [f for f in ready() if not f.told]
 
 
 @one_at_a_time
@@ -809,6 +831,25 @@ def said_waiting(fixes: list[Fix]) -> str:
                 f"{fixes[0].does}. {how}It's waiting for you on your watch's screen.")
     how = ", and all my tests pass with each" if all(c.startswith("all ") for c in checked) else ""
     return f"I drafted {len(fixes)} fixes to my own code{how}. They're waiting for you on your watch's screen."
+
+
+def said_not_ready(fixes: list[Fix], beside: bool = False) -> str:
+    """Of those Puck's code has changed under, to whoever asks what is waiting. beside: said after those that are ready."""
+    if not fixes:
+        return ""
+    more = "another " if beside else ""
+    what, they, are, them = (f"{more or 'a '}fix", "it has", "it's", "it") if len(fixes) == 1 else \
+        (f"{len(fixes)} {'more ' if beside else ''}fixes", "they have", "they're", "them")
+    return (f"I drafted {what}, but my code has changed since, so {they} to pass my tests again before {are} yours to decide. "
+            f"You'll find {them} on your watch's screen then.")
+
+
+def said_beside(n: int) -> str:
+    """On a yes to one of several: they go from the watch, as each was tested without this one."""
+    if n < 1:
+        return ""
+    return ("The other one comes back to your watch once it has passed my tests with this one in." if n == 1 else
+            f"The other {n} come back to your watch once they have passed my tests with this one in.")
 
 
 # ---- into the repository ----

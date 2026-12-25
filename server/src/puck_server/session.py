@@ -270,6 +270,7 @@ MEANT_OFFER_S = 30.0
 MOST_FIXES_SHOWN = 5      # fixes sent to the watch's screen at once
 MENTION_AFTER_S = 1.2     # after the first reply, before saying what is waiting (if nothing else has started)
 FIX_SHIPPING = "Putting the fix in: back in a few seconds."
+RESTART_SAID_S = 10.0     # ...and this long before Puck restarts, with a word on the other fixes behind it (fixes.said_beside)
 FIX_VIEW_S = 180.0        # the session held open while a fix's face is up on the watch
 AGAIN_AFTER_S = 2.0       # at most one list sent again this often, for answers to an out-of-date one
 FIX_DECLINED = "Set aside: I won't draft that one again."
@@ -1464,7 +1465,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         if not self._may_decide_fixes():
             return
         try:
-            waiting = await asyncio.to_thread(fixes_mod.waiting)
+            waiting = await asyncio.to_thread(fixes_mod.ready)
         except Exception:  # noqa: BLE001 -- the fixes in trouble are no reason for the connection to be
             log.exception("couldn't read the fixes waiting")
             return
@@ -1526,21 +1527,25 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
             await self._fixes_to_watch()
             return
         else:
+            beside = ""
             try:
+                if decision == "approve":   # (counted before it is in: they don't fit after)
+                    beside = fixes_mod.said_beside(sum(f.id != fix_id for f in await asyncio.to_thread(fixes_mod.ready)))
                 why = await asyncio.to_thread(fixes_mod.ship if decision == "approve" else
                                               (lambda i: fixes_mod.decline(i, "declined on the watch")), fix_id)
             except Exception:  # noqa: BLE001 -- said, and Puck goes on as it was
                 log.exception("couldn't %s fix %s", decision, fix_id)
                 why = "Something went wrong with that fix, so I left my code as it was."
             if not why and decision == "approve":
-                fixes_mod.restart_soon()   # (first: whatever happens to this connection now, Puck restarts with it)
+                # (first: whatever happens to this connection now, Puck restarts with it)
+                fixes_mod.restart_soon(RESTART_SAID_S if beside else fixes_mod.RESTART_AFTER_S)
                 log.info("fix %s approved on the watch: restarting to take it in", fix_id)
                 try:
                     await self.send_json({"type": "fix", "id": fix_id, "state": "shipping", "said": FIX_SHIPPING})
                 except Exception:  # noqa: BLE001 -- the watch's channel may be going: the restart isn't
                     pass
                 if not self.busy:
-                    self.start(self._speak_up([FIX_SHIPPING]))
+                    self.start(self._speak_up([line for line in (FIX_SHIPPING, beside) if line]))
                 return
             if not why:
                 await self.send_json({"type": "fix", "id": fix_id, "state": "declined", "said": FIX_DECLINED})
@@ -1553,8 +1558,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
 
     async def _fixes(self, cmd: commands.Command) -> AsyncIterator[str]:
         if cmd.kind == "fix_list":
-            waiting, drafts = await asyncio.to_thread(lambda: (fixes_mod.waiting(), fixes_mod.waiting_skills()))
-            if not waiting and not drafts:
+            waiting, later, drafts = await asyncio.to_thread(
+                lambda: (fixes_mod.ready(), fixes_mod.not_ready(), fixes_mod.waiting_skills()))
+            if not waiting and not later and not drafts:
                 yield "Nothing is waiting for you: no fixes to my code, and no skills drafted from your wishes."
                 return
             for f in waiting[:3]:
@@ -1567,6 +1573,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
                        else "They're on this watch's screen: tap Approve or Decline." if self._may_decide_fixes() else
                        "Fixes to my code are approved on your watch's screen: open Puck there.")
                 await self._fixes_to_watch(open_it=True)
+            if later:
+                yield fixes_mod.said_not_ready(later, beside=bool(waiting))
             if drafts:
                 yield fixes_mod.said_skills(drafts)
             await asyncio.to_thread(lambda: (fixes_mod.mark_told(waiting), fixes_mod.mark_skills_told(drafts)))
@@ -1594,9 +1602,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
             fixes_mod.restart_soon()
             yield "Taking that fix out again. I'll be back in a few seconds."
         elif cmd.kind == "fix_approve":
-            waiting = await asyncio.to_thread(fixes_mod.waiting)
+            waiting, later = await asyncio.to_thread(lambda: (fixes_mod.ready(), fixes_mod.not_ready()))
             if not waiting:
-                yield "There's no fix waiting."
+                yield fixes_mod.said_not_ready(later) or "There's no fix waiting."
                 return
             yield ("Fixes to my own code are approved on your watch's screen, never by voice: a yes I misheard "
                    "mustn't change my code. " + ("It's on this watch now." if self._may_decide_fixes()

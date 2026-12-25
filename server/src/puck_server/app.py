@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 import wave
@@ -2382,6 +2383,24 @@ async def _confirm_fix_later() -> None:
         await asyncio.to_thread(fixes.confirm_started)
     except Exception:  # noqa: BLE001 -- the guard decides at the next start, as if Puck hadn't come up
         log.exception("couldn't confirm the fix being shipped")
+    try:
+        await _fixes_again()
+    except Exception:  # noqa: BLE001 -- they wait for the night then
+        log.exception("couldn't have the fixes checked again")
+
+
+async def _fixes_again() -> None:
+    """Fixes that Puck's code has changed under -- this is the first start with another version, or with the first of two
+    fixes in -- go through its tests again and are offered once they pass (fixes/_night.again). In a process of its own,
+    which waits until nobody is talking, and ends with Puck."""
+    if not await asyncio.to_thread(fixes.to_check_again):
+        return
+    child = await asyncio.create_subprocess_exec(sys.executable, "-m", "puck_server.fixes._night", "--again")
+    try:
+        await child.wait()
+    finally:
+        if child.returncode is None:
+            child.terminate()
 
 
 async def _papers_again_later(folder: Path) -> None:

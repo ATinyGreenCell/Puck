@@ -475,6 +475,9 @@ def state(bug: Bug) -> str:
     if n is None or bug.to_look_at():
         return "I'll look at it tonight."
     if n.what == "Fix":
+        from . import fixes
+        if bug.fix in {f.id for f in fixes.not_ready()}:
+            return "I drafted a fix for it, but my code has changed since, so it has to pass my tests again first."
         return "I drafted a fix for it, which is waiting on your watch's screen."
     if n.what == "Needs":
         return f"I can't fix that one myself. {n.rest[:1].upper()}{n.rest[1:].rstrip('.')}."

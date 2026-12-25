@@ -1163,9 +1163,14 @@ files back if Puck doesn't come up with the fix -- and only over files that are 
 in the middle of putting in (or taking out) it finishes first -- and the next run of Puck (another process) confirms it
 once it has been up for half a minute with all of it in. While the fix is open on the watch,
 Puck keeps the conversation open for it. A fix is shipped only onto the code it was checked
-with. When that has changed -- a deploy, or another fix approved first -- a yes to it is refused, and the night checks
-it again on the code as it is now, with the wording it had; only if that fails is the model asked. After three nights
-without success Puck says that it didn't work.
+with. When that has changed -- a deploy, or another fix approved first: every fix changes `commands.py` -- it isn't offered
+any more, neither aloud nor on the watch, and "What's waiting for me?" says why. Half a minute after it has started with
+the new code, Puck has it checked again in a process of its own, once nobody is talking (`_night.py --again`): the same
+wording and the same checks, a little over a minute for each on the box, and then it is offered as before. So several fixes from one night can
+all go in, one after another, and one from the night outlives a deploy in the morning. (Until 1.38.1 the next night did
+that. In the afternoon of 2026-12-25 Puck announced two fixes that four deploys had put out of date since, and turned
+down the yes to each.) One that doesn't pass any more is the night's again: it tries the same wording first, and only if that fails is the
+model asked for another. After three nights without success Puck says that it didn't work.
 "Undo the last fix" takes one out again, on a yes, from your
 own watch or puck: the old files go back, or, once a deploy has changed them, only the fix's own two lines come out,
 each known by its mark. "Stand down" stops the drafting and every fix. "What's waiting for me?" lists the fixes and the

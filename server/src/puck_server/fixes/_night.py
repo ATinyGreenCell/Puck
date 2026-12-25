@@ -2,8 +2,9 @@
 cases, and on a night with neither, practice (_practice.py). Each is drafted into a fix by the box's own model and checked
 by the whole test suite in a copy of Puck -- then waiting for your approval on the watch.
 
-    python -m puck_server.fixes._night         what the nightly timer runs (puck-fixes.timer, 04:42)
-    python -m puck_server.fixes._night --now   without waiting for quiet or the clock (to try it)
+    python -m puck_server.fixes._night           what the nightly timer runs (puck-fixes.timer, 04:42)
+    python -m puck_server.fixes._night --now     without waiting for quiet or the clock (to try it)
+    python -m puck_server.fixes._night --again   only those Puck's code has changed under, as they were (app.py, after a start)
 
 A case is a sentence Puck didn't understand and the command the review guessed it meant ("Drafted fixes" in a day's
 report, notebook/puck-review). For each one Puck still doesn't understand, never drafted before, and that some wording
@@ -20,7 +21,9 @@ Where it is known which sentence Puck understands it should mean (Case.like), th
 take nothing either that went to the language model in the last weeks. If the model's wordings don't get through, the very
 words that were said do; and a sentence that was taken for the wrong command is only ever taught word for word.
 A fix that gets through is kept with its files (fixes.keep_files), waiting for you. One that Puck's code has changed
-under since -- a deploy, or another fix you approved first -- is a case again, the wording it had as the first answer.
+under since -- a deploy, or another fix you approved first -- isn't offered until it has passed again: Puck sees to that
+itself soon after it has started with the new code (again), with the wording the fix had. If that no longer passes it is a
+case again the next night, with the same wording as the first answer.
 
 When: after the wishes are drafted (their questions stop at 04:40), only once nobody has talked to Puck for ten
 minutes, at most MOST_A_NIGHT cases, and no question to the model after 04:58 (the memory job asks at 05:00): the box
@@ -319,17 +322,25 @@ def _when(case: Case) -> str:
     return f"{case.day} {case.at} {case.meant}"
 
 
+def changed_under(root: Path) -> list[tuple[Case, Fix]]:
+    """The fixes to check again, as cases (fixes.to_check_again). One that Puck understands without it by now is over."""
+    out = []
+    for fix in to_check_again(root):
+        case = Case(fix.heard, fix.meant, fix.day, fix.at, fix.like)
+        if still_open(case):
+            out.append((case, fix))
+        elif fix.state == "drafted":
+            set_aside(fix.id, "stale", "Puck understands it without it by now")
+    return out
+
+
 def to_do(root: Path, notebook: Path, today: date, reported: tuple[Case, ...] = ()) -> list[tuple[str, Case, Fix | None]]:
     """(its name in tried.json, the case, the fix it had already) for all that a wording could teach Puck now. First what
     was reported as a bug, then the least tried, and otherwise: the fixes you approved after Puck's code had changed, the
     cases of the last reviews, and the fixes still waiting that the code has changed under."""
     approved, waiting = [], []
-    for fix in to_check_again(root):
-        case = Case(fix.heard, fix.meant, fix.day, fix.at, fix.like)
-        if still_open(case):
-            (approved if fix.state == "stale" else waiting).append((fix.id, case, fix))
-        elif fix.state == "drafted":
-            set_aside(fix.id, "stale", "Puck understands it without it by now")
+    for case, fix in changed_under(root):
+        (approved if fix.state == "stale" else waiting).append((fix.id, case, fix))
     had = {(_key(case.heard), case.meant) for _, case, _ in approved}
     had |= {(_key(c.heard), c.meant) for c in reported}
     new = [(_when(c), c, None) for c in reported if still_open(c)]
@@ -527,12 +538,12 @@ def _past(when: tuple[int, int], now: datetime | None = None) -> bool:
 
 
 def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True, may_ask=lambda: True,
-          baseline=None, had: Fix | None = None) -> Fix | None:
+          baseline=None, had: Fix | None = None, most: int | None = None) -> Fix | None:
     """A fix for one case, checked, kept and waiting; None when none got through (why is in the log). `had`: the fix it
-    had before Puck's code changed, whose place this one takes."""
+    had before Puck's code changed, whose place this one takes. `most`: so many wordings are tried, no more."""
     fix_id = new_id()
     try:
-        return _drafted(fix_id, case, root, work, settings, ask, think, may_ask, baseline, had)
+        return _drafted(fix_id, case, root, work, settings, ask, think, may_ask, baseline, had, most)
     except OSError:
         if not deleted(case):
             raise
@@ -546,7 +557,7 @@ def draft(case: Case, root: Path, work: Path, settings, ask, think: bool = True,
 
 
 def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, think: bool, may_ask, baseline,
-             had: Fix | None) -> Fix | None:
+             had: Fix | None, most: int | None = None) -> Fix | None:
     tree = copy_of(root, work)   # (one copy: the files a fix replaces are these, as they were when it was made)
     before = {p: (tree / p).read_bytes() if (tree / p).exists() else None for p in (*MAY_EDIT, LEARNED_TEST)}
     if before[LEARNED_TEST] is None:
@@ -562,6 +573,7 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
         return None
     said_wrong, answers, seconds = "", [], 0.0
     tries = 1 if word_for_word else 1 + REPAIRS + (same and not case.more)   # (the last of them: the very words)
+    tries = min(tries, most or tries)
     for attempt in range(tries):
         exact = word_for_word or same and not case.more and attempt == 1 + REPAIRS
         if not exact and not may_ask():
@@ -641,19 +653,21 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             log.info("practice: the model's wording takes %d of %d ways to say it", len(takes), len(case.more))
             continue
         if baseline is not None:
-            base = baseline()
-            if base is None:
-                log.error("the untouched copy's suite didn't finish: no fix can be judged tonight")
-                return None
             suite = run_tests(tree, [], SUITE_TIMEOUT_S)
-            new = suite.failed - base.failed
+            anyway: set[str] = set()   # (what an untouched copy fails too: a question only when something failed)
+            if suite.failed or suite.ran == 0:
+                if (base := baseline()) is None:
+                    log.error("the untouched copy's suite didn't finish: no fix can be judged now")
+                    return None
+                anyway = base.failed
+            new = suite.failed - anyway
             if new or suite.ran == 0:
                 log.info("a case: its wording broke %d other test(s): %s", len(new), sorted(new)[:5])
                 said_wrong = ("With your wording, these other tests failed:\n\n" + "\n".join(sorted(new)[:10]) +
                               "\n\n```\n" + suite.text[-1500:] + "\n```")
                 continue
             checks = {"failed_before": True, "learned": "pass", "suite_ran": suite.ran,
-                      "failing_anyway": sorted(base.failed)[:20], "suite_s": round(suite.seconds),
+                      "failing_anyway": sorted(anyway)[:20], "suite_s": round(suite.seconds),
                       "said": f"all {suite.ran:,} of my tests pass with it" if not suite.failed else
                               f"{suite.ran:,} tests run, none failing that didn't before"}
         else:
@@ -670,6 +684,11 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
                   pattern=pattern, alternative=wording, like=case.like, code=code,
                   model=str(getattr(settings, "tiiny_model", "")),
                   seconds=round(seconds, 1), checks=checks)
+        if had is not None and (pattern, wording) == (had.pattern, had.alternative) and had.does.startswith(what):
+            # (The same wording: the other ways to say it are in it still, which the case knows nothing of, and what it
+            # was drafted for is still why.)
+            fix.does = had.does
+            checks |= {k: had.checks[k] for k in ("from", "ways") if k in had.checks}
         after = {p: (tree / p).read_bytes() for p in (*MAY_EDIT, LEARNED_TEST)}
         if after != written:
             # The tests ran in this copy, and a test that writes into the code it runs from -- one wrote over
@@ -686,6 +705,9 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             if had is not None:
                 if (had := get(had.id)) is None or had.state not in ("drafted", "stale") or had.heard != case.heard:
                     log.info("a case: its fix was decided while it was checked again, so none takes its place")
+                    return None
+                if had.state == "stale" and for_heard(case.heard, case.meant) is not None:
+                    log.info("a case: its fix was checked again by another run meanwhile, and that one is waiting")
                     return None
                 fix.told = had.told   # (heard of already: it only stands on the watch again)
                 had.state, had.why = "stale", f"{had.why or 'the code changed under it'}; checked again as {fix.id}"
@@ -743,6 +765,47 @@ def run_one(case: Case, root: Path = SERVER_ROOT, whole_suite: bool = True, sett
         return None
     finally:
         done_with(work)
+
+
+def again(root: Path | None = None, settings=None, whole_suite: bool = True, ask=None) -> list[Fix]:
+    """The fixes Puck's code has changed under, checked now with the wording each had, and ready for your yes once they
+    pass: what Puck starts soon after it is up (app._fixes_again). Left for the night, two were offered that four versions
+    of its code had put out of date since (2026-12-25), and of two offered together only one could ever go in: it changes
+    the file the other was checked against. The checks are the night's, the model's word on what was said lately and the
+    wording takes too among them; but no other wording is asked for: one that no longer passes is the night's to mend, and
+    nothing is counted against it here."""
+    from .. import machines
+    from ..config import Settings
+    from ..skills._draft import ask_model
+    root = root or SERVER_ROOT
+    if machines.standing_down():
+        log.info("standing down: no fix is checked again")
+        return []
+    if not (root / "tests").is_dir() or not (todo := changed_under(root)):
+        return []
+    log.info("%d fix%s to check again: Puck's code has changed since", len(todo), "" if len(todo) == 1 else "es")
+    work, made = work_folder(), []
+    baseline = _baseline(root, work) if whole_suite else None   # (one for all of them)
+    try:
+        for case, had in todo:
+            for _ in range(1 + talking.GIVE_WAY_TIMES):
+                if not talking.wait_until_quiet() or machines.standing_down():
+                    log.info("what isn't checked yet waits for the night")
+                    return made
+                try:
+                    fix = draft(case, root, work, settings or Settings.load(), _as_it_was(had, ask or ask_model), baseline=baseline,
+                                had=had, most=1)
+                except talking.GaveWay:
+                    log.info("a fix to check again: stopped, for someone talking to Puck")
+                    continue
+                if fix is not None:
+                    made.append(fix)
+                else:
+                    log.info("fix %s didn't pass as it was: it waits for the night", had.id)
+                break
+    finally:
+        done_with(work)
+    return made
 
 
 def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | None = None, wait: bool = True,
@@ -826,9 +889,14 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m puck_server.fixes._night",
                                 description="Draft fixes for what the review found Puck didn't understand.")
     p.add_argument("--now", action="store_true", help="don't wait for the box to be quiet, nor for the clock")
+    p.add_argument("--again", action="store_true", help="only check those again that Puck's code has changed under, now")
     args = p.parse_args(argv)
     privlog.setup(logging.Formatter("%(levelname)s %(message)s"), stream="nightly")
     notebook.NOTEBOOK_DIR = review.notebook_dir()
+    if args.again:
+        made = again()
+        log.info("%d fix%s checked again and ready", len(made), "" if len(made) == 1 else "es")
+        return 0
     made = run(wait=not args.now)
     log.info("%d fix%s drafted tonight", len(made), "" if len(made) == 1 else "es")
     return 0
