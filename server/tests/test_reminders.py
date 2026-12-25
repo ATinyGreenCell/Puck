@@ -167,7 +167,15 @@ def shown(cmd):
     return f"{cmd.kind}({said}{' every' if cmd.every else ''})" + (f" + {shown(cmd.then)}" if cmd.then else "")
 
 
+class Then(datetime):
+    """Twenty to six in the evening, whenever it is looked at: "this afternoon" is over by then, and isn't at midnight."""
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 24, 17, 40)
+
+
 class Sentences(unittest.TestCase):
+    @mock.patch.object(reminders, "datetime", Then)
     def test_each_is_what_it_was_when_it_was_looked_at(self):
         for line in SENTENCES.strip().splitlines():
             said, _, want = line.rpartition(" -> ")

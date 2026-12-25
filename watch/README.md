@@ -219,4 +219,5 @@ Wireless debugging on. Then:
 
     ../tools/watch-build              # release (a debuggable build runs much slower on the watch), in 4 GB at most
     adb pair <watch-ip>:<pair-port>   # Developer options > Wireless debugging > Pair new device
-    ../tools/watch-install            # finds the watch and installs it; --wait: as soon as the watch turns up
+    ../tools/watch-install            # finds the watch and installs it; --wait: as soon as the watch turns up. It says so
+                                      # when the watch has forgotten this computer and wants to be paired again

@@ -55,6 +55,10 @@ short version above your own words, and learns from what you answer. The watch a
 
 ### Fixes
 
+- **"Update." got "I don't know what you'd like updated."** Puck says now whether there is a new version, for the watch too,
+  and how it gets on.
+- **`tools/watch-install --wait` waited in silence for a watch that had forgotten the computer.** It says now that the watch
+  has to be paired again.
 - **"10 grams per liter, 5 grams of it" was read as 5 grams per liter.** The sums went wrong with it.
 - **Asked about last week, Puck was shown only the beginning of a long entry.** Where there is little room it reads the short
   version, which has all of it.

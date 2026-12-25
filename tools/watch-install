@@ -4,6 +4,8 @@
 #   --now:  into the middle of a conversation too, and Puck opened again afterwards if it was open (an update may
 #           interrupt Puck, which then resumes). Never over a ringing timer.
 # It is only there while its screen is on and "Wireless debugging" is enabled (a restart of the watch turns that off).
+# A watch that is there and lets this computer in no more ends the waiting too: only pairing it again helps (it was waited
+# for in silence, two days, 2026-12-24).
 set -u
 wait_for_it=false; now=false
 for a in "$@"; do
@@ -12,9 +14,9 @@ done
 export PATH="$PATH:${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools"   # adb
 apk="$(dirname "$0")/../watch/app/build/outputs/apk/release/app-release.apk"
 [ -f "$apk" ] || { echo "build it first: tools/watch-build"; exit 1; }
-ends=$((SECONDS + 12 * 3600))
+ends=$((SECONDS + 12 * 3600)); refused=0
 while :; do
-    watch=$(adb mdns services | awk '/_adb-tls-connect/ {print $1 "." $2; exit}')
+    read -r watch at <<< "$(adb mdns services | awk '/_adb-tls-connect/ {print $1 "." $2, $3; exit}')"   # its name, its address
     [ -n "$watch" ] && adb connect "$watch" >/dev/null 2>&1
     watch=$(adb devices | awk '$2 == "device" && !/emulator/ {print $1; exit}')
     if [ -n "$watch" ]; then
@@ -31,6 +33,16 @@ while :; do
             adb -s "$watch" shell dumpsys package net.puck.watch | grep -m1 versionName
             exit 0
         fi
+    fi
+    if [ -n "$at" ] && [ -z "$watch" ] && timeout 3 bash -c "</dev/tcp/${at%:*}/${at##*:}" 2>/dev/null; then
+        # (three times in a row: it may just have been falling asleep)
+        if ! $wait_for_it || [ $((++refused)) -ge 3 ]; then
+            echo "the watch is there, but doesn't let this computer in: it has forgotten it. On the watch: Settings, Developer"
+            echo "options, Wireless debugging, Pair new device. Then here: adb pair ADDRESS:PORT CODE, as its screen says."
+            exit 3
+        fi
+    else
+        refused=0
     fi
     $wait_for_it && [ $SECONDS -lt $ends ] || { echo "the watch isn't there: wake it, and check Wireless debugging"; exit 1; }
     sleep 10

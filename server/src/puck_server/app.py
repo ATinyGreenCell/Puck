@@ -674,7 +674,8 @@ class Context:
         if release is not None and release.when():
             mine += f", from {release.when().removeprefix('on ')}"
         if bodies.older_app(app):
-            return f"There's one for your watch: its app is {app}, and {bodies.WATCH_APP} is out. {mine}. {how}"
+            return (f"There's one for your watch: its app is {app}, and {bodies.WATCH_APP} is out. I can't put it on myself: it's "
+                    f"installed from your computer, while the watch has Wireless debugging on. {mine}.")
         return f"None that I know of. {mine}, and your watch app is {app}, the newest. {how}"
 
     def pucks_at(self, ip: str | None) -> list[str]:

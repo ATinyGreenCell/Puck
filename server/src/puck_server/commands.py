@@ -2805,7 +2805,9 @@ _ANY_UPDATES = re.compile(
     rf"|do you have {_THE_LATEST}|do you (?:need|have|want) (?:to be updated|to update|updating)(?: yourself)?(?: now)?"
     rf"|(?:check|look|search)(?: online)? for (?:(?:any|an|a|the|your|new|newer|latest) )*{_AN_UPDATE}{_ITS_OWN_ONES}"
     rf"|(?:(?:do|can) you )?(?:update (?:yourself|{_ITS_SOFTWARE})|(?:get|download|install|fetch) (?:(?:any|the|your|own|new|latest|available) )*updates?)"
-    r"(?: (?:by yourself|yourself|on your own|automatically|now))?")
+    r"(?: (?:by yourself|yourself|on your own|automatically|now))?"
+    # (all by itself, and "Update Puck.": "I don't know what you'd like updated", with a new watch app waiting, 2026-12-24)
+    r"|(?:(?:self|auto)[- ]?)?updates?(?: now)?")
 _FOR_THEM = re.compile(r"\bfor (?:me|us)\b", re.I)
 # Puck by name, or as what it runs: "in the Puck OS", "with you", "about your software". And when: "today", "since
 # yesterday". What is new or updated in Puck, or bare and lately, is its own notes': "What is the latest with the Puck

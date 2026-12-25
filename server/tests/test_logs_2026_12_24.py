@@ -116,7 +116,8 @@ class ItsUpdates(unittest.TestCase):
              "Can you check for updates?", "Is your software up to date?", "Is there a newer version of your software?",
              "Update yourself.", "Is there an update for my watch app?", "Are you on the latest version?",
              "Are you running the latest software?", "Do you have the latest update?", "Can you download updates by yourself?",
-             "Tell me if there are any updates.", "Is there a newer version of the watch app?", "Did you get any new updates today?")
+             "Tell me if there are any updates.", "Is there a newer version of the watch app?", "Did you get any new updates today?",
+             "Update.", "Update Puck.", "Self-update.", "Puck, update now.")
 
     def test_are_never_looked_for_on_the_web(self):
         for text in self.ASKED:
@@ -125,7 +126,8 @@ class ItsUpdates(unittest.TestCase):
         for text in ("Any updates on the callus experiment?", "Is there a new update for the OT-2?", "Is the protocol up to date?",
                      "Is there a new version of BLAST?", "Do you have any updates for me?", "Are you up to date on the literature?",
                      "Check for updates to the protocol.", "Update the notebook.", "Is this the latest version of the protocol?",
-                     "Is there a new version?", "The update.", "A new build.", "Is there a newer version of the protocol?"):
+                     "Is there a new version?", "The update.", "A new build.", "Is there a newer version of the protocol?", "Update the note.",
+                     "Update me on the print."):
             with self.subTest(text):
                 self.assertNotEqual(parsed(text), ("about_firmware", "updates"))
         self.assertEqual(parsed("What's your current software version?"), ("about_firmware", ""))
@@ -134,8 +136,8 @@ class ItsUpdates(unittest.TestCase):
         ctx = types.SimpleNamespace(watch_apps={"w": "1.0.0"}, devices={}, describe_firmware=lambda device: f"The build of {device}.")
         with mock.patch.object(changelog, "latest", return_value=changelog.Release("9.1.0", date.today().isoformat(), "")):
             self.assertEqual(Context.describe_updates(ctx, "w"),
-                             f"There's one for your watch: its app is 1.0.0, and {bodies.WATCH_APP} is out. I'm Puck 9.1.0, from today. "
-                             "I don't look for updates myself: they're installed from your computer.")
+                             f"There's one for your watch: its app is 1.0.0, and {bodies.WATCH_APP} is out. I can't put it on myself: it's "
+                             "installed from your computer, while the watch has Wireless debugging on. I'm Puck 9.1.0, from today.")
             ctx.watch_apps["w"] = bodies.WATCH_APP
             self.assertIn(f"your watch app is {bodies.WATCH_APP}, the newest.", Context.describe_updates(ctx, "w"))
             self.assertTrue(Context.describe_updates(ctx, "p").startswith("The build of p. I don't look"))
