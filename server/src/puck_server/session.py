@@ -4585,7 +4585,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         undated = [c for c in known if c.days_since(today) is None]
         said = dated[:cultures.MOST_ALOUD]
         lines = ["You have one in culture." if len(known) == 1 else f"You have {len(known)} in culture."]
-        lines += [f"{c.name}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
+        lines += [f"{cultures.capital(c.name)}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
         left = len(dated) - len(said)
         if left:
             lines.append(f"And {left} more with a day I haven't read out.")
@@ -4613,7 +4613,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         said = longest[:cultures.MOST_ALOUD]
         lines = ["One has been sitting three weeks or more." if len(longest) == 1 else
                  f"{len(longest)} have been sitting three weeks or more."]
-        lines += [f"{c.name}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
+        lines += [f"{cultures.capital(c.name)}, moved on {cultures.how_long(c.days_since(today))}." for c in said]
         if len(longest) > len(said):
             lines.append(f"And {len(longest) - len(said)} more.")
         return lines

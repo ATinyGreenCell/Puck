@@ -10,6 +10,14 @@
 
 ---
 
+## [1.37.1] — 2026-12-25
+
+A culture's name begins a sentence again.
+
+### Fixes
+
+- **A culture read out in a list began with a small letter**, spoken and on the watch's screen: "what needs moving on?" answered "mint callus, moved on 21 days ago."
+
 ## [1.37.0] — 2026-12-25
 
 Puck keeps track of what is growing, remembers the media you make, and can add to a note you have already saved.

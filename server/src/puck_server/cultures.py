@@ -650,6 +650,12 @@ def parse(text: str, known: list[Culture] | None = None) -> "object | None":
     return None
 
 
+def capital(name: str) -> str:
+    """A culture's name at the start of a spoken sentence. Puck read out "mint callus, moved on 21 days ago." with a
+    small letter, on the watch's screen as well (live on the box, 2026-12-25)."""
+    return name[0].upper() + name[1:] if name else name
+
+
 def which_one(fits: list[Culture]) -> str:
     """More than one fits what they asked: Puck names them and asks, rather than picking."""
     names = [c.name for c in fits[:MOST_ALOUD]]

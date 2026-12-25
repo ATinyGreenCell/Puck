@@ -116,8 +116,9 @@ class Through(FastTalk):
 
     async def test_the_list_says_how_long_each_has_sat(self):
         said = await self.say("What cultures do I have?")
-        self.assertIn("mint callus", said)
-        self.assertIn("basil plate", said)
+        self.assertIn("Mint callus", said)          # (each line is a spoken sentence, so each begins with a capital)
+        self.assertIn("Basil plate", said)
+        self.assertIn("days ago", said)
 
     async def test_a_recipe_is_read_back_in_their_words(self):
         recipes.note(("wash buffer", recipes.Batch(day="2026-12-23", volume="1 liter",
