@@ -100,6 +100,10 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   alert until it is named, so one lost on the way comes again, and none buzzes twice. The answer says which of those are
   still so (`"alerts_still": [ids]`). An alert's notification stays until Puck has said it to the end or a tap stopped it,
   it was swiped away, or it is over; with no word from the server, for an hour at most.
+- A reminder for another day ("remind me on Friday to order agar"; server: reminders.py) comes by the same check, as an alert
+  of `"kind": "reminder"`. The watch calls it one, taps twice instead of ringing like an alarm, and has a notification channel of
+  its own for them. On a locked watch neither the notification nor Puck gives away what it is about. The server says when to
+  ask again, so that the check falls close to the time it is for.
 - The wearer's readings (Body.kt: heart rate, steps, activity) are logged in pieces of 64 KB, sent
   when Puck is next used, and deleted only when the server says a piece is on disk
   (`{"type": "body_log", "id", "entries"}`, answered `{"type": "body_log", "id", "saved": true}`).

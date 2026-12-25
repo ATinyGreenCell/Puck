@@ -652,6 +652,42 @@ class AlertsTest {
         }
     }
 
+    // ---- reminders (the server's reminders.py): the same way, but for these ----
+
+    private fun reminder(id: Int) = ServerCheck.Note(id, "You wanted a reminder: check your plates.", kept = true, reminder = true)
+
+    @Test fun `a reminder is called one, and over the lock screen its words aren't shown`() {
+        PrinterAlert.raise(c, listOf(reminder(7)))
+        World.shown[PrinterAlert.NOTIFICATION]!!.let { n ->
+            assertEquals(listOf("Reminder", "reminders", "reminder"), listOf(n.title, n.channel, n.category))
+            assertTrue("plates" in n.text && "plates" in n.bigText)
+            assertEquals(Notification.VISIBILITY_PRIVATE, n.visibility)
+            assertEquals("Unlock your watch for the reminder.", n.publicVersion.text)
+        }
+        PrinterAlert.raise(c, listOf(ServerCheck.Note(8, "The Prusa needs you.", kept = true)))
+        World.shown[PrinterAlert.NOTIFICATION]!!.let { n ->
+            assertEquals(listOf("Printer, and a reminder", "printer_alerts", "alarm"), listOf(n.title, n.channel, n.category))
+            assertEquals("The Prusa needs you. Unlock your watch for the reminder.", n.publicVersion.text)
+        }
+        assertTrue(PrinterAlert.reminders(c, listOf(7)) && !PrinterAlert.reminders(c, listOf(7, 8)) && !PrinterAlert.reminders(c, listOf(9)))
+        PrinterAlert.said(c, listOf(7))
+        World.shown[PrinterAlert.NOTIFICATION]!!.let { n ->
+            assertEquals("Printer", n.title); assertNull("a printer's was always shown there", n.publicVersion)
+        }
+    }
+
+    /** What the screen says while the conversation for these alerts comes. */
+    private fun coming(ids: List<Int>): String {
+        PrinterAlert.raise(c, listOf(reminder(7), ServerCheck.Note(8, "The Prusa needs you.", kept = true)))
+        puck.alerted(ids)
+        waitFor("its conversation") { carrying(7).isNotEmpty() }
+        return puck.said.value
+    }
+
+    @Test fun `the screen says that a reminder comes`() = assertEquals(PuckClient.REMINDER_COMING, coming(listOf(7)))
+
+    @Test fun `with a printer's alert beside it, it says that`() = assertEquals(PuckClient.ALERT_COMING, coming(listOf(7, 8)))
+
     // Android takes every notification with a restart, and an update takes the app's own.
     @Test fun `after a restart of the watch, what waits is in the list again, without a sound`() {
         PrinterAlert.raise(c, listOf(ServerCheck.Note(7, "The Prusa needs you.", kept = true)))

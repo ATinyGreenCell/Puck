@@ -69,6 +69,12 @@ NEEDS_A_BODY = {"flashlight", "screen_brightness", "screen_brightness_range", "s
                 "voiceprint_guest", "noise", "paper",
                 # the watch's own sensors, read on the watch
                 "sensor", "sensors", "raw_sensor"}
+def _needs_a_body(cmd) -> bool:
+    """NEEDS_A_BODY; but "Remind me to order tips." only wants to know when: Friday needs nothing, and the phone itself
+    can count ten minutes."""
+    return cmd.kind in NEEDS_A_BODY and not (cmd.kind == "timer_ask" and cmd.called)
+
+
 NEEDS_A_BODY_SAID = "That one needs your watch or the bench puck in front of you. Ask me there."
 BUSY_WAIT_S = 20.0   # a body answering now, or another typed question: waited for this long, then "busy"
 JOIN_CAP_S = 900.0   # a body answering for longer than this (stuck): the typed exchange joins without it ending
@@ -356,7 +362,7 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
                 sentences.append(_say(_not_done_yet(cmd.then)))
             return {"say": " ".join(sentences), "sentences": sentences,
                     "timer": {"seconds": int(cmd.seconds), "label": label}}, None
-        if cmd is not None and cmd.kind in NEEDS_A_BODY and cmd.then is None:
+        if cmd is not None and _needs_a_body(cmd) and cmd.then is None:
             line = _say(NEEDS_A_BODY_SAID)
             _keep_asked(s, name)
             return {"say": line, "sentences": [line]}, None
@@ -400,7 +406,7 @@ async def _each(s, several: list, timers: list[dict]):
             yield f"A timer for {commands.say_duration(cmd.seconds)}" + (f": {cmd.label}." if cmd.label else ".")
         elif cmd.kind == "stop":
             continue   # ("Stop. Set a timer ...": nothing rings here)
-        elif cmd.kind in NEEDS_A_BODY:
+        elif _needs_a_body(cmd):
             yield NEEDS_A_BODY_SAID
         else:   # (a search is no matter of run_command's: "Look up what agarose melts at and write it down")
             lines = s.run_command(cmd) if cmd.kind != "lookup" else \

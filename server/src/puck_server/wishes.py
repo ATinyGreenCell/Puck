@@ -305,12 +305,13 @@ _META = re.compile(r"^(?:a\s+wish|(?:to\s+)?(?:my|your|the)\s+wish\s*list|wishes
 FALL_THROUGH = frozenset({"lookup", "lookup_own", "think", "repeat", "meant_offer", "forget_last", "forget"})
 # (not a note or a fact: "write down the weight from the balance" and "remember my samples by their barcode" wish for
 # what Puck can't do yet, and are kept as wishes)
-_HOW = {"todo_add": "add, then the task, to my to-do list", "todo_ask": "add, then the task, to my to-do list",
+_HOW = {"reminder_ask": "remind me on Friday, and what of", "reminder_set": "remind me on Friday, and what of",
+        "todo_add": "add, then the task, to my to-do list", "todo_ask": "add, then the task, to my to-do list",
         "note_start": "start a lab entry", "dictate": "start a lab entry",
         "timer_ask": "set a timer for, and the time; for two, say and another for, and the time",
         "timer_multi": "set a timer for, and the time; for two, say and another for, and the time"}
 CONTENT_KINDS = frozenset({"note", "note_start", "remember", "unremember", "todo_add", "todo_ask", "dictate",
-                           "timer_ask", "routine_teach"})
+                           "timer_ask", "reminder_set", "reminder_ask", "routine_teach"})
 _SAY_LIST = re.compile(
     r"(?:what(?:'s| is| else is)? (?:on|in) (?:my|your|the) wish ?list|(?:read|say|go through|tell me)(?: me)? "
     r"(?:my|your|the) wish ?list|what (?:are|were) (?:my|your) wishes|what (?:have|did) i wish(?:ed)? for|"

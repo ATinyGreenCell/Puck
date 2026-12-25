@@ -25,7 +25,7 @@ from . import ask as ask_mod
 from . import away as away_mod
 from . import forget as forget_mod
 from . import talking
-from . import bodies, changelog, commands, devicelog, dictation, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, trace, voiceprint, voices, wakecheck, weather
+from . import bodies, changelog, commands, devicelog, dictation, entries, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, skills
 from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
@@ -1366,8 +1366,8 @@ async def ota(request: web.Request) -> web.Response:
                 await _devices_saved(ctx)
         except Exception:  # never let this cost the puck its config check
             log.exception("couldn't prepare the Wi-Fi update for %s", device)
-    # Printer alerts (machines/alerts.py), for your own paired watch's background check, which asks for them: the
-    # ones it hasn't had, and when to ask again. Not in the check before a conversation, which would use
+    # Printer alerts and reminders (machines/alerts.py), for your own paired watch's background check, which asks for
+    # them: the ones it hasn't had, and when to ask again. Not in the check before a conversation, which would use
     # them up unsaid: a conversation open is told them itself (alerts.tell_open). "alerts_had" in the check is the ids
     # of those that have reached it: an app that says so (from 2026-12-22 on) is given one until it does, in case an
     # answer is lost, and is told which of the ones it names are still so.
@@ -1375,10 +1375,13 @@ async def ota(request: web.Request) -> web.Response:
         from .machines import alerts as alerts_mod
         on, had = alerts_mod.enabled(), body.get("alerts_had")
         if names := isinstance(had, list):
-            reply["alerts_still"] = alerts_mod.WATCHER.has(device, had) if on else []
+            still = alerts_mod.WATCHER.has(device, had)
+            reply["alerts_still"] = still if on else [a.id for a in alerts_mod.WATCHER.alerts
+                                                      if a.id in still and a.kind == alerts_mod.REMINDER]
         # (no more than the watch keeps of one answer: the rest were marked as had, and never heard -- the review)
-        reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN, names)] \
-            if on else []
+        talking = (getattr(ctx, "live_sessions", None) or {}).get(device)
+        talking = talking is not None and not talking.closed and getattr(talking, "own_key", False)
+        reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN, names, talking, on)]
         reply["alerts_every"] = alerts_mod.WATCHER.every(device)
     if not from_away and away is not None and away_mod.MAC.fullmatch(device):
         body = json.dumps(reply).encode()
@@ -2309,12 +2312,25 @@ async def _say_when_talking(ctx) -> None:
         was = now
 
 
-async def _printer_alerts_later(ctx) -> None:
+async def _printer_alerts_later(ctx, taken_up: asyncio.Event | None = None) -> None:
     """The printer alerts' watch, a little after the start (a server up for a test's few seconds never looks)."""
     from .machines import alerts
-    await alerts.take_up()
+    try:
+        await alerts.take_up()
+    finally:
+        if taken_up is not None:
+            taken_up.set()
     await asyncio.sleep(30)
     await alerts.watch_forever(ctx)
+
+
+forget_mod.AFTER_DELETING.append(reminders.CHANGED.set)   # (a factory reset takes the list along, and what was due on it)
+
+
+async def _reminders_later(ctx, taken_up: asyncio.Event) -> None:
+    """The reminders (reminders.tend), once it is known which of them a watch has had already."""
+    await taken_up.wait()
+    await reminders.tend(ctx)
 
 
 async def _confirm_fix_later() -> None:
@@ -2412,7 +2428,13 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         # Your machines that need a look now and then to stay well (machines.tend: an OT-2 left alone ten days).
         app["tending"] = asyncio.create_task(machines.tend_forever())
         # A print that stops for you, or ends, said on your watch at once (machines/alerts.py)
-        app["printer_alerts"] = asyncio.create_task(_printer_alerts_later(ctx))
+        taken_up = asyncio.Event()
+        app["printer_alerts"] = asyncio.create_task(_printer_alerts_later(ctx, taken_up))
+        app["reminders"] = asyncio.create_task(_reminders_later(ctx, taken_up))   # ...and a reminder whose time has come
+        # Lab entries, looked over once they are saved: amounts that don't fit, what comes later, a short version
+        ctx.entry_checks = entries.Checker(ctx)
+        forget_mod.AFTER_DELETING.append(ctx.entry_checks.let_go)
+        app["entry_checks"] = asyncio.create_task(ctx.entry_checks.run())
         # A fix to Puck's own code that it was restarted to take in: up this long, and it stays (fixes/guard.py undoes
         # one Puck can't start with).
         app["fix_confirmed"] = asyncio.create_task(_confirm_fix_later())
@@ -2485,7 +2507,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await ctx.papers.close()
         if "voice_loader" in app:
             app["voice_loader"].cancel()
-        for name in ("forgetting", "pinning", "tending", "printer_alerts", "fix_confirmed", "talking", "papers_again"):
+        for name in ("forgetting", "pinning", "tending", "printer_alerts", "reminders", "entry_checks", "fix_confirmed", "talking", "papers_again"):
             if name in app:
                 app[name].cancel()
         if "printer_alerts" in app:   # (who has had which since the last look: not given again after a restart)
@@ -2493,6 +2515,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await alerts.keep()
         if "vault_warm" in app:
             app["vault_warm"].cancel()
+        if (checker := getattr(ctx, "entry_checks", None)) is not None and checker.let_go in forget_mod.AFTER_DELETING:
+            forget_mod.AFTER_DELETING.remove(checker.let_go)
         saving = getattr(ctx, "_saving", None)
         if saving is not None and not saving.done():
             await saving  # the last thing said is written down too

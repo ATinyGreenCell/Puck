@@ -12,6 +12,10 @@ Said to Puck: "note that ..." (one entry), "start a lab entry" ... "end entry" (
 "read my last note". An entry that was cut off goes on as the next paragraph of the same one (dictation.py).
 Lives wherever the server runs (PUCK_NOTEBOOK_DIR to move it).
 
+On top of an entry Puck may put lines of its own (entries.py): a short version, a number put right, what is to be checked.
+They stand in a block quote that says it is Puck's; the words they dictated stay below it as they are, and only those
+count as the entry wherever it is read back or gone on with (parted).
+
 The dashboard (dash/) changes or takes out a whole entry (change_entry). The version it replaced is kept in
 .history/<day>/ beside the days, part of your notebook like the rest: forget.py counts it as yours, as it does the
 day itself, a factory reset deletes it with everything else, and the dashboard can put it back or delete it for good.
@@ -164,15 +168,97 @@ def is_day_file(path: Path) -> bool:
     return bool(m := _DAY.fullmatch(path.stem)) and path.parent.name == m.group(1)
 
 
+# ---- Puck's lines on top of an entry (entries.py) ----
+
+IN_SHORT, BY_PUCK = "**In short, by Puck:**", "**By Puck:**"
+
+
+def parted(text: str) -> tuple[str, str]:
+    """(Puck's lines on top of an entry, the words of the entry itself). The first are "" where there are none."""
+    if not text.startswith((f"> {IN_SHORT}", f"> {BY_PUCK}")):
+        return "", text
+    lines = _LINE_END.split(text)
+    n = next((i for i, line in enumerate(lines) if not line.startswith(">")), len(lines))
+    return "\n".join(lines[:n]), "\n".join(lines[n:]).strip()
+
+
+_TO_CHECK = "**To check:**"
+
+
+def without_pucks(page: str, but_to_check: bool = False) -> str:
+    """A day's page in their words: without the lines Puck put on top of an entry, for they say it all a second time, and
+    aren't theirs to learn from. but_to_check: what Puck marked there as something to check stays, named as Puck's."""
+    out, within = [], False
+    for line in page.splitlines():
+        within = line.startswith((f"> {IN_SHORT}", f"> {BY_PUCK}")) or within and line.startswith(">")
+        if not within:
+            out.append(line)
+        elif but_to_check and _TO_CHECK in line:
+            out.append(f"(Puck's remark, to check: {line.partition(_TO_CHECK)[2].strip()})")
+    return "\n".join(out)
+
+
+def pucks(block: str) -> dict:
+    """What stands in the lines on top of an entry: {"title", "lines", "notes"}, the notes as [what, the rest] ("To
+    check", "Put right", "Later")."""
+    said: dict = {"title": "", "lines": [], "notes": []}
+    for line in block.splitlines():
+        if line.startswith(f"> {IN_SHORT}"):
+            said["title"] = line.partition(IN_SHORT)[2].strip()
+        elif (m := re.match(r">\s*- \*\*([^*:]+):\*\* (.+)", line)) is not None:
+            said["notes"].append([m[1], m[2].strip()])
+        elif not line.startswith(f"> {BY_PUCK}") and (text := re.sub(r"^>\s*(?:- )?", "", line).strip()):
+            said["lines"].append(text)
+    return said
+
+
+def put_on_top(path: Path, index: int, sha: str, block: str, root: Path | None = None) -> None:
+    """Puck's lines on top of one entry of a day, in place of those it had there ("": none). The words of the entry stay
+    to the letter, so no earlier version is kept. Changed, Unreadable, OSError: as change_entry."""
+    if any(not line.startswith(">") for line in block.splitlines()):
+        raise ValueError("a line that would count as theirs")
+    with _lock:
+        parts = _ENTRY.split(_read_strict(path))
+        chunks = parts[1:]
+        if not 0 <= index < len(chunks) or _sha(chunks[index]) != sha:
+            raise Changed(path.stem)
+        old = chunks[index]
+        end, heading, body = _line_end(old), _LINE_END.split(old, maxsplit=1)[0], old[len(_LINE_END.split(old, maxsplit=1)[0]):]
+        blank = body[:len(body) - len(body.lstrip("\r\n"))]
+        rest = body[len(blank):]
+        if (was := parted(rest)[0]):
+            for _ in was.split("\n"):
+                m = _LINE_END.search(rest)
+                rest = rest[m.end():] if m else ""
+            rest = rest.lstrip("\r\n")
+        if not rest.strip():
+            raise Changed(path.stem)   # (no words of theirs under it: nothing to stand on top of)
+        top = block.replace("\n", end) + 2 * end if block else ""
+        chunks[index] = heading + (blank or 2 * end) + top + rest
+        _write_whole(path, parts[0] + "".join(f"## {c}" for c in chunks))
+
+
 def last_entry(root: Path | None = None) -> tuple[str, str] | None:
     """(when, text) of the newest entry, e.g. ("2026-12-09 14:32", "Spun the minipreps..."), from
-    the day files only (YYYY/YYYY-MM-DD.md): other notes kept in the folder are left alone."""
+    the day files only (YYYY/YYYY-MM-DD.md): other notes kept in the folder are left alone. Their words, without the
+    lines of Puck's on top of them."""
     days = [p for p in (root or NOTEBOOK_DIR).glob("*/*.md") if is_day_file(p)]
     for path in sorted(days, reverse=True):
         entries = _ENTRY.split(path.read_text(encoding="utf-8-sig", errors=AS_SAVED))[1:]
         if entries:
             heading, _, body = entries[-1].partition("\n")
-            return f"{path.stem} {heading.strip()}", body.strip()
+            return f"{path.stem} {heading.strip()}", parted(body.strip())[1]
+    return None
+
+
+def last_in_short(root: Path | None = None) -> tuple[str, list[str]] | None:
+    """(when, the short version Puck put on top of it, and its remarks) of the newest entry, for reading them out. None
+    without an entry; no lines where there is no short version (remarks alone are none)."""
+    for path in days(root):
+        if entries := read_day(path)[1]:
+            said = pucks(parted(entries[-1].text)[0])
+            lines = [said["title"], *said["lines"], *(f"{what}: {x}" for what, x in said["notes"])] if said["lines"] else []
+            return f"{path.stem} {entries[-1].heading}", [x for x in lines if x]
     return None
 
 
@@ -271,6 +357,12 @@ def _write_whole(path: Path, text: str) -> None:
             pass
         raise
     _fsync_dir(path.parent)
+
+
+def write_list(path: Path, lines: list[str]) -> None:
+    """A list that lies beside the days (reminders.md, usual.md): whole or not at all."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_whole(path, "\n".join(lines).rstrip("\n") + "\n")
 
 
 def _keep_old(path: Path, chunk: str, index: int, op: str, root: Path | None) -> str:

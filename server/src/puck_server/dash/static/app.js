@@ -530,6 +530,14 @@ function overview(main) {
 const short = (model) => String(model || '?').split('/').pop();
 
 // ── notebook ──
+// An entry's own words, and what Puck put on top of them (a short version, what to check, what comes later), told apart.
+const own = (e) => (e.puck ? e.words : e.text);
+function byPuck(p) {
+  return h('div', { class: 'bypuck' }, h('div', { class: 'tiny teal', text: p.lines.length ? 'In short, by Puck' : 'By Puck' }),
+    p.title ? h('b', { text: p.title }) : null, p.lines.length ? h('ul', {}, p.lines.map((x) => h('li', { text: x }))) : null,
+    p.notes.map(([what, x]) => h('div', { class: 'small' }, h('b', { class: what === 'To check' ? 'amber' : 'teal', text: `${what}: ` }), x)));
+}
+const entryWords = (e) => [e.puck ? byPuck(e.puck) : null, h('div', { class: 'pre', text: own(e) })];
 function notebookView(main, [asked]) {
   let day = asked, left = false;
   const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack' });
@@ -558,7 +566,7 @@ function notebookView(main, [asked]) {
         const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`);
         if (search.value.trim() !== q) return;   // (typed on since: a shorter word finds more, and its answer came after the one asked for last)
         fill(pane, card(`Found ${r.found.length}${r.found.length >= 100 ? '+' : ''}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
-          h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), h('div', { class: 'pre', text: f.text }))) :
+          h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), entryWords(f))) :
           h('p', { class: 'empty', text: 'Nothing has those words.' })));
       } catch (e) { fail(pane, e); }
     }, 250);
@@ -603,9 +611,20 @@ function notebookView(main, [asked]) {
       redrawn(() => fill(pane, entries, card(null, history)));
     } catch (e) { if ($('[data-draft]', pane)) toast(e.message, 'amber'); else fail(pane, e); }
   }
+  // New words for an entry of theirs. Puck's lines on top stay (the file has them in one); and where Puck put them there
+  // just now, while the words were being changed here, that is no other change.
+  async function rewrite(d, e, words) {
+    const send = (x) => post(`/api/v1/notebook/day/${d}/entry`, { index: x.index, sha: x.sha, text: x.puck ? `${x.puck.block}\n\n${words}` : words });
+    try { return await send(e); } catch (err) {
+      if (err.status !== 409) throw err;
+      const now = (await get(`/api/v1/notebook/day/${d}`)).entries.filter((x) => x.heading === e.heading && own(x) === own(e));
+      if (now.length !== 1 || now[0].sha === e.sha) throw err;
+      return send(now[0]);
+    }
+  }
   function entryView(d, e, draft) {
-    const text = h('div', { class: 'pre', text: e.text });
-    const node = h('div', { class: 'entry' }, h('div', { class: 'when', text: e.heading }), text);
+    const text = h('div', { class: 'pre', text: own(e) });
+    const node = h('div', { class: 'entry' }, h('div', { class: 'when', text: e.heading }), e.puck ? byPuck(e.puck) : null, text);
     const tools = h('div', { class: 'tools' });
     function open(key) {
       const x = drafts.get(key), area = writing(h('textarea', {}), key, x);
@@ -613,12 +632,12 @@ function notebookView(main, [asked]) {
       const back = h('button', { class: 'btn quiet small', type: 'button', onclick: () => { drafts.delete(key); showDay(d); } }, 'Never mind');
       save.addEventListener('click', async () => {
         const words = area.value;
-        const ok = await doing(save, () => post(`/api/v1/notebook/day/${d}/entry`, { index: e.index, sha: e.sha, text: words }), 'Changed. The old words are kept in its earlier versions.',
+        const ok = await doing(save, () => rewrite(d, e, words), 'Changed. The old words are kept in its earlier versions.',
           (err) => { if (err.status === 409) showDay(d); });
         if (ok) { settled(key, words); showDay(d); }
       });
       // (changed since, by voice or on another page: nothing takes the place of words that weren't seen)
-      if (x.sha === e.sha) text.replaceWith(area);
+      if (x.sha === e.sha || x.was === own(e)) text.replaceWith(area);
       else { text.before(h('div', { class: 'tiny amber', text: 'It changed while you were writing. It says now:' })); text.after(area); }
       fill(tools, save, back);
       return area;
@@ -626,14 +645,18 @@ function notebookView(main, [asked]) {
     const change = h('button', { class: 'btn small', type: 'button' }, 'Change');
     change.addEventListener('click', () => {
       const key = `change ${d} ${e.sha}`;
-      drafts.set(key, { day: d, heading: e.heading, sha: e.sha, was: e.text, text: e.text });
+      drafts.set(key, { day: d, heading: e.heading, sha: e.sha, was: own(e), text: own(e) });
       open(key).focus();
     });
     const out = sure('Take out', 'Sure? (kept as an earlier version)', async (b) => {
       const ok = await doing(b, () => post(`/api/v1/notebook/day/${d}/entry/remove`, { index: e.index, sha: e.sha }), 'Taken out. It can be put back from its earlier versions.');
       if (ok) { showDay(d); loadDays(); }
     });
-    addTo(tools, change, out); node.append(tools);
+    const bare = !e.puck ? null : sure("Take off Puck's lines", 'Sure? Your words stay', async (b) => {
+      if (await doing(b, () => post(`/api/v1/notebook/day/${d}/entry`, { index: e.index, sha: e.sha, text: e.words }), 'Taken off. Puck leaves this one alone from now on.',
+        (err) => { if (err.status === 409) showDay(d); })) showDay(d);
+    });
+    addTo(tools, change, bare, out); node.append(tools);
     if (draft) open(draft);
     return node;
   }
@@ -646,7 +669,7 @@ function notebookView(main, [asked]) {
         const back = h('button', { class: 'btn small', type: 'button' }, 'Put back');
         back.addEventListener('click', async () => { if (await doing(back, () => post(`/api/v1/notebook/day/${d}/history/put-back`, { id: v.id }), 'Put back, as an entry of its own.')) showDay(d); });
         const drop = sure('Delete for good', 'Sure? It cannot come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { id: v.id }), 'Deleted for good.')) showHistory(d, into); });
-        addTo(into, h('div', { class: 'entry' }, h('div', { class: 'when', text: `${v.heading} · ${v.op === 'change' ? 'before a change' : 'taken out'} ${when(v.at)}` }), h('div', { class: 'pre dim', text: v.text }), h('div', { class: 'tools' }, back, drop)));
+        addTo(into, h('div', { class: 'entry' }, h('div', { class: 'when', text: `${v.heading} · ${v.op === 'change' ? 'before a change' : 'taken out'} ${when(v.at)}` }), h('div', { class: 'dim' }, entryWords(v)), h('div', { class: 'tools' }, back, drop)));
       }
       addTo(into, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow' }),
         sure("Delete all of this day's", 'Sure? None can come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { all: true }), 'Deleted for good.')) { showHistory(d, into); loadDays(); } })));
@@ -660,10 +683,11 @@ function notebookView(main, [asked]) {
 // ── memory ──
 function memoryView(main) {
   const factsCard = card('What Puck remembers'), convCard = card('Conversations now'), receiptsCard = card('Deleted for good: the receipts');
+  const usualCard = card('What it has learned from your lab entries');
   const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'filter facts' });
   const box = writing(h('input', { type: 'text', placeholder: 'Remember that…', 'aria-label': 'a new fact' }), 'remember');
   const keep = h('button', { class: 'btn', type: 'button' }, 'Remember');
-  main.append(h('h1', { text: 'Memory' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), keep)), factsCard, convCard, receiptsCard));
+  main.append(h('h1', { text: 'Memory' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), keep)), factsCard, usualCard, convCard, receiptsCard));
   keep.addEventListener('click', async () => {
     const typed = box.value, text = typed.trim(); if (!text) return box.focus();
     const r = await doing(keep, () => post('/api/v1/memory/remember', { text }), (r) => r.said);
@@ -732,6 +756,16 @@ function memoryView(main) {
     return h('div', { class: 'row dot' }, words, h('div', { class: 'split' }, change, forget, gone));
   }
   async function loadFacts() { try { facts = (await get('/api/v1/memory')).facts; drawFacts(); } catch (e) { fail(list, e); } }
+  // (usual.md: how strong you make things, what is right as it stands, your hour for reminders)
+  async function loadUsual() {
+    try {
+      const r = await get('/api/v1/usual');
+      fill(usualCard, h('h2', { text: 'What it has learned from your lab entries' }), r.lines.length ? r.lines.map((x) => h('div', { class: 'row dot' },
+        h('div', { class: 'grow' }, `${x.what}: ${x.value}`, h('div', { class: 'tiny dim', text: x.days.length ? `on ${x.days.join(', ')}` : 'set by you' })),
+        sure('Forget', 'Sure?', async (b) => { if (await doing(b, () => post('/api/v1/usual/remove', { what: x.what, value: x.value }), 'Forgotten.')) loadUsual(); }))) :
+        h('p', { class: 'empty', text: 'Nothing yet: how strong you make things, and what you answer when Puck asks about a number.' }));
+    } catch (e) { fail(usualCard, e); }
+  }
   async function loadConversations() {
     try {
       const r = await get('/api/v1/conversations');
@@ -773,7 +807,7 @@ function memoryView(main) {
         r.receipts.length ? r.receipts.map(receiptView) : h('p', { class: 'empty', text: 'Nothing has been deleted for good yet.' }));
     } catch (e) { fail(receiptsCard, e); }
   }
-  loadFacts(); loadConversations(); loadReceipts();
+  loadFacts(); loadUsual(); loadConversations(); loadReceipts();
 }
 
 // ── settings ──
@@ -1197,12 +1231,38 @@ function puckView(main) {
     h('p', { class: 'empty', text: 'None yet: say "I wish you could …".' }))).catch((e) => fail(wishesCard, e));
 }
 
-// ── to-do ──
+// ── to-do, and reminders ──
+function remindersCard() {
+  const box = writing(h('input', { type: 'text', placeholder: 'Remind me to…', 'aria-label': 'what to remind you of' }), 'reminder');
+  const at = writing(h('input', { type: 'text', placeholder: 'when: "Friday at ten"', 'aria-label': 'when' }), 'reminder when');
+  const add = h('button', { class: 'btn', type: 'button' }, 'Remind me'), list = h('div');
+  const go = async () => {
+    const typed = [box.value, at.value], [text, when_] = typed.map((x) => x.trim());
+    if (!text) return box.focus();
+    if (!when_) return at.focus();
+    const r = await doing(add, () => post('/api/v1/reminders', { text, when: when_ }), (r) => `I'll remind you ${stood(r.at)}.`);
+    if (r) { sent('reminder', typed[0]); sent('reminder when', typed[1]); load(); }
+  };
+  add.addEventListener('click', go);
+  for (const x of [box, at]) x.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  const stood = (iso) => new Date(iso).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' });
+  async function load() {
+    try {
+      const r = await get('/api/v1/reminders');
+      fill(list, r.waiting.length ? r.waiting.map((x) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, x.text, h('div', { class: 'tiny teal', text: stood(x.at) })),
+        sure('×', 'Cancel it?', async (b) => { if (await doing(b, () => post('/api/v1/reminders/cancel', { key: x.key }), 'Cancelled.')) load(); }, 'quiet small'))) :
+        h('p', { class: 'empty', text: 'None waiting. Say "remind me on Friday to check the plates".' }),
+      r.done.length ? h('details', { style: { 'margin-top': '10px' } }, h('summary', { text: 'The last ones' }), r.done.map((x) => h('div', { class: 'small faint', text: `${x.text} · ${x.done}` }))) : null);
+    } catch (e) { fail(list, e); }
+  }
+  load();
+  return card('Reminders', h('div', { class: 'split wraps' }, h('div', { class: 'grow' }, box), h('div', { class: 'grow' }, at), add), list);
+}
 function todoView(main) {
   const box = writing(h('input', { type: 'text', placeholder: 'Something to do', 'aria-label': 'something to do' }), 'todo');
   const add = h('button', { class: 'btn', type: 'button' }, 'Add');
   const list = card(null);
-  main.append(h('h1', { text: 'To-do' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add)), list));
+  main.append(h('h1', { text: 'To-do' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add)), list, remindersCard()));
   const go = async () => { const typed = box.value, text = typed.trim(); if (!text) return box.focus(); if (await doing(add, () => post('/api/v1/todo', { text }), 'Added.')) { sent('todo', typed); load(); } };
   add.addEventListener('click', go); box.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   async function load() {

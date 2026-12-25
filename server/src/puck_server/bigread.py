@@ -67,7 +67,7 @@ def everything(today: date, chars: int = CHARS) -> list[dict]:
         lines = [{"at": e["at"][:10], "heard": e["heard"][:HEARD_CHARS], "note": False, "said": e}
                  for talk in memory.conversations(memory.worth_reading(record.read(day))) for e in talk]
         try:
-            text = notebook.day_of(day).read_text(encoding="utf-8", errors=notebook.AS_SAVED)
+            text = notebook.without_pucks(notebook.day_of(day).read_text(encoding="utf-8", errors=notebook.AS_SAVED))
         except OSError:
             text = ""
         lines += [{"at": f"{day:%Y-%m-%d}", "heard": line.strip()[:NOTE_CHARS], "note": True}

@@ -12,8 +12,8 @@ android {
         applicationId = "net.puck.watch"
         minSdk = 30          // Wear OS 3: Galaxy Watch 4 and later, every Pixel Watch
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.8.0"
+        versionCode = 36
+        versionName = "1.9.0"
         buildConfigField("String", "PUCK_SERVER", "\"${project.property("puckServer")}\"")
         buildConfigField("String", "PUCK_AWAY", "\"${project.property("puckAway")}\"")
     }

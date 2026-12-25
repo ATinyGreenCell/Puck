@@ -44,6 +44,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
+from . import entries, followup, usual
 from . import brain as brain_mod
 from . import forget as forget_mod
 from . import privlog
@@ -84,7 +85,8 @@ FOLLOW_UP_WINDOW_S = 20.0
 QUICK_FOLLOW_UP_S = 6.0
 ONE_SHOT = {"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_multi", "timer_query",
             "timer_clock", "note", "todo_add", "todo_done", "todo_remove", "time", "battery",
-            "routine_teach", "routine_forget", "wish_add", "wish_forget", "machine_status", "machine_all",
+            "reminder_set", "reminder_cancel", "reminder_move", "reminder_none", "entry_fix", "entry_right", "entry_later",
+            "entry_back", "entry_checks", "usual_forget", "routine_teach", "routine_forget", "wish_add", "wish_forget", "machine_status", "machine_all",
             "machine_act", "machine_can", "stand_down", "stand_up",
             "flashlight", "location", "body"}
 LOCATE_FIRST_S = 0.4    # for where the puck is (kept for hours, so known at once), before the brain reads ahead
@@ -180,13 +182,15 @@ COMMAND_SETTLE_S = 0.6
 # that, "Volume 50... microliters of master mix" set the volume and never heard the rest.
 # Questions back wait too: "Set a timer... for five minutes" was asked "For how long?" over its own answer. And "Let me
 # think..." before the answer to that: Puck's question is still open, and "Take your time." was said over "Ten minutes."
-ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "protocol_ask", "machine_print", "hold_on"}
+ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "reminder_ask", "reminder_once", "entry_ask", "protocol_ask", "machine_print",
+             "hold_on"}
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on",
                 "routine_teach", "routine_forget", "wish_add", "wish_forget", "machine_act", "machine_print_go",
                 "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                 "remember", "unremember", *commands.POINTS,
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
-                "volume", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
+                "reminder_set", "reminder_cancel", "reminder_move", "reminder_again", "entry_fix", "entry_right", "entry_later",
+                "entry_back", "entry_checks", "usual_forget", "volume", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
                 "screen_style", "instrument",
                 "flashlight", "voice_set", "voice_speed", "persona_set", "persona_step",
                 "paper",   # (its words go to the catalogues, and it is put on the reading list: like a look-up, below)
@@ -223,6 +227,8 @@ PUCK_ONLY = {
 READS_THEIRS = {"note_read", "remembered", "unremember", "todo_read", "todo_add", "todo_done", "todo_remove", "protocol_about",
                 "routine_list", "routine_teach", "routine_forget", "wish_list", "wish_add", "wish_forget",
                 "protocol_list", "protocol_start", "protocol_stop", "protocol_timer",   # (its title, a step's words)
+                "reminder_set", "reminder_ask", "reminder_once", "reminder_list", "reminder_cancel", "reminder_move", "reminder_again",
+                "entry_fix", "entry_right", "entry_later", "entry_ask", "entry_back", "usual_list", "usual_forget",
                 "body", "fix_list", "skill_approve", "skill_decline"}
 PROTOCOL_OFFER_S = 45.0   # after "say start when you want the timer", a bare "start" is that timer
 ANSWER_WITHIN_S = 90.0    # on the watch, a bare "yes" this long after Puck last spoke answers it
@@ -313,7 +319,8 @@ BEHIND_AN_ALERT_S = 0.3   # a breath between an alert and what is told behind it
 # Offers that aren't guesses at what was meant (meant.py, a machine's name heard wrong): what Puck asked outright, and
 # the yes to it. The nightly review counts the yeses to its guesses only (review._SAID_YES).
 OFFERED_NOT_GUESSED = frozenset({"machine_print_go", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
-                                 "unremember", "forget_last", "timer_set"})
+                                 "unremember", "forget_last", "timer_set", "reminder_set", "reminder_cancel",
+                                 "reminder_move"})
 # Answering only the user (voiceprint.py) never covers these: stopping a ringing timer, or anything
 # about a timer at all. Whoever is standing nearest may be the one who has to stop it.
 ANYONE_MAY = ("stop", "timer_", "alarm_", "protocol_")
@@ -349,6 +356,8 @@ OPEN_QUESTIONS = {
     "_meant": MEANT_OFFER_S,             # "Did you mean ...? Say yes, and I will." (a print's: PRINT_OFFER_S)
     "_go_on_offer": GO_ON_ANSWER_S,      # "Shall we pick up where we left off on the lab note?"
     "_timer_ask": TIMER_ASK_S,           # "For how long?"
+    "_remind_ask": followup.WAITS_S,     # "When?", "What should I remind you of?"
+    "_entry_ask": entries.WAITS_S,       # "... but you weighed 4.265. Did you mean 4.26 grams per liter?"
     "_todo_ask": TODO_ASK_S,             # "What should I add?"
     "_which_ask": WHICH_ASK_S,           # "Which one?"
     "_protocol_suggested": TODO_ASK_S,   # "Say run it to start."
@@ -389,7 +398,7 @@ UNSAVED_NOTES = DATA_DIR / "unsaved-notes.md"  # where a note goes if the notebo
 UNSAVED = "Your last note isn't in the notebook: I couldn't write to it. I kept it on the server, and I'll try again."
 # What they had said when the connection went is written all the same if it is one of these, and they hear so when they
 # are back. Nothing else is done for somebody who has gone: a timer they know nothing of, a print least of all.
-WRITTEN_ANYWAY = {"note", "remember", "todo_add", "note_start", "note_go_on", *commands.POINTS}
+WRITTEN_ANYWAY = {"note", "remember", "todo_add", "reminder_set", "note_start", "note_go_on", *commands.POINTS}
 HEARD_BEFORE = "I heard you before the connection went."
 HEARD_SOME = "I heard you before the connection went, maybe not to the end."
 MAYBE_CUT = " (maybe cut off)"
@@ -813,7 +822,7 @@ def _fields(cmd: commands.Command) -> dict:
     return {k: v for k, v in dataclasses.asdict(cmd).items() if v not in (None, "", 0, False, [], ())} | {"kind": cmd.kind}
 
 
-class Session:
+class Session(followup.Reminding, entries.AboutEntries):
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
@@ -881,6 +890,8 @@ class Session:
         self._watchdog: asyncio.Task | None = None
         self._timer_ask: tuple[str, float] | None = None  # (label, when) after "For how long?"
         self._todo_ask: float | None = None  # when Puck asked "What should I add?" (to the to-do list)
+        self._remind_ask: tuple[commands.Command, str, float] | None = None   # (what is known of it, what is asked, when)
+        self._last_reminder: tuple | None = None   # (the reminder just set, when, in which turn): "make it Thursday"
         self._which_ask: tuple[commands.Which, float] | None = None  # (among what, when) after "Which one?"
         self._end_after_reply = False  # they said "stop listening": close once "Okay" is out
         self._dictation: dictation.Dictation | None = None  # a lab entry being dictated ("start a lab entry")
@@ -1020,7 +1031,7 @@ class Session:
         if (offer := self._meant) is not None:
             printing = offer[0].kind == "machine_print_go"
             # ("Shall I set the first, for 10 minutes?" said no "say yes": said again, the yes to it set no timer)
-            if not re.search(r"\b(?:say yes|shall i set)\b", again) or \
+            if not re.search(r"\b(?:say yes|shall i (?:set|remind))\b", again) or \
                     printing != bool(re.search(r"\bbed (?:is )?clear\b", again)) or \
                     printing and _PRINT_OFFERS.get(self.device_id) is not offer:
                 # The last answer said again was another one (typed on the phone since), or the watch's other
@@ -1623,14 +1634,35 @@ class Session:
                                f"delete {d.name}")
                 yield f"Delete the {d.name.replace('_', ' ')} skill, which I drafted to {d.said}? Say yes."
 
-    def _alerts_asked(self, ids) -> list[str]:
-        """The printer alerts the watch opened this conversation to hear (machines/alerts.py), by id: only ones given
-        to this device, and only on your own watch or puck."""
+    def _alerts_asked(self, ids) -> list:
+        """The alerts the watch opened this conversation to hear (machines/alerts.py), by id: only ones given to this
+        device, and only on your own watch or puck."""
         if not ids or not self.own_key:
             return []
         from .machines import alerts
         alerts.WATCHER.has(self.device_id, ids)   # (it names them, so they have reached it)
-        return [a.said() for a in alerts.WATCHER.by_ids(self.device_id, ids)]   # (minutes late: with how long ago)
+        return alerts.WATCHER.by_ids(self.device_id, ids)
+
+    def _open_for(self, alerted: list) -> None:
+        """This conversation is the watch's for these alerts: they are said first (minutes late: with how long ago). Over
+        the lock screen a reminder's words are kept back: it is said in the next conversation, once the watch is
+        unlocked."""
+        from .machines import alerts
+        log.info("opened for %d alert(s): saying them", len(alerted))
+        self._for_an_alert = True
+        # (as alert(): what is said now answers no question from before it)
+        self._close_questions()
+        kept_back = [a for a in alerted if a.kind == alerts.REMINDER and self._locked]
+        lines = [a.said() for a in alerted if a not in kept_back]
+        if kept_back:
+            lines.append("You have a reminder. Unlock your watch, and ask me what it was.")
+        reminded, heard = [a for a in alerted if a.kind == alerts.REMINDER and a not in kept_back], []
+        for a in reminded:   # (not said beside this too: reminders.tend)
+            a.telling.add(self.device_id)
+        self.start(self._say_alerts_first(lines, heard))   # (in flight, as alert(): a tap stops it)
+        if reminded:
+            told = functools.partial(alerts.WATCHER.told, self.device_id, reminded)
+            self.task.add_done_callback(lambda _: self._after_alert(heard, told))
 
     async def alert(self, lines: list[str], told=None) -> bool:
         """Something that can't wait (a printer that needs you: machines/alerts.py), said over whatever this
@@ -1898,12 +1930,12 @@ class Session:
         if waiting:
             await self._fixes_to_watch(open_it=True)
 
-    def _no_time_for_news(self) -> bool:
+    def _no_time_for_news(self, alerts_too: bool = False) -> bool:
         """Is anything going on that the news would get in the way of: something said or being done, a question of
-        Puck's that waits for its answer, an alert? A "yes" to the news started the print Puck had just asked about, and
+        Puck's that waits for its answer, an alert (but not that there was one, with alerts_too)? A "yes" to the news started the print Puck had just asked about, and
         "Yes, turn it on." went on the to-do list (an audit, 2026-12-22)."""
         if self.closed or self.busy or self._dictation is not None or self.endpointer.in_speech or self._capturing() \
-                or self._for_an_alert or self._locked or self._alarm_session or self._just_asked() or self._question_open():
+                or self._for_an_alert and not alerts_too or self._locked or self._alarm_session or self._just_asked() or self._question_open():
             return True
         now, offer = time.monotonic(), self._meant   # (and what else a yes may be to, OPEN_QUESTIONS has the rest)
         open_for = ((self._hearing_offer, TODO_ASK_S), (self._protocol_offer, PROTOCOL_OFFER_S),
@@ -2226,12 +2258,8 @@ class Session:
                     # session that was broken off could never be resumed at all, and 30 recordings sat
                     # there with no way back to them (2026-12-18).
                     alerted = self._alerts_asked(msg.get("alert"))
-                    if alerted:   # (opened by the watch for a printer alert: said first, and nothing else offered)
-                        log.info("opened for %d printer alert(s): saying them", len(alerted))
-                        self._for_an_alert = True
-                        # (as alert(): what is said now answers no question from before it)
-                        self._close_questions()
-                        self.start(self._say_alerts_first(alerted))   # (in flight, as alert(): a tap stops it)
+                    if alerted:   # (opened by the watch for an alert: said first, and nothing else offered)
+                        self._open_for(alerted)
                     elif tapped and self._training is None and (again := self._resume_training()):
                         self._resumed_by_tap = True
                         if self._training == "flick":   # (the wrist is watched again: nothing came in, picked up)
@@ -2325,7 +2353,7 @@ class Session:
             # (Not a voice check: a tap while a sentence is read cuts the sentence short, and the check goes on. Ended
             # by the tap without a word, the friend read on, and their next sentence was kept as the user's.)
             # ("What should I add?", tapped away: the next question isn't it)
-            self._todo_ask = self._timer_ask = self._which_ask = self._go_on_offer = None
+            self._todo_ask = self._timer_ask = self._which_ask = self._remind_ask = self._entry_ask = self._go_on_offer = None
             replying = self.task is not None and not self.task.done()
             self._drop_speculation()
             self._carry = None
@@ -2350,7 +2378,8 @@ class Session:
                 self._act = act
                 self.start(self._say_lines_of(told))
         elif kind == "alert":   # the watch's own check found printer alerts while this conversation was open
-            alerted = self._alerts_asked(msg.get("ids"))
+            # (a reminder breaks into nothing: it is said in the next gap, reminders.tend)
+            alerted = [a.said() for a in self._alerts_asked(msg.get("ids")) if a.kind != "reminder"]
             if alerted:   # (beside the reading of its messages: it may wait for an act to begin, and a tap comes in)
                 self._spawn(self.alert(alerted))
         elif kind == "fix":
@@ -2893,7 +2922,7 @@ class Session:
             await self.send_json({"type": "llm", "emotion": "thinking"})
             if cmd is not None and cmd.kind == "lookup":
                 self._drop_prepared(prepared)  # it parsed as a question at the snapshot: not now
-                self._timer_ask = self._todo_ask = self._which_ask = None
+                self._timer_ask = self._todo_ask = self._which_ask = self._remind_ask = self._entry_ask = None
                 log.info("command: %s", cmd)
                 # The sentence gets a moment to go on first ("look up the weather... in Boston"): if it does, this is
                 # cancelled and the whole of it comes back. The search used to run meanwhile, which saved 0.6 s: "look
@@ -2912,7 +2941,7 @@ class Session:
                 self._committed = True    # from here on it acts exactly once
                 # (asked again what it said, or told only when, the question it asked is still open)
                 if cmd.kind not in ("repeat", "hold_on", "timer_clock"):
-                    self._timer_ask = self._todo_ask = self._which_ask = None  # answered (or moved on)
+                    self._timer_ask = self._todo_ask = self._which_ask = self._remind_ask = self._entry_ask = None  # answered (or moved on)
                 log.info("command: %s", cmd)
                 self._to_do, self._begun = commands.parts(cmd), False
                 prepared = Prepared(self.ctx, self.carry_out(cmd, text, said))
@@ -2944,7 +2973,8 @@ class Session:
                 # (written: a timer ordered in the middle of an entry, whose words those are)
                 self.remember_command(cmd, text, said, quiet=n == 0, dictated=written)
                 self._quick_follow_up = (cut is None and kinds <= ONE_SHOT and self._timer_ask is None
-                                         and self._todo_ask is None and self._which_ask is None
+                                         and self._todo_ask is None and self._which_ask is None and self._remind_ask is None
+                                         and self._entry_ask is None
                                          and not (said and said[-1].rstrip().endswith("?")))
             else:
                 # Putting Puck right is said to one of its answers, and goes to the model: "No, make it ten
@@ -2955,7 +2985,7 @@ class Session:
                     if memory.says_what_is_right(text, *self._last_exchange(text)[:2]):
                         await self._settle()   # cancelled here if they carry on talking: half would be kept for good
                         noted = await asyncio.to_thread(self._keep_a_correction, text)
-                self._timer_ask = self._todo_ask = self._which_ask = None
+                self._timer_ask = self._todo_ask = self._which_ask = self._remind_ask = self._entry_ask = None
                 self._protocol_turn = False   # the model answered: "go on" continues that answer
                 speculative = prepared is not None
                 if prepared is None:
@@ -3009,7 +3039,7 @@ class Session:
         thing once the one before has its voice, so a note behind a timer was lost there: it is written now."""
         begun, rest = self._to_do[:self._begun], self._to_do[self._begun:]
         if gone:
-            for c in [c for c in rest if c.kind in ("note", "remember", "todo_add")]:
+            for c in [c for c in rest if c.kind in ("note", "remember", "todo_add", "reminder_set")]:
                 said += [str(line) async for line in self._run_one(c)]
                 rest.remove(c)
         self._to_do = [c for c in [*begun, *rest] if self._acts(c)]
@@ -3078,7 +3108,7 @@ class Session:
         # up" after "note that the Rivera isolate JX117..." searched for the isolate: audit, 2026-12-19).
         self._remember_turn(text, said, theirs=bool(kinds & READS_THEIRS),
                             dictated=dictated or bool(kinds & {"note", "todo_add", "remember", "routine_teach",
-                                                               "wish_add", *commands.POINTS})
+                                                               "wish_add", "reminder_set", "reminder_once", *commands.POINTS})
                             or ("skill" in kinds and self._skill_wrote), quiet=quiet)
 
     async def _recorded(self, sentences: AsyncIterator[str], sink: list[str]) -> AsyncIterator[str]:
@@ -3296,7 +3326,7 @@ class Session:
         act, printing = cmd.label, cmd.label == "machine_print_go"
         if cmd.kind == "offer_declined":
             return "Okay, I haven't started it." if printing else "Okay, I'll keep it." if act == "unremember" else \
-                "Okay, I'll leave it."
+                "Okay, no reminder." if act == "reminder_set" else "Okay, I'll leave it."
         if cmd.kind == "offer_kept":
             return "Okay. Say yes when the bed is clear." if printing else "Okay. Say yes when you want it."
         offered = self._meant[0] if self._meant is not None else None
@@ -3695,6 +3725,8 @@ class Session:
             return None  # "think hard", first thing: the model asks what about
         if cmd is not None and cmd.kind == "lookup_own" and not cmd.text and not self.conversation.messages:
             return replace(cmd, text=text)  # "search my notes", first thing: nothing before it to go by
+        if cmd is not None and cmd.kind == "usual_list" and cmd.label and not usual.known().aloud(cmd.label):
+            return None   # (nothing learned about that: the model has their notes)
         if cmd is not None and cmd.kind == "lookup" and not getattr(self.ctx.brain, "web", None):
             return None  # lookups are off: the model says it can't
         if cmd is not None and cmd.kind == "lookup" and not cmd.text and not self.conversation.messages:
@@ -3729,8 +3761,9 @@ class Session:
         # (a dozen protocols take a while to say)
         which_one = max(self._which_ask[1], self.conversation.spoke_at) if self._which_ask is not None else None
         if any(asked is not None and now - asked < TIMER_ASK_S for asked in (   # Puck has asked something, and waits
-                self._timer_ask and self._timer_ask[1], self._todo_ask, which_one, self._go_on_offer)):
-            if (moment := commands.holds_on(text)) is not None:
+                self._timer_ask and self._timer_ask[1], self._todo_ask, which_one, self._go_on_offer,
+                self._remind_ask and self._remind_ask[2], self._entry_ask and self._entry_ask[3])):
+            if (moment := commands.holds_on(text)) is not None and not self._leaves_it_open(text):
                 return moment
             text = commands.after_a_moment(text)
         if which_one is not None and now - which_one < WHICH_ASK_S:
@@ -3738,7 +3771,7 @@ class Session:
             if (cmd := answer(text) or commands.in_one_breath(text, answer)) is not None:
                 return cmd
         if self._alarm_session:   # ("Stop. Set a timer for the PCR." "For how long?" "Ten minutes.")
-            return self._how_long(text) or commands.parse_alarm_reply(text)
+            return self._how_long(text) or self._to_a_reminder(text) or commands.parse_alarm_reply(text)
         if self._ringing_at_wake and self._rings and (cmd := commands.about_a_print(text)) is not None and \
                 not any("print" in name.lower() for name in self._rings):
             return cmd   # ("Cancel the print, it failed.", as the gel's rings: "Timer stopped.", and it printed on)
@@ -3749,7 +3782,7 @@ class Session:
             cmd = commands.parse(text)
             stops = cmd is None or cmd.kind in ("timer_ask", "stop") or commands.stops_no_print(cmd)
             return commands.Command("stop") if stops else cmd
-        if (answer := self._how_long(text)) is not None:
+        if (answer := self._how_long(text) or self._to_an_entry(text) or self._to_a_reminder(text)) is not None:
             return answer
         if self._todo_ask is not None and now - self._todo_ask < TODO_ASK_S:
             cmd = commands.parse(text)
@@ -4443,6 +4476,8 @@ class Session:
             self.ctx.note_untold = True   # (until it is said: _end_entry, _tell_of_unsaved)
         if saved != "lost":
             dictation.draft("")
+        self._look_over(left, went_on=after is not None and left is not None and (left.file, left.heading) == (after.file, after.heading),
+                        cut_off=cut_off)
         if cut_off and left is not None:
             left.keep()
         else:
@@ -4471,6 +4506,13 @@ class Session:
         except (OSError, ValueError) as e:
             log.error("couldn't write the lab notebook (%s): %s", why, e)
         return ("kept" if keep_note(alone, now) else "lost"), None
+
+    def _quick_note(self, text: str) -> str:
+        """Noted in one breath: written down, and its amounts looked at if they can be held against each other."""
+        saved, left = self._write_note(text, "note")
+        if entries.entrycheck.has_sums(text):
+            self._look_over(left, quick=True)
+        return saved
 
     def _entry_was_last(self) -> bool:
         """Nothing else has been talked about since: "go on" is then the entry's, not the last long answer's."""
@@ -4974,6 +5016,8 @@ class Session:
                 if one.kind not in (*commands.POINTS, *commands.POINTS.values()):
                     lines.append(last)
         self._to_do, self._begun = [], False
+        if line := self._and_about_the_entry({c.kind for c in every}):
+            yield line
 
     async def _run_one(self, cmd: commands.Command) -> AsyncIterator[str]:
         if cmd.kind in READINGS or cmd.kind == "volume":
@@ -5044,10 +5088,10 @@ class Session:
         elif cmd.kind in NOT_ITS_YES.values():
             yield self._to_an_answer(cmd)
         elif cmd.kind == "note_that" and (that := self._that()) is not None:
-            wrote = self._write_note(" ".join(filter(None, that[:2])), "note")[0]
+            wrote = self._quick_note(" ".join(filter(None, that[:2])))
             yield NOTE_WRITTEN[wrote] if wrote != "saved" else _kept_as("Noted", *that[:2])
         elif cmd.kind == "note":
-            yield NOTE_WRITTEN[self._write_note(cmd.text, "note")[0]]
+            yield NOTE_WRITTEN[self._quick_note(cmd.text)]
         elif cmd.kind == "calibrate_room":
             self._noise, self._calibrating = [], True   # starts once this is said
             yield ("Measuring the room. Stay quiet for a minute, and leave whatever's running "
@@ -5220,6 +5264,10 @@ class Session:
         elif cmd.kind == "note_read" and cmd.label == "rest" and self.conversation.entry_left:
             for line in self._some_of_it(self.conversation.entry_left, READ_BACK_REST_WORDS):
                 yield line
+        elif cmd.kind == "note_read" and cmd.label == "short" and (short := await self._in_short()):
+            yield f"Your last note, from {commands.say_when(short[0])}, in short."
+            for line in short[1]:
+                yield f"{line.rstrip('.')}."
         elif cmd.kind == "note_read":
             waiting = write_unsaved()
             last = waiting[-1] if waiting else notebook.last_entry()
@@ -5446,6 +5494,15 @@ class Session:
                 yield "I can't check my battery yet. That comes with my next update."
             else:
                 yield "Sorry, I couldn't read my battery just now."
+        elif cmd.kind.startswith(("entry_", "usual_")):
+            async for line in self._entry(cmd) if cmd.kind in entries.ABOUT_ONE else self._usual(cmd):
+                yield line
+        elif cmd.kind.startswith("reminder_"):
+            async for line in self._reminder(cmd):
+                yield line
+        elif cmd.kind == "timer_ask" and cmd.called:   # ("Remind me to order tips.": ten minutes, or Friday)
+            self._ask_about_one("when", commands.Command("reminder_set", text=cmd.called, called="to", label=cmd.label))
+            yield "When?"
         elif cmd.kind == "timer_ask":
             self._timer_ask = (cmd.label, time.monotonic())
             self._timer_unit = commands.unit_said(cmd.text) or 60   # ("Is that 45 seconds or 30 seconds?" "Thirty.")
@@ -5460,6 +5517,8 @@ class Session:
             now = time.monotonic()
             self._timer_ask = self._timer_ask and (self._timer_ask[0], now)
             self._todo_ask = self._todo_ask and now
+            self._remind_ask = self._remind_ask and (*self._remind_ask[:2], now)
+            self._entry_ask = self._entry_ask and (*self._entry_ask[:3], now)
             self._go_on_offer = self._go_on_offer and now
             if self._which_ask is not None:
                 asked = self._which_ask[0]
@@ -5477,9 +5536,10 @@ class Session:
         elif cmd.kind == "not_done":
             yield cmd.text
         elif cmd.kind == "timer_clock":
-            yield "I can only set timers for a length of time, like remind me in 10 minutes."
+            yield "I can only set timers for a length of time, like remind me in 10 minutes." if self._timer_ask else \
+                "I can't ring at a time of day, but I can remind you then: say remind me at 3 PM, and what of."
         elif cmd.kind == "timer_set":
-            async for line in self._set_timer(cmd.seconds, cmd.label):
+            async for line in self._set_timer(cmd.seconds, self._name_of_the_last(cmd.label)):
                 yield line
         elif cmd.kind == "timer_change":  # "no, make it ten", right after setting one
             last = self._last_timer
@@ -5836,9 +5896,9 @@ class Session:
         self._model_answered_at = None   # ("no, it's still printing": nor does that put the model's last answer right)
         await self.speak_lines(lines)
 
-    async def _say_alerts_first(self, lines: list[str]) -> None:
+    async def _say_alerts_first(self, lines: list[str], heard: list[str]) -> None:
         """In the conversation the watch opened for them. Said to the end, it turns its microphone on for the answer."""
-        await self._speak_up(lines)
+        await self._say_alert(lines, heard)
         await self.stop_tts()
         self._handed_back = time.monotonic()
 

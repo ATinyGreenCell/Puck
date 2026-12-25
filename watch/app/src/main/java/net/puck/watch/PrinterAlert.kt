@@ -25,10 +25,14 @@ import android.util.Log
  * the watch can still show it. So it waits here until it was said, swiped away, or is over ([given]).
  *
  * Asked for on 2026-12-21: an alert that interrupts whatever Puck is doing and says the warning out loud.
+ *
+ * A reminder comes the same way (the server's reminders.py, 2026-12-24), but for this: it is called one, it feels softer than
+ * an alarm, and over the lock screen its words aren't shown (nor said: the server keeps them back).
  */
 object PrinterAlert {
     private const val TAG = "PrinterAlert"
     private const val CHANNEL = "printer_alerts"
+    private const val REMINDERS = "reminders"   // (a channel of their own: with the printers' silenced, they still come)
     const val NOTIFICATION = 400
     /** How long an alert waits here after the server's last word that it is still so ([given]): so long with no network. */
     const val STILL_MS = 60 * 60_000L
@@ -43,7 +47,10 @@ object PrinterAlert {
 
     /** An alert raised and not yet said. [atMs]: when the server made it; [untilMs]: when it goes unsaid, by this watch's
      *  clock. */
-    data class Waiting(val id: Int, val text: String, val atMs: Long, val untilMs: Long)
+    data class Waiting(val id: Int, val text: String, val atMs: Long, val untilMs: Long, val reminder: Boolean = false)
+
+    /** Whether these are reminders, all of them (as far as they wait here still). */
+    fun reminders(context: Context, ids: Collection<Int>) = waiting(context).filter { it.id in ids }.let { all -> all.isNotEmpty() && all.all { it.reminder } }
 
     /** The last alerts this watch was given (their ids), oldest first, whatever became of them: shown, said, swiped away,
      *  over. Each background check names them. (None written down yet: the ones that wait here, from 1.7.5 or before.) */
@@ -103,7 +110,7 @@ object PrinterAlert {
                 val got = notes.map { it.asWaiting(nowMs) }
                 (waiting(app, nowMs).filter { w -> got.none { it.id == w.id } } + got).also { keep(app, it) }
             }
-            if (!Timers(app).ringing()) buzz(app)   // (a timer ringing has the motor already: it keeps it)
+            if (!Timers(app).ringing()) buzz(app, notes.all { it.reminder })   // (a timer ringing has the motor already: it keeps it)
             show(app, all, nowMs, new = true)
             // Puck's screen in front: a full-screen intent only shows as a heads-up there, so straight in (allowed while
             // the app is in front; otherwise this does nothing, and the notification does it).
@@ -117,7 +124,8 @@ object PrinterAlert {
     fun waiting(context: Context, nowMs: Long = System.currentTimeMillis()): List<Waiting> {
         val kept = runCatching { org.json.JSONArray(prefs(context).getString("waiting", "[]")) }.getOrDefault(org.json.JSONArray())
         return (0 until kept.length()).mapNotNull { i ->
-            kept.optJSONObject(i)?.let { Waiting(it.optInt("id"), it.optString("text"), it.optLong("at"), it.optLong("until", it.optLong("at") + KEEP_MS)) }
+            kept.optJSONObject(i)?.let { Waiting(it.optInt("id"), it.optString("text"), it.optLong("at"), it.optLong("until", it.optLong("at") + KEEP_MS),
+                it.optBoolean("reminder")) }
         }.filter { it.id > 0 && nowMs < it.untilMs }
     }
 
@@ -155,7 +163,7 @@ object PrinterAlert {
      *  out of reach, and the printer waits still. */
     private fun ServerCheck.Note.asWaiting(nowMs: Long): Waiting {
         val at = (atS * 1000).takeIf { it in 1..nowMs + 60_000 } ?: nowMs
-        return Waiting(id, text, at, if (kept) nowMs + STILL_MS else (if (at > nowMs - KEEP_MS) at else nowMs) + KEEP_MS)
+        return Waiting(id, text, at, if (kept) nowMs + STILL_MS else (if (at > nowMs - KEEP_MS) at else nowMs) + KEEP_MS, reminder)
     }
 
     /** How long the notification stays: until the last of [all] goes. */
@@ -166,7 +174,7 @@ object PrinterAlert {
 
     private fun keep(context: Context, all: List<Waiting>, had: List<Int>? = null) {
         val out = org.json.JSONArray()
-        all.forEach { out.put(org.json.JSONObject().put("id", it.id).put("text", it.text).put("at", it.atMs).put("until", it.untilMs)) }
+        all.forEach { out.put(org.json.JSONObject().put("id", it.id).put("text", it.text).put("at", it.atMs).put("until", it.untilMs).put("reminder", it.reminder)) }
         val edit = prefs(context).edit().putString("waiting", out.toString())
         had?.let { edit.putString("had", org.json.JSONArray(it).toString()) }
         edit.commit()
@@ -178,18 +186,26 @@ object PrinterAlert {
         val ids = all.map { it.id }.toIntArray()
         val text = all.joinToString(" ") { it.text }
         val nm = app.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Printer alerts", NotificationManager.IMPORTANCE_HIGH))
+        val (reminders, printers) = all.partition { it.reminder }
+        val channel = if (printers.isEmpty()) REMINDERS else CHANNEL
+        val title = if (printers.isEmpty()) "Reminder" else if (reminders.isEmpty()) "Printer" else "Printer, and a reminder"
+        nm.createNotificationChannel(NotificationChannel(channel, if (printers.isEmpty()) "Reminders" else "Printer alerts", NotificationManager.IMPORTANCE_HIGH))
         val open = PendingIntent.getActivity(app, NOTIFICATION, toScreen(app, ids),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         // Android's own builder, set in turn (minSdk 30 has everything NotificationCompat would add; and the tests'
         // stand-in Android can build it, which NotificationCompat's chain can't). The channel's importance is the
         // priority.
-        val n = Notification.Builder(app, CHANNEL).apply {
+        val n = Notification.Builder(app, channel).apply {
             setSmallIcon(R.drawable.ic_puck)
-            setContentTitle("Printer")
+            setContentTitle(title)
             setContentText(text)
             setStyle(Notification.BigTextStyle().bigText(text))
-            setCategory(Notification.CATEGORY_ALARM)
+            setCategory(if (printers.isEmpty()) Notification.CATEGORY_REMINDER else Notification.CATEGORY_ALARM)
+            if (reminders.isNotEmpty()) {   // (locked, the watch may lie anywhere: what it is about is theirs)
+                setVisibility(Notification.VISIBILITY_PRIVATE)
+                setPublicVersion(Notification.Builder(app, channel).setSmallIcon(R.drawable.ic_puck).setContentTitle(title)
+                    .setContentText((printers.map { it.text } + "Unlock your watch for the reminder.").joinToString(" ")).build())
+            }
             setContentIntent(open)
             // Swiped away: forgotten (dismissed). Android sends this when the user dismisses it, and when it times out
             // (forgotten by then anyway); not when Puck takes it away itself (said, or a new one in its place).
@@ -212,11 +228,11 @@ object PrinterAlert {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
 
     /** Three hard pulses, as an alarm: Android drops a vibration that doesn't say what it is for when the app isn't on
-     *  the screen (Timers.Alert). */
-    private fun buzz(context: Context) {
+     *  the screen (Timers.Alert). A reminder: two shorter ones. */
+    private fun buzz(context: Context, reminder: Boolean) {
         val vibrator = if (Build.VERSION.SDK_INT >= 31) context.getSystemService(VibratorManager::class.java).defaultVibrator
             else @Suppress("DEPRECATION") context.getSystemService(Vibrator::class.java)
-        val effect = VibrationEffect.createWaveform(longArrayOf(0, 700, 250, 700, 250, 700), -1)
+        val effect = VibrationEffect.createWaveform(if (reminder) longArrayOf(0, 350, 200, 350) else longArrayOf(0, 700, 250, 700, 250, 700), -1)
         if (Build.VERSION.SDK_INT >= 33) {
             vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM))
         } else {

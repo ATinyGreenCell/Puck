@@ -99,7 +99,9 @@ class TheFixesTogether(unittest.TestCase):
         """Two of the questions that came with other fixes, "Do you mean what you said at 2:01 PM? Say yes, and I'll
         delete that." and "Delete the coin flip skill ...? Say yes.", would have taken an "okay" for the yes."""
         from puck_server.session import OFFERED_NOT_GUESSED
-        self.assertLessEqual(OFFERED_NOT_GUESSED - {"timer_set"}, commands._TAKES_A_CLEAR_YES)
+        taken_back = {"timer_set", "reminder_set", "reminder_move"}   # (with "Cancel that.", or another time)
+        self.assertLessEqual(OFFERED_NOT_GUESSED - taken_back, commands._TAKES_A_CLEAR_YES)
+        self.assertEqual(commands.answer_to_offer("Okay.", "reminder_set", "remind you tomorrow at 9 AM to order agar"), "yes")
         self.assertEqual(commands.answer_to_offer("Okay.", "timer_set", "set it for ten minutes"), "yes", "easily taken back")
         for kind, what in (("forget_last", "delete what you said at 2:01 PM"), ("skill_decline", "delete coin_flip")):
             for said, answer in (("Okay.", "unsure"), ("Mhm.", "unsure"), ("Yes, but not that one.", "unsure"), ("Yes.", "yes"),

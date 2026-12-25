@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import quick  # noqa: E402
 import test_session  # noqa: E402,F401  (sets the archive and the lab-entry files aside before anything runs)
 import quick
-from puck_server import commands  # noqa: E402
+from puck_server import commands, entrycheck  # noqa: E402
 from puck_server import session as session_mod  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
@@ -322,6 +322,10 @@ class SaidByItself(Talk):
         self.assertEqual(await self.turn("Say that again."), ["Keep them frozen.", "Thaw on ice."])
 
 
+SALTS = entrycheck.doubts("MS salts at 3.26 grams per liter in 1000 milliliters, 4.265 grams", {"weighed": [
+    {"what": "salts", "strength": "3.26 grams per liter", "volume": "1000 milliliters", "weighed": "4.265 grams"}]})[0]
+
+
 class WhatPuckHasAsked(Talk):
     """The questions open now (session.OPEN_QUESTIONS), for whoever has to know that one is."""
 
@@ -330,7 +334,8 @@ class WhatPuckHasAsked(Talk):
         guess = commands.Command("volume", level=15, change=True)
         which = commands.Which({name: commands.Command("protocol_start", label=name) for name in ("Miniprep", "Maxiprep")})
         setattr(self.s, name, {"_meant": (guess, at, "louder"), "_timer_ask": ("gel", at), "_which_ask": (which, at),
-                               "_protocol_suggested": ("Miniprep", at)}.get(name, at))
+                               "_remind_ask": (commands.Command("reminder_ask", text="order agar"), "when", at),
+                               "_entry_ask": (None, SALTS, "", at), "_protocol_suggested": ("Miniprep", at)}.get(name, at))
         if name == "_protocol_suggested":
             self.s._protocol_suggested_turn = self.s._turn_no
 

@@ -1952,6 +1952,8 @@ _THEN = (r"(?: of (?:[\w'-]+ ){0,3}?[\w'-]+)?,?"
          r"(?: (?:about|around|roughly|only))? ")
 _PER_X = re.compile(rf"\b(?:per|{_EACH}) (?P<vol>{_A_VOLUME})\b(?P<then>{_THEN})(?P<amount>(?:\d+(?:\.\d+)?|"
                     rf"(?:(?:{_NUM_WORD})[ -]){{1,4}})\s*{_AN_AMOUNT})\b(?! ?/| (?:per|an?|each|every) )", re.I)
+# (but "10 grams per liter, 5 grams of it" are 10 per liter: seen in a lab entry's sums, 2026-12-24)
+_AMOUNT_BEFORE = re.compile(rf"\b{_AN_AMOUNT}\s*$", re.I)
 # ...and moles per volume are molar: "0.5 millimoles per liter", "5 nmol/mL".
 _MOLES_PER = re.compile(r"(?<=[\d\s])(?P<n>milli|micro|nano|pico|[mnpuµμ])?mol(?:es?)?" + _PER +
                         r"(?P<v>milli|micro|[mµμu])?(?:lit(?:er|re)s?|l)\b", re.I)
@@ -2002,7 +2004,8 @@ def as_units(text: str) -> str:
                lambda m: {"h": "0.5 ", "t": "0.75 ", "a": "0.25 "}[m[1][0].lower()], t, flags=re.I)
     t = re.sub(rf"\ban? (?={_AN_AMOUNT} (?:per|an?) {_A_VOLUME}\b)", "1 ", t, flags=re.I)
     t = _OF_X_PER.sub(lambda m: f"{m['n']} {m['mass']} per {m['vol']} {m['x'] or ''}", t)
-    t = _PER_X.sub(r"\g<then>\g<amount> per \g<vol>", t)
+    t = _PER_X.sub(lambda m: m[0] if _AMOUNT_BEFORE.search(m.string, max(0, m.start() - 24), m.start()) else
+                   f"{m['then']}{m['amount']} per {m['vol']}", t)
     return _MOLES_PER.sub(_as_molar, t)
 
 

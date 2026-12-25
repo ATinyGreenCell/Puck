@@ -555,6 +555,7 @@ class Own:
             text = path.read_text(encoding="utf-8", errors=notebook.AS_SAVED)
         except OSError:
             return None
+        text = notebook.without_pucks(text, but_to_check=True)
         lower = text.lower()
         if sum(may_have(w, lower) for w in asked) <= more_than or (n := len(shared(asked, text))) <= more_than:
             return None   # (the first is quick, for a notebook of years)
@@ -568,6 +569,7 @@ class Own:
         room, or the beginning of each, and more of those with a word of the question. "What did I do last week?" was
         answered out of its two newest days, and a day of a dozen entries out of 600 characters of it (2026-12-22)."""
         entries: list[tuple[str, str, bool]] = []   # when, what, and whether it is on the subject
+        in_short: dict[int, str] = {}               # (what stands on top of a long one: all of it, where there is little room)
         for path in sorted(days, key=lambda p: p.stem):
             try:
                 parts = [(e.heading, e.text) for e in notebook.read_day(path)[1]] or \
@@ -575,13 +577,23 @@ class Own:
                 #   (no headings: by hand)
             except OSError:
                 continue
-            entries += [(f"{path.stem} {heading}".strip(), text, bool(shared(asked, text)))
-                        for heading, body in parts if (text := " ".join(body.split()))]
+            for heading, body in parts:
+                said = notebook.pucks(notebook.parted(body)[0])
+                if not (text := " ".join(notebook.without_pucks(body, but_to_check=True).split())):
+                    continue
+                if said["lines"]:
+                    in_short[len(entries)] = "In short: " + "; ".join(x.rstrip(".") for x in (said["title"], *said["lines"]) if x)
+                entries.append((f"{path.stem} {heading}".strip(), text, bool(shared(asked, text))))
         if not entries:
             return []
 
         def shown(room: int, if_on_it: int, which=lambda i, on_it: True) -> list[str]:
-            return [f"{when}: {text if len(text) <= (most := if_on_it if on_it else room) else text[:most].rpartition(' ')[0] + ' (...)'}"
+            def cut(i: int, text: str, most: int) -> str:
+                if len(text) <= most:
+                    return text
+                text = in_short.get(i, text)
+                return text if len(text) <= most else text[:most].rpartition(" ")[0] + " (...)"
+            return [f"{when}: {cut(i, text, if_on_it if on_it else room)}"
                     for i, (when, text, on_it) in enumerate(entries) if which(i, on_it)]
 
         def fits(lines: list[str]) -> bool:

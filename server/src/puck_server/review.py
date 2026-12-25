@@ -662,6 +662,9 @@ _FAMILIES = [
 
 def _guess(family: str, text: str) -> str:
     """The command a request in this family most likely meant (a guess, for a draft test)."""
+    if family == "timer" and re.search(r"\bremind", text, re.I):
+        from . import times
+        return "reminder_set" if any(not w.exact for w in times.every(text, datetime.now())) else "timer_set"
     if family == "screen":
         return ("flashlight" if re.search(r"flash|torch|light\b", text, re.I) else
                 "screen_mode" if re.search(r"blackout|black out|night|normal", text, re.I) else "screen_brightness")
@@ -837,6 +840,71 @@ _ROUTE = {"command": "command", "local": "worked out on the spot", "model": "the
 _FOR = {"command": "for commands", "local": "worked out on the spot", "model": "for the model", "search": "with a search"}
 
 
+# ---- how it went over ----
+# Whether Puck gets any better can't be told from one day's list of faults. Hardly anybody says it (two answers praised and
+# five put right in 789, 2026-12-24), so what shows without a word is counted as well, each day against the week before.
+
+_WANTS_MORE = re.compile(r"^\W*(?:(?:yes|yeah|okay|ok|please|puck|and|um|uh)\W+)*(?:go on|keep going|continue|carry on|tell me more|more(?: please)?|"
+                         r"what else|(?:read (?:me )?)?the rest|say more|elaborate|in more detail)\W*(?:(?:please|puck|about (?:it|that))\W*)*$", re.I)
+_PRAISE = re.compile(
+    r"^\W*(?:(?:oh|wow|ah|yes|yeah|okay|ok|puck|that'?s|that is|that was|you'?re|you are|this is|it'?s|a|an|very|really|so|just|absolutely|thanks|"
+    r"thank you|the)\W+)*(?:perfect|great|awesome|excellent|amazing|brilliant|fantastic|wonderful|beautiful|impressive|love it|i love (?:it|that)|"
+    r"well done|spot on|(?:good|great|nice|excellent|perfect) (?:job|answer|work|one|idea|call)|(?:exactly )?(?:right|correct)|exactly(?: (?:what i (?:needed|wanted|meant)|right|that))?|"
+    r"what i (?:needed|wanted)|(?:very |so |really )?(?:helpful|useful|clever|smart))(?:\W+(?:puck|thanks|thank you|indeed|very much|so much|answer))*\W*$", re.I)
+SIGNS = ("asked again", "cut off", "put right")   # of trouble; and beside them what isn't: "wanted more", "praised"
+A_WEEK = 7
+
+
+def went_over(exchanges: list[dict]) -> dict[str, int]:
+    """How a day's answers went over, as far as it shows (record.exchange)."""
+    from . import memory   # (it reads its days with this module)
+    n = dict.fromkeys(("exchanges", *SIGNS, "wanted more", "praised"), 0)
+    for e in exchanges:
+        heard = e.get("heard") or ""
+        n["exchanges"] += 1
+        n["asked again"] += bool(e.get("said_again"))
+        n["cut off"] += bool(e.get("interrupted"))
+        n["put right"] += memory.putting_right(heard)
+        n["wanted more"] += bool(_WANTS_MORE.match(heard))
+        n["praised"] += bool(_PRAISE.match(heard))
+    return n
+
+
+def _in_a_hundred(n: dict[str, int]) -> float:
+    return 100 * sum(n[s] for s in SIGNS) / n["exchanges"]
+
+
+def _went_over(d: "Day") -> list[str]:
+    """The day in one line, and the week before it."""
+    from . import record
+    now = went_over([record.exchange(t) for t in d.turns])
+    if not now["exchanges"]:
+        return []
+    said = [f"{now[k]} {k}" for k in ("asked again", "cut off", "put right", "wanted more", "praised") if now[k]]
+    line = f"How it went over: {', '.join(said) or 'nothing asked again, cut off or put right'}."
+    before = went_over([e for i in range(1, A_WEEK + 1) for e in record.read(d.day - timedelta(days=i))])
+    line += f" That is {_in_a_hundred(now):.0f} signs of trouble in 100 exchanges"
+    if before["exchanges"] >= 20:
+        line += f"; in the {A_WEEK} days before it was {_in_a_hundred(before):.0f}"
+    out = [f"{line}."]
+    if asked := _own_questions(d.day):
+        wrong, right = asked.count("wrong"), asked.count("right")
+        out.append(f"Puck asked {_n(len(asked), 'question')} about lab entries: {wrong} put something right, {right} "
+                   f"{'was' if right == 1 else 'were'} about something that was right"
+                   + (f", {rest} not answered or left open" if (rest := len(asked) - wrong - right) else "") + ".")
+    return out
+
+
+def _own_questions(day: date) -> list[str]:
+    """How the questions Puck asked by itself that day were answered (entries.Checker.answers)."""
+    from . import entries
+    try:
+        answers = json.loads(entries.FILE.read_text(encoding="utf-8")).get("answers", [])
+        return [how for on, _, how in answers if on == day.isoformat()]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
 def _n(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
@@ -959,6 +1027,7 @@ def render(d: Day) -> str:
         out.append(f"{_n(len(guessed), 'thing')} needed a second look to understand "
                    f"({reworded} said another way, {len(guessed) - reworded} misheard)"
                    + (f"; {yeses} of {_n(len(offers), 'offer')} taken up" if offers else "") + ".")
+    out += _went_over(d)
     counts = [f"{len(found[key])} {title.lower()}" for key, title, _ in SECTIONS if found[key]]
     counts += [f"{len(slow)} slow"] if slow else []
     counts += [f"{len(quiet)} not answered (a voice it didn't know)"] if quiet else []

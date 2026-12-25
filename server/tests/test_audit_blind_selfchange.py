@@ -27,6 +27,7 @@ from puck_server import commands, fixes, forget, meaning, notebook, review, skil
 from puck_server import session as session_mod
 from puck_server.config import SERVER_ROOT
 from puck_server.fixes import _night, guard
+from puck_server.machines import alerts
 from puck_server.session import Session
 from puck_server.situation import Situation
 from puck_server.skills import _draft
@@ -685,7 +686,8 @@ class TheNews(Here):
         """The watch rings for a print that needs them, and what they say next is about that. Over the lock screen it
         would also be told to whoever holds the watch."""
         s = self.session()
-        with mock.patch.object(Session, "_alerts_asked", lambda s, ids: ["The Prusa has run out of filament."]):
+        news = alerts.Alert(1, time.time(), "prusa", "attention", "The Prusa has run out of filament.")
+        with mock.patch.object(Session, "_alerts_asked", lambda s, ids: [news]):
             before = len(s.ws.sent)
             await s.handle_text(json.dumps({"type": "listen", "state": "start", "alert": [1]}))
             await asyncio.wait_for(s.task, 10)

@@ -652,9 +652,36 @@ def _beside_numbers(text: str) -> set[str]:
 
 def worth_reading(day: list[dict]) -> list[dict]:
     """The exchanges to learn from: talk, not commands, and nothing from before they had Puck forget the
-    day ("clear your memory"; a "fresh start" is only about the conversation)."""
+    day ("clear your memory"; a "fresh start" is only about the conversation). What they dictated has the numbers they put
+    right afterwards."""
+    day = _as_put_right(day)
     last = max((i for i, e in enumerate(day) if e.get("did") == "forget" and _CLEARED.search(e["heard"])), default=-1)
     return [e for e in day[last + 1:] if e.get("did") in _TALK and len(e["heard"].split()) >= 3 and not _cleared(e["at"])]
+
+
+def _as_put_right(day: list[dict]) -> list[dict]:
+    """"Fixed: 4.26 grams per liter, not 3.26." (entries.py): the record keeps what was said, and nothing may be learned
+    from the number that was wrong. (A wrong strength went from a lab entry into the memory in one night, 2026-12-23.)"""
+    from . import entrycheck
+    out = list(day)
+    for i, e in enumerate(day):
+        for old, new in filter(None, map(entrycheck.what_was_fixed, e.get("said") or ())):
+            for j in range(i - 1, -1, -1):
+                if out[j].get("did") in ("dictate", "note") and (right := entrycheck.put_right_there_too(out[j]["heard"], old, new)):
+                    out[j] = {**out[j], "heard": right}
+                    break
+    return out
+
+
+def put_right(what: str, old, new, said: str) -> int:
+    """An amount in a lab entry was wrong, and what was learned from that entry has it too: in how many facts it is put
+    right. what: of what it is; old, new: entrycheck.Amount; said: Puck's sentence about it. Raises OSError."""
+    from . import entrycheck
+    names, n, known = which.words(what), 0, links()
+    for fact in read() if names else []:
+        if names <= which.words(fact.text) and (right := entrycheck.put_right_there_too(fact.text, old, new)):
+            n += add(right, words=[said], instead_of=fact, told=bool(known.get(fact.text, {}).get("told")))
+    return n
 
 
 def _cleared(at: str) -> bool:

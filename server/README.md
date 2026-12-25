@@ -471,7 +471,9 @@ computer it runs on, which models it loads); Puck switches that off before it lo
 | What you flagged on the dashboard, and why | `review-flags/<day>.jsonl` | until deleted |
 | The watch's readings: heart rate, steps, activity | `body/<day>.tsv` | until a reset |
 | Where you are in a protocol: its name and the step | `protocol-runs.json` | until it is finished |
-| What you had Puck write for you: notes, lab entries, to-dos, wishes, routines, saved papers, and what each was before you changed it | `notebook/` | yours: until you take it out |
+| Which lab entries of the last two days Puck has looked over, by day and time of day, and whether its last questions about them were of any use (no words) | `entry-checks.json` | two days; the answers, the last 60 |
+| What it learned from your lab entries and your answers: how strong you make things, what is right as it stands, your hour for reminders | `notebook/usual.md` | until deleted: a line each, yours to change |
+| What you had Puck write for you: notes, lab entries, to-dos, reminders, wishes, routines, saved papers, and what each was before you changed it | `notebook/` | yours: until you take it out |
 | Material from older installs or benchmarks | `archive/` | until deleted |
 | Receipts of what was deleted (no words in them) | `receipts/` | kept |
 | The key of the receipts' and the tombstones' hashes (readable by Puck's user only); the tombstones (a keyed hash of each deleted exchange's whole words and of its id: no words); when Puck was last reset | `forget.key`, `forgotten.jsonl`, `reset.json` | kept (a factory reset makes a new key, and deletes the tombstones) |
@@ -539,7 +541,8 @@ the copies of Puck that a night cut short left behind go too. A fix you approved
 receipt names it; the dashboard's conversations let go of the day they had worked out.
 
 What you had Puck write into your notebook is yours, and stays: the note (one still waiting for the notebook, too), the
-lab entry, the to-do, the wish, the routine. The answer then says so, and how to take it out ("It's still in your
+lab entry, the to-do, the reminder, the wish, the routine; and what an entry showed about how strong you make things
+(`usual.md`). The answer then says so, and how to take it out ("It's still in your
 notebook, as the note you made. The dashboard's Notebook page can take it out.").
 
 **Then it is checked, not assumed.** Every file Puck keeps -- the data folder and the notebook, every byte, databases
@@ -647,6 +650,11 @@ say whether their bars are set right: what nothing parsed and the second look ma
 runner-up, and whether an offer was taken up — a rewording it understood is one the parser could
 learn, a mishearing is one to listen to and never to teach), and every long answer that went to a
 voice the voiceprint couldn't place, with what was asked and whether it kept quiet.
+At its top it counts how Puck's answers went over that day, and holds that against the week before: how often you had to
+correct it, ask again or cut it off ("signs of trouble in 100 exchanges"), what you praised, and what became of its own
+questions about lab entries. That is how to see, week by week, whether a change made it better. (Told outright whether an
+answer was good, Puck was seven times in 789 exchanges. So it learns by itself only where an answer of yours is plain:
+its own questions, below.)
 And it lists what you flagged on the dashboard's Conversations page, with your note: an exchange of an earlier day,
 whose own report is written already, in the report of the day you flagged it on.
 Quiet days get no report. A run fills in any day of the past week whose report is missing or was
@@ -693,6 +701,55 @@ or about something.
   start, under its own day and time.
 - Should the server go down in the middle of one, what had been written down by then goes into the notebook when it
   starts again (`data/lab-entry-draft.json`).
+
+### An entry that checks itself
+
+Once an entry is saved, the box's model reads the amounts out of it, and code does the sums (`entrycheck.py`,
+`entries.py`; 2026-12-24). The model is never asked whether something is right: of 24 made-up entries it called three
+good ones wrong and missed two of the bad. Listing the amounts is what it does well, and only amounts that do stand in the
+entry count.
+
+- **A number that doesn't fit is asked about,** once, in the next gap or your next conversation: "3.26 grams per liter in
+  1 liter is 3.26 grams, but you weighed 4.26. Did you mean 4.26 grams per liter?" "Yes" puts it right, in the entry, in
+  the conversation and in what Puck remembers from it. So does "no, it was 1.2 liters"; "it's right as it is" leaves it; "I
+  don't know" marks it as something to check; and "change it back" takes the last one back. The entry as it was stays in the
+  day's history. It looks at weights for a strength and a volume, at dilutions from a stock, and at a pH that can't be. An
+  entry that adds up gets no question.
+- **What you'll do later is offered as a reminder:** "... I'll check the plates in three days" gets "Shall I remind you
+  on Sunday at 9 AM to check the plates?"
+- **A short version goes on top of a long one**, above your own words, which stay to the letter. It is marked "In short,
+  by Puck", with what was put right, what is still to be checked, and what comes later under it. Every number in it has to
+  stand in the entry, beside the same thing: a line that fails that is replaced by your own sentence. "Summarize my last lab
+  entry" reads it out. The dashboard shows it apart from your words, and takes it off again.
+- "Stop asking me about my lab entries", "don't write anything on my lab entries", "stop checking my lab entries", and
+  "check my lab entries again" switch it.
+
+The entry goes to the model that answers you anyway, and nowhere else. All of this waits whenever you ask Puck something, and
+none of Puck's own lines are searched, learned from or read out as if you had said them.
+
+### What it learns from your answers
+
+What Puck learns this way is one file in your notebook, `usual.md`, a line each, to read and to change by hand
+(`usual.py`). "What have you learned from me?" reads it out, "forget what you learned about MS salts" takes a line out,
+and the dashboard's Memory page has it too.
+
+- **How strong you make things.** From two days on that it was so, it is "as usual": then a wrong number is told by that,
+  also in an entry with nothing to hold it against ("You said 3.26 grams per liter of MS salts, and usually it's 4.26.").
+- **What is right as it stands,** though it doesn't look it: said once, not asked about again.
+- **Your hour for reminders,** once you have moved two of them to the same one. What you turned down twice isn't offered
+  again.
+- **When to stop asking:** if four of its last six questions of a kind were for nothing, it only writes them down.
+
+## Reminders
+
+"Remind me on Friday to order agar", "remind me at three to call Jen", "remind me in three days to check the plates": for a
+time of day, a day, or both (`reminders.py`, `times.py`; up to a day ahead by length, "in ten minutes", it is a timer). Puck
+says the day and the hour back. Without an hour it is nine in the morning, or yours. It tells you when the time has come:
+on the watch, which taps your wrist, or in the conversation that is open, when there is a gap. A reminder nobody heard is
+said in the next conversation. On a locked watch its words aren't shown or said.
+
+"What are my reminders?", "cancel the reminder about the agar"; and "make it ten" right after setting one. Once it has told
+you, "remind me again in an hour" brings it back. They are a plain list in the notebook, `reminders.md`, and on the dashboard's To-do page.
 
 ## Lab maths
 
@@ -1920,7 +1977,7 @@ hearing and voice, who is connected, the box's processor, memory and disk, what 
 jobs), the notebook (read, search, add, change or take out an entry: the version it replaced is kept in
 `notebook/.history/<day>/`, and can be put back or deleted for good), the memory (facts, recent conversations, the
 receipts of what was deleted for good), the settings that may be tuned, your machines, a tab of its own for each that has
-one, Puck's skills, routines, wishes and fixes, the to-do list, and Puck's own log and nightly reports.
+one, Puck's skills, routines, wishes and fixes, the to-do list, your reminders, and Puck's own log and nightly reports.
 
     tools/puck dash --copy                 # on the laptop: the token from the box, on the clipboard; and the address
     https://<the box>.<tailnet>.ts.net:8444/dash/   # the page (tools/puck dash says where): paste the token once

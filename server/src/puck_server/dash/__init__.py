@@ -31,7 +31,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import changelog, config, fixes, health, machines, memory, notebook, privlog, routines, skills, todo, wishes
+from .. import changelog, config, fixes, health, machines, memory, notebook, privlog, reminders, routines, skills, todo, usual, wishes
 from .. import forget as forget_mod
 from ..brain import text_of
 from ..machines.kinds import kind_of
@@ -427,7 +427,8 @@ def _counts() -> dict:
     """What is waiting or kept, counted: files read, off the loop."""
     out = {}
     for name, count in (("machines", lambda: len(machines.read())), ("fixes_waiting", lambda: len(fixes.waiting())),
-                        ("todo_open", lambda: len(todo.open_items())), ("facts", lambda: len(memory.read())),
+                        ("todo_open", lambda: len(todo.open_items())), ("reminders", lambda: len(reminders.waiting())),
+                        ("facts", lambda: len(memory.read())),
                         ("routines", lambda: len(routines.read())),
                         ("wishes_open", lambda: sum(not w.done for w in wishes.read()))):
         try:
@@ -506,7 +507,8 @@ async def notebook_days(request, who):
     return {"days": await asyncio.to_thread(make)}
 
 
-@route("GET", "/api/v1/notebook/day/{day}", "One day: its entries, each with the sha a change must name.")
+@route("GET", "/api/v1/notebook/day/{day}", "One day: its entries, each with the sha a change must name. Where Puck put "
+                                             "lines on top of one: puck, and words without them.")
 async def notebook_day(request, who):
     day = _day(request.match_info["day"])
     try:
@@ -514,7 +516,14 @@ async def notebook_day(request, who):
     except FileNotFoundError:
         raise Refused(404, "no notes that day")
     return {"day": f"{day:%Y-%m-%d}", "title": title,
-            "entries": [{"index": e.index, "heading": e.heading, "text": e.text, "sha": e.sha} for e in entries]}
+            "entries": [{"index": e.index, "heading": e.heading, "text": e.text, "sha": e.sha, **_by_puck(e.text)} for e in entries]}
+
+
+def _by_puck(text: str) -> dict:
+    """An entry's own words, and what Puck put on top of them (entries.py), apart: the page shows them so. "text" stays all
+    of it, as the file has it and as a change gives it back."""
+    block, words = notebook.parted(text)
+    return {"words": words, "puck": notebook.pucks(block) | {"block": block}} if block else {}
 
 
 @route("GET", "/api/v1/notebook/search", "Entries with all of these words in them, those that have them side by side "
@@ -523,7 +532,7 @@ async def notebook_search(request, who):
     q = request.query.get("q", "")
     if not q.strip() or len(q) > 200:
         raise Refused(400, "q: the words to look for (at most 200 characters)")
-    return {"q": q, "found": await asyncio.to_thread(notebook.search, q)}
+    return {"q": q, "found": [{**f, **_by_puck(f["text"])} for f in await asyncio.to_thread(notebook.search, q)]}
 
 
 @route("POST", "/api/v1/notebook/entries", "A new entry, now: {text}. As if you had said \"note that ...\".",
@@ -577,7 +586,7 @@ async def _change(request: web.Request, remove: bool) -> dict:
 async def notebook_history(request, who):
     day = _day(request.match_info["day"])
     versions = await asyncio.to_thread(notebook.history, f"{day:%Y-%m-%d}")
-    return {"day": f"{day:%Y-%m-%d}", "versions": [{**v, "at": look.in_full(v["at"])} for v in versions]}
+    return {"day": f"{day:%Y-%m-%d}", "versions": [{**v, **_by_puck(v["text"]), "at": look.in_full(v["at"])} for v in versions]}
 
 
 @route("POST", "/api/v1/notebook/day/{day}/history/put-back", "Put an earlier version back where it was, as an "
@@ -1187,6 +1196,59 @@ async def todo_remove(request, who):
     text = _text(await _body(request), "text", 500)
     if not await asyncio.to_thread(todo.remove, text):
         raise Refused(404, "no open item says that (any more)")
+    return {"removed": True}
+
+
+# ---- reminders, and what Puck has learned from the lab entries ----
+
+@route("GET", "/api/v1/reminders", "The reminders: those waiting, soonest first, and the last ones told or cancelled.")
+async def reminders_list(request, who):
+    def make() -> dict:
+        every = reminders.items()
+        done = [r for r in every if r.done]
+        return {"waiting": [_reminder(r) for r in sorted((r for r in every if not r.done), key=lambda r: r.at)],
+                "done": [_reminder(r) for r in done[-20:][::-1]]}
+    return await asyncio.to_thread(make)
+
+
+def _reminder(r: reminders.Reminder) -> dict:
+    return {"key": r.key, "text": r.text, "at": f"{r.at:%Y-%m-%dT%H:%M}", "set": r.day, "done": r.done}
+
+
+@route("POST", "/api/v1/reminders", "A new reminder, as you would say it: {text: \"check the plates\", when: \"on Friday at "
+                                    "ten\"}.", writes=True)
+async def reminder_add(request, who):
+    body = await _body(request)
+    text, when = _text(body, "text", reminders.MOST_CHARS), _text(body, "when", 100)
+    now = datetime.now()
+    at = await asyncio.to_thread(reminders.its_time, when, now)
+    if at is None or at.at is None or at.at <= now:
+        raise Refused(400, "when: a day or a time ahead, as you would say it (\"tomorrow at nine\", \"on Friday\", \"in three days\")")
+    r, new = await asyncio.to_thread(reminders.add, text, at.at, now)
+    return {**_reminder(r), "new": new}
+
+
+@route("POST", "/api/v1/reminders/cancel", "Cancel one that is waiting: {key}, as the list gives it.", writes=True)
+async def reminder_cancel(request, who):
+    key = (await _body(request)).get("key")
+    r = next((r for r in await asyncio.to_thread(reminders.waiting) if r.key == key), None)
+    if r is None or not await asyncio.to_thread(reminders.cancel, r):
+        raise Refused(404, "no such reminder is waiting (any more)")
+    return {"cancelled": True}
+
+
+@route("GET", "/api/v1/usual", "What Puck has learned from your lab entries and your answers (usual.md): one line a thing.")
+async def usual_list(request, who):
+    known = await asyncio.to_thread(usual.known)
+    return {"lines": [{"what": x.what, "value": x.value, "days": [*x.days]} for x in known.lines],
+            "asks": known.asks, "writes": known.writes}
+
+
+@route("POST", "/api/v1/usual/remove", "Have one of those lines forgotten: {what, value}, as listed.", writes=True)
+async def usual_remove(request, who):
+    body = await _body(request)
+    if not await asyncio.to_thread(usual.drop, str(body.get("what")), str(body.get("value"))):
+        raise Refused(404, "no such line (any more)")
     return {"removed": True}
 
 

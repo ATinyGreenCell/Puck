@@ -406,10 +406,10 @@ class NamesAndClocks(FastTalk):
 
     def test_a_time_of_day_is_none_of_its_business_however_it_is_said(self):
         for text in ("Set a timer for 3 pm.", "Set an alarm for 3 pm.", "Set a timer until 3 pm.",
-                     "Set a timer for 3 o'clock.", "Set an alarm for 7:30.", "Set an alarm for noon.",
-                     "Remind me at 3 PM to spin it for 5 minutes."):
+                     "Set a timer for 3 o'clock.", "Set an alarm for 7:30.", "Set an alarm for noon."):
             with self.subTest(text):
                 self.assertEqual([k for k, _, _ in in_turn(text)], ["timer_clock"])
+        self.assertEqual([k for k, _, _ in in_turn("Remind me at 3 PM to spin it for 5 minutes.")], ["reminder_set"])
 
     async def test_my_timers_are_all_of_them(self):
         for text in ("Cancel my timers.", "Cancel the timers.", "Stop the timers."):
@@ -710,7 +710,7 @@ class ToARingingTimer(FastTalk):
 
     async def test_one_without_its_length(self):
         for said, asked, name in (("Set a timer for the PCR.", "For how long?", "PCR"),
-                                  ("Remind me to check the plates.", "In how long?", "check the plates"),
+                                  ("Remind me to check the plates.", "When?", "check the plates"),
                                   ("Set a timer for the PCR for five minutes, no, ten.",
                                    "Is that 5 minutes or 10 minutes?", "PCR")):
             with self.subTest(said):
@@ -1050,11 +1050,13 @@ class AtFortyTwoDegrees(unittest.TestCase):
     def test_but_an_hour_is_one(self):
         for said in ("Set a 10 minute timer at 3.", "Set a 10 minute timer for the meeting at 3 pm.",
                      "Set a timer at 3.", "Set an alarm at 7 30.", "Set an alarm at 7:30.",
-                     "Remind me at 5 I need to leave.", "Remind me to flip the plates at 3.",
-                     "Remind me to check the plates at 10 in the morning.", "Remind me at noon to eat.",
                      "Set a 20 minute timer this afternoon."):
             with self.subTest(said):
                 self.assertEqual(commands.parse(said).kind, "timer_clock")
+        for said in ("Remind me at 5 I need to leave.", "Remind me to flip the plates at 3.",
+                     "Remind me to check the plates at 10 in the morning.", "Remind me at noon to eat."):
+            with self.subTest(said):
+                self.assertEqual(commands.parse(said).kind, "reminder_set")   # (reminders.py, 2026-12-24)
 
 
 class RingsOnce(FastTalk):
@@ -1082,8 +1084,7 @@ class RingsOnce(FastTalk):
     async def test_days_are_no_length(self):
         for said in ("Remind me every morning to feed the cells.", "Remind me every other day to split the cells."):
             with self.subTest(said):
-                self.assertEqual(await self.say(said),
-                                 "I can only set timers for a length of time, like remind me in 10 minutes.")
+                self.assertEqual(await self.say(said), "I can only remind you once at a time. When first?")
 
     def test_but_every_is_a_word_like_others(self):
         for said, *timer in (("Set a timer for 5 minutes for every sample.", 300, "every sample"),

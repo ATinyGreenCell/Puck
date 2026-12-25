@@ -9,7 +9,7 @@ from datetime import date, datetime, time as dtime
 from pathlib import Path
 from unittest import mock
 
-from puck_server import notebook, review, session, skills
+from puck_server import entries, notebook, record, review, session, skills
 
 # Puck's own skills only: the review reads yours from the data folder, and a test must never run a file of yours
 # (the second review found this one running an approved skill from a stand-in data folder).
@@ -261,6 +261,52 @@ class Report(unittest.TestCase):
                      rec("09:00:02", "command: Command(kind='volume', seconds=0, label='')"),
                      rec("09:00:03", "say: Volume 85 percent."), turn_line("09:00:03", 0.9)])
         self.assertIn("Nothing went wrong that the log can show.", review.render(d))
+
+
+class HowItWentOver(unittest.TestCase):
+    """What shows without a word is counted too, each day against the week before it (2026-12-24)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for patch in (mock.patch.object(record, "RECORD_DIR", self.data / "record"), mock.patch.object(entries, "FILE", self.data / "entry-checks.json")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def line(self, of="How it went over"):
+        return next((x for x in review.render(the_day()).splitlines() if x.startswith(of)), "")
+
+    def test_a_day_by_itself(self):
+        self.assertRegex(self.line(), r"^How it went over: 1 asked again, 2 cut off\. That is \d+ signs of trouble in 100 exchanges\.$")
+
+    def test_against_the_week_before(self):
+        (self.data / "record").mkdir()
+        fine = {"at": "2026-12-10T12:00:00", "heard": "What time is it?"}
+        rows = [fine] * 36 + [fine | {"said_again": True}, fine | {"interrupted": True}, fine | {"heard": "No, I said tomato."}, fine | {"heard": "Go on."}]
+        (self.data / "record" / "2026-12-10.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        (self.data / "record" / "2026-12-01.jsonl").write_text("\n".join([json.dumps(fine | {"interrupted": True})] * 50))
+        self.assertIn(" in 100 exchanges; in the 7 days before it was 8.", self.line())
+
+    def test_what_is_praise_and_what_is_wanting_more(self):
+        n = lambda heard: [k for k in ("wanted more", "praised", "put right") if review.went_over([{"heard": heard}])[k]]
+        for heard, what in (("Perfect.", "praised"), ("Great, thanks.", "praised"), ("That was a good answer, Puck.", "praised"),
+                            ("Exactly what I needed.", "praised"), ("Wow, that's amazing.", "praised"), ("That's correct.", "praised"),
+                            ("Go on.", "wanted more"), ("Yes, tell me more about it, please.", "wanted more"), ("What else?", "wanted more"),
+                            ("No, it's 72 degrees.", "put right")):
+            with self.subTest(heard):
+                self.assertEqual(n(heard), [what])
+        for heard in ("Great, now set a timer.", "Is that the right one?", "What's the perfect temperature?", "Thank you.", "Okay.",
+                      "Continue with step five.", "Good morning.", "No, thanks."):
+            with self.subTest(heard):
+                self.assertEqual(n(heard), [])
+
+    def test_its_own_questions(self):
+        self.assertEqual(self.line("Puck asked"), "")
+        entries.FILE.write_text(json.dumps({"entries": [], "answers": [
+            ["2026-12-13", "weighed", "wrong"], ["2026-12-13", "weighed", "right"], ["2026-12-13", "diluted", "none"], ["2026-12-12", "ph", "wrong"]]}))
+        self.assertEqual(self.line("Puck asked"), "Puck asked 3 questions about lab entries: 1 put something right, 1 was about something that "
+                                                  "was right, 1 not answered or left open.")
 
 
 class Edges(unittest.TestCase):

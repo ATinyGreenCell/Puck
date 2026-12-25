@@ -10,6 +10,55 @@
 
 ---
 
+## [1.32.0] — 2026-12-24
+
+Puck looks your lab entries over: it asks about a number that doesn't fit, reminds you of what you'll do later, puts a
+short version above your own words, and learns from what you answer. The watch app is 1.9.0.
+
+### Lab entries
+
+- **Puck checks the numbers of a lab entry, and asks about one that doesn't fit.** A wrong one went into the notebook, and
+  from there into Puck's memory. Now it does the sums once an entry is saved: "3.26 grams per liter in 1 liter is 3.26
+  grams, but you weighed 4.26. Did you mean 4.26 grams per liter?" Your answer puts it right, in the entry and in what Puck
+  remembers from it, or leaves it, or marks it as something to check. "Change it back" takes that back. It looks at weights,
+  at dilutions from a stock, and at the pH. An entry that adds up gets no question.
+- **Puck keeps reminders for another day.** "Remind me on Friday to order agar" only got "In how long?" It can be a day, a
+  time of day, or both, and Puck says when it will remind you. It tells you on the watch, or in the conversation that is
+  open. "What are my reminders?", "make it ten", "cancel the reminder about the agar".
+- **Puck learns from what you answer.** How strong you make things, what is right though it doesn't look it, and your hour for
+  reminders. When its questions are mostly for nothing, it stops asking them. It is all in one file of your notebook,
+  usual.md, to read and to change. Ask "What have you learned from me?"
+- **What you'll do later is offered as a reminder.** "I'll check the plates in three days", in a lab entry, gets "Shall I
+  remind you on Sunday at 9 AM to check the plates?"
+- **A long entry has a short version on top.** It is marked as Puck's, and your own words stay under it to the letter. A
+  number that doesn't stand in the entry never gets in: that line is your own sentence instead. "Summarize my last lab
+  entry" reads it out.
+- **You can have less of it.** "Stop asking me about my lab entries", "don't write anything on my lab entries", "stop
+  checking my lab entries", and "check my lab entries again".
+
+### Dashboard
+
+- **Puck's lines in the notebook stand apart from yours.** They can be taken off, and changing an entry changes your words
+  only.
+- **Your reminders are on the To-do page.** What Puck has learned from your entries is on the Memory page. Both can be taken
+  out there, and a reminder set.
+
+### Nightly report
+
+- **It counts how Puck's answers went over.** How often you had to correct it, ask again or cut it off, against the week
+  before, and what became of its own questions. So it shows, week by week, whether Puck gets better.
+
+### Watch app
+
+- **A reminder is called one.** It feels softer than a printer's alarm, and on a locked watch its words are neither shown nor
+  said.
+
+### Fixes
+
+- **"10 grams per liter, 5 grams of it" was read as 5 grams per liter.** The sums went wrong with it.
+- **Asked about last week, Puck was shown only the beginning of a long entry.** Where there is little room it reads the short
+  version, which has all of it.
+
 ## [1.31.4] — 2026-12-24
 
 "Go on" reads all the rest.

@@ -23,7 +23,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
-WATCH_APP = "1.8.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
+WATCH_APP = "1.9.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
 SENSORS = ("heart_rate", "steps", "moving", "on_wrist", "activity",

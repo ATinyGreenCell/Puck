@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import audio_archive, notebook, privlog, record, trace, training
+from . import audio_archive, notebook, privlog, record, trace, training, usual, which
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -2551,7 +2551,8 @@ def _journal_entries(since: datetime | None = None) -> list[tuple[datetime | Non
 # What an exchange can have put on a list of yours: what Puck took it for, the list, and the word in front of the day on
 # the line it wrote.
 _ON_A_LIST = {"todo_add": ("to-do", "todo.md", "added"), "wish_add": ("wish", "wishes.md", "wished"),
-              "routine_teach": ("routine", "routines.md", "taught")}
+              "routine_teach": ("routine", "routines.md", "taught"),
+              "reminder_set": ("reminder", "reminders.md", "set")}
 # ...and how the answer names each, with the way to take it out that there is.
 _STAYS = {
     "note": "It's still in your notebook, as the note you made. The dashboard's Notebook page can take it out.",
@@ -2564,6 +2565,9 @@ _STAYS = {
                        "can delete it for good.",
     "to-do": "It's still on your to-do list. To take it off, say \"remove\", what it is, and \"from my to-do list\".",
     "wish": "It's still on your wish list. To take it off, say \"take\", what it is, and \"off my wish list\".",
+    "reminder": "It's still among your reminders. To cancel it, say \"cancel the reminder\", and what it is about.",
+    "usual amount": "What I learned from it about how strong you make things is still in your notebook, in usual.md. To have it "
+                    "gone, say \"forget what you learned about\", and what it is.",
     "routine": "The routine you taught me is still there. To have it gone, say \"forget the\", its name, and "
                "\"routine\".",
 }
@@ -2602,6 +2606,7 @@ def _still_yours(gone: list[Exchange]) -> list[dict]:
             out.append(found)
     unsaved = [x for x in "\n".join(_lines_of(DATA_DIR / UNSAVED)).split("\n\n") if x[:3] != "## "]
     lists = {name: _lines_of(notebook.NOTEBOOK_DIR / name) for _, name, _ in _ON_A_LIST.values()}
+    learned = usual.known().lines
     pages: dict[date, tuple[Path, list, list]] = {}   # each day's page: its entries, and the earlier versions of some
     for e in gone:
         heard = {e.heard, *(w for p in e.parts for w in p.words())}
@@ -2633,12 +2638,16 @@ def _still_yours(gone: list[Exchange]) -> list[dict]:
             if any(_mostly_in(line.rpartition("(")[0], heard) for line in lists[name]
                    if any(f"({word} {day}" in line for day in days)) and kind in _asked_for(e):
                 there(what, notebook.NOTEBOOK_DIR / name)
+        if any(any(str(day) in x.days for day in days) and (_amount_from(x, heard) if dictated or "note" in _asked_for(e) else
+                                                            "entry_fix" in _asked_for(e) and x.value in " ".join(e.said)) for x in learned):
+            there("usual amount", usual.path())
         for day in days:
             if day not in pages:
                 page = notebook.day_of(day)
-                entries = [(x.partition("\n")[0], x.partition("\n")[2]) for x in
+                # (their words: what Puck put on top of them is not looked at, notebook.put_on_top)
+                entries = [(x.partition("\n")[0], notebook.parted(x.partition("\n")[2].strip())[1]) for x in
                            notebook._ENTRY.split("\n".join(_lines_of(page)))[1:]]
-                pages[day] = page, entries, [(v["heading"], v["text"]) for v in notebook.history(f"{day:%Y-%m-%d}")]
+                pages[day] = page, entries, [(v["heading"], notebook.parted(v["text"])[1]) for v in notebook.history(f"{day:%Y-%m-%d}")]
             p, entries, old = pages[day]
             begun = e.at.replace(second=0, microsecond=0)
             for heading, text in [*entries, *old]:
@@ -2650,6 +2659,12 @@ def _still_yours(gone: list[Exchange]) -> list[dict]:
                     elif not any(x["where"] == _shown(p) for x in out):
                         there("earlier version", notebook.NOTEBOOK_DIR / notebook.HISTORY / f"{day:%Y-%m-%d}")
     return out
+
+
+def _amount_from(line, heard: set[str]) -> bool:
+    """Was this line of usual.md learned from words of theirs in which that thing is named?"""
+    named = which.words(line.what) - {"stock"}
+    return bool(named) and any(named <= which.words(t) for t in heard)
 
 
 def _lines_of(p: Path) -> list[str]:
@@ -2869,10 +2884,10 @@ def _spoken(r: dict, stays: bool) -> str:
 BRAIN = {   # what Puck heard, worked out and learned; the rest of the data folder is settings, pairings, the keys of the
             # receipts and tombstones (no words in them), and notes on their way to the notebook
     "data": ["log", "rich", "record", "audio", "memory", "training", "wake-checks", "voices/others", "snapshots",
-             "review-flags",
+             "review-flags", "entry-checks.json",
              "body", "logs", "asr", "archive", "conversations.json", "protocol-runs.json", "voiceprint.json",
              "voiceprint_history.jsonl", "voiceprint.learned-*.json", "server.log"],
-    "notebook": ["memory.md", "memory-map.md", "puck-review", "puck-room", "puck-hearing"],
+    "notebook": ["memory.md", "memory-map.md", "usual.md", "puck-review", "puck-room", "puck-hearing"],
 }
 
 

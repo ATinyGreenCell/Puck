@@ -23,6 +23,7 @@ import aiohttp
 from aiohttp.http_exceptions import LineTooLong
 
 from . import beside, boxcheck, modelapi, commands, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing, trace
+from . import talking
 from .brain import Conversation, pop_speech_chunks, text_of, without_theirs
 from .personality import DEFAULT_MANNER
 from .config import Settings
@@ -332,6 +333,7 @@ NUM_PREDICT = 200
 # sends a word was waited for for ever (the read timeout only counts silence). Thinking hard takes up to THINK_S.
 ANSWER_S = 180.0
 LONG_ANSWER_S = 600.0
+ASIDE_S = 60.0           # a question on the side (listed) is given up after this long: its answer is a list of a few lines
 USAGE_WAIT_S = 0.5       # for an OpenAI-style server's count of what it read, sent after its last piece (if at all)
 
 # Strengths Puck will not say from its own memory: these go into a flask. Measured on 24 bench
@@ -1107,6 +1109,7 @@ class TiinyBrain:
         self._read: tuple[float, list[dict]] = (float("-inf"), [])  # what it last read ahead, and when
         self._reading: asyncio.Task | None = None       # reading ahead now...
         self._read_next: Conversation | None = None     # ...and for which conversation again after that
+        self._aside: asyncio.Task | None = None         # something asked on the side (listed): it gives way to them
         log.info("Tiiny brain: %s via %s (web lookups %s, their own notes %s)", self.model, self.url,
                  "on" if web else "off", "on" if own else "off")
 
@@ -1193,6 +1196,7 @@ class TiinyBrain:
     async def close(self) -> None:
         if self._reading is not None:
             self._reading.cancel()
+        self._them_first()
         await self.box.stop()   # a 40 GB load in flight: cancelled, not abandoned to a closed session
         if self._http is not None and not self._http.closed:
             await self._http.close()
@@ -1212,6 +1216,7 @@ class TiinyBrain:
     async def _stream(self, messages: list[dict], think: bool = False, most: int = NUM_PREDICT) -> AsyncIterator[tuple[str, str]]:
         """("text", piece)... then ("done", reason): "stop" if the model finished, "length" if it
         hit `most`, "cut" if the stream ended without saying it was done. think: ("thought", piece) first."""
+        self._them_first()
         self._read = (float("-inf"), [])   # whatever was read ahead may be gone after this one
         body = self.api.body(messages, stream=True, think=think, most=most, temperature=0.3)
         # (reading 13,000 tokens takes longer than the silence that normally means a busy box; and either way an answer
@@ -1305,6 +1310,7 @@ class TiinyBrain:
         """One question for the model on a skill's behalf (skills.Ask.think): not streamed, and not part of the
         conversation. The box keeps one prompt read and this replaces it, so the session has the conversation read
         ahead again afterwards (session._read_ahead_after)."""
+        self._them_first()
         body = self.api.body([{"role": "system", "content": system}, {"role": "user", "content": question}],
                              stream=False, think=False, most=most, temperature=0.2)
         self._read = (float("-inf"), [])
@@ -1323,11 +1329,52 @@ class TiinyBrain:
                   seconds=round(time.monotonic() - t0, 2))
         return _strip_think(content or "").strip()
 
+    async def listed(self, system: str, question: str, schema: dict, *, most: int, for_them: bool = False) -> dict | None:
+        """A question on the side, about something they have written down (entries.py), answered in the form of `schema`.
+        Nobody waits for this answer, and the box writes one at a time: whatever they ask Puck meanwhile stops it
+        (talking.GaveWay), and it is asked another time. for_them: they do wait for this one, and it goes before the others.
+        None when what came back isn't of that form."""
+        if for_them:
+            self._them_first()
+        elif self._aside is not None and not self._aside.done():
+            raise talking.GaveWay("something else is being asked on the side")
+        self._aside = mine = asyncio.create_task(self._ask_aside(system, question, schema, most))
+        try:
+            return await mine
+        except asyncio.CancelledError:
+            if (me := asyncio.current_task()) is not None and me.cancelling():
+                raise
+            raise talking.GaveWay("they asked something") from None
+
+    def _them_first(self) -> None:
+        if self._aside is not None and not self._aside.done():
+            self._aside.cancel()   # (which closes the request, and that stops the box)
+
+    async def _ask_aside(self, system: str, question: str, schema: dict, most: int) -> dict | None:
+        body = self.api.body([{"role": "system", "content": system}, {"role": "user", "content": question}],
+                             stream=True, think=False, most=most, temperature=0, schema=schema)
+        self._read = (float("-inf"), [])
+        t0, written = time.monotonic(), []
+        pieces = self._stream_from_box(body, {"timeout": aiohttp.ClientTimeout(total=ASIDE_S, sock_connect=3, sock_read=30)}, False, {})
+        try:
+            async for kind, piece in pieces:
+                if kind == "text":
+                    written.append(piece)
+        finally:
+            await pieces.aclose()
+        log.info("asked on the side: %d characters in %.1fs", len("".join(written)), time.monotonic() - t0)
+        try:
+            got = json.loads("".join(written))
+        except ValueError:   # (cut off at `most`, mostly)
+            return None
+        return got if isinstance(got, dict) else None
+
     async def _extract(self, tool: str, user_text: str, history: list[dict]) -> dict | None:
         """Ask the model to fill in one calculator's inputs (JSON-schema output, no free math).
 
         Returns the arguments, or None when the question isn't that calculation or lacks a number.
         """
+        self._them_first()
         params = next(s["function"]["parameters"] for s in labcalc.SCHEMAS if s["function"]["name"] == tool)
         schema = {
             "type": "object",

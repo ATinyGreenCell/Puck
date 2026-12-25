@@ -391,11 +391,14 @@ class Reset(World):
     def test_brain_keeps_the_notebook_and_settings_and_nothing_else_of_what_was_heard(self):
         (self.data / "devices.json").write_text("{}")
         (self.data / "voiceprint.json").write_text("{\"me\": [1, 2]}")
+        (self.data / "entry-checks.json").write_text("{\"entries\": [], \"answers\": []}")
+        (self.notes / "usual.md").write_text("- MS salts: 4.26 grams per liter (2026-12-20)\n")
         r = forget.reset("brain", journal=False)
         self.assertEqual(r["verdict"], "gone", r["left_behind"])
         self.assertIn("data/devices.json", r["kept"])
         self.assertIn("notebook/2026/2026-12-20.md", r["kept"])
-        for gone in ("data/conversations.json", "data/voiceprint.json", "notebook/puck-review/2026-12-20.md"):
+        for gone in ("data/conversations.json", "data/voiceprint.json", "notebook/puck-review/2026-12-20.md", "data/entry-checks.json",
+                     "notebook/usual.md"):
             self.assertNotIn(gone, r["kept"])
         self.assertFalse((self.data / "audio").exists())
         self.assertNotIn(A_HEARD.encode(), self.everything())

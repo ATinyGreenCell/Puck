@@ -66,8 +66,8 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
                 val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1, val alertsStill: List<Int>? = null)
     /** Something Puck has to say unasked (a printer that needs you: the server's machines/alerts.py). [atS]: when the
      *  server made it (seconds since 1970; 0: not said). [kept]: by a server that keeps it for as long as it is so, and says
-     *  so ("alerts_still"). */
-    class Note(val id: Int, val text: String, val atS: Long = 0, val kept: Boolean = false)
+     *  so ("alerts_still"). [reminder]: one they asked for ("remind me on Friday to ..."), not a printer. */
+    class Note(val id: Int, val text: String, val atS: Long = 0, val kept: Boolean = false, val reminder: Boolean = false)
     class NotPaired : IOException("not paired with the server")
 
     /** The code to approve with tools/puck-net pair; "" when there is nothing to approve. */
@@ -175,7 +175,7 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
             val o = given?.optJSONObject(i) ?: return@mapNotNull null
             val id = o.optInt("id", -1)
             val text = o.optString("text").trim().take(400)
-            if (id > 0 && text.isNotEmpty()) Note(id, text, o.optLong("at", 0), kept = still != null) else null
+            if (id > 0 && text.isNotEmpty()) Note(id, text, o.optLong("at", 0), kept = still != null, reminder = o.optString("kind") == "reminder") else null
         }.take(5)
         val every = json.optInt("alerts_every", -1)
         if (!url.startsWith(scheme)) throw IOException("a voice channel of the wrong kind")

@@ -571,7 +571,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             synchronized(turn) {   // hushed until here: no microphone. From here: hush() turns it off.
                 if (closed || !job.isActive) throw CancellationException("not any more")
                 if (alert == null) startMic(connected) else {
-                    _said.value = ALERT_COMING
+                    _said.value = if (PrinterAlert.reminders(context, alert)) REMINDER_COMING else ALERT_COMING
                     if (mayListen()) declare(true)   // (not on yet: only so that it may come on, with the wrist lowered by then)
                 }
             }
@@ -1674,6 +1674,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         /** On the screen while a conversation opened for a printer alert is on its way: not "Go ahead", which it would
          *  say there, with no microphone on to go ahead into. */
         const val ALERT_COMING = "A printer alert"
+        const val REMINDER_COMING = "A reminder"
         /** "Colony Cracking step 2": what the server calls it too, cut to 32 letters without losing the number. */
         fun stepLabel(title: String, step: Int): String = " step $step".let { title.take(32 - it.length).trim() + it }
 

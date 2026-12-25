@@ -6,12 +6,15 @@ public class Notification {
     public boolean autoCancel, onlyAlertOnce; public long timeoutAfter, when; public int icon;
     public String group; public int groupAlert;   // (in a group whose summary alone may sound: this one doesn't)
     public static final int GROUP_ALERT_SUMMARY = 1;
-    public static final String CATEGORY_ALARM = "alarm";
+    public static final String CATEGORY_ALARM = "alarm", CATEGORY_REMINDER = "reminder";
+    public static final int VISIBILITY_PRIVATE = 0; public String channel; public int visibility = 1; public Notification publicVersion;
     public static class Style {}
     public static class BigTextStyle extends Style { CharSequence big; public BigTextStyle() {} public BigTextStyle bigText(CharSequence t) { big = t; return this; } }
     public static class Builder {
         private final Notification n = new Notification();
-        public Builder(android.content.Context c, String channel) {}
+        public Builder(android.content.Context c, String channel) { n.channel = channel; }
+        public Builder setVisibility(int v) { n.visibility = v; return this; }
+        public Builder setPublicVersion(Notification p) { n.publicVersion = p; return this; }
         public Builder setSmallIcon(int i) { n.icon = i; return this; }
         public Builder setContentTitle(CharSequence t) { n.title = t; return this; }
         public Builder setContentText(CharSequence t) { n.text = t; return this; }

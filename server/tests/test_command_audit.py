@@ -138,7 +138,7 @@ class Durations(unittest.TestCase):
 
     def test_too_long_and_clock_times_are_refused(self):
         self.assertEqual(kind("set a timer for 48 hours"), "timer_too_long")
-        self.assertEqual(kind("Remind me to flip the plates at 3 PM"), "timer_clock")
+        self.assertEqual(kind("Remind me to flip the plates at 3 PM"), "reminder_set")   # (reminders.py, 2026-12-24)
         self.assertEqual(kind("Wake me up at 6"), "timer_clock")
 
     def test_labels(self):

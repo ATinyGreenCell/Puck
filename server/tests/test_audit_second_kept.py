@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from puck_server import (bigread, commands, dictation, forget, memory, notebook, own, privlog, review, session, todo,
-                         trace)
+                         trace, usual)
 from puck_server.fixes import _night
 from puck_server.text import speakable
 import quick
@@ -138,6 +138,19 @@ class WhatItWroteDownIsNamed(Heard):
         notebook.add_entry(" ".join(goes), self.after(0))
         for turn in turns:
             self.assertEqual([x["as"] for x in self.deleted(turn)["still_yours"]], ["lab entry"], turn)
+
+    def test_with_puck_s_lines_on_top_and_what_it_learned_from_it(self):
+        """(entries.py: a short version above their words, and usual.md)"""
+        said = "I used MS salts at 4.26 grams per liter in one liter and weighed 4.26 grams of them."
+        turn = self.dictate(self.after(0), said, "End entry.")
+        page = notebook.add_entry(said, self.after(0))
+        (e,) = notebook.read_day(page)[1]
+        notebook.put_on_top(page, 0, e.sha, f"> {notebook.IN_SHORT} Medium\n> - Something else altogether, in other words than theirs")
+        usual.learn("MS salts", "4.26 grams per liter", self.after(0).date())
+        usual.learn("agarose", "1 percent", self.after(0).date())
+        r = self.deleted(turn)
+        self.assertEqual([x["as"] for x in r["still_yours"]], ["usual amount", "lab entry"])
+        self.assertIn('say "forget what you learned about", and what it is.', forget._STAYS["usual amount"])
 
     def test_but_not_what_else_was_noted_in_that_minute(self):
         self.asks("Note that the shaker is broken again.")

@@ -118,12 +118,13 @@ class WayTest {
         assertEquals(-1, plain.alertsEvery)
         assertNull(plain.alertsStill)
         assertTrue("alerts" !in funnel.takeRequest().body.readUtf8())
-        val given = (1..7).joinToString(",") { """{"id": $it, "text": "The Prusa needs you ($it)."}""" }
+        val given = (1..7).joinToString(",") { """{"id": $it, "kind": "${if (it == 2) "reminder" else "attention"}", "text": "The Prusa needs you ($it)."}""" }
         funnel.enqueue(MockResponse().setBody(awayReply.dropLast(1) +
             """, "alerts": [$given, {"id": 0, "text": "no id"}, {"id": 9, "text": " "}], "alerts_every": 20}"""))
         val asked = check.away(http, alerts = true)
         assertTrue(org.json.JSONObject(funnel.takeRequest().body.readUtf8()).getBoolean("alerts"))
         assertEquals(listOf(1, 2, 3, 4, 5), asked.alerts.map { it.id })
+        assertEquals("(one they asked for)", listOf(2), asked.alerts.filter { it.reminder }.map { it.id })
         assertEquals("The Prusa needs you (1).", asked.alerts[0].text)
         assertEquals(20, asked.alertsEvery)
     }

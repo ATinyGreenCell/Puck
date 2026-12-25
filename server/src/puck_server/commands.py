@@ -32,17 +32,18 @@ class Command:
     # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_leave |
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
-    # forget | forget_last | about
+    # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py)
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
     every: bool = False  # timer_cancel: all of them
-    place: str = ""     # time / date: "France" when they asked about somewhere else
+    place: str = ""     # time / date: "France" when they asked about somewhere else; reminder_*: "on Friday at nine"
     text: str = ""      # note / dictate: what to write; timer_ask: the question to ask; lookup: what to search
     then: "Command | None" = None  # a second command said in the same breath
     level: float = 0    # volume: percent; mic_gain: dB (a change of one step is +1 or -1)
     change: bool = False  # level is how much to change by, not what to set
-    called: str = ""    # machine_act: what they call what is put in it ("sample 2")
+    called: str = ""    # machine_act: what they call what is put in it ("sample 2"); reminder_set: "to", "that", "about";
+    #                     timer_ask: all of what they want to be reminded of, which may turn out to be for another day
 
 
 # ---- durations -------------------------------------------------------------------------------
@@ -536,6 +537,12 @@ _NOTE_READ = re.compile(r"\b(?:read|what(?:'s| is| was))\b.*\b(?:last|latest|pre
                         r"(?:note|entry|notebook entry|lab entry)\b|\bread (?:me )?(?:back )?(?:my |the )?"
                         r"(?:last |latest )?(?:note|entry)\b")
 
+# The lines Puck put on top of it (entries.py): "Read me the short version of my last note.", "Summarize my last entry."
+_LAST_ENTRY = r"(?:my |the |that )?(?:last |latest |most recent )?(?:lab |notebook )?(?:note|entry)"
+_NOTE_SHORT = re.compile(rf"\b(?:short|shorter|tidy|tidied(?: up)?|clean) version (?:of|on|for) {_LAST_ENTRY}\b|"
+                         rf"^(?:{_ASK})?(?:summari[sz]e|sum up|recap|(?:give|read|tell) me (?:a |the )?(?:summary|gist|short form) of) "
+                         r"(?:my |the |that )?(?:last|latest|most recent) (?:lab |notebook )?(?:note|entry)$")
+
 # Training mode and noise capture change what the mic is used for: only explicit requests, at the
 # start of what was said ("I have a training session at 3" is not one).
 _TRAINING = re.compile(r"^(?:(?:start|enter|begin|turn on|switch to|go (?:in)?to|open|activate) (?:the )?)?"
@@ -711,6 +718,8 @@ def parse_note(text: str) -> Command | None:
         if not re.search(r"[A-Za-z0-9]", first):
             return Command("note_start")
         return Command("note_start", text=first[0].upper() + first[1:])
+    if _NOTE_SHORT.search(t):
+        return Command("note_read", label="short")
     if _NOTE_READ.search(t):
         return Command("note_read")
     if (m := _NOTE_CLAUSE.match(text.strip())) is not None and not text.rstrip().endswith("?"):
@@ -778,6 +787,11 @@ def _canonical_label(label: str) -> str:
     if len(durs) == 1 and not _strip_durations(label).replace("long", "").strip():
         return duration_label(durs[0].seconds)
     return label
+
+
+def timer_name(said: str) -> str:
+    """What a timer is called that they name so ("the five minute one", "to flip the gel")."""
+    return _canonical_label(_label(_clean(said)))
 
 
 def _label_before_timer(text: str) -> str:
@@ -1194,6 +1208,9 @@ def _either(m: re.Match) -> Command:
                                      f"{say_duration(round(float(m['b']) * unit))}?")
 
 
+IN_HOW_LONG = "In how long?"   # ("Remind me to order tips.": said as "When?", for a day will do as well)
+
+
 def _parse_set(s: str) -> Command | None:
     s = _LISTED.sub(lambda m: str(_SMALL[m[0]]), s)
     i, m = next(((n, m) for n, form in enumerate(_SET_FORMS) if (m := form.match(s))), (-1, None))
@@ -1247,7 +1264,7 @@ def _parse_set(s: str) -> Command | None:
         if i == _REMIND_FORM:
             rm = re.search(r"\bme to (?P<l>.+)$", s)
             label = _label(rm["l"]) if rm else ""
-            return Command("timer_ask", label=label, text="In how long?")
+            return Command("timer_ask", label=label, text=IN_HOW_LONG)
         if _SO_MANY.search(s):
             return Command("timer_multi")
         return Command("timer_ask", label=label)  # "For how long?"
@@ -3565,7 +3582,7 @@ def is_bed_clear(text: str) -> bool:
 # Acts that are hard to take back, or that a machine does: for these "okay" is what people say while they think, or to
 # someone else, and Puck asks once more.
 _TAKES_A_CLEAR_YES = frozenset({"machine_print_go", "machine_act", "unremember", "forget_last", "skill_approve",
-                                "skill_decline", "fix_undo", "fix_decline"})
+                                "skill_decline", "fix_undo", "fix_decline", "reminder_cancel"})
 _A_MOMENT = r"(?:a|1|another|half a|a few|a couple of) (?:more )?(?:second|sec|moment|minute|min|tick)s?"
 _A_WHILE = (rf"(?:{_A_MOMENT}|(?:an?|\d{{1,3}}|another|half an?|a few|a couple of) (?:more )?"
             r"(?:second|minute|min|bit|while|hour)s?)")
@@ -3963,6 +3980,9 @@ def parse(text: str) -> Command | None:
     """A command in what was said, or None for anything the model should answer. Several, asked for in one breath, come
     one behind the other (Command.then), in the order they were said."""
     text = sane(text)
+    from . import reminders   # (it makes its commands with this module)
+    if (cmd := reminders.told_behind(text)) is not None:   # ("I need to order agar tomorrow. Remind me at nine.")
+        return cmd
     if len(text) <= LONGEST_COMMAND and (several := in_one_breath(text)) is not None:
         if several == Command("stop") and (cmd := parse_machine(text)) is not None:
             return cmd   # ("No, stop!", with a print on its way to the printer: the print, not a ringing timer)
@@ -4121,21 +4141,24 @@ def points_behind(question: str) -> str:
     return cmd.kind if cmd is not None else ""
 
 
-_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "protocol_ask", "machine_print")   # (one at a time, and last)
+_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "protocol_ask", "machine_print")   # (one at a time, and last)
 # Of Puck itself, in a line or two. (Behind a question for the model they are the model's too: "What's EDTA? Who are
 # you?")
 _OF_ITSELF = frozenset({"about", "about_net", "about_firmware", "abilities", "health", "wifi", "memory", "noise",
                         "speech_level", "voice_ask", "voice_list", "persona_ask", "volume_ask", "mic_gain_ask",
                         "note_read", "remembered", "whats_new"})
 _ONLY_TOLD = _OF_ITSELF | {"time", "date", "battery", "weather", "location", "sensor", "sensors", "timer_query",
-                           "todo_read", "machine_status", "machine_all"}
+                           "todo_read", "reminder_list", "machine_status", "machine_all"}
 # What can be done behind something else. The rest (a search, a protocol, a new voice) takes a turn of its own.
 _CAN_FOLLOW = _ONLY_TOLD | {*POINTS, "note_delete",
     "timer_set", "timer_cancel", "timer_extend", "timer_clock", "timer_too_long", "note", "remember", "unremember",
-    "todo_add", "todo_done", "todo_remove", "flashlight", "screen_mode", "screen_brightness", "volume", "machine_act"}
+    "todo_add", "todo_done", "todo_remove", "reminder_set", "reminder_cancel", "reminder_move", "reminder_once",
+    "entry_fix", "entry_right", "entry_later", "entry_back", "entry_checks", "usual_forget",
+    "flashlight", "screen_mode", "screen_brightness", "volume", "machine_act"}
 # ...and of these, what asks nothing back, nor offers anything, and what asks before it does anything (behind_a_yes)
-_DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo_done", "todo_remove"} | {"not_done"}
-_ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "protocol_ask")
+_DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo_done", "todo_remove", "reminder_cancel",
+                               "reminder_move"} | {"not_done"}
+_ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "protocol_ask")
 _RUNS_ON = ("note", "todo_add", "remember")   # ("note that X and Y": Y is the note's too, unless it's plainly an order)
 _SEARCHES = ("lookup", "lookup_own", "think", "paper")
 _ALL_OF_IT = ("routine_", "wish_", "note_start", "note_go_on", "fix_", "skill_", "training_sample")   # (to the end)
@@ -4162,7 +4185,7 @@ _BEGINS = (r"(?:set|start|make|put|cancel|stop|delete|remove|clear|kill|turn|swi
            r"(?:an?|another|one) [\w' .-]{0,30}?(?:timer|alarm))\b")
 _SO_LONG = (rf"(?:\d+|{_NUMBER_WORDS})[ -](?:[\w'-]+ ){{0,4}}?(?:hour|minute|second)s?[ -](?:[\w'-]+ ){{0,2}}?"
             r"(?:timer|alarm)\b")   # ("The gel's loaded. Twenty minute timer.")
-_PLAIN_ORDER = (r"(?:please )?(?:(?:make a )?note that|remember that|remind me (?:to|in)|"
+_PLAIN_ORDER = (r"(?:please )?(?:(?:make a )?note that|remember that|remind me (?:to|in|on|at|tomorrow|next)|"
                 r"(?:set|start) (?:an?|another|the) (?:[\w'.-]+ ){0,5}?(?:timer|alarm)|"
                 r"(?:add|put) (?:[\w'-]+ ){1,6}?(?:to|on) my (?:to[- ]?do )?list|"
                 r"cancel (?:the|my|that|all) (?:[\w'-]+ ){0,4}?(?:timers?|alarms?)|"
@@ -4300,7 +4323,8 @@ _SOMEBODY_DID = re.compile(r"\b(?:i|we|you|they|he|she)\b(?!(?:'m|'re| am| are)\
                            r"should|must|has to|needs to|is going to)\b", re.I)
 _SOMEBODY_SHOULD = re.compile(_WHO + r"(?:'ll| (?:should|must|will|would|can|could|may|might|shall))\b|"
                               r"\b(?:needs?|wants?|have|has|had|going|"
-                              r"about|supposed|remember|forget|forgot|try|trying|us|you|me|them|him|her) to \w", re.I)
+                              r"about|supposed|remember|forget|forgot|try|trying|us|you|(?<!remind )me|them|him|her) to \w",
+                              re.I)
 
 
 _HOLD_ON = re.compile(r"\W*(?:(?:no|oh|ok|okay|so|um+|uh+|and|but|puck)\W+)*(?:wait|hold on|hang on)(?: (?:a|one|just a) "
@@ -4311,11 +4335,11 @@ def _is_an_order(cmd: Command | None, words: str) -> bool:
     """Is this surely asked of Puck, wherever it stands: a timer by that name, "note that", the list, the flashlight?"""
     if cmd is None:
         return False
-    if cmd.kind.startswith("timer_"):
+    if cmd.kind.startswith(("timer_", "reminder_")):
         return re.search(rf"\b{_TIMER_NOUN}\b|\b{_TELL_ME} me\b", words, re.I) is not None
     if cmd.kind == "note":
         return re.search(r"\b(?:notes?|write|jot|log|record)\b.{0,16}?(?:\bthat\b|:)", words, re.I) is not None
-    if cmd.kind in _ONLY_TOLD:
+    if cmd.kind in _ONLY_TOLD:   # (a question, wherever it stands)
         return words.rstrip().endswith("?")
     if cmd.kind.startswith("todo_"):
         return not re.match(r"(?:it|that|this|them|those)\b", cmd.text, re.I)
@@ -4422,7 +4446,7 @@ def _one_of_two(a: Command, b: Command, both: Command | None, words: str) -> Com
         return None   # ("Set a 5 and a 10 minute timer")
     asked, known = (a, b) if a.kind == "timer_ask" else (b, a)
     again = asked.label.lower() == known.label.lower() or asked is a and not asked.label
-    return known if again and (asked.text in ("", "In how long?") or
+    return known if again and (asked.text in ("", IN_HOW_LONG) or
                                re.search(rf"\b{say_duration(known.seconds)}\b", asked.text)) else None
 
 
@@ -4542,7 +4566,7 @@ def in_one_breath(text: str, first=None) -> Command | None:
                 left_out, twice, skipped, at, cmd = left_out or order is None, True, False, starts[n], order
                 continue
         if seam["bare"] is not None and cmd == Command("timer_set", seconds=cmd.seconds) and order is not None and \
-                order.text == "In how long?":
+                order.text == IN_HOW_LONG:
             cmd, twice = replace(cmd, label=order.label), True   # ("... for five minutes remind me to flip the gel")
             continue
         if cmd is not None and order is not None and not _ONE_MORE.search(piece) and \
@@ -4612,7 +4636,8 @@ def in_one_breath(text: str, first=None) -> Command | None:
                 return order   # ("The gel is running. Open the miniprep protocol.", "That's enough, stop.")
         elif both is None or both.kind != cmd.kind or cmd.kind not in _RUNS_ON and not (
                 # (what a timer is for ends with the sentence, and a question is no part of it)
-                cmd.kind.startswith("timer_") and cmd.label and re.search(r"\bto (?!\d)\w", before) and not (
+                (cmd.kind.startswith("timer_") and cmd.label or cmd.kind in ("reminder_set", "reminder_ask") and cmd.text) and
+                re.search(r"\bto (?!\d)\w", before) and not (
                     seam["mark"] or piece.rstrip().endswith("?") and _QUESTION_START.match(_clean(piece)))):
             if order is not None and order.kind != "stop" and \
                     (seam["thought"] or seam["bare"] is not None or
@@ -4734,6 +4759,21 @@ def parse_machine(text: str) -> Command | None:
     return machines.parse(text)
 
 
+def parse_reminder(text: str) -> Command | None:
+    """A reminder for a day or a time of day, or about those there are (reminders.py): Command("reminder_set"),
+    Command("reminder_ask"), Command("reminder_list"), Command("reminder_cancel"), Command("reminder_move"),
+    Command("reminder_again"), Command("reminder_once")."""
+    from . import reminders   # (it makes its commands with this module)
+    return reminders.parse(text)
+
+
+def parse_usual(text: str) -> Command | None:
+    """What Puck has learned they usually do, and whether it checks their lab entries (usual.py): Command("usual_list"),
+    Command("usual_forget"), Command("entry_checks")."""
+    from . import usual
+    return usual.parse(text)
+
+
 def parse_routine(text: str) -> Command | None:
     """Teaching, listing or forgetting a routine (routines.py): Command("routine_teach"), Command("routine_list"),
     Command("routine_forget")."""
@@ -4757,13 +4797,17 @@ def parse_fix(text: str) -> Command | None:
 
 
 def _parse_whole(text: str) -> Command | None:
-    cmd = parse_forget_last(text) or parse_fix(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
+    cmd = parse_forget_last(text) or parse_fix(text) or parse_reminder(text) or parse_usual(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
         or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
         or parse_personality(text) \
         or parse_sound(text) \
         or parse_screen(text) or parse_protocol(text) or parse_hearing(text) \
         or _put_right(text) or _parse(_clean(text)) \
         or (Command("repeat") if is_repeat(text) else None) or parse_forget_last(text, maybe=True)
+    if cmd is not None and (cmd.kind == "timer_ask" and cmd.text == IN_HOW_LONG or cmd.kind == "timer_clock"):
+        from . import reminders   # (the answer may be a day: then all of what it is for goes on that list)
+        if cmd.kind == "timer_ask" or reminders.task(text):   # ("Remind me to store the plates at four.": degrees, or o'clock?)
+            cmd = Command("timer_ask", label=cmd.label, text=IN_HOW_LONG, called=reminders.task(text))
     return _fix_case(cmd, text) if cmd is not None else None
 
 

@@ -63,6 +63,7 @@ p { margin: 6px 0; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 14px; }
 .kv > :nth-child(odd) { color: var(--dim); }
 .split { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.split.wraps > .grow { min-width: min(240px, 100%); }
 .split .grow { flex: 1; }
 
 /* ── chips: a glowing dot and a word ── */
@@ -148,6 +149,8 @@ label.field { display: block; font-size: 13px; color: var(--dim); margin: 10px 0
 .entry { padding: 12px 0; border-bottom: 1px dashed rgba(94, 242, 214, .12); }
 .entry:last-child { border-bottom: 0; }
 .entry .when { color: var(--amber); font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+.bypuck { margin: 4px 0 10px; padding: 6px 0 6px 14px; border-left: 2px dotted var(--teal); }
+.bypuck ul { margin: 4px 0; padding-left: 18px; } .bypuck li::marker { color: var(--teal); }
 .entry .tools { display: flex; gap: 6px; margin-top: 6px; opacity: .55; transition: opacity .15s; }
 .entry:hover .tools, .entry:focus-within .tools { opacity: 1; }
 .md h1, .md h2, .md h3 { margin: 12px 0 6px; } .md ul { margin: 4px 0; padding-left: 20px; }
