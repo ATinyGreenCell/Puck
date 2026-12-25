@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import quick  # noqa: E402
 import test_session  # noqa: E402,F401  (sets the archive and the lab-entry files aside before anything runs)
 import quick
-from puck_server import commands, entrycheck  # noqa: E402
+from puck_server import commands, entrycheck, wishes  # noqa: E402
 from puck_server import session as session_mod  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 from test_session import FakeCtx, FakeWS  # noqa: E402
@@ -336,7 +336,7 @@ class WhatPuckHasAsked(Talk):
         setattr(self.s, name, {"_meant": (guess, at, "louder"), "_timer_ask": ("gel", at), "_which_ask": (which, at),
                                "_remind_ask": (commands.Command("reminder_ask", text="order agar"), "when", at),
                                "_entry_ask": (None, SALTS, "", at), "_protocol_suggested": ("Miniprep", at),
-                               "_bug_ask": (None, at)}.get(name, at))
+                               "_bug_ask": (None, at), "_wish_ask": (wishes.Wish("read the plate reader"), at)}.get(name, at))
         if name == "_protocol_suggested":
             self.s._protocol_suggested_turn = self.s._turn_no
 

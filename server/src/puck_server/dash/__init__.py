@@ -1151,7 +1151,7 @@ async def routines_list(request, who):
 @route("GET", "/api/v1/wishes", "Your wish list (\"I wish you could ...\") and what became of each wish.")
 async def wishes_list(request, who):
     def make() -> list[dict]:
-        return [{"text": w.text, "wished": w.wished, "done": w.done, "draft": w.draft,
+        return [{"text": w.text, "wished": w.wished, "done": w.done, "draft": w.draft, "question": w.question,
                  "notes": [{"what": n.what, "day": n.day, "rest": n.rest} for n in w.notes]} for w in wishes.read()]
     return {"wishes": await asyncio.to_thread(make)}
 

@@ -1253,6 +1253,7 @@ function puckView(main) {
     h('p', { class: 'empty', text: 'None yet: say "when I say X, …".' }))).catch((e) => fail(routinesCard, e));
   get('/api/v1/wishes').then((r) => fill(wishesCard, h('h2', { text: 'Wish list' }), r.wishes.length ? r.wishes.map((w) => h('div', { class: `row dot${w.done ? ' off' : w.draft ? ' warn' : ''}` }, h('div', { class: 'grow' },
     w.text, h('div', { class: 'tiny dim', text: [w.wished ? `wished ${w.wished}` : null, w.done ? 'granted' : null, w.draft ? `drafted as ${w.draft}` : null].filter(Boolean).join(' · ') }),
+    w.question ? h('div', { class: 'small', text: `Puck needs to know: ${w.question} Ask it “What's waiting for me?”, and answer.` }) : null,
     w.notes.length ? h('details', { class: 'tiny' }, h('summary', { text: `${w.notes.length} note${w.notes.length > 1 ? 's' : ''}` }), w.notes.map((n) => h('div', { class: 'dim', text: `${n.what} ${n.day}: ${n.rest}` }))) : null))) :
     h('p', { class: 'empty', text: 'None yet: say "I wish you could …".' }))).catch((e) => fail(wishesCard, e));
 }

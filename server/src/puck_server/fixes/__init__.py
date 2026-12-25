@@ -50,6 +50,7 @@ MOST_STARTS = 2                          # starts with a fix in that may fail be
 ID = re.compile(r"\d{8}-\d{4}-[a-z0-9]{1,8}")
 PATTERN = re.compile(r"_[A-Z][A-Z0-9_]{0,60}")
 KIND = re.compile(r"[a-z][a-z0-9_]{0,40}")
+NO_NEED = "Puck understands it without it by now"   # why a fix is over: nothing is left to check (to_check_again)
 SAME_AS = "_SAME_AS"                 # no pattern: the list of what means the same as a sentence Puck understands (Fix.like)
 LEARNED_MARK = "# learned: fix "     # ends each line a fix adds to commands.py
 CASE_MARK = "# fix "                 # ends each line a fix adds to tests/test_learned.py
@@ -341,7 +342,7 @@ def to_check_again(root: Path | None = None) -> list[Fix]:
     if active() is not None:
         return []   # (one is on its way in, or out: the code isn't yet what it will be)
     out = {(_key(f.heard), f.meant): f for f in all_fixes() if f.alternative and (
-        for_heard(f.heard, f.meant) is None if f.state == "stale" else f.state == "drafted" and outdated(f, root))}
+        for_heard(f.heard, f.meant) is None and f.why != NO_NEED if f.state == "stale" else f.state == "drafted" and outdated(f, root))}
     return sorted(out.values(), key=lambda f: f.state != "stale")
 
 

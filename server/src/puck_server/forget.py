@@ -2671,6 +2671,9 @@ def _still_yours(gone: list[Exchange]) -> list[dict]:
         # (what Puck should have done instead, as they told it, stands under the bug it was about: bugs.py)
         if any(_mostly_in(line.partition(": ")[2], heard) for line in lists["bugs.md"] if any(f"- Should {day}: " in line for day in days)):
             there("bug", notebook.NOTEBOOK_DIR / "bugs.md")
+        # (and what they answered about a wish stands under the wish: wishes.py)
+        if any(_mostly_in(line.partition(": ")[2], heard) for line in lists["wishes.md"] if any(f"- Answered {day}: " in line for day in days)):
+            there("wish", notebook.NOTEBOOK_DIR / "wishes.md")
         if any(any(str(day) in x.days for day in days) and (_amount_from(x, heard) if dictated or "note" in _asked_for(e) else
                                                             "entry_fix" in _asked_for(e) and x.value in " ".join(e.said)) for x in learned):
             there("usual amount", usual.path())

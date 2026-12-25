@@ -5,7 +5,8 @@
     # Wish list
 
     - [ ] read the plate reader (wished 2026-12-20)
-        - Asked 2026-12-21: How does the plate reader connect: USB, or the network? And which model is it?
+        - Asked 2026-12-21: How does the plate reader connect: USB, or the network?
+        - Answered 2026-12-21: over USB
     - [ ] flip a coin for me (wished 2026-12-20)
         - Drafted 2026-12-21: the skill flip_a_coin, waiting for you (tools/puck skills show flip_a_coin)
 
@@ -19,6 +20,11 @@ have read it and approved it (tools/puck skills show NAME, then approve NAME). A
 know -- how the plate reader connects -- gets a question instead, and one that can't be a skill gets the reason.
 Each is a line under the wish, written by Puck; the next night tries again only what failed.
 
+The question is put to you: once, after an answer of Puck's the day after (untold), and whenever you ask what is waiting
+or what is on the list. What you say to it goes under the wish, and that night's draft goes by it (AboutWishes). It had only
+stood in the file: Puck said that nothing was waiting for you, and the wish made again with the answer in it, which was the
+way to give one, went on the list as a second wish (2026-12-25).
+
 The file is yours: edit it, tick a wish off, delete it. Like your notes and your to-do list it is your notebook's,
 so deleting what was said (forget.py) leaves it, and says it was kept.
 """
@@ -26,16 +32,18 @@ so deleting what was said (forget.py) leaves it, and says it was kept.
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
-from . import commands, notebook
+from . import bugs, commands, notebook
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +53,11 @@ ABOUT = ("What you'd like Puck to be able to do. At night Puck's own model draft
 LONGEST_WISH = 300
 MOST_WISHES = 100
 TRIES = 3                # nights a wish whose draft failed is tried again
+WAITS_S = bugs.WAITS_S   # for the answer to what Puck needs to know about one
+LONGEST_UNASKED = 90     # characters of why one can't be a skill, said without being asked
+TOLD_FOR = bugs.TOLD_FOR   # what a night found out about one is news for this long
 _ITEM = re.compile(r"^(?P<lead>\s*[-*] \[)(?P<done>[ xX])\] (?P<text>.*?)(?:\s+\((?P<meta>wished [^)]*)\))?\s*$")
-_NOTE = re.compile(r"^\s{2,}[-*] (?P<what>Drafted|Asked|Cannot|Tried|Declined|Granted) (?P<day>\d{4}-\d\d-\d\d): "
+_NOTE = re.compile(r"^\s{2,}[-*] (?P<what>Drafted|Asked|Answered|Cannot|Tried|Declined|Granted) (?P<day>\d{4}-\d\d-\d\d): "
                    r"(?P<rest>.*?)\s*$")
 _STOP = {"the", "a", "an", "my", "to", "of", "for", "on", "in", "and", "some", "it", "that", "this", "with", "from",
          "you", "could", "would", "me", "be", "able", "wish", "one", "thing"}
@@ -61,7 +72,7 @@ def path() -> Path:
 
 @dataclass
 class Note:
-    what: str     # Drafted, Asked, Cannot, Tried, Declined, Granted
+    what: str     # Drafted, Asked, Answered, Cannot, Tried, Declined, Granted
     day: str
     rest: str
 
@@ -92,11 +103,29 @@ class Wish:
         """Every name a draft for it ever had, declined ones too."""
         return {name for n in self.notes if n.what in ("Drafted", "Granted", "Declined") and (name := _named(n))}
 
+    @property
+    def question(self) -> str:
+        """What Puck needs to know before it can draft a skill for it, until you have said; or ''."""
+        n = self.last()
+        return f"{n.rest.rstrip(' .?')}?" if n is not None and n.what == "Asked" and not self.done else ""
+
+    def in_full(self) -> str:
+        """The wish, with what Puck asked about it and was told: what a draft goes by."""
+        out, asked = self.text, ""
+        for n in self.notes:
+            if n.what == "Asked":
+                asked = n.rest
+            elif n.what == "Answered":
+                out += f' (Asked "{asked}", they said: "{n.rest}".)' if asked else f' (They said: "{n.rest}".)'
+        return out
+
     def open_for_drafting(self) -> bool:
-        """Not done, not drafted, not waiting for an answer from you, and not tried too often already."""
-        if self.done or self.last("Drafted", "Asked", "Cannot", "Declined", "Granted") is not None:
+        """Not done, not drafted, not waiting for an answer from you, and not tried too often already, or since you gave one."""
+        n = self.last("Drafted", "Asked", "Answered", "Cannot", "Declined", "Granted")
+        if self.done or n is not None and n.what != "Answered":
             return False
-        return sum(1 for n in self.notes if n.what == "Tried") < TRIES
+        since = max((i for i, x in enumerate(self.notes) if x.what == "Answered"), default=-1)
+        return sum(1 for x in self.notes[since + 1:] if x.what == "Tried") < TRIES
 
 
 def _named(n: "Note") -> str:
@@ -107,6 +136,19 @@ def _named(n: "Note") -> str:
 def _key(text: str) -> str:
     words = re.findall(r"[a-z0-9]+", text.lower())
     return " ".join(w for w in words if w not in _STOP) or " ".join(words)
+
+
+def _stem(word: str) -> str:
+    """The same for "sort", "sorts", "sorted" and "sorting", for "note" and "notes", for "flip" and "flipping"."""
+    if len(word) > 3 and word[-1] == "s" != word[-2]:
+        word = word[:-1]
+    if (m := re.fullmatch(r"(.*[aeiouy].*?)(?:ing|(?<!e)ed|e)", word)) is not None and len(m[1]) >= 3:
+        word = m[1]
+    return word[:-1] if len(word) > 3 and word[-1] == word[-2] and word[-1] not in "aeiou" else word
+
+
+def _stems(text: str) -> set[str]:
+    return {_stem(w) for w in _key(text).split()}
 
 
 # ---- the file ----
@@ -185,11 +227,15 @@ def add(text: str, today: date | None = None) -> tuple[Wish, bool | str]:
             if not wish.done and wish.key == _key(text):
                 return wish, False
         day = f"{today or date.today():%Y-%m-%d}"
-        new = set(_key(text).split())
+        new = _stems(text)
         for first, end, wish in parsed:
-            old = set(wish.key.split())
-            # (all of its words, and more: "read the barcode reader" had replaced "read the plate reader")
-            if not wish.done and (n := wish.last()) is not None and n.what == "Asked" and old and old < new:
+            old, n = _stems(wish.text), wish.last()
+            # (all of its words, and more: "read the barcode reader" had replaced "read the plate reader". In whatever form:
+            # "I wish you could sort my photos by date" stood beside "sorting my photos", which went on asking. And after an
+            # answer too, which may have been misheard.)
+            if not wish.done and n is not None and n.what in ("Asked", "Answered") and old and old <= new:
+                if old == new:
+                    return wish, False
                 _write(lines[:first] + [f"- [ ] {text} (wished {day})"] + lines[end:])
                 return Wish(text, day), "updated"
         wish = Wish(text, day)
@@ -237,10 +283,10 @@ def remove(which: str, exact: bool = False) -> Wish | None:
 
 
 def note(wish_key: str, what: str, rest: str, today: date | None = None, draft: str = "") -> bool:
-    """Write what came of a wish under it ("Drafted", "Asked", "Cannot", "Tried", "Declined", "Granted"): False if the
-    wish has gone from the list meanwhile (then nothing is written). Granted ticks it off; Declined -- a draft said no
-    to, granted before or not -- takes the tick back. `draft`: the skill this is about. The same wish can be on the list
-    twice, one granted long ago: then it is the one that skill was drafted from."""
+    """Write what came of a wish under it ("Drafted", "Asked", "Answered", "Cannot", ...: _NOTE): False if the wish has
+    gone from the list meanwhile (then nothing is written). Granted ticks it off; Declined -- a draft said no to, granted
+    before or not -- takes the tick back. `draft`: the skill this is about. The same wish can be on the list twice, one
+    granted long ago: then it is the one that skill was drafted from."""
     rest = " ".join("".join(ch if ch.isprintable() else " " for ch in str(rest)).split())[:400]
     with _locked():
         lines = _lines()
@@ -413,7 +459,7 @@ def wish_one(what: str, registry=None, today: date | None = None) -> tuple[str, 
     if new == "updated":
         return f"Updated your wish: {made.text}. Tonight I'll try again to draft a skill for it.", made
     if not new:
-        return f"That's on your wish list already: {made.text}.", None
+        return f"That's on your wish list already: {made.text}. {made.question}".rstrip(), None
     return f"On your wish list: {made.text}. Tonight I'll try to draft a skill for it, for you to approve.", made
 
 
@@ -455,7 +501,9 @@ def _state(w: Wish) -> str:
     if n.what == "Drafted":
         return f"I drafted a skill for it, {w.draft.replace('_', ' ')}, which is waiting for you to read and approve"
     if n.what == "Asked":
-        return f"I need to know: {n.rest.rstrip(' .?')}? Make the wish again with the answer in it"
+        return "I need to know something first"
+    if n.what == "Answered":
+        return "You've answered my question, so I'll try again tonight"
     if n.what == "Cannot":
         return f"I can't make that a skill: {n.rest}"
     if n.what == "Declined":
@@ -474,4 +522,140 @@ def say_list() -> list[str]:
         out.append(f"{i}: {w.text}. {_state(w)[0].upper()}{_state(w)[1:]}.")
     if len(wishes) > 6:
         out.append(f"And {len(wishes) - 6} more, in wishes.md in your notebook.")
+    if (asks := next((w for w in wishes if w.question), None)) is not None:   # (last, so that you can just answer)
+        out.append(asks.question if len(wishes) == 1 else f"About {asks.text}: {asks.question}")
     return out
+
+
+# ---- what Puck needs to know about one ----
+
+def asks_about(text: str = "") -> Wish | None:
+    """The first wish Puck has a question about, or the one that says what this does."""
+    want = _stems(text)
+    return next((w for w in read() if w.question and (not want or want == _stems(w.text))), None)
+
+
+def said_question(wish: Wish) -> str:
+    return f"I have a question about your wish, {wish.text}: {wish.question}"
+
+
+def answer(wish_key: str, text: str) -> str:
+    """What you said to the question goes under the wish, for tonight's draft. (Said back: it may have been misheard.)"""
+    try:
+        if not note(wish_key, "Answered", text):
+            return "That one isn't on your wish list any more."
+    except OSError:
+        log.exception("couldn't write the wish list")
+        return "I couldn't write that down, so the question is still open."
+    return f"Got it: {text.rstrip(' .!?')}. Tonight I'll try again to draft a skill for it."
+
+
+def _told_file() -> Path:
+    from . import fixes
+    return fixes.folder() / "wishes-told.json"
+
+
+def _told() -> set[str]:
+    try:
+        return {str(k) for k in json.loads(_told_file().read_text(encoding="utf-8"))}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _news(wish: Wish) -> str:
+    """What a night found out about it, as a mark to know it by (none of its words are written down here); '' for nothing."""
+    from .fixes import sha
+    n = wish.last()
+    return sha(f"{wish.key}\n{n.what} {n.day}\n{n.rest}".encode())[:16] if n is not None and n.what in ("Asked", "Cannot") and not wish.done else ""
+
+
+def untold(today: date | None = None) -> list[Wish]:
+    """Those that the last nights found can't be a skill, and then the first one Puck has a question about, if it hasn't said so
+    yet. (One that was drafted is told as that: fixes.said_skills.)"""
+    since, told = f"{(today or date.today()) - TOLD_FOR:%Y-%m-%d}", _told()
+    new = [w for w in read() if (mark := _news(w)) and mark not in told and w.last().day >= since]
+    return [w for w in new if not w.question][:2] + [w for w in new if w.question][:1]
+
+
+def mark_told(told: list[Wish]) -> None:
+    from . import fixes
+    if marks := {m for w in told if (m := _news(w))}:
+        there = {_news(w) for w in read()}
+        fixes._write(_told_file(), json.dumps(sorted(_told() & there | marks)).encode())
+
+
+def said_untold(new: list[Wish]) -> list[str]:
+    out = []
+    for w in new:
+        why = w.last().rest.rstrip(".")   # (the model's, which can take a quarter of a minute to say: nobody has asked)
+        out.append(said_question(w) if w.question else f"I can't make a skill of your wish, {w.text}" + (
+            f": {why}." if len(why) <= LONGEST_UNASKED else ". Ask me what's on the wish list to hear why."))
+    return out
+
+
+_AGAIN = re.compile(r"\W*(?:what|sorry|huh|hu|hm+|excuse me|pardon me|say what|i (?:didn'?t|did not) (?:catch|get|hear) (?:that|you|it))\W*", re.I)
+_YES_OR_NO = re.compile(rf"\W*(?:{bugs._IS_IT})\b", re.I)
+# ("...: sort the bottles, or something else?": a yes to that is a yes to the one thing it offers)
+_ONE_OFFER = re.compile(r".*?(?:[\u2014\u2013:;]|\s-+\s)\s*(?P<offer>[^\u2014\u2013:;?]+?),?\s+or (?:something|anything|somewhere) else\W*", re.I)
+_IT = r"(?:it|that|this|(?:that|this|the) (?:one|wish))"
+# ("Take it off the list." and "It works now." are about the wish, and no answer to the question.)
+_OFF = re.compile(rf"\W*(?:(?:okay|no|oh|actually|never ?mind|just|you can|please|well)[\s,.]+)*(?:"
+                  rf"(?:take|cross|strike|scratch) {_IT} off (?:of )?(?:the|my|your) (?:wish ?)?list|"
+                  rf"(?:take|remove|delete|drop) {_IT} from (?:the|my|your) (?:wish ?)?list|"
+                  rf"(?:remove|delete|drop|forget|scrap|cancel)(?: about)? (?:that|this|the) (?:one|wish)|take (?:that|this|the) wish (?:off|back)|"
+                  rf"i (?:don'?t|do not) (?:need|want) {_IT}(?: any ?more| any longer| now)|i no longer (?:need|want) {_IT}|"
+                  rf"(?:it'?s |that'?s |it is |that is )?(?:not needed(?: any ?more| any longer| now)|no longer needed)|"
+                  rf"(?:it|that|this) (?:already works|works (?:now|already|by now))|"
+                  rf"you can (?:already do {_IT}|do {_IT} already))"
+                  rf"(?:[\s,.]+(?:now|already|please|thanks|thank you))*\W*", re.I)
+_NO = re.compile(r"\W*(?:no|nope|nah)(?:[\s,.]+(?:no|nope|it|you|they|that|not|don'?t|doesn'?t|shouldn'?t|isn'?t))*\W*", re.I)
+
+
+def said_to(question: str, text: str) -> str | None:
+    """What they say to a question of Puck's about a wish, if it is an answer: its words, or "" for none to give. None for
+    anything else: a question of theirs, a "yeah" to "What should it go by?", or whatever Puck does when it is told to (a note
+    for the lab is one, whatever was asked just before)."""
+    words, cmd = text.strip(" .!?,;:"), commands.parse(text)
+    flat, asked = (" ".join(re.findall(r"[\w']+", x.lower())) for x in (text, question))
+    # (one of those it offered: "The date." is a question to Puck at any other time, and so is "What is on them.")
+    if f" {flat} " in f" {asked} " and not asked.startswith(flat) and (cmd is None or cmd.kind in commands.ONLY_ASKS):
+        return words
+    if _YES_OR_NO.match(question) and (commands.only_a_yes(text) or _NO.fullmatch(text)):
+        return words
+    if (one := _ONE_OFFER.fullmatch(question)) is not None and commands.only_a_yes(text):
+        return f"{words}, {one['offer']}"
+    said = bugs.is_answer(text)
+    if said and (cmd is not None and cmd.kind != "wish_add" or commands.only_a_yes(text) or commands.is_backchannel(text)):
+        return None
+    return said
+
+
+class AboutWishes:
+    """The session's part of it (session.Session): what they say to a question of Puck's about a wish."""
+
+    _wish_ask: tuple | None = None    # (the wish it is about, when)
+
+    def _ask_about(self, wish: Wish | None) -> None:
+        """Puck asks what it needs to know about this one: what they say next may be the answer."""
+        if wish is not None:
+            self._wish_ask = (wish, time.monotonic())
+
+    def _to_a_wish(self, text: str) -> commands.Command | None:
+        """...as a command, if it is an answer; or the question again, for a "Sorry?"."""
+        if self._wish_ask is None or text in (commands.CALLED, commands.OKAYED) or \
+                time.monotonic() - max(self._wish_ask[1], self.conversation.spoke_at) > WAITS_S:
+            return None
+        if _AGAIN.fullmatch(text):
+            return commands.Command("repeat")
+        wish, cmd = self._wish_ask[0], commands.parse(text)
+        if _OFF.fullmatch(text):   # (not "Forget my last wish.", which may be another)
+            return commands.Command("wish_forget", label=wish.text)
+        said = said_to(wish.question, text)
+        if said is None or said and self._skill_for(text) is not None:
+            return None
+        if said and cmd is not None and cmd.kind == "wish_add":
+            # ("I wish you could sort them by date": to this one, or a wish of its own)
+            if _stems(cmd.text).isdisjoint(_stems(wish.text)):
+                return None
+            said = cmd.text
+        return commands.Command("wish_answer", text=said, label=wish.key)

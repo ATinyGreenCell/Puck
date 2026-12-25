@@ -53,7 +53,7 @@ from pathlib import Path
 
 from .. import commands, forget, privlog, talking
 from ..config import SERVER_ROOT
-from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, SAME_AS, Fix, NotTonight, _key, _practice, _reported, _write,
+from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, NO_NEED, SAME_AS, Fix, NotTonight, _key, _practice, _reported, _write,
                clear_work, code_hash, combined_problem, does, does_as, done_with, folder, for_heard, get, keep_files, new_id,
                note, pattern_names, save, set_aside, to_check_again, with_case, with_learned, wording_problem, work_folder)
 
@@ -329,8 +329,8 @@ def changed_under(root: Path) -> list[tuple[Case, Fix]]:
         case = Case(fix.heard, fix.meant, fix.day, fix.at, fix.like)
         if still_open(case):
             out.append((case, fix))
-        elif fix.state == "drafted":
-            set_aside(fix.id, "stale", "Puck understands it without it by now")
+        else:   # (said of one you approved too late as well: the dashboard has it, and no start looks at it again)
+            set_aside(fix.id, "stale", NO_NEED)
     return out
 
 

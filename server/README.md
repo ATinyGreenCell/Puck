@@ -470,7 +470,7 @@ computer it runs on, which models it loads); Puck switches that off before it lo
 | Pictures of the bench puck's screen, taken when you ask for one to find a fault | `snapshots/` | the newest 20 |
 | The bench puck's own log, as it sends it. What was heard and said is left out (older lines, from before 2026-12-22, have it: a deletion finds it there, and says so) | `logs/puck.log`, `logs/puck.log.1` | 5 MB each |
 | What Puck drafted from what was said: fixes to its own code, skills from your wish list | `fixes/`, `skills/` | until deleted, the ones you declined too; what you approved stays |
-| Which of its own sentences Puck has practised, and what it has told you about your bug reports (no words of yours) | `fixes/practised.json`, `fixes/bugs-told.json` | until deleted |
+| Which of its own sentences Puck has practised, and what it has told you about your bug reports and wishes (no words of yours) | `fixes/practised.json`, `fixes/bugs-told.json`, `fixes/wishes-told.json` | until deleted |
 | A lab entry while you dictate it, and one that was cut off, to go on with | `lab-entry-draft.json`, `lab-entry.json` | until it is in your notebook; until you finish it |
 | A note that couldn't be written into your notebook | `unsaved-notes.md` | until it can be: Puck writes it in then |
 | What you flagged on the dashboard, and why | `review-flags/<day>.jsonl` | until deleted |
@@ -1084,13 +1084,18 @@ wish list?" reads it with what became of each; "take the plate reader off my wis
 "forget that wish" right after making it) takes one off -- a draft waiting for it stays in your skills folder until
 you approve or decline it. A wish Puck can already grant is answered with how to ask instead; one put kindly ("I'd
 love it if you could add milk to my to-do list") is simply done; "I wish you'd listen" is talk, not a wish, and "I
-wish you could tell me the melting point of agarose" is a question, answered now. When Puck needs to know something
-first, make the wish again with the answer in it: the new words take the old wish's place.
+wish you could tell me the melting point of agarose" is a question, answered now.
+
+When Puck needs to know something first, it asks you: once, after an answer the day after, and whenever you ask what is
+waiting for you or what is on the list. Just answer. What you say goes under the wish, and that night's draft goes by it.
+"Never mind" leaves the question open, "forget that wish" or "it works now" takes the wish off the list, and a command is
+done as always, and is no answer. You can also make the wish again with the answer in it: the new words take the old
+wish's place. (Until 1.38.2 the question only stood in the file, and only those who asked for the list heard it.)
 
 At 03:45 (`puck-wishes.timer`, once nobody has talked to Puck for ten minutes, at most three a night, none started
 after 04:40) the box's own model drafts a skill for each wish not yet tried (`skills/_draft.py`). It may answer with
 a question instead ("How does the plate reader connect?") or say why it can't be a skill; either is written under the
-wish. **Nothing a model wrote runs before you have said yes to it, and unread it runs shut in** (below). A draft is
+wish and told to you. **Nothing a model wrote runs before you have said yes to it, and unread it runs shut in** (below). A draft is
 checked on its text alone: Python parses it without running it; it may import only modules of plain computation, and use
 only their own functions and classes -- never a module reached through one (`json.codecs.open` and
 `dataclasses.inspect.os` were a review's ways to files and programs), nor anything that runs a string as code, reads
@@ -1148,33 +1153,36 @@ whole suite must fail nothing that an untouched copy doesn't fail too. Nor may i
 of yours, or an example of your skills, which Puck's tests know nothing of. What fails goes back to the model once. A
 fix that gets through waits in `<data>/fixes/`, with the files it replaces.
 
-**Nothing of Puck changes until you approve a fix on your watch's screen** -- never by voice, where a misheard yes
-could change code. When Puck says a fix is waiting on your watch's screen, the watch opens it there, as soon as Puck
-has said so; "A fix is waiting" also stays at the top of the watch's screen until the fix is decided, and opens it (with
-no conversation open, the watch reaches Puck for it, without the microphone). It shows the sentence, what Puck will do
-for it ("I'll turn the flashlight off": as the checked copy does), and how it was checked.
-Approve and Decline each ask for a second tap at the top, half a second later; a tap
-anywhere else closes it. The watch signs its answer with its pairing key, over a nonce the server sent with the list,
-good once: a device that only says it is your watch gets nothing done. After an approval, the watch looks back
-quietly once Puck is up again, and shows "The fix is in".
+**Nothing of Puck changes until you approve a fix on your watch's screen** -- never by voice, where a misheard yes could
+change code. When Puck says a fix is waiting on your watch's screen, the watch opens it there, as soon as Puck has said
+so; "A fix is waiting" also stays at the top of the watch's screen until the fix is decided, and opens it (with no
+conversation open, the watch reaches Puck for it, without the microphone). It shows the sentence, what Puck will do for
+it ("I'll turn the flashlight off": as the checked copy does), and how it was checked. Approve and Decline each ask for
+a second tap at the top, half a second later; a tap anywhere else closes it. The watch signs its answer with its pairing
+key, over a nonce the server sent with the list, good once: a device that only says it is your watch gets nothing done.
+After an approval, the watch looks back quietly once Puck is up again, and shows "The fix is in".
+
 Approved, Puck puts the checked files in place (keeping the old ones twice: beside the fix, and in the note it writes
 before it starts), says so, and restarts. `fixes/guard.py`, which systemd runs before every start of Puck, puts the old
-files back if Puck doesn't come up with the fix -- and only over files that are what the fix left there; one Puck stopped
-in the middle of putting in (or taking out) it finishes first -- and the next run of Puck (another process) confirms it
-once it has been up for half a minute with all of it in. While the fix is open on the watch,
-Puck keeps the conversation open for it. A fix is shipped only onto the code it was checked
-with. When that has changed -- a deploy, or another fix approved first: every fix changes `commands.py` -- it isn't offered
-any more, neither aloud nor on the watch, and "What's waiting for me?" says why. Half a minute after it has started with
-the new code, Puck has it checked again in a process of its own, once nobody is talking (`_night.py --again`): the same
-wording and the same checks, a little over a minute for each on the box, and then it is offered as before. So several fixes from one night can
-all go in, one after another, and one from the night outlives a deploy in the morning. (Until 1.38.1 the next night did
-that. In the afternoon of 2026-12-25 Puck announced two fixes that four deploys had put out of date since, and turned
-down the yes to each.) One that doesn't pass any more is the night's again: it tries the same wording first, and only if that fails is the
-model asked for another. After three nights without success Puck says that it didn't work.
-"Undo the last fix" takes one out again, on a yes, from your
-own watch or puck: the old files go back, or, once a deploy has changed them, only the fix's own two lines come out,
-each known by its mark. "Stand down" stops the drafting and every fix. "What's waiting for me?" lists the fixes and the
-drafted skills; after your first question the morning after, Puck mentions them once.
+files back if Puck doesn't come up with the fix -- and only over files that are what the fix left there; one Puck
+stopped in the middle of putting in (or taking out) it finishes first -- and the next run of Puck (another process)
+confirms it once it has been up for half a minute with all of it in. While the fix is open on the watch, Puck keeps the
+conversation open for it.
+
+A fix is shipped only onto the code it was checked with. When that has changed -- a deploy, or another fix approved
+first: every fix changes `commands.py` -- it isn't offered any more, neither aloud nor on the watch, and "What's waiting
+for me?" says why. Half a minute after it has started with the new code, Puck has it checked again in a process of its
+own, once nobody is talking (`_night.py --again`): the same wording and the same checks, a little over a minute for each
+on the box, and then it is offered as before. So several fixes from one night can all go in, one after another, and one
+from the night outlives a deploy in the morning. (Until 1.38.1 the next night did that. In the afternoon of 2026-12-25
+Puck announced two fixes that four deploys had put out of date since, and turned down the yes to each.) One that doesn't
+pass any more is the night's again: it tries the same wording first, and only if that fails is the model asked for
+another. After three nights without success Puck says that it didn't work.
+
+"Undo the last fix" takes one out again, on a yes, from your own watch or puck: the old files go back, or, once a deploy
+has changed them, only the fix's own two lines come out, each known by its mark. "Stand down" stops the drafting and
+every fix. "What's waiting for me?" lists the fixes, the drafted skills and what Puck needs to know about a wish; after
+your first question the morning after, Puck mentions them once.
 
 The night's cases come from the review: what Puck couldn't do, and what it understood only at a second look
 (meant.py) -- said another way, and answered without you putting it right, or offered and taken up with a yes. While

@@ -179,6 +179,7 @@ INTERNAL = frozenset({
     "hold_on",           # "just a second", to a question of Puck's: it waits
     "meant_offer",       # "did you mean the flashlight?", when nothing parsed (meant.py)
     "bug_none", "bug_should",  # to "What went wrong?" and "What should I have done?" (bugs.py)
+    "wish_answer",       # to what Puck needs to know about a wish (wishes.py)
 })
 
 

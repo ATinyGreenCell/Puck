@@ -10,6 +10,23 @@
 
 ---
 
+## [1.38.2] — 2026-12-25
+
+When Puck needs to know something before it can draft a skill you wished for, it asks you, and you can just answer.
+
+### Fixes
+
+- **Puck had a question about your wish, and never asked it.** At night it tries to draft a skill for each wish, and
+  sometimes it needs to know something first. It wrote the question into the wish list and left it there. Asked "What's
+  waiting for me?", it said that nothing was. Now it asks you once, after an answer the next day, and again whenever you
+  ask what is waiting or what is on your wish list. It also tells you when a wish can't become a skill.
+- **Answering that question put a second wish on the list, and the first went on asking.** Puck told you to make the wish
+  again with the answer in it, and then knew it again only in exactly the same words. Now you just answer. What you say goes
+  under the wish, and the next night's draft goes by it. "What?" has the question said again, "Never mind" leaves it for
+  another time, and "Forget that wish" takes the wish off the list.
+- **Two fixes stood on the dashboard as set aside, though Puck had learned both by then.** It says so now, and Puck no
+  longer looks at them again each time it starts.
+
 ## [1.38.1] — 2026-12-25
 
 A fix Puck drafts to its own code is offered only while it can really go in, and several from one night can all go in.

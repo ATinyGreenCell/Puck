@@ -423,7 +423,7 @@ _IS_IT = r"(?:is|are|was|were|do|does|did|can|could|would|will|should|has|have)"
 _QUESTION = re.compile(rf"\W*(?:(?:what|when|where|who|which|why|how)(?:'s|'re|'d|\s+(?:\w+\s+)?{_IS_IT})\b|"
                        rf"{_IS_IT}(?:n't)?\s+(?:you|it|the|i|we|that|this|there|my|your|they)\b)", re.I)
 _NOTHING = re.compile(r"\W*(?:(?:no|nope|nah|nothing|none|never ?mind|skip(?: it| that)?|forget it|that'?s (?:all|it)|i (?:don'?t|do not) know|not sure|no idea|"
-                      r"doesn'?t matter|don'?t worry|(?:just )?(?:leave|fix|look at) (?:it|that)|okay|ok|all good|later|not now|good|thanks|thank you)\b[\s,.!]*)+", re.I)
+                      r"doesn'?t matter|don'?t worry|ask me (?:again )?(?:later|tomorrow|(?:an|some ?)other time)|(?:an|some ?)other time|(?:just )?(?:leave|fix|look at) (?:it|that)|okay|ok|all good|later|not now|good|thanks|thank you)\b[\s,.!]*)+", re.I)
 
 
 def is_answer(text: str) -> str | None:

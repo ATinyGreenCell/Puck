@@ -241,6 +241,16 @@ class CheckedAgain(selfchange.Nights):
             self.assertEqual(self.again(), [self.LIGHT])
         self.assertEqual((self.ready(), fixes.get(self.power.id).state), ([self.LIGHT], "stale"))
 
+    def test_nor_is_one_you_said_yes_to_too_late_looked_at_at_every_start_then(self):
+        """Two that Puck had learned meanwhile stood on the dashboard as "changed after it was checked", and each start had a
+        process of its own look at them."""
+        self.a_deploy()
+        self.assertIn("My code changed", went_in(self.power))
+        with mock.patch.object(_night, "still_open", lambda case: False):
+            self.assertEqual(self.again(), [])
+        self.assertEqual([(f.state, f.why) for f in fixes.all_fixes()], [("stale", fixes.NO_NEED)] * 2)
+        self.assertEqual(fixes.to_check_again(), [])
+
     def test_one_that_still_fits_is_left_alone_and_nothing_is_done_standing_down_or_without_tests(self):
         self.assertEqual(self.again(), [])
         self.a_deploy()
