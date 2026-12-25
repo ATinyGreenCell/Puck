@@ -228,6 +228,7 @@ PUCK_ONLY = {
 }
 # What these say is read from their own notebook, list, protocols or memory.
 READS_THEIRS = {"culture_ask", "culture_moved", "culture_list", "culture_due", "recipe_ask", "recipe_list",
+                "culture_forget", "recipe_forget",
                 "note_read", "remembered", "unremember", "todo_read", "todo_add", "todo_done", "todo_remove", "protocol_about",
                 "routine_list", "routine_teach", "routine_forget", "wish_list", "wish_add", "wish_forget",
                 "bug_list", "bug_add", "bug_should", "bug_gone",
@@ -5917,9 +5918,48 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, whisper.
         elif cmd.kind == "recipe_list":
             for line in await asyncio.to_thread(self._the_recipes):
                 yield line
+        elif cmd.kind in ("culture_forget", "recipe_forget"):
+            async for line in self._forget_from_register(cmd):
+                yield line
         else:   # (a kind of this family added and not handled: never say nothing at all)
             log.error("no answer for %s", cmd.kind)
             yield "Sorry, I couldn't look that up."
+
+    async def _forget_from_register(self, cmd: commands.Command) -> AsyncIterator[str]:
+        """Taking one culture or one medium out of its register, by name. What goes with it is what they said about
+        it, in their own words, so it is never done on the first telling: Puck says what it is about to take out and
+        waits for a yes, and "okay" is not one (commands._TAKES_A_CLEAR_YES). The files are markdown beside the
+        notebook, so this is a convenience, not the only way: they can edit them, and the dashboard's Bench tab has
+        the same button."""
+        culture = cmd.kind == "culture_forget"
+        this, those = ("culture", "cultures") if culture else ("medium", "media")
+        known = await asyncio.to_thread(cultures.all if culture else recipes.all)
+        fits = cultures.find(cmd.text, known, self._their_day()) if culture else recipes.find(cmd.text, known)
+        if not fits:
+            yield f"I don't have {cmd.text} in your {those}."
+            return
+        if len(fits) > 1:
+            most = cultures.MOST_ALOUD if culture else recipes.MOST_ALOUD
+            names = [t.name for t in fits[:most]]
+            self._ask_which({t.name: replace(cmd, text=t.name) for t in fits[:most]}, names)
+            if culture:
+                yield cultures.which_one(fits)
+            else:
+                more = f", and {len(fits) - len(names)} more" if len(fits) > len(names) else ""
+                yield f"I have {len(fits)}: " + ", ".join(names) + more + ". Which one?"
+            return
+        one = fits[0]
+        if cmd.label != "sure":
+            # Asked, never just done. The command that is held is the one a yes acts on, by its own exact name.
+            self._meant = (replace(cmd, text=one.name, label="sure"), time.monotonic(), one.name)
+            held = len(one.seen) if culture else len(one.batches)
+            with_it = (f", and the {held} thing{'' if held == 1 else 's'} you said about it" if culture and held else
+                       f", and {held} batch{'' if held == 1 else 'es'}" if not culture and held else "")
+            yield f"Take {one.name} out of your {those}{with_it}? Say yes, and it's gone."
+            return
+        gone = await asyncio.to_thread(cultures.forget if culture else recipes.forget, one.name)
+        yield (f"{cultures.capital(one.name)} is out of your {those}."
+               if gone else f"Sorry, I couldn't write to your {this} register.")
 
     async def _sound(self, cmd: commands.Command) -> AsyncIterator[str]:
         """Puck's own volume and microphone gain. Both are kept on the puck, so they last."""

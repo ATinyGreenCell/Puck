@@ -146,5 +146,57 @@ class Through(FastTalk):
         self.assertIn("no note from today", said)
 
 
+class TakingOneOut(FastTalk):
+    """"Forget the mint callus." It deletes what they said about a plate, so Puck asks first and "okay" is not a yes."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        cultures.note([mint()], date.today())
+        recipes.note(("wash buffer", recipes.Batch(day="2026-12-23", volume="1 liter",
+                                                   parts=["sodium citrate at 2.94 grams per liter"])))
+
+    async def test_it_asks_before_it_takes_anything_out(self):
+        said = await self.say("Forget the mint callus.")
+        self.assertIn("mint callus", said)
+        self.assertIn("Say yes", said)
+        self.assertEqual([c.name for c in cultures.all()], ["mint callus"])   # still there
+
+    async def test_and_takes_it_out_on_a_yes(self):
+        await self.say("Forget the mint callus.")
+        said = await self.say("Yes.")
+        self.assertIn("out of your cultures", said)
+        self.assertEqual(cultures.all(), [])
+
+    async def test_an_okay_is_not_a_yes_for_this(self):
+        """commands._TAKES_A_CLEAR_YES: "okay" is what people say while they think, or to somebody else."""
+        await self.say("Forget the mint callus.")
+        await self.say("Okay.")
+        self.assertEqual([c.name for c in cultures.all()], ["mint callus"])
+
+    async def test_a_no_leaves_it_alone(self):
+        await self.say("Forget the mint callus.")
+        await self.say("No, leave it.")
+        self.assertEqual([c.name for c in cultures.all()], ["mint callus"])
+
+    async def test_one_it_does_not_have_is_said_so_not_guessed_at(self):
+        self.assertIsNone(commands.parse("Forget the oregano plate."))
+
+    async def test_a_medium_goes_the_same_way(self):
+        said = await self.say("Forget the wash buffer.")
+        self.assertIn("Say yes", said)
+        said = await self.say("Yes.")
+        self.assertIn("out of your media", said)
+        self.assertEqual(recipes.all(), [])
+
+    async def test_forget_that_is_never_the_registers(self):
+        """"Forget that" is about what was just said (forget_last, which needs the conversation to mean anything).
+        The registers must not reach out and claim it because something of theirs is in the file."""
+        for said in ("Forget that.", "Delete that.", "Forget about that.", "Forget it.", "Remove that one."):
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertFalse(cmd is not None and cmd.kind.startswith(("culture_", "recipe_")), cmd)
+        self.assertEqual([c.name for c in cultures.all()], ["mint callus"])
+
+
 if __name__ == "__main__":
     unittest.main()

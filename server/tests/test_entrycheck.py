@@ -318,9 +318,10 @@ class TheMicroSign(unittest.TestCase):
     ENTRY = "Plated the marjoram callus onto RM2 with 50 µL of nystatin stock and 2 µM BAP."
 
     def test_the_sign_and_the_u_are_the_same_quote(self):
+        """And what is kept is the sign as they wrote it, whichever of the three the model sent."""
         for wrote in ("50 µL of nystatin stock", "50 uL of nystatin stock", "50 μL of nystatin stock"):
             with self.subTest(wrote):
-                self.assertEqual(ec.quoted(self.ENTRY, wrote), wrote)
+                self.assertEqual(ec.quoted(self.ENTRY, wrote), "50 µL of nystatin stock")
 
     def test_the_same_number_of_litres_is_not(self):
         """The one that mattered: without the sign, "50 µL" and "50 L" read alike."""
@@ -328,7 +329,7 @@ class TheMicroSign(unittest.TestCase):
         self.assertEqual(ec.quoted(self.ENTRY, "50 mL of nystatin stock"), "")
 
     def test_a_strength_keeps_its_prefix(self):
-        self.assertEqual(ec.quoted(self.ENTRY, "2 uM BAP"), "2 uM BAP")
+        self.assertEqual(ec.quoted(self.ENTRY, "2 uM BAP"), "2 µM BAP")
         for wrote in ("2 mM BAP", "2 M BAP", "2 nM BAP"):
             with self.subTest(wrote):
                 self.assertEqual(ec.quoted(self.ENTRY, wrote), "")
@@ -336,6 +337,44 @@ class TheMicroSign(unittest.TestCase):
     def test_flat_folds_it(self):
         self.assertEqual(ec.flat("50 µL"), ec.flat("50 uL"))
         self.assertNotEqual(ec.flat("50 µL"), ec.flat("50 L"))
+
+
+class InTheirCharacters(unittest.TestCase):
+    """What is kept is the run as it stands in the entry, not the model's rendering of it. The comparison ignores case
+    and the micro sign, as it must; storing the model's spelling then put "5 mm" in a register where they had written
+    5 mM, and millimetres are not millimolar (2026-12-25)."""
+
+    ENTRY = ("Made the wash buffer up with 5 mM MgCl2 and 50 µL of nystatin. Sodium citrate at 2.94 grams per liter, "
+             "and MS salts at 4.4 grams per liter.")
+
+    def test_their_case_is_kept_where_a_unit_turns_on_it(self):
+        self.assertEqual(ec.quoted(self.ENTRY, "5 mm MgCl2"), "5 mM MgCl2")
+        self.assertEqual(ec.quoted(self.ENTRY, "50 uL of nystatin"), "50 µL of nystatin")
+
+    def test_a_capital_only_from_starting_a_sentence_is_not_kept(self):
+        """Or a list of components would be capitalised by where in the sentence each one fell."""
+        self.assertEqual(ec.quoted(self.ENTRY, "sodium citrate at 2.94 grams per liter"),
+                         "sodium citrate at 2.94 grams per liter")
+
+    def test_a_name_that_is_capitals_keeps_them(self):
+        self.assertEqual(ec.quoted(self.ENTRY, "ms salts at 4.4 grams per liter"), "MS salts at 4.4 grams per liter")
+
+    def test_a_run_whose_numbers_were_rewritten_keeps_the_models_words(self):
+        """quickparse.normalize turns "1,500" into "1500", and a rewritten run cannot be pointed back at: rather than
+        guess at a span, the model's own words stand, as they did before."""
+        spun = "I spun it at 1,500 g for ten minutes."
+        self.assertEqual(ec.quoted(spun, "1500 g for ten minutes"), "1500 g for ten minutes")
+        self.assertEqual(ec.quoted(spun, "1,500 g for ten minutes"), "1,500 g for ten minutes")
+
+    def test_a_run_written_two_ways_is_left_to_the_model(self):
+        """Both stand in the entry and they are not spelled alike: there is no telling which was meant."""
+        twice = "Added 50 µL to the first and 50 uL to the second."
+        self.assertEqual(ec.quoted(twice, "50 uL"), "50 uL")
+
+    def test_a_quote_that_never_stood_there_is_still_refused(self):
+        for wrote in ("50 L of nystatin", "5 nM MgCl2", "sodium citrate at 29.4 grams per liter"):
+            with self.subTest(wrote):
+                self.assertEqual(ec.quoted(self.ENTRY, wrote), "")
 
 
 if __name__ == "__main__":

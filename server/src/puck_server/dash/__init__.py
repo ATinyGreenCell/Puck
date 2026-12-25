@@ -31,7 +31,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import bugs, changelog, config, fixes, health, machines, memory, notebook, privlog, reminders, routines, skills, todo, usual, wishes
+from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, todo, usual, wishes
 from .. import forget as forget_mod
 from ..brain import text_of
 from ..machines.kinds import kind_of
@@ -83,6 +83,11 @@ ROUTES: list[Route] = []
 
 def route(method: str, path: str, about: str, writes: bool = False, open_door: bool = False, stream: bool = False):
     def put(handler):
+        # Two handlers on one method and path: the page asks for one and is answered by the other, with no complaint
+        # anywhere. /api/v1/bench was the fix-loop benchmark and was quietly taken over by a second one, so the Nightly
+        # tab read a register where it wanted runs (2026-12-25).
+        if any(r.method == method and r.path == path for r in ROUTES):
+            raise RuntimeError(f"{method} {path} is already answered by another handler")
         ROUTES.append(Route(method, path, about, writes, handler, open_door, stream))
         return handler
     return put
@@ -1244,6 +1249,46 @@ async def todo_remove(request, who):
     if not await asyncio.to_thread(todo.remove, text):
         raise Refused(404, "no open item says that (any more)")
     return {"removed": True}
+
+
+# ---- the bench: what is growing, and what it was made on ----
+
+def _a_culture(c: "cultures.Culture", today: date) -> dict:
+    last = c.last()
+    return {"name": c.name, "what": c.what, "medium": c.medium, "moved": c.moved,
+            "days": c.days_since(today), "how_long": cultures.how_long(c.days_since(today)),
+            "names": list(c.names), "extra": list(c.extra),
+            "seen": [{"day": s.day, "said": s.said} for s in c.seen],
+            "last": {"day": last.day, "said": last.said} if last else None}
+
+
+def _a_recipe(r: "recipes.Recipe") -> dict:
+    last = r.last()
+    return {"name": r.name, "extra": list(r.extra), "last_day": last.day if last else "",
+            "batches": [{"day": b.day, "volume": b.volume, "parts": list(b.parts), "gel": b.gel()}
+                        for b in sorted(r.batches, key=lambda b: b.day, reverse=True)]}
+
+
+@route("GET", "/api/v1/registers", "The bench registers: every culture and every medium, as the markdown beside the notebook holds them.")
+async def bench_all(request, who):
+    today = date.today()
+    known, made = await asyncio.to_thread(cultures.all), await asyncio.to_thread(recipes.all)
+    due = {c.name for c in cultures.due(today, known)}
+    return {"today": today.isoformat(), "long_enough_ago": cultures.LONG_ENOUGH_AGO,
+            "cultures": [{**_a_culture(c, today), "due": c.name in due} for c in known],
+            "recipes": [_a_recipe(r) for r in made]}
+
+
+@route("POST", "/api/v1/registers/forget", "Take one thing out of a register: {kind} culture|recipe, {name} as listed.", writes=True)
+async def bench_forget(request, who):
+    body = await _body(request)
+    kind, name = _text(body, "kind", 20).lower(), _text(body, "name", 200)
+    if kind not in ("culture", "recipe"):
+        raise Refused(400, "kind: culture or recipe")
+    gone = await asyncio.to_thread(cultures.forget if kind == "culture" else recipes.forget, name)
+    if not gone:
+        raise Refused(404, f"no {kind} of that name is in the register (any more)")
+    return {"forgotten": name}
 
 
 # ---- reminders, and what Puck has learned from the lab entries ----

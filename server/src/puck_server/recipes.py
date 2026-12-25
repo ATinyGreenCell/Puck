@@ -375,6 +375,12 @@ _THE_LIST = re.compile(r"^(?:(?:what|which)\s+(?:media|mediums?|recipes?|solutio
                        r"(?:got|made)|are\s+there)|(?:list|read(?: me)?|run through|go through)\s+(?:my|the|all my|"
                        r"all the)?\s*(?:media|recipes?))" + _END, re.I)
 
+# Taking one out, by voice: the same shape and the same gate as cultures._FORGET, and the same asking before it goes.
+_FORGET = re.compile(r"^(?:please\s+)?(?:forget|delete|remove|discard)\s+(?:about\s+)?" + _WHICH +
+                     r"(?:\s+from\s+(?:my\s+|the\s+)?(?:register|recipes|media|list))?" + _END, re.I)
+_TAKE_OFF = re.compile(r"^(?:please\s+)?take\s+(?P<which>[^?.!,;]{2,80}?)\s+(?:off|out)(?:\s+of)?"
+                       r"\s+(?:my\s+|the\s+)?(?:register|recipes|media|list)" + _END, re.I)
+
 
 def parse(text: str, known: list[Recipe] | None = None) -> "object | None":
     """What they ask of the recipes. As in cultures.py, the shape is matched before the file is read, and a question
@@ -383,10 +389,12 @@ def parse(text: str, known: list[Recipe] | None = None) -> "object | None":
     said = " ".join(str(text or "").split())
     if _THE_LIST.match(said):
         return Command("recipe_list")
-    for pattern in (_THE_RECIPE, _WHAT_IS_IN, _WHAT_PUT_IN, _HOW_MADE, _LAST_TIME, _WHAT_IS):
+    for pattern, kind in ((_THE_RECIPE, "recipe_ask"), (_WHAT_IS_IN, "recipe_ask"), (_WHAT_PUT_IN, "recipe_ask"),
+                          (_HOW_MADE, "recipe_ask"), (_LAST_TIME, "recipe_ask"), (_WHAT_IS, "recipe_ask"),
+                          (_FORGET, "recipe_forget"), (_TAKE_OFF, "recipe_forget")):
         m = pattern.match(said)
         if m is not None and (which_ := m["which"].strip()) and find(which_, known):
-            return Command("recipe_ask", text=which_)
+            return Command(kind, text=which_)
     return None
 
 

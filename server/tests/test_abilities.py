@@ -28,6 +28,7 @@ def kinds_the_parser_can_make() -> set[str]:
     point."""
     source = "\n".join(p.read_text() for p in (COMMANDS_PY, COMMANDS_PY.with_name("routines.py"),
                                                 COMMANDS_PY.with_name("wishes.py"), COMMANDS_PY.with_name("bugs.py"),
+                                                COMMANDS_PY.with_name("cultures.py"), COMMANDS_PY.with_name("recipes.py"),
                                                 COMMANDS_PY.parent / "machines" / "__init__.py"))
     found = set(re.findall(r'Command\(\s*"([a-z_]+)"', source))
     found |= set(re.findall(r'replace\(\w+,\s*kind="([a-z_]+)"', source))

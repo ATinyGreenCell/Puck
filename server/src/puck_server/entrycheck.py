@@ -269,6 +269,60 @@ def _haystacks(words: str) -> tuple[str, str]:
     return flat(words), flat(notebook.aloud(words))
 
 
+def _laid_flat(text: str) -> tuple[str, list[int]]:
+    """Flattened as flat() does, and where each character of the flat form stands in `text`. quickparse.normalize is
+    left out on purpose: it rewrites numbers ("1,500" -> "1500"), and a rewritten run cannot be pointed back at."""
+    out, at, space = [], [], True
+    for i, raw in enumerate(text):
+        ch = raw.lower()
+        ch = raw if len(ch) != 1 else ch          # (a letter whose small form is longer is none of ours)
+        ch = "u" if ch in ("\u00b5", "\u03bc") else ch
+        if ch.isascii() and (ch.isalpha() or ch.isdigit()):
+            out.append(ch)
+            at.append(i)
+            space = False
+        elif not space:
+            out.append(" ")
+            at.append(i)
+            space = True
+    while out and out[-1] == " ":
+        out.pop()
+        at.pop()
+    return "".join(out), at
+
+
+def _as_they_wrote_it(words: str, said: str) -> str:
+    """The run in the entry itself that the model is copying, in their characters -- so what goes into a register is
+    what they wrote, not the model's rendering of it.
+
+    The comparison that keeps a quote ignores case and the micro sign, which is right: a model varies both freely.
+    But then storing *its* spelling put "5 mm" in the register where they had written 5 mM, and "50 uL" where they had
+    written 50 µL. The run is looked for again here, and used only where the entry holds it exactly once -- two runs
+    that flatten alike may be written differently, and there would be no telling which was meant. "" to keep the
+    model's words, which is what happens for a run whose numbers quickparse rewrote (2026-12-25)."""
+    want, _ = _laid_flat(said)
+    if not want:
+        return ""
+    for hay in (words, notebook.aloud(words)):
+        flattened, at = _laid_flat(hay)
+        if flattened.count(want) != 1:
+            continue
+        i = flattened.index(want)
+        return _as_it_sits(hay[at[i]:at[i + len(want) - 1] + 1], said)
+    return ""
+
+
+def _as_it_sits(span: str, said: str) -> str:
+    """A capital a run has only for standing at the start of one of their sentences is not part of the words: a
+    component list would read "Sodium citrate at 4 grams per liter" under one entry and "sodium citrate" under the
+    next, by where in the sentence it fell. Puck stores it small and puts the capital back when it speaks
+    (cultures.capital). Only ever lowered, and only where an ordinary word begins it -- "MS salts" and "pH 5.6" keep
+    what they have, whatever the model made of them."""
+    if said[:1].islower() and span[:1].isupper() and span[1:2].islower():
+        return span[:1].lower() + span[1:]
+    return span
+
+
 def quoted(words: str, wrote: object, most: int = 400, least: int = 3, sentences: int = 1) -> str:
     """What the model says it copied out of this entry, where that run of words really does stand there; "" where it
     wrote them itself, and "" for the very short strings that would stand in anything.
@@ -285,7 +339,9 @@ def quoted(words: str, wrote: object, most: int = 400, least: int = 3, sentences
         return ""
     if len(re.findall(r"[.!?](?:\s|$)", said)) >= sentences:
         return ""
-    return said if any(want in hay for hay in _haystacks(words)) else ""
+    if not any(want in hay for hay in _haystacks(words)):
+        return ""
+    return _as_they_wrote_it(words, said) or said
 
 
 def has_sums(text: str) -> bool:

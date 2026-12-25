@@ -346,7 +346,7 @@ function markdown(text) {
 }
 
 // ── the frame and the way around ──
-const PLACES = [['overview', 'Overview'], ['conversations', 'Conversations'], ['notebook', 'Notebook'], ['readings', 'Readings'], ['memory', 'Memory'], ['settings', 'Settings'],
+const PLACES = [['overview', 'Overview'], ['conversations', 'Conversations'], ['notebook', 'Notebook'], ['bench', 'Bench'], ['readings', 'Readings'], ['memory', 'Memory'], ['settings', 'Settings'],
   ['voice', 'Voice'], ['machines', 'Machines'], ['puck', "Puck's own"], ['todo', 'To-do'], ['logs', 'Log'], ['nightly', 'Nightly']];
 let stopView = null, signed = null, waitingFixes = 0;
 const app = document.getElementById('app');
@@ -1765,6 +1765,54 @@ function voiceView(main) {
     h('iframe', { class: 'tuner', src: '/dash/voice/', title: "Puck's voice tuner", allow: 'cross-origin-isolated; autoplay' }));
 }
 
-const VIEWS = { overview, conversations: conversationsView, notebook: notebookView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
+// ── bench: what is growing, and what it was made on ──
+// Both registers are markdown beside the notebook and theirs to correct by hand; this shows what Puck has read out of
+// them and lets one be taken out. It says how long since a culture was moved on and never that it is overdue: only
+// they know the interval for a line (cultures.aloud says the same thing aloud).
+function benchView(main) {
+  const cultures = card(null), media = card(null);
+  main.append(h('h1', { text: 'Bench' }), h('div', { class: 'stack' }, cultures, media));
+  async function load() {
+    try {
+      const r = await get('/api/v1/registers');
+      fill(cultures, h('h2', { text: `In culture (${r.cultures.length})` }), r.cultures.length
+        ? r.cultures.map((c) => {
+          const drop = sure('Forget', 'Take it out?', async (b) => {
+            if (await doing(b, () => post('/api/v1/registers/forget', { kind: 'culture', name: c.name }), 'Taken out.')) load();
+          }, 'quiet small');
+          const said = c.seen.slice().reverse().map((x) => h('div', { class: 'small' },
+            h('span', { class: 'faint', text: `${x.day} · ` }), x.said));
+          return h('div', { class: 'row' }, h('div', { class: 'grow' },
+            h('div', {},
+              h('strong', { text: c.name }),
+              c.what && c.what.toLowerCase() !== c.name.toLowerCase() ? h('span', { class: 'faint small', text: ` · ${c.what}` }) : null,
+              c.due ? h('span', { class: 'amber small', text: ` · ${c.how_long}` }) : null),
+            kv('on', c.medium || '—', 'moved on', c.moved ? `${c.moved} (${c.how_long})` : 'not said'),
+            c.names.length ? h('div', { class: 'small faint', text: `also called: ${c.names.join(', ')}` }) : null,
+            said.length ? h('details', {}, h('summary', { class: 'small', text: `what you said (${said.length})` }), said) : null,
+            c.extra.length ? h('div', { class: 'small faint', text: c.extra.join(' ') }) : null), drop);
+        })
+        : h('p', { class: 'empty', text: 'Nothing in the register yet. It fills from the lab entries you dictate.' }));
+      fill(media, h('h2', { text: `Media (${r.recipes.length})` }), r.recipes.length
+        ? r.recipes.map((m) => {
+          const drop = sure('Forget', 'Take it out?', async (b) => {
+            if (await doing(b, () => post('/api/v1/registers/forget', { kind: 'recipe', name: m.name }), 'Taken out.')) load();
+          }, 'quiet small');
+          return h('div', { class: 'row' }, h('div', { class: 'grow' },
+            h('div', {}, h('strong', { text: m.name }),
+              h('span', { class: 'faint small', text: m.last_day ? ` · last made ${m.last_day}` : '' })),
+            m.batches.map((b, i) => h('details', { open: i === 0 },
+              h('summary', { class: 'small' }, `${b.day}${b.volume ? ', ' + b.volume : ''}${b.gel ? ' · set with ' + b.gel : ''}`),
+              b.parts.length ? h('ul', { class: 'small' }, b.parts.map((part) => h('li', { text: part })))
+                : h('p', { class: 'small faint', text: 'Nothing of it stood in the entry word for word.' }))),
+            m.extra.length ? h('div', { class: 'small faint', text: m.extra.join(' ') }) : null), drop);
+        })
+        : h('p', { class: 'empty', text: 'No media yet. Say what went into one as you make it up.' }));
+    } catch (e) { fail(cultures, e); }
+  }
+  load();
+}
+
+const VIEWS = { overview, conversations: conversationsView, notebook: notebookView, bench: benchView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
   machines: machinesView, machine: machineView, puck: puckView, todo: todoView, logs: logsView, nightly: nightlyView };
 route();

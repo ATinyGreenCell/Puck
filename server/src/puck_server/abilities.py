@@ -47,9 +47,9 @@ ABILITIES: tuple[Ability, ...] = (
     Ability("keep track of what is growing: what each plate is on, how long since you moved it on, and what you said "
             "about it last",
             "what needs moving on",
-            ("culture_ask", "culture_moved", "culture_list", "culture_due"), group="bench"),
+            ("culture_ask", "culture_moved", "culture_list", "culture_due", "culture_forget"), group="bench"),
     Ability("remember the media you make, so I can read back how you made one last time",
-            "list my media", ("recipe_ask", "recipe_list"), group="bench"),
+            "list my media", ("recipe_ask", "recipe_list", "recipe_forget"), group="bench"),
     Ability("look over a lab entry once you've dictated it: I ask about amounts that don't add up, offer to remind you of "
             "what comes later, and learn from your answers what you usually use",
             "what have you learned from me", ("usual_list", "usual_forget", "entry_checks"), group="bench"),

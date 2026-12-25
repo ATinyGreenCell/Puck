@@ -10,6 +10,31 @@
 
 ---
 
+## [1.38.0] — 2026-12-25
+
+What a register keeps is now your words, letter for letter; both registers are a tab on the dashboard; and you can take one thing out by saying so.
+
+### At the bench
+
+- **A quote in a register is stored exactly as you wrote it.** Puck has always checked that a line it keeps really
+  stands in your entry, ignoring case and punctuation — a model varies both freely. But it then stored the *model's*
+  spelling, so an entry that said 5 mM could end up in the register as "5 mm", which is millimetres, and 50 µL as
+  "50 uL". The run is now looked up in the entry itself and kept in your characters. Where it cannot be pointed back
+  at — a number Puck had already tidied, or a run you wrote two different ways in one entry — the old behaviour
+  stands rather than a guess.
+- **Both registers are on the dashboard, in a Bench tab.** Every culture with what it is on, when you last moved it
+  on and everything you have said about it; every medium batch by batch, with what each was set with. One button
+  takes a thing out. As on the watch, Puck says how long it has been and never that something is overdue.
+- **"Forget the mint callus."** Taking one culture or one medium out of its register by voice. It only ever names
+  something really in the register, it says what is about to go with it — "and the 3 things you said about it" —
+  and it waits for a yes. "Okay" is not a yes for this one.
+
+### Fixes
+
+- **Two handlers could answer the same web address, with no complaint anywhere.** The Nightly tab's benchmark and a
+  new register page both answered `/api/v1/bench`; the tab read a register where it wanted its runs and showed an
+  error. A second handler on the same address is now refused outright when Puck starts.
+
 ## [1.37.2] — 2026-12-25
 
 Two ways a register could write down the wrong thing, shut before they did.

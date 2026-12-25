@@ -3728,7 +3728,8 @@ def is_bed_clear(text: str) -> bool:
 # Acts that are hard to take back, or that a machine does: for these "okay" is what people say while they think, or to
 # someone else, and Puck asks once more.
 _TAKES_A_CLEAR_YES = frozenset({"machine_print_go", "machine_act", "unremember", "forget_last", "skill_approve",
-                                "skill_decline", "fix_undo", "fix_decline", "reminder_cancel"})
+                                "skill_decline", "fix_undo", "fix_decline", "reminder_cancel",
+                                "culture_forget", "recipe_forget"})
 _A_MOMENT = r"(?:a|1|another|half a|a few|a couple of) (?:more )?(?:second|sec|moment|minute|min|tick)s?"
 _A_WHILE = (rf"(?:{_A_MOMENT}|(?:an?|\d{{1,3}}|another|half an?|a few|a couple of) (?:more )?"
             r"(?:second|minute|min|bit|while|hour)s?)")
@@ -4211,6 +4212,7 @@ def _undressed(text: str, read: bool) -> list[str]:
 
 # What these write down, look for or delete is in their own words: of those, only what is nothing but politeness goes.
 _IN_THEIR_WORDS = frozenset({"note", "note_start", "note_add_to", "remember", "unremember", "todo_add", "todo_done", "todo_remove",
+                             "culture_forget", "recipe_forget",
                              "wish_add", "bug_add", "routine_teach", "lookup", "lookup_own", "think", "paper", "forget_last"})
 _TAKES_THEIR_WORDS = ("note", "note_add_to", "remember", "unremember", "todo_add", "todo_done", "todo_remove", "lookup", "lookup_own",
                       "paper", "think")
@@ -4952,14 +4954,14 @@ def parse_bug(text: str) -> Command | None:
 
 def parse_culture(text: str) -> Command | None:
     """A question about what is growing on the bench (cultures.py): Command("culture_ask"), Command("culture_moved"),
-    Command("culture_list"), Command("culture_due")."""
+    Command("culture_list"), Command("culture_due"), Command("culture_forget")."""
     from . import cultures
     return cultures.parse(text)
 
 
 def parse_recipe(text: str) -> Command | None:
     """A question about a medium they have made before (recipes.py): Command("recipe_ask"),
-    Command("recipe_list")."""
+    Command("recipe_list"), Command("recipe_forget")."""
     from . import recipes
     return recipes.parse(text)
 

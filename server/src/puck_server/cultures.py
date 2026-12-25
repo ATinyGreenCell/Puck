@@ -642,6 +642,14 @@ _WHAT_IS_DUE = re.compile(
     r"(?:is\s+)?due(?:\s+(?:to\s+be\s+moved|for\s+a\s+move|a\s+move))?|"
     r"(?:been\s+)?(?:sitting|sat|waiting)(?:\s+(?:the\s+)?longest)?)" + _END, re.I)
 
+# Taking one out, by voice. It deletes what they said about a plate, so it is held to the same gate as the questions --
+# it must name something really in the register -- and Puck asks before it goes (session._forget_from_register).
+# "Forget that" and "delete that" are forget_last's, and are parsed before this.
+_FORGET = re.compile(r"^(?:please\s+)?(?:forget|delete|remove|discard)\s+(?:about\s+)?" + _WHICH +
+                     r"(?:\s+from\s+(?:my\s+|the\s+)?(?:register|cultures|list))?" + _END, re.I)
+_TAKE_OFF = re.compile(r"^(?:please\s+)?take\s+(?P<which>[^?.!,;]{2,80}?)\s+(?:off|out)(?:\s+of)?"
+                       r"\s+(?:my\s+|the\s+)?(?:register|cultures|list)" + _END, re.I)
+
 
 def parse(text: str, known: list[Culture] | None = None) -> "object | None":
     """What they ask of the register. The shape is matched first and the file read only then, so that an ordinary
@@ -654,7 +662,8 @@ def parse(text: str, known: list[Culture] | None = None) -> "object | None":
     if _WHAT_IS_DUE.match(said):
         return Command("culture_due")
     for pattern, kind in ((_WHAT_ON, "culture_ask"), (_WHEN_MOVED, "culture_moved"),
-                          (_HOW_IS, "culture_ask"), (_TELL_ME, "culture_ask")):
+                          (_HOW_IS, "culture_ask"), (_TELL_ME, "culture_ask"),
+                          (_FORGET, "culture_forget"), (_TAKE_OFF, "culture_forget")):
         m = pattern.match(said)
         if m is not None and (which_ := m["which"].strip()) and find(which_, known):
             return Command(kind, text=which_)
