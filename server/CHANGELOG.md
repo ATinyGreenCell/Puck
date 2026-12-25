@@ -10,6 +10,41 @@
 
 ---
 
+## [1.34.0] — 2026-12-24
+
+Puck has a bug list: say what went wrong, and it looks at each one overnight. On a night with nothing to fix, it practises.
+
+### When something goes wrong
+
+- **Puck keeps a list of what goes wrong with it.** A bug report, said out loud, only got an answer from the language model,
+  and nothing was kept. Now "report a bug: the timer read out the wrong name" puts it on a list of its own,
+  apart from your notes. Right after it happened, "that was a bug" is enough, and Puck asks what it should have done. Ask
+  "What's on the bug list?" to hear them, with what became of each.
+- **Every night it tries to fix what you reported.** Where it took your words for the wrong thing, it drafts a fix that waits
+  for your yes on the watch, like the others. For the rest, a slow answer or a wrong one, it writes down what it could
+  measure, and tells you in the morning that it can't fix that one itself.
+- **On a night with nothing to fix, it practises.** Ask for something in words Puck hasn't met, and it takes several seconds,
+  or doesn't do it. Now it goes through what you ask for most, tries other ways to say it, and drafts a fix for those it
+  misses.
+- **A fix can teach it any command now.** Another way to ask for the weather, or for one of your machines, couldn't be learned.
+
+### Sooner
+
+- **What Puck often begins an answer with is ready after a restart.** Each restart forgot the sentences it had voiced, so one
+  answer in six waited a third of a second for one it had said on another day. Now it voices those again while nobody talks.
+- **The nightly report holds this week's waits against last week's,** and says so when something got slower.
+
+### Your words
+
+- **What Puck had voiced goes with a deletion.** The last hundred or so sentences it said were still in its memory, though not
+  on the disk, after you had deleted the exchange for good, until the next restart.
+
+### Dashboard
+
+- **The bug list is on the page of Puck's own,** to add to, tick off and take from. An exchange you flag goes on it too.
+
+---
+
 ## [1.33.0] — 2026-12-24
 
 The watch gets through to Puck in about a second after a tap, also when its Wi-Fi was asleep. The watch app is 1.10.0.

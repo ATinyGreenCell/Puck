@@ -499,7 +499,7 @@ function overview(main) {
       kv('load', (sys.load || []).join(' · ') || '—', 'processors', sys.cpus || '—',
         'warmest', sys.warmest_c ? `${sys.warmest_c} °C` : '—', 'up', span(sys.up_s)));
     fill(slots.waiting, h('h2', { text: 'Waiting and kept' }), kv(
-      'fixes for the watch', String(s.fixes_waiting ?? '—'), 'to-do, open', String(s.todo_open ?? '—'), 'wishes, open', String(s.wishes_open ?? '—'),
+      'fixes for the watch', String(s.fixes_waiting ?? '—'), 'to-do, open', String(s.todo_open ?? '—'), 'wishes, open', String(s.wishes_open ?? '—'), 'bugs, open', String(s.bugs_open ?? '—'),
       'facts remembered', String(s.facts ?? '—'), 'routines', String(s.routines ?? '—')));
     fill(slots.code, h('h2', { text: 'Code' }), kv('version', puck.version || '—', 'released', puck.released || '—',
       'commit', puck.code && puck.code.commit ? `${puck.code.commit}${puck.code.dirty ? ' (with changes)' : ''}` : 'not known here',
@@ -1210,9 +1210,35 @@ function machineView(main, [id = '']) {
 }
 
 // ── Puck's own ──
+function bugsCard() {
+  const box = writing(h('input', { type: 'text', maxlength: 300, placeholder: 'What went wrong?', 'aria-label': 'what went wrong' }), 'bug');
+  const add = h('button', { class: 'btn', type: 'button' }, 'Report'), list = h('div');
+  const go = async () => {
+    const typed = box.value, text = typed.trim();
+    if (!text) return box.focus();
+    if (await doing(add, () => post('/api/v1/bugs', { text }), (r) => r.new ? "On the list. I'll look at it tonight." : 'That one is on the list already.')) { sent('bug', typed); load(); }
+  };
+  add.addEventListener('click', go); box.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  const notes = (b) => b.notes.length ? h('details', { class: 'tiny' }, h('summary', { text: `${b.notes.length} note${b.notes.length > 1 ? 's' : ''}` }), b.notes.map((n) => h('div', { class: 'dim', text: `${n.what} ${n.day}: ${n.rest}` }))) : null;
+  async function load() {
+    try {
+      const every = (await get('/api/v1/bugs')).bugs, open = every.filter((b) => !b.done), done = every.filter((b) => b.done);
+      fill(list, open.length ? open.map((b) => {
+        const tick = h('button', { class: 'switch', role: 'checkbox', type: 'button', 'aria-checked': 'false', 'aria-label': `fixed: ${b.text}` });
+        tick.addEventListener('click', async () => { tick.setAttribute('aria-checked', 'true'); if (await doing(null, () => post('/api/v1/bugs/fixed', { key: b.key }), 'Ticked off.')) load(); else tick.setAttribute('aria-checked', 'false'); });
+        const drop = sure('×', 'Take it off?', async (x) => { if (await doing(x, () => post('/api/v1/bugs/remove', { key: b.key }), 'Taken off.')) load(); }, 'quiet small');
+        return h('div', { class: 'row' }, tick, h('div', { class: 'grow' }, b.text, h('div', { class: 'tiny teal', text: b.state }), h('div', { class: 'tiny faint', text: `reported ${b.reported}` }), notes(b)), drop);
+      }) : h('p', { class: 'empty', text: 'None. When something goes wrong, say "that was a bug".' }),
+      done.length ? h('details', { style: { 'margin-top': '10px' } }, h('summary', { text: `Fixed (${done.length})` }), done.slice(0, 50).map((b) => h('div', { class: 'row dot off' }, h('div', { class: 'grow' }, b.text, notes(b))))) : null);
+    } catch (e) { fail(list, e); }
+  }
+  load();
+  return card('Bug list', h('p', { class: 'small dim', text: 'Puck looks at each at night. What it can put right itself becomes a fix, for your yes on the watch.' }),
+    h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add), list);
+}
 function puckView(main) {
   const fixesCard = card('Fixes to its own code'), skillsCard = card('Skills'), routinesCard = card('Routines'), wishesCard = card('Wish list');
-  main.append(h('h1', { text: "Puck's own" }), h('div', { class: 'grid' }, fixesCard, skillsCard, routinesCard, wishesCard));
+  main.append(h('h1', { text: "Puck's own" }), h('div', { class: 'grid' }, bugsCard(), fixesCard, skillsCard, routinesCard, wishesCard));
   get('/api/v1/fixes').then((r) => fill(fixesCard, h('h2', { text: 'Fixes to its own code' }),
     h('p', { class: 'small dim', text: 'Drafted at night. Approving one happens on the watch screen only, signed with its key: never here.' }),
     r.fixes.length ? r.fixes.slice(0, 30).map((f) => h('div', { class: `row dot${f.state === 'drafted' ? ' warn' : f.state === 'shipped' ? '' : ' off'}` }, h('div', { class: 'grow' },

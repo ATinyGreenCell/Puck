@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -22,8 +23,10 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import forget, privlog, review
+from .. import bugs, forget, privlog, review
 from . import Refused, _body, _cookies, _day, _keys, look, route
+
+log = logging.getLogger(__name__)
 
 LOOK_S = 1.0          # how often the live stream looks at the log
 BEAT_S = 15.0         # a comment line this often, so nothing between here and the page closes a quiet stream
@@ -331,7 +334,7 @@ def _flag_args(body: dict) -> tuple[date, str]:
     return day, turn
 
 
-@route("POST", "/api/v1/conversations/flag", "Flag an exchange for tonight's review: {day, turn, note} (note: why, may "
+@route("POST", "/api/v1/conversations/flag", "Flag an exchange for tonight's review, and put it on the bug list: {day, turn, note} (note: why, may "
                                              "be empty). It is listed under \"Flagged by you\", one of an earlier day "
                                              "under \"Flagged by you, of earlier days\".", writes=True)
 async def conversations_flag(request, who):
@@ -342,7 +345,12 @@ async def conversations_flag(request, who):
         raise Refused(400, "note: words, or nothing")
     if not any(t["turn"] == turn for t in await asyncio.to_thread(day_turns, day)):
         raise Refused(404, "no such exchange that day")
-    await asyncio.to_thread(review.set_flag, day, turn, " ".join(note.split())[:300])
+    note = " ".join(note.split())[:300]
+    await asyncio.to_thread(review.set_flag, day, turn, note)
+    try:   # (and on the bug list, which the night goes through: bugs.py)
+        await asyncio.to_thread(bugs.flagged, turn, datetime.strptime(turn[:15], "%Y%m%d-%H%M%S"), note)
+    except (OSError, ValueError):
+        log.exception("couldn't put a flagged exchange on the bug list")
     return {"flagged": True}
 
 
@@ -350,4 +358,8 @@ async def conversations_flag(request, who):
 async def conversations_unflag(request, who):
     day, turn = _flag_args(await _body(request))
     await asyncio.to_thread(review.set_flag, day, turn, None)
+    try:
+        await asyncio.to_thread(bugs.unflagged, turn)
+    except OSError:
+        log.exception("couldn't take an exchange off the bug list")
     return {"flagged": False}

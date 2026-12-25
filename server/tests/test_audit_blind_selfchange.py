@@ -78,6 +78,13 @@ def puck() -> Path:
 HOME = Situation(machine="your Tiiny box", on_box=True, model="Qwen 4", model_where="on its NPU", body="watch")
 
 
+def no_practice(test: unittest.TestCase) -> None:
+    """On a night with nothing to fix, the model isn't asked for other ways to say things (fixes/_practice.py)."""
+    none = mock.patch.object(_night._practice, "cases", return_value=[])
+    none.start()
+    test.addCleanup(none.stop)
+
+
 class Here(quick.Case):
     """Folders of its own for the skills, the fixes, the notes and the lists, and the server's skills as app.py starts
     them; the night's model answers with what the test gives it."""
@@ -788,12 +795,11 @@ class WhatAFixDoes(Here):
         """The review wrote down only that it was a flashlight command, and a fix that switched the light on for "Shut
         off the flashlight" passed every check."""
         case, = self.report()
-        self.assertEqual((case.heard, case.meant), (self.SAID, "flashlight"))
-        wording = "ADD: (?:shut|put) (?:off|out) the (?:flashlight|torch)"
-        fix, asked = self.fix_for(case, f"PATTERN: _FLASHLIGHT_ON\n{wording}", f"PATTERN: _FLASHLIGHT_OFF\n{wording}")
-        self.assertEqual((len(asked), fix.pattern), (2, "_FLASHLIGHT_OFF"))
+        self.assertEqual((case.heard, case.meant, case.like), (self.SAID, "flashlight", "flashlight off"))
+        fix, asked = self.fix_for(case, "ADD: (?:shut|put) (?:off|out) the (?:flashlight|torch)")
+        self.assertEqual((len(asked), fix.pattern, fix.like), (1, "_SAME_AS", "flashlight off"))
         self.assertEqual(fix.for_watch()["does"], "turn the flashlight off")
-        self.assertIn("turn the flashlight off", asked[0])
+        self.assertIn('Exactly the same as "flashlight off"', asked[0])
         kept = (fixes.folder() / fix.id / "after" / "tests" / "test_learned.py").read_text()
         self.assertIn(f"({self.SAID!r}, 'flashlight', 'flashlight off'),", kept)
 
@@ -900,6 +906,7 @@ class Nights(Here):
         passes = mock.patch.object(_night, "run_tests", lambda *a: _night.Ran(True, 1, set(), 0.1, ""))
         passes.start()
         self.addCleanup(passes.stop)
+        no_practice(self)
 
     def reported(self, day: str, *lines: str) -> None:
         folder = self.root / "notebook" / review.FOLDER
@@ -1185,10 +1192,12 @@ class DeletedMeanwhile(World):
 
     def test_and_goes_the_next_night_when_nothing_is_deleted(self):
         work = self.cut_short()
+        no_practice(self)
         _night.run(notebook=self.notes, today=date(2026, 12, 22), wait=False, settings=object(), ask=self.fail)
         self.assertFalse(work.exists())
 
     def test_but_what_isnt_deleted_is_kept_and_a_run_beside_it_left_alone(self):
+        no_practice(self)
         def meanwhile():
             forget.forget([e for e in forget.exchanges(self.a().day) if e.heard != A_HEARD])
             _night.run(notebook=self.notes, today=date(2026, 12, 22), wait=False, settings=object(), ask=self.fail)

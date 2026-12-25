@@ -519,6 +519,11 @@ class Unsure(Exception):
     """The last exchange can't be told to be the asking device's: nothing is deleted on a guess."""
 
 
+def newest_first(device: str, asking: str = "") -> Iterator[Exchange]:
+    """Every exchange of this device's that is kept, the newest first, without the one that asks (`asking`: its id)."""
+    return _newest_first(device, None, None, asking)
+
+
 def last(n: int = 1, device: str = "", today: date | None = None, before: datetime | None = None,
          asking: str = "") -> list[Exchange]:
     """The last n exchanges (of one device, if given), not counting the request to forget them: `asking`, the turn
@@ -553,7 +558,7 @@ def _newest_first(device: str, today: date | None, before: datetime | None, aski
             yield e
 
 
-def _says_something(e: Exchange) -> bool:
+def says_something(e: Exchange) -> bool:
     """Whether "what I just said" could mean this one: not only asking to forget, "Thanks.", "Stop." or the call."""
     from . import commands
 
@@ -570,13 +575,13 @@ def meant_before(gone: list[Exchange], device: str) -> Exchange | None:
     "Thanks.": the last thing of the day before it that says something, to be asked about. Deleted without a word
     about which, the first request went for the second, and Puck said that nothing of it was left, of the wrong one
     (2026-12-22). None: it says something itself, or nothing does."""
-    if not gone or _says_something(gone[0]):
+    if not gone or says_something(gone[0]):
         return None
     try:
         for e in _newest_first(device, None, gone[0].at, ""):
             if gone[0].at - e.at > timedelta(days=1):
                 return None
-            if _says_something(e):
+            if says_something(e):
                 return e
     except Unsure:
         pass
@@ -1178,6 +1183,8 @@ def delete(gone: list[Exchange], stripped: int = 0) -> tuple[Removed, Plain]:
         removed.add("Puck's other notes (lines)", _from_pucks_notes(gone, finder, grams))
         removed.add("the meaning index (entries)", _from_meaning(gone, facts))
         removed.add("flags on the dashboard (entries)", _from_flags(turns, grams))
+        from . import bugs
+        removed.add("bug reports that pointed at it (entries)", bugs.forgotten(turns))
         heard = {_norm(t) for e in gone for t in e.asked()} - {""}
         removed.add("what Puck drafted from it and nobody approved (declined)",
                     _from_drafts(gone, finder, heard, removed))
@@ -2552,7 +2559,8 @@ def _journal_entries(since: datetime | None = None) -> list[tuple[datetime | Non
 # the line it wrote.
 _ON_A_LIST = {"todo_add": ("to-do", "todo.md", "added"), "wish_add": ("wish", "wishes.md", "wished"),
               "routine_teach": ("routine", "routines.md", "taught"),
-              "reminder_set": ("reminder", "reminders.md", "set")}
+              "reminder_set": ("reminder", "reminders.md", "set"),
+              "bug_add": ("bug", "bugs.md", "reported")}
 # ...and how the answer names each, with the way to take it out that there is.
 _STAYS = {
     "note": "It's still in your notebook, as the note you made. The dashboard's Notebook page can take it out.",
@@ -2565,6 +2573,7 @@ _STAYS = {
                        "can delete it for good.",
     "to-do": "It's still on your to-do list. To take it off, say \"remove\", what it is, and \"from my to-do list\".",
     "wish": "It's still on your wish list. To take it off, say \"take\", what it is, and \"off my wish list\".",
+    "bug": "Your report of it is still on the bug list, in your words. To take it off, say \"take the last bug off the list\".",
     "reminder": "It's still among your reminders. To cancel it, say \"cancel the reminder\", and what it is about.",
     "usual amount": "What I learned from it about how strong you make things is still in your notebook, in usual.md. To have it "
                     "gone, say \"forget what you learned about\", and what it is.",
@@ -2638,6 +2647,9 @@ def _still_yours(gone: list[Exchange]) -> list[dict]:
             if any(_mostly_in(line.rpartition("(")[0], heard) for line in lists[name]
                    if any(f"({word} {day}" in line for day in days)) and kind in _asked_for(e):
                 there(what, notebook.NOTEBOOK_DIR / name)
+        # (what Puck should have done instead, as they told it, stands under the bug it was about: bugs.py)
+        if any(_mostly_in(line.partition(": ")[2], heard) for line in lists["bugs.md"] if any(f"- Should {day}: " in line for day in days)):
+            there("bug", notebook.NOTEBOOK_DIR / "bugs.md")
         if any(any(str(day) in x.days for day in days) and (_amount_from(x, heard) if dictated or "note" in _asked_for(e) else
                                                             "entry_fix" in _asked_for(e) and x.value in " ".join(e.said)) for x in learned):
             there("usual amount", usual.path())

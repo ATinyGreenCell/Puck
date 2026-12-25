@@ -35,7 +35,7 @@ from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings, own_token
 from .lookup import Web
 from .session import ENTRY_REMEMBERED, GREETINGS, Session  # noqa: F401 (GREETINGS: the ones tests check are cached)
-from .session import drop_print_offer, keep_note, write_unsaved
+from .session import drop_print_offer, keep_note, voice_text, write_unsaved
 from .speech import TextToSpeech, make_stt
 from .tiiny_brain import LOOKING, LOOKING_HERE, TiinyBrain
 
@@ -501,6 +501,34 @@ class Context:
         of every restart went into it first), and again for another voice."""
         self._voice_gen = getattr(self, "_voice_gen", 0)
         await self._pin_again([*personality.ALL_GREETINGS, LOOKING, *LOOKING_HERE.values()], self._voice_gen, wait_s=0)
+        await self._voice_ahead()
+
+    async def _voice_ahead(self) -> None:
+        """What Puck has begun its answers with on two days or more is voiced after a start, while nobody talks. A restart
+        forgot them all, and one answer in six waited 0.3 s for a first sentence that had been voiced before (measured
+        2026-12-24). Kept in memory only, and let go of like any other sentence."""
+        gen, loop, n = self._voice_gen, asyncio.get_running_loop(), 0
+        try:
+            lines = await asyncio.to_thread(trace.begun_with)
+            for line in lines:
+                while talking.now():
+                    await asyncio.sleep(talking.TOUCH_S)
+                if gen != self._voice_gen:
+                    return   # (another voice by now)
+                if (text := voice_text(line)) in self._tts_cache:
+                    continue
+                pcm = await loop.run_in_executor(self.tts_pool, self.tts.synthesize, text)
+                if gen == self._voice_gen and len(self._tts_cache) < TTS_CACHE_SIZE:
+                    self._tts_cache.setdefault(text, pcm)
+                    n += 1
+        except Exception:  # noqa: BLE001 -- (it only saves time)
+            log.exception("couldn't voice ahead what I often begin with")
+        if n:
+            log.info("voiced ahead: %d sentences I often begin an answer with", n)
+
+    def let_go_of_voiced(self) -> None:
+        """Something was deleted for good (forget.AFTER_DELETING): the answers voiced so far are in memory, by their words."""
+        self._tts_cache = {text: pcm for text, pcm in self._tts_cache.copy().items() if text in self._tts_pinned}
 
     def _default_voice(self) -> "voices.Voice":
         try:
@@ -2450,6 +2478,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         # Lab entries, looked over once they are saved: amounts that don't fit, what comes later, a short version
         ctx.entry_checks = entries.Checker(ctx)
         forget_mod.AFTER_DELETING.append(ctx.entry_checks.let_go)
+        if hasattr(ctx, "let_go_of_voiced"):
+            forget_mod.AFTER_DELETING.append(ctx.let_go_of_voiced)
         app["entry_checks"] = asyncio.create_task(ctx.entry_checks.run())
         # A fix to Puck's own code that it was restarted to take in: up this long, and it stays (fixes/guard.py undoes
         # one Puck can't start with).
@@ -2533,6 +2563,8 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             app["vault_warm"].cancel()
         if (checker := getattr(ctx, "entry_checks", None)) is not None and checker.let_go in forget_mod.AFTER_DELETING:
             forget_mod.AFTER_DELETING.remove(checker.let_go)
+        if (voiced := getattr(ctx, "let_go_of_voiced", None)) in forget_mod.AFTER_DELETING:
+            forget_mod.AFTER_DELETING.remove(voiced)
         saving = getattr(ctx, "_saving", None)
         if saving is not None and not saving.done():
             await saving  # the last thing said is written down too

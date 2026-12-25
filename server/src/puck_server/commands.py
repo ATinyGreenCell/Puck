@@ -32,7 +32,8 @@ class Command:
     # timer_extend | timer_multi | timer_clock | stop | time | date | battery | note | note_start | note_go_on | note_leave |
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
-    # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py)
+    # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py) |
+    # bug_* (bugs.py)
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
@@ -4066,7 +4067,7 @@ def _undressed(text: str, read: bool) -> list[str]:
 
 # What these write down, look for or delete is in their own words: of those, only what is nothing but politeness goes.
 _IN_THEIR_WORDS = frozenset({"note", "note_start", "remember", "unremember", "todo_add", "todo_done", "todo_remove",
-                             "wish_add", "routine_teach", "lookup", "lookup_own", "think", "paper", "forget_last"})
+                             "wish_add", "bug_add", "routine_teach", "lookup", "lookup_own", "think", "paper", "forget_last"})
 _TAKES_THEIR_WORDS = ("note", "remember", "unremember", "todo_add", "todo_done", "todo_remove", "lookup", "lookup_own",
                       "paper", "think")
 _RATHER = {("lookup_own", "remembered"), ("note_start", "note"), ("noise", "volume_ask")}
@@ -4143,7 +4144,7 @@ def points_behind(question: str) -> str:
     return cmd.kind if cmd is not None else ""
 
 
-_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "protocol_ask", "machine_print")   # (one at a time, and last)
+_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask", "machine_print")   # (one at a time, and last)
 # Of Puck itself, in a line or two. (Behind a question for the model they are the model's too: "What's EDTA? Who are
 # you?")
 _OF_ITSELF = frozenset({"about", "about_net", "about_firmware", "abilities", "health", "wifi", "memory", "noise",
@@ -4160,10 +4161,10 @@ _CAN_FOLLOW = _ONLY_TOLD | {*POINTS, "note_delete",
 # ...and of these, what asks nothing back, nor offers anything, and what asks before it does anything (behind_a_yes)
 _DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo_done", "todo_remove", "reminder_cancel",
                                "reminder_move"} | {"not_done"}
-_ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "protocol_ask")
+_ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask")
 _RUNS_ON = ("note", "todo_add", "remember")   # ("note that X and Y": Y is the note's too, unless it's plainly an order)
 _SEARCHES = ("lookup", "lookup_own", "think", "paper")
-_ALL_OF_IT = ("routine_", "wish_", "note_start", "note_go_on", "fix_", "skill_", "training_sample")   # (to the end)
+_ALL_OF_IT = ("routine_", "wish_", "bug_", "note_start", "note_go_on", "fix_", "skill_", "training_sample")   # (to the end)
 
 _POLITELY = (r"(?:(?:please|puck|now|also|then|just|and|so|(?:can|could|would|will) you|i (?:need|want) you to|"
              r"go ahead and)[\s,]+){0,6}")
@@ -4178,6 +4179,7 @@ _SECOND_THOUGHT = rf"{_DROP_IT}|{_INSTEAD}|wait|sorry|oops|whoops|actually|hang 
 _BEGINS = (r"(?:set|start|make|put|cancel|stop|delete|remove|clear|kill|turn|switch|shut|remind|wake|alert|ping|"
            r"tell|show|give me|"
            r"note|write|jot|log|record|save|take|add|cross|tick|check|mark|remember|forget|flashlight|lights?|blackout|"
+           r"(?:report|file) an?(?:other)? bug|"
            r"volume|brightness|louder|quieter|dim|brighten|lower|raise|increase|decrease|reduce|mute|unmute|"
            r"pause|resume|print|run|begin|restart|get rid of|walk me through|let me know (?:how|what)|"
            r"go to|skip|next|repeat|say|speak|change|open|read|look|search|google|find|explain|"
@@ -4790,6 +4792,13 @@ def parse_wish(text: str) -> Command | None:
     return wishes.parse(text)
 
 
+def parse_bug(text: str) -> Command | None:
+    """Reporting a bug of Puck's own, the list of them, or ending one (bugs.py): Command("bug_add"), Command("bug_ask"),
+    Command("bug_list"), Command("bug_gone")."""
+    from . import bugs
+    return bugs.parse(text)
+
+
 def parse_fix(text: str) -> Command | None:
     """What is waiting for you, a yes or no to a fix of Puck's own code or a drafted skill, or an undo (fixes/):
     Command("fix_list"), Command("fix_undo"), Command("fix_approve"), Command("fix_decline"), Command("skill_approve"),
@@ -4798,8 +4807,44 @@ def parse_fix(text: str) -> Command | None:
     return fixes.parse(text)
 
 
+# Learned by fixes (fixes.learned_line), a line each: (a wording, the sentence Puck understands that it means the same as).
+# For any command there is, also where no pattern above could be widened: a machine's, the weather, the list of fixes.
+_SAME_AS: list[tuple[str, str]] = []
+
+
+def words_of(text: str) -> str:
+    """A sentence as its words alone, which is what the wordings of _SAME_AS are written for."""
+    return " ".join(re.findall(r"[\w']+", _strip_lead(_clean(text))))
+
+
+@functools.lru_cache(maxsize=1000)
+def _learned(wording: str) -> re.Pattern:
+    return re.compile(_all_said(wording), re.I)
+
+
+def same_as(text: str, word_for_word: bool | None = None) -> str:
+    """The sentence this one was taught to mean, or "". word_for_word: only of those learned as the very words that were
+    said (True), or only of those that take other ways to say it too (False)."""
+    if not _SAME_AS:
+        return ""
+    said = words_of(text)
+    for wording, like in reversed(_SAME_AS):
+        if word_for_word in (None, re.search(r"[(|?]", wording) is None) and _learned(wording).search(said):
+            return like
+    return ""
+
+
 def _parse_whole(text: str) -> Command | None:
-    cmd = parse_forget_last(text) or parse_fix(text) or parse_reminder(text) or parse_usual(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
+    """Puck's patterns, and what it was taught. A wording comes last, so that it never takes what a pattern does; but the
+    very words of a sentence that was taken for something else come first."""
+    if (like := same_as(text, True)):
+        return understood(like)
+    return understood(text) or (understood(like) if (like := same_as(text, False)) else None)
+
+
+def understood(text: str) -> Command | None:
+    """What the patterns alone make of it, read as one request."""
+    cmd = parse_forget_last(text) or parse_fix(text) or parse_bug(text) or parse_reminder(text) or parse_usual(text) or parse_machine(text) or parse_routine(text) or parse_wish(text) \
         or parse_voiceprint(text) or parse_weather(text) or parse_todo(text) or parse_note(text) or parse_memory(text) or parse_location(text) or parse_think(text) or parse_lookup(text) or parse_voice(text) \
         or parse_personality(text) \
         or parse_sound(text) \

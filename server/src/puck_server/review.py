@@ -72,6 +72,8 @@ SHOW = 12                           # entries per section; the rest are counted
 AGAIN_WITHIN_S = 60                 # said again this soon after the answer...
 AGAIN_SIMILAR = 0.6                 # ...in words this close to the first time
 SLOW_S = {"command": 3.0, "local": 3.0, "model": 6.0, "search": 10.0}   # end of speech -> first word
+ENOUGH_WAITS = 12                   # of a kind in each of two weeks, before one is held against the other...
+SLOWER, SLOWER_BY_S = 1.3, 0.4      # ...and called slower: by this much, and by at least this long
 LOUD_DB = -35.0                     # speech this loud with no words in it: maybe words that got lost
 SHORT_WORDS = 12                    # commands are short; a long question is just a question
 STRANGER_WITHIN_S = 120             # a voiceprint line this soon after is about that thing heard
@@ -246,6 +248,7 @@ class Day:
     strangers: list[tuple[datetime, float]] = field(default_factory=list)   # every "a voice I don't know"
     starts: list[tuple[float, str]] = field(default_factory=list)   # the watch, from the tap to being through, and over what
     flagged: list[tuple[Turn, str]] = field(default_factory=list)   # of earlier days, on this one (flagged_before)
+    weeks: tuple[list[Turn], list[Turn]] | None = None   # what was said in the last seven days, and in the seven before (the_weeks)
 
     def worth_a_report(self) -> bool:
         return bool(self.turns or self.empty or self.errors or self.refused or self.flagged)
@@ -996,6 +999,35 @@ def _waits(turns: list[Turn]) -> str:
     return ", ".join(parts)
 
 
+def _against(weeks: tuple[list[Turn], list[Turn]]) -> str:
+    """The usual waits of the last seven days beside those of the seven before, and which got slower."""
+    parts, slower = [], []
+    for route in ("command", "local", "model", "search"):
+        now, before = ([t.latency for t in turns if t.route == route and t.latency is not None] for turns in weeks)
+        if min(len(now), len(before)) < ENOUGH_WAITS:
+            continue   # (a few answers more or less would change it)
+        a, b = median(now), median(before)
+        parts.append(f"{a:.1f} s {_FOR[route]} (before: {b:.1f} s)")
+        if a >= SLOWER * b and a - b >= SLOWER_BY_S:
+            slower.append(_FOR[route])
+    if not parts:
+        return ""
+    return f"The last seven days against the seven before: {', '.join(parts)}." + (
+        f" **Slower than it was {' and '.join(slower)}: worth a look.**" if slower else "")
+
+
+def the_weeks(day: date, today: list[Turn]) -> tuple[list[Turn], list[Turn]]:
+    """What was said in the seven days up to this one (whose exchanges are `today`), and in the seven before."""
+    weeks: tuple[list[Turn], list[Turn]] = (list(today), [])
+    for back in range(1, 14):
+        that = day - timedelta(days=back)
+        try:
+            weeks[back >= 7].extend(assemble(read_journal(that), that).turns)
+        except (ReviewError, OSError):
+            continue
+    return weeks
+
+
 def _starts(d: Day) -> str:
     """How long the watch took to reach Puck after a tap (app 1.10.0 on), and over what."""
     if not d.starts:
@@ -1004,6 +1036,18 @@ def _starts(d: Day) -> str:
     by = [f"{sum(w == over for _, w in d.starts)} over {over}" for over in ("the phone", "Wi-Fi") if any(w == over for _, w in d.starts)]
     longest = f", {max(took):.1f} s at most" if len(took) > 1 else ""
     return f"Typical wait from a tap on the watch until it was through to Puck: {median(took):.1f} s{longest} ({', '.join(by)})."
+
+
+def _bugs_listed() -> str:
+    """How the list of what you reported stands (bugs.py), in numbers: what was reported is said there."""
+    from . import bugs
+    try:
+        n = bugs.counted()
+    except OSError:
+        return ""
+    parts = [f"{n[k]} {what}" for k, what in (("tonight", "to be looked at tonight"), ("fix", "with a fix that waits for your yes"),
+                                              ("needs", "that need work on Puck's code by hand (tools/puck bugs)")) if n[k]]
+    return f"{_n(n['open'], 'bug')} you reported {'is' if n['open'] == 1 else 'are'} open in bugs.md: {', '.join(parts) or 'none decided'}." if n["open"] else ""
 
 
 def render(d: Day) -> str:
@@ -1034,6 +1078,8 @@ def render(d: Day) -> str:
     out.append(f"{len(turns)} things heard in {d.sessions} conversations{away}: {', '.join(by)}.")
     if waits := _waits(turns):
         out.append(f"Typical wait from the end of speech to the first word: {waits}.")
+    if d.weeks is not None and (against := _against(d.weeks)):
+        out.append(against)
     if starts := _starts(d):
         out.append(starts)
     if guessed:
@@ -1171,6 +1217,8 @@ def render(d: Day) -> str:
         for t, note in d.flagged:
             # (with its id, which forget.py finds the entry by: its time is of another day than this report's)
             out += [f'- **{t.at:%Y-%m-%d %H:%M:%S}** "{clip(t.heard)}" ({t.turn})', *_entry(t, note)[1:]]
+    if (listed := _bugs_listed()):
+        out += ["", "## Bug list", "", listed]
     out += ["", "---", f"Written {datetime.now():%Y-%m-%d %H:%M} by puck_server.review from the server's log. "
             "Claude can work through it: ask it to fix what's open in this file.", ""]
     return _join(out)
@@ -1276,6 +1324,8 @@ def main(argv: list[str] | None = None) -> int:
         if not d.worth_a_report():
             log.info("nothing heard on %s: no report", day)
             continue
+        if not args.journal:
+            d.weeks = the_weeks(day, d.turns)
         text = render(d)
         if args.stdout:
             sys.stdout.write(text)

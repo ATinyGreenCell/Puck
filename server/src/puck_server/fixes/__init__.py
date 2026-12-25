@@ -50,6 +50,7 @@ MOST_STARTS = 2                          # starts with a fix in that may fail be
 ID = re.compile(r"\d{8}-\d{4}-[a-z0-9]{1,8}")
 PATTERN = re.compile(r"_[A-Z][A-Z0-9_]{0,60}")
 KIND = re.compile(r"[a-z][a-z0-9_]{0,40}")
+SAME_AS = "_SAME_AS"                 # no pattern: the list of what means the same as a sentence Puck understands (Fix.like)
 LEARNED_MARK = "# learned: fix "     # ends each line a fix adds to commands.py
 CASE_MARK = "# fix "                 # ends each line a fix adds to tests/test_learned.py
 CASES_GO_UNDER = "    # (said, kind) -- one line a fix: written by Puck, approved by you\n"
@@ -59,6 +60,11 @@ MOST_OPTIONAL = 8                    # "?" in a wording: each doubles the ways a
 # drafted -> shipping -> shipped -> undoing -> undone; drafted -> declined | stale; shipping -> failed (guard.py)
 STATES = ("drafted", "declined", "stale", "shipping", "shipped", "failed", "undoing", "undone")
 STILL_AT_ONE = "I'm still putting a fix in, or taking one out. Try again in a minute."
+
+
+class NotTonight(Exception):
+    """No more questions to the model tonight: the clock, someone talking all the time, or "stand down". (Here, and not in
+    _night.py: that is run as the main program, and its classes aren't the ones the others import from it.)"""
 
 
 def folder() -> Path:
@@ -80,9 +86,9 @@ class Fix:
     at: str = ""
     kind: str = "phrasing"
     files: list[dict] = field(default_factory=list)   # {"path", "before" (sha256, "" = no such file), "after", "added", "removed"}
-    pattern: str = ""            # the pattern of commands.py it widens
+    pattern: str = ""            # the pattern of commands.py it widens, or SAME_AS
     alternative: str = ""        # the wording it adds to it, a regular expression (only ever a string in the code)
-    like: str = ""               # what Puck offered for it and they said yes to ("flashlight off"): it does just that
+    like: str = ""               # a sentence Puck understands ("flashlight off"): it does just that
     code: str = ""               # all of Puck's code and tests when it was checked (code_hash): shipped only onto that
     model: str = ""
     seconds: float = 0.0         # the model's time
@@ -370,6 +376,8 @@ def wording_problem(wording: str) -> str:
 def combined_problem(compiled_pattern, wording: str) -> str:
     """'' when the pattern and the wording compile together as learned_line puts them, else why not."""
     from ..commands import _all_said
+    if isinstance(compiled_pattern, list):   # (SAME_AS: each wording for itself)
+        compiled_pattern = re.compile("")
     try:
         re.compile("(?:" + compiled_pattern.pattern + ")|" + _all_said(wording), compiled_pattern.flags)
     except (re.error, AttributeError, TypeError) as e:
@@ -389,25 +397,37 @@ def pattern_names(source: str) -> frozenset[str]:
     return frozenset(out)
 
 
-def learned_line(pattern: str, alternative: str, fix_id: str) -> str:
+def learned_line(pattern: str, alternative: str, fix_id: str, like: str = "") -> str:
     """The one line a fix adds to commands.py, written here and never by the model: the pattern as it was, or the new
-    wording and nothing else said (commands._all_said). The wording goes in as a string literal (repr): whatever the
-    model said, it stays a string."""
+    wording and nothing else said (commands._all_said); or, for SAME_AS, the wording and the sentence it means. The wording
+    goes in as a string literal (repr): whatever the model said, it stays a string."""
     if PATTERN.fullmatch(pattern) is None or ID.fullmatch(fix_id) is None or not isinstance(alternative, str) \
             or "\n" in alternative or len(alternative) > 300:
         raise ValueError("not a pattern, a wording and a fix's id")
+    if pattern == SAME_AS:
+        if not isinstance(like, str) or not like or "\n" in like or len(like) > 200:
+            raise ValueError("not a sentence it means the same as")
+        return f"{SAME_AS}.append(({alternative!r}, {like!r}))   {LEARNED_MARK}{fix_id}\n"
     return (f'{pattern} = re.compile("(?:" + {pattern}.pattern + ")|" + _all_said({alternative!r}), {pattern}.flags)'
             f"   {LEARNED_MARK}{fix_id}\n")
 
 
-def with_learned(source: str, pattern: str, alternative: str, fix_id: str) -> str:
+def with_learned(source: str, pattern: str, alternative: str, fix_id: str, like: str = "") -> str:
     """commands.py with the fix's line, after the pattern's last assignment (an earlier fix's line, if any)."""
-    if pattern not in pattern_names(source):
+    if pattern == SAME_AS:
+        ends = [node.end_lineno or node.lineno for node in ast.parse(source).body
+                if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == SAME_AS
+                or isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == f"{SAME_AS}.append"]
+        if not ends:
+            raise ValueError("commands.py has no list of what means the same")
+        last = max(ends)
+    elif pattern not in pattern_names(source):
         raise ValueError(f"{pattern} isn't a pattern commands.py compiles")
-    last = max(node.end_lineno or node.lineno for node in ast.parse(source).body if isinstance(node, ast.Assign)
-               and any(isinstance(t, ast.Name) and t.id == pattern for t in node.targets))
+    else:
+        last = max(node.end_lineno or node.lineno for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == pattern for t in node.targets))
     lines = source.splitlines(keepends=True)
-    return "".join(lines[:last]) + learned_line(pattern, alternative, fix_id) + "".join(lines[last:])
+    return "".join(lines[:last]) + learned_line(pattern, alternative, fix_id, like) + "".join(lines[last:])
 
 
 def without_learned(source: str, fix_id: str) -> str:
@@ -784,7 +804,8 @@ def said_waiting(fixes: list[Fix]) -> str:
     checked = [str(f.checks.get("said", "")) for f in fixes]   # (as the watch shows it: some tests may fail anyway)
     if len(fixes) == 1:
         how = f"{checked[0][0].upper()}{checked[0][1:].rstrip('.')}. " if checked[0] else ""
-        return (f"I drafted a fix to my own code: to understand \u201c{_short(fixes[0].heard)}\u201d as: "
+        why = {"reported": "I looked at the bug you reported, and drafted", "practice": "There was nothing to fix last night, so I practised, and drafted"}
+        return (f"{why.get(fixes[0].checks.get('from', ''), 'I drafted')} a fix to my own code: to understand \u201c{_short(fixes[0].heard)}\u201d as: "
                 f"{fixes[0].does}. {how}It's waiting for you on your watch's screen.")
     how = ", and all my tests pass with each" if all(c.startswith("all ") for c in checked) else ""
     return f"I drafted {len(fixes)} fixes to my own code{how}. They're waiting for you on your watch's screen."

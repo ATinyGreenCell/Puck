@@ -240,3 +240,21 @@ class WarningsToTrace(logging.Handler):
 
     def handleError(self, record: logging.LogRecord) -> None:
         """Nothing to stderr (the system journal): logging's own would print the message's arguments, the words."""
+
+
+def begun_with(days: int = 21, most: int = 40) -> list[str]:
+    """The first sentences of Puck's answers that were said on two or more of the last days, the most said first."""
+    on: dict[str, set[str]] = {}
+    said: dict[str, int] = {}
+    if not RICH_DIR.is_dir():
+        return []
+    for p in sorted(RICH_DIR.glob("[0-9]*.jsonl"))[-days:]:
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                first = next((e["text"] for e in json.loads(line)["events"] if e.get("kind") == "say"), "")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if isinstance(first, str) and 0 < len(first) <= 200:
+                on.setdefault(first, set()).add(p.stem)
+                said[first] = said.get(first, 0) + 1
+    return sorted((t for t in on if len(on[t]) > 1), key=lambda t: -said[t])[:most]

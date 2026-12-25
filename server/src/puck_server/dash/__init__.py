@@ -31,7 +31,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import changelog, config, fixes, health, machines, memory, notebook, privlog, reminders, routines, skills, todo, usual, wishes
+from .. import bugs, changelog, config, fixes, health, machines, memory, notebook, privlog, reminders, routines, skills, todo, usual, wishes
 from .. import forget as forget_mod
 from ..brain import text_of
 from ..machines.kinds import kind_of
@@ -428,7 +428,7 @@ def _counts() -> dict:
     out = {}
     for name, count in (("machines", lambda: len(machines.read())), ("fixes_waiting", lambda: len(fixes.waiting())),
                         ("todo_open", lambda: len(todo.open_items())), ("reminders", lambda: len(reminders.waiting())),
-                        ("facts", lambda: len(memory.read())),
+                        ("bugs_open", lambda: len(bugs.waiting())), ("facts", lambda: len(memory.read())),
                         ("routines", lambda: len(routines.read())),
                         ("wishes_open", lambda: sum(not w.done for w in wishes.read()))):
         try:
@@ -1164,6 +1164,53 @@ async def fixes_list(request, who):
                         **{k: look.in_full(getattr(f, k)) for k in ("made", "decided", "shipped", "undone")}})
         return out
     return {"fixes": await asyncio.to_thread(make), "approve_on": "the watch"}
+
+
+# ---- the bug list ----
+
+@route("GET", "/api/v1/bugs", "What you reported going wrong with Puck, open ones first, and what became of each.")
+async def bugs_list(request, who):
+    def make() -> list[dict]:
+        bugs.refresh()
+        every = bugs.read()
+        return [{"key": b.key, "text": b.text, "reported": b.said, "about": b.about, "done": b.done, "state": bugs.state(b),
+                 "notes": [{"what": n.what, "day": n.day, "rest": n.rest} for n in b.notes]}
+                for b in (*(b for b in every if not b.done), *(b for b in every[::-1] if b.done))]
+    return {"bugs": await asyncio.to_thread(make)}
+
+
+@route("POST", "/api/v1/bugs", "Report one: {text: what went wrong, should: what Puck should have done (may be left out)}.", writes=True)
+async def bug_add(request, who):
+    body = await _body(request)
+    text, should = _text(body, "text", bugs.LONGEST), _text(body, "should", bugs.LONGEST) if body.get("should") else ""
+    if len(await asyncio.to_thread(bugs.waiting)) >= bugs.MOST:
+        raise Refused(409, f"the bug list is full: {bugs.MOST} bugs. Take some off first")
+    bug, new = await asyncio.to_thread(bugs.add, text)
+    if should:
+        await asyncio.to_thread(bugs.note, bug, "Should", should)
+    return {"key": bug.key, "new": new}
+
+
+async def _its_bug(request):
+    key = (await _body(request)).get("key")
+    if (bug := await asyncio.to_thread(bugs.by_key, key if isinstance(key, str) else "")) is None:
+        raise Refused(404, "no such bug on the list (any more)")
+    return bug
+
+
+@route("POST", "/api/v1/bugs/fixed", "Tick one off: {key}, as the list gives it.", writes=True)
+async def bug_fixed(request, who):
+    bug = await _its_bug(request)
+    if not bug.done:
+        await asyncio.to_thread(bugs.note, bug, "Fixed", bugs.BY_THEM)
+    return {"done": True}
+
+
+@route("POST", "/api/v1/bugs/remove", "Take one off the list: {key}.", writes=True)
+async def bug_remove(request, who):
+    if not await asyncio.to_thread(bugs.remove, await _its_bug(request)):
+        raise Refused(404, "no such bug on the list (any more)")
+    return {"removed": True}
 
 
 # ---- the to-do list ----

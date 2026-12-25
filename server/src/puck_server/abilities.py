@@ -60,6 +60,8 @@ ABILITIES: tuple[Ability, ...] = (
             ("routine_teach", "routine_list", "routine_forget"), group="bench"),
     Ability("keep a wish list, and draft a skill for each wish overnight, for you to approve",
             "I wish you could flip a coin for me", ("wish_add", "wish_list", "wish_forget"), group="self"),
+    Ability("keep a list of what goes wrong with me, and look at each one overnight",
+            "report a bug: the timer read out the wrong name", ("bug_add", "bug_ask", "bug_list", "bug_gone"), group="self"),
     Ability("fix my own code overnight when I didn't understand you, for you to approve on your watch, and undo a "
             "fix in one step",
             "what's waiting for me", ("fix_list", "fix_undo", "fix_approve", "fix_decline", "skill_approve",
@@ -140,8 +142,8 @@ OVERVIEW: dict[str, tuple[str, str]] = {   # group: (said on the bench, said on 
                 "check on your machines.",) * 2,
     "sensing": ("I tell you the time and the weather, and how loud the room is.",
                 "I tell you the time and the weather, measure the room and your shaker, and read your heart rate."),
-    "self": ("And I look after myself: my voice and my screen, what changed in me, a wish list of new skills, and "
-             "fixes to my own code.",) * 2,
+    "self": ("And I look after myself: my voice and my screen, what changed in me, a wish list of new skills, the bugs "
+             "you report, and fixes to my own code.",) * 2,
 }
 WHOLE_LIST = "Say \"everything you can do\" for the whole list."
 
@@ -167,6 +169,7 @@ INTERNAL = frozenset({
     "note_delete",       # taking a note out again, which Puck can't: it says where that's done
     "hold_on",           # "just a second", to a question of Puck's: it waits
     "meant_offer",       # "did you mean the flashlight?", when nothing parsed (meant.py)
+    "bug_none", "bug_should",  # to "What went wrong?" and "What should I have done?" (bugs.py)
 })
 
 

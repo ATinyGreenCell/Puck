@@ -53,8 +53,10 @@ def checked(fix: dict) -> str:
                             or not wording or len(wording) > 300 or "\n" in wording):
         return "not a sentence and a wording"
     like = fix.get("like", "")   # (what an older Puck doesn't send, and most fixes don't have)
-    if not isinstance(like, str) or len(like) > 100 or (
-            like and getattr(commands.parse(like), "kind", "") != fix["meant"]):
+    # (one that names a machine is understood only where that machine is: on the box, which has checked it)
+    if not isinstance(like, str) or len(like) > 200 or fix["pattern"] == fixes.SAME_AS and not like or (
+            like and (known := commands.parse(like)) is not None and known.kind != fix["meant"]) or (
+            like and known is None and not fix["meant"].startswith("machine_")):
         return "not words Puck knows for its command"
     if not fix["undo"] and (why := fixes.wording_problem(wording) or
                             fixes.combined_problem(getattr(commands, fix["pattern"], None), wording)):
@@ -67,7 +69,7 @@ def written(fix: dict, source: str, test: str) -> tuple[str, str]:
     if fix["undo"]:
         return fixes.without_learned(source, fix["id"]), fixes.without_case(test, fix["id"])
     if fixes.LEARNED_MARK + fix["id"] + "\n" not in source:
-        source = fixes.with_learned(source, fix["pattern"], fix["alternative"], fix["id"])
+        source = fixes.with_learned(source, fix["pattern"], fix["alternative"], fix["id"], fix.get("like", ""))
     if fixes.CASE_MARK + fix["id"] + "\n" not in test:
         test = fixes.with_case(test, fix["heard"], fix["meant"], fix["id"], fix.get("like", ""))
     return source, test

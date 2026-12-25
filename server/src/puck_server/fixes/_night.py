@@ -1,5 +1,6 @@
-"""Puck's nightly fixes, on the Tiiny box: the review's drafted test cases, each drafted into a fix by the box's own
-model and checked by the whole test suite in a copy of Puck -- then waiting for your approval on the watch.
+"""Puck's nightly fixes, on the Tiiny box: first the bugs you reported (_reported.py), then the review's drafted test
+cases, and on a night with neither, practice (_practice.py). Each is drafted into a fix by the box's own model and checked
+by the whole test suite in a copy of Puck -- then waiting for your approval on the watch.
 
     python -m puck_server.fixes._night         what the nightly timer runs (puck-fixes.timer, 04:42)
     python -m puck_server.fixes._night --now   without waiting for quiet or the clock (to try it)
@@ -14,6 +15,10 @@ could teach it (the least tried first):
 3. in the copy, test_learned and test_commands must pass (else the model is shown why, and tries once more);
 4. and the whole suite must fail nothing that an untouched copy doesn't fail too (that one is run once a night, when
    a fix gets this far).
+Where it is known which sentence Puck understands it should mean (Case.like), the wording goes into a list of its own
+(commands._SAME_AS), which is looked through last: that works for any command, and takes nothing from another one. It may
+take nothing either that went to the language model in the last weeks. If the model's wordings don't get through, the very
+words that were said do; and a sentence that was taken for the wrong command is only ever taught word for word.
 A fix that gets through is kept with its files (fixes.keep_files), waiting for you. One that Puck's code has changed
 under since -- a deploy, or another fix you approved first -- is a case again, the wording it had as the first answer.
 
@@ -45,9 +50,9 @@ from pathlib import Path
 
 from .. import commands, forget, privlog, talking
 from ..config import SERVER_ROOT
-from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, Fix, _key, _write, clear_work, code_hash, combined_problem, does,
-               does_as, done_with, folder, for_heard, get, keep_files, new_id, note, pattern_names, save, set_aside,
-               to_check_again, with_case, with_learned, wording_problem, work_folder)
+from . import (LEARNED_TEST, LONGEST_HEARD, MAY_EDIT, SAME_AS, Fix, NotTonight, _key, _practice, _reported, _write,
+               clear_work, code_hash, combined_problem, does, does_as, done_with, folder, for_heard, get, keep_files, new_id,
+               note, pattern_names, save, set_aside, to_check_again, with_case, with_learned, wording_problem, work_folder)
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +80,21 @@ Answer ONLY with these two lines, nothing else:
 PATTERN: <the name of one of the patterns shown, such as _ABOUT>
 ADD: <the regular expression, on one line, without quotes>"""
 
+SYSTEM_SAME = """You are teaching Puck, a voice assistant at a lab bench, other ways to say a sentence that it understands.
+Write a wording: a regular expression (Python re) that matches the sentence below, and the other ways people would ask
+for exactly the same thing -- and nothing else. It is matched (fullmatch) against the words alone: lowercase, without
+punctuation, without "hey Puck" or "can you" in front and without "please" behind. Write it with lowercase words, spaces,
+apostrophes, (?:...) groups, | and ? only: no *, + or {...}, no [...] classes. Ordinary questions and lab talk must still
+go to the language model: every way it matches must plainly ask for this one thing.
+
+Answer ONLY with this line, nothing else:
+
+ADD: <the regular expression, on one line, without quotes>"""
+
+# Never taught by a wording: what is deleted, shared, printed or let into Puck's code by it, and what is said in their own words.
+NOT_TAUGHT = frozenset({"forget", "forget_last", "fix_approve", "skill_approve", "machine_print", "machine_print_go", "stand_up", "voiceprint_only",
+                        "bug_none", "bug_should", "meant_offer", "not_done"}) | commands._IN_THEIR_WORDS
+
 _CASE = re.compile(r'^    \((".*")\s*,\s*"([a-z_]+)"\),\s+# (\d\d:\d\d)(?:, as (".*"))?\s*$')
 
 
@@ -84,7 +104,9 @@ class Case:
     meant: str
     day: str
     at: str
-    like: str = ""   # what Puck offered for it and they said yes to: the very command it must be
+    like: str = ""   # a sentence Puck understands that it means the same as: the very command it must be
+    bug: str = ""    # the bug it was reported as (bugs.Bug.key)
+    more: tuple[str, ...] = ()   # practice: other ways to say it that Puck doesn't understand either
 
 
 # ---- what to fix ----
@@ -222,11 +244,44 @@ def prompt(case: Case, source: str, ranges: list[tuple[int, int]], names: list[s
     return "\n\n".join(parts)
 
 
+def as_another(case: Case) -> bool:
+    """Can it be taught as meaning the same as a sentence that Puck's patterns understand (commands._SAME_AS)?"""
+    cmd = commands.understood(case.like) if 0 < len(case.like) <= 200 else None   # (learned_line takes no longer one)
+    return cmd is not None and cmd.then is None and cmd.kind not in NOT_TAUGHT and cmd == commands.parse(case.like) and \
+        not commands.is_backchannel(case.heard) and not wording_problem(commands.words_of(case.heard))
+
+
+_A_NUMBER = re.compile(r"\d|\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty|sixty|"
+                       r"seventy|eighty|ninety|hundred|half|quarter|double|twice|percent)\b", re.I)
+
+
+def only_its_words(case: Case) -> bool:
+    """Is it to be taught word for word, with no wording of the model's? What was taken for the wrong command, before any
+    pattern looks at it (commands.same_as). What has a number in it: "set it for like (?:ten|twenty)" would mean ten minutes
+    both times. And a machine's: another one's name in the wording would act on this one."""
+    return (commands.parse(case.heard) is not None or case.meant.startswith("machine_")
+            or any(_A_NUMBER.search(s) for s in (case.heard, case.like)))
+
+
+def prompt_same(case: Case, said_wrong: str = "") -> str:
+    parts = [f"## The sentence Puck missed\n\n{json.dumps(case.heard, ensure_ascii=False)}\n\nIts words alone, which your wording must "
+             f"match: {json.dumps(commands.words_of(case.heard), ensure_ascii=False)}",
+             f"## What it means\n\nExactly the same as {json.dumps(case.like, ensure_ascii=False)}, which Puck understands."]
+    if case.more:
+        parts.append("## Other ways to say it that it doesn't understand either\n\nTake as many of these as you can, by their words alone:\n\n" +
+                     "\n".join(f"- {commands.words_of(s)}" for s in case.more))
+    if said_wrong:
+        parts.append(f"## Your last answer didn't do\n\n{said_wrong}\n\nAnswer again, in the one line asked for (your last answer was not kept).")
+    return "\n\n".join(parts)
+
+
 def teachable(case: Case, root: Path) -> bool:
     """Could any wording at all teach Puck this? The narrowest, the sentence itself, and the widest, anything, are tried
     in each pattern that decides the command. No pattern decides a timer, a note or the weather, and a volume needs its
     number, which no wording carries: two such cases took the night's two places three nights running, the model asked
     nothing, and the one behind them that could be fixed was never tried (an audit, 2026-12-22)."""
+    if as_another(case):
+        return True
     try:
         names = context((root / MAY_EDIT[0]).read_text(encoding="utf-8"), case.meant)[1]
     except (OSError, SyntaxError, ValueError):
@@ -264,10 +319,10 @@ def _when(case: Case) -> str:
     return f"{case.day} {case.at} {case.meant}"
 
 
-def to_do(root: Path, notebook: Path, today: date) -> list[tuple[str, Case, Fix | None]]:
-    """(its name in tried.json, the case, the fix it had already) for all that a wording could teach Puck now, the least
-    tried first, and otherwise: the fixes you approved after Puck's code had changed, the cases of the last reviews, and
-    the fixes still waiting that the code has changed under."""
+def to_do(root: Path, notebook: Path, today: date, reported: tuple[Case, ...] = ()) -> list[tuple[str, Case, Fix | None]]:
+    """(its name in tried.json, the case, the fix it had already) for all that a wording could teach Puck now. First what
+    was reported as a bug, then the least tried, and otherwise: the fixes you approved after Puck's code had changed, the
+    cases of the last reviews, and the fixes still waiting that the code has changed under."""
     approved, waiting = [], []
     for fix in to_check_again(root):
         case = Case(fix.heard, fix.meant, fix.day, fix.at, fix.like)
@@ -276,17 +331,19 @@ def to_do(root: Path, notebook: Path, today: date) -> list[tuple[str, Case, Fix 
         elif fix.state == "drafted":
             set_aside(fix.id, "stale", "Puck understands it without it by now")
     had = {(_key(case.heard), case.meant) for _, case, _ in approved}
-    new = [(_when(c), c, None) for c in cases(notebook, today)
-           if still_open(c) and for_heard(c.heard, c.meant) is None and (_key(c.heard), c.meant) not in had]
+    had |= {(_key(c.heard), c.meant) for c in reported}
+    new = [(_when(c), c, None) for c in reported if still_open(c)]
+    new += [(_when(c), c, None) for c in cases(notebook, today)
+            if still_open(c) and for_heard(c.heard, c.meant) is None and (_key(c.heard), c.meant) not in had]
     every = [*approved, *new, *waiting]
     out = [entry for entry in every if teachable(entry[1], root)]
     if len(out) < len(every):
         log.info("%d of %d cases are nothing a wording could teach", len(every) - len(out), len(every))
     tried = _tried()
-    return sorted(out, key=lambda entry: tried.get(entry[0], 0))
+    return sorted(out, key=lambda entry: (not entry[1].bug, tried.get(entry[0], 0)))
 
 
-def _came_to_nothing(name: str, fix: Fix | None, todo: list) -> None:
+def _came_to_nothing(name: str, fix: Fix | None, todo: list) -> int:
     """Tried to the end, and no fix: tomorrow night the others go first. A fix that had got through once is given up
     after as many nights as a new case has, and said to have failed."""
     tried = {k: n for k, n in _tried().items() if k in {entry[0] for entry in todo}}
@@ -294,6 +351,7 @@ def _came_to_nothing(name: str, fix: Fix | None, todo: list) -> None:
     _write(_tried_file(), json.dumps(tried, indent=1).encode())
     if fix is not None and tried[name] >= DAYS:
         set_aside(fix.id, "failed", "my code changed after I checked it, and I couldn't get it through my tests again")
+    return tried[name]
 
 
 def deleted(case: Case) -> bool:
@@ -308,7 +366,7 @@ def deleted(case: Case) -> bool:
 
 def _as_it_was(fix: Fix, ask):
     """The wording a fix had is tried first, on the code as it is now: the model is asked only if that fails."""
-    had = [f"PATTERN: {fix.pattern}\nADD: {fix.alternative}"]
+    had = [f"PATTERN: {fix.pattern}\nADD: {fix.alternative}"]   # (of SAME_AS only the second line is read)
     return lambda *args: had.pop() if had else ask(*args)
 
 
@@ -349,6 +407,14 @@ def read_answer(answer: str, names: list[str]) -> tuple[str, str, str]:
     if pattern not in names:
         return "", "", f"{pattern!r} isn't one of the patterns shown: {', '.join(names)}."
     return pattern, wording, ""
+
+
+def read_same(answer: str) -> tuple[str, str, str]:
+    """The same from the one line of an answer to SYSTEM_SAME."""
+    a = _ADD_LINE.findall(answer)
+    if len(a) != 1:
+        return "", "", "Answer with exactly one line: ADD: <regular expression>."
+    return read_answer(f"PATTERN: {SAME_AS}\nADD: {a[0]}", [SAME_AS])
 
 
 def check_wording(wording: str, pattern: str = "") -> str:
@@ -398,14 +464,39 @@ def run_tests(tree: Path, files: list[str], timeout: int) -> Ran:
 
 _THERE = '''import json, sys
 from puck_server import commands, fixes
-print(json.dumps([cmd and [cmd.kind, fixes.does_as(cmd)] for cmd in map(commands.parse, json.load(sys.stdin))]))'''
+print(json.dumps([cmd and [cmd.kind, fixes.does_as(cmd), repr(cmd)] for cmd in map(commands.parse, json.load(sys.stdin))]))'''
 
 
-def parsed_there(tree: Path, sentences: list[str]) -> list[tuple[str, str] | None]:
-    """What a copy of Puck makes of each of these: (the command, what it does in words), or None for no command."""
-    r = subprocess.run([sys.executable, "-c", _THERE], cwd=tree / "tests", env=_env(tree), input=json.dumps(sentences),
-                       capture_output=True, text=True, timeout=QUICK_TIMEOUT_S, check=True)
+def parsed_there(tree: Path, sentences: list[str]) -> list[tuple[str, str, str] | None]:
+    """What a copy of Puck makes of each of these: (the command, what it does in words, all of the command), or None for no
+    command. With this Puck's own machines, whose names are part of some sentences: only the tests are to know of none."""
+    from ..machines import machines_file
+    r = subprocess.run([sys.executable, "-c", _THERE], cwd=tree / "tests", env={**_env(tree), "PUCK_MACHINES": str(machines_file())},
+                       input=json.dumps(sentences), capture_output=True, text=True, timeout=QUICK_TIMEOUT_S, check=True)
     return json.loads(r.stdout)
+
+
+def understood_lately(days: int, today: date | None = None) -> list[dict]:
+    """What Puck made of each thing said to it in the last days, from the rich log: {"asked", "command" (None: the model)}."""
+    from .. import trace
+    out = []
+    for back in range(days + 1):
+        try:
+            text = (trace.RICH_DIR / f"{(today or date.today()) - timedelta(days=back):%Y-%m-%d}.jsonl").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                out += [e for e in json.loads(line)["events"] if e.get("kind") == "understood" and isinstance(e.get("asked"), str)][:1]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return out
+
+
+def for_the_model(days: int = 14, today: date | None = None) -> list[str]:
+    """What went to the language model in the last weeks, as it was heard: a new wording mustn't take any of it."""
+    return list(dict.fromkeys(got["asked"] for got in understood_lately(days, today)
+                              if not got.get("command") and commands.parse(got["asked"]) is None))
 
 
 def theirs() -> list[tuple[str, str]]:
@@ -463,33 +554,46 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
         return None
     code = code_hash(tree)
     source = before[MAY_EDIT[0]].decode("utf-8")
-    ranges, names = context(source, case.meant)
+    same = as_another(case)
+    word_for_word = same and only_its_words(case)
+    ranges, names = ([], [SAME_AS]) if same else context(source, case.meant)
     if not names:
         log.info("a case for %r: no pattern of commands.py decides it, so it isn't a fix for here", case.meant)
         return None
-    said_wrong, answers = "", []
-    for attempt in range(1 + REPAIRS):
-        if not may_ask():
+    said_wrong, answers, seconds = "", [], 0.0
+    tries = 1 if word_for_word else 1 + REPAIRS + (same and not case.more)   # (the last of them: the very words)
+    for attempt in range(tries):
+        exact = word_for_word or same and not case.more and attempt == 1 + REPAIRS
+        if not exact and not may_ask():
+            if same and not case.more:
+                continue   # (its very words need no model)
             log.info("too close to the morning's jobs: this case waits for tomorrow night")
             return None
         if deleted(case):
             log.info("a case: what was said has been deleted, so it isn't drafted")
             return None
         started = time.monotonic()
-        try:
-            answer = ask(settings, [{"role": "system", "content": SYSTEM},
-                                    {"role": "user", "content": prompt(case, source, ranges, names, said_wrong)}], think)
-        except (urllib.error.URLError, HTTPException, OSError, RuntimeError, ValueError, TimeoutError) as e:
-            log.error("couldn't ask the model about a case: %s: %s", type(e).__name__, e)
-            return None
+        if exact:
+            answer, pattern, wording, said_wrong = "(its very words)", SAME_AS, commands.words_of(case.heard), ""
+        else:
+            question = [{"role": "system", "content": SYSTEM_SAME if same else SYSTEM},
+                        {"role": "user", "content": prompt_same(case, said_wrong) if same else
+                            prompt(case, source, ranges, names, said_wrong)}]
+            try:
+                answer = ask(settings, question, think)
+            except (urllib.error.URLError, HTTPException, OSError, RuntimeError, ValueError, TimeoutError) as e:
+                log.error("couldn't ask the model about a case: %s: %s", type(e).__name__, e)
+                if same and not case.more:
+                    continue
+                return None
+            pattern, wording, said_wrong = read_same(answer) if same else read_answer(answer, names)
         seconds = time.monotonic() - started
         answers.append(answer)
-        pattern, wording, said_wrong = read_answer(answer, names)
         said_wrong = said_wrong or check_wording(wording, pattern)
         if said_wrong:
             log.info("a case: the model's answer can't be used (%s)", said_wrong[:80])
             continue
-        written = {MAY_EDIT[0]: with_learned(source, pattern, wording, fix_id).encode("utf-8"),
+        written = {MAY_EDIT[0]: with_learned(source, pattern, wording, fix_id, case.like).encode("utf-8"),
                    LEARNED_TEST: with_case(before[LEARNED_TEST].decode("utf-8"), case.heard, case.meant, fix_id,
                                            case.like).encode("utf-8")}
         with privlog.Locked(folder()):   # (a deletion is seen here, or finds this copy with the words in: clear_work)
@@ -505,8 +609,9 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             log.info("a case: the model's wording failed test_learned or test_commands (%s)", sorted(quick.failed)[:5])
             continue
         mine = theirs()
+        talk = [] if exact else [s for s in for_the_model() if commands.words_of(s) != commands.words_of(case.heard)]
         try:
-            becomes, *after = parsed_there(tree, [case.heard, *(s for s, _ in mine)])
+            becomes, *after = parsed_there(tree, [case.heard, *(s for s, _ in mine), *talk, *case.more, *([case.like] if same else [])])
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             log.warning("a case: its copy of Puck couldn't say what the sentence does now (%s)", type(e).__name__)
             return None
@@ -516,6 +621,24 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             said_wrong = (f"It takes {json.dumps(taken[0], ensure_ascii=False)} as well, which is for {taken[1]} of "
                           "their own. Give a narrower one: the sentence and close variants of it, and nothing else.")
             log.info("a case: the model's wording takes what is for %s of theirs", taken[1])
+            continue
+        too = [s for s, then in zip(talk, after[len(mine):]) if then is not None]
+        if too and same and may_ask():   # (or the same asked for in other words, and not understood then either?)
+            try:
+                meant_it = _practice.plainly(case.like, too[:12], lambda messages: ask(settings, messages, think))
+            except _reported.TROUBLE:
+                meant_it = []
+            too = [s for s in too if s not in meant_it]
+        if (n := len(too)):
+            said_wrong = (f"It takes {n} thing{'s' if n != 1 else ''} as well that were really said to Puck and went to the language model. "
+                          "Give a narrower one, in which every way plainly asks for this one thing.")
+            log.info("a case: the model's wording takes %d things that went to the model", n)
+            continue
+        takes = [w for w, then in zip(case.more, after[len(mine) + len(talk):]) if same and then == after[-1]]
+        if case.more and len(takes) < max(2, len(case.more) // 2):
+            left = "\n".join(f"- {commands.words_of(w)}" for w in case.more if w not in takes)
+            said_wrong = f"It takes only {len(takes)} of those {len(case.more)} other ways. It doesn't take, by their words alone:\n\n{left}"
+            log.info("practice: the model's wording takes %d of %d ways to say it", len(takes), len(case.more))
             continue
         if baseline is not None:
             base = baseline()
@@ -535,8 +658,15 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
                               f"{suite.ran:,} tests run, none failing that didn't before"}
         else:
             checks = {"failed_before": True, "learned": "pass", "said": "my command tests pass with it"}
-        fix = Fix(id=fix_id, made=datetime.now().isoformat(timespec="seconds"), heard=case.heard,
-                  meant=case.meant, does=becomes[1] if becomes else does(case.meant), day=case.day, at=case.at,
+        if case.bug:
+            checks["from"] = "reported"
+        elif case.more:
+            checks |= {"from": "practice", "ways": 1 + len(takes)}
+        # (what the copy does with it; or, where that is said of all that belongs to it, the sentence it means)
+        what = becomes[1] if becomes and (becomes[1] != does(case.meant) or not same) else f"do as for \u201c{case.like}\u201d" if same else does(case.meant)
+        ways = f", also said in {len(takes)} other ways" if case.more else ""
+        fix = Fix(id=fix_id, made=datetime.now().isoformat(timespec="seconds"), heard=case.heard, meant=case.meant,
+                  does=f"{what}{ways}", day=case.day, at=case.at,
                   pattern=pattern, alternative=wording, like=case.like, code=code,
                   model=str(getattr(settings, "tiiny_model", "")),
                   seconds=round(seconds, 1), checks=checks)
@@ -566,7 +696,7 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
                  ("\n\nThe whole suite:\n" + suite.text[-3000:] if baseline is not None else ""))
         log.info("a fix drafted and checked: %s (%s)", fix.id, checks["said"])
         return fix
-    log.info("a case: no fix got through in %d tries", 1 + REPAIRS)
+    log.info("a case: no fix got through in %d tries", tries)
     return None
 
 
@@ -630,15 +760,32 @@ def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | No
     clear_work()
     notebook = notebook or review.notebook_dir()
     today = today or date.today()
-    todo = to_do(root, notebook, today)
+    settings = settings or Settings.load()
+    ask = ask or ask_model
+    may_ask = (lambda: not _past(STOP_ASKING_BY) and not machines.standing_down()) if wait else \
+        (lambda: not machines.standing_down())
+
+    def answer(messages: list[dict]) -> str:
+        """The model's answer to a question that comes before a draft, asked again when it gave way to someone talking."""
+        for _ in range(1 + talking.GIVE_WAY_TIMES):
+            if wait:
+                memory._wait_for_quiet(give_up=lambda: not may_ask())
+            elif not talking.wait_until_quiet():
+                break
+            if not may_ask():
+                break
+            try:
+                return ask(settings, messages, think)
+            except talking.GaveWay:
+                log.info("a question: stopped, for someone talking to Puck")
+        raise NotTonight
+    todo = to_do(root, notebook, today, tuple(_reported.cases(answer, today)))
+    if not todo:
+        todo = [(_when(c), c, None) for c in _practice.cases(answer, today)]
     if not todo:
         log.info("no case to fix")
         return []
-    settings = settings or Settings.load()
-    ask = ask or ask_model
     work = work_folder()
-    may_ask = (lambda: not _past(STOP_ASKING_BY) and not machines.standing_down()) if wait else \
-        (lambda: not machines.standing_down())
     baseline = _baseline(root, work)
     made: list[Fix] = []
     try:
@@ -664,10 +811,11 @@ def run(root: Path = SERVER_ROOT, notebook: Path | None = None, today: date | No
                 break
             if fix is not None:
                 made.append(fix)
+                _reported.came_of(case, fix, 0, today)
             if over:
                 break
             if fix is None and finished and may_ask():
-                _came_to_nothing(name, had, todo)
+                _reported.came_of(case, None, _came_to_nothing(name, had, todo), today)
     finally:
         done_with(work)
     return made

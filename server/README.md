@@ -160,6 +160,10 @@ of anything else on the box (another program using it, the nightly jobs) costs t
 Don't put anything that changes near the front, and measure before changing the opening: with another one the
 model searched the web for the capital of France (`bench/20261217-read-ahead/REPORT.md`).
 
+The voice is ahead too: the greetings, and since 2026-12-24 the sentences Puck has begun its answers with on two days or
+more, are voiced after a start while nobody talks (`Context._voice_ahead`). In memory only, and gone when something is
+deleted for good.
+
 ### Qwen4-35B-A3B, measured (2026-12-13)
 
 Its NPU build reached the store (`Qwen/Qwen4-35B-A3B`), and it was measured against the brain in use
@@ -466,6 +470,7 @@ computer it runs on, which models it loads); Puck switches that off before it lo
 | Pictures of the bench puck's screen, taken when you ask for one to find a fault | `snapshots/` | the newest 20 |
 | The bench puck's own log, as it sends it. What was heard and said is left out (older lines, from before 2026-12-22, have it: a deletion finds it there, and says so) | `logs/puck.log`, `logs/puck.log.1` | 5 MB each |
 | What Puck drafted from what was said: fixes to its own code, skills from your wish list | `fixes/`, `skills/` | until deleted, the ones you declined too; what you approved stays |
+| Which of its own sentences Puck has practised, and what it has told you about your bug reports (no words of yours) | `fixes/practised.json`, `fixes/bugs-told.json` | until deleted |
 | A lab entry while you dictate it, and one that was cut off, to go on with | `lab-entry-draft.json`, `lab-entry.json` | until it is in your notebook; until you finish it |
 | A note that couldn't be written into your notebook | `unsaved-notes.md` | until it can be: Puck writes it in then |
 | What you flagged on the dashboard, and why | `review-flags/<day>.jsonl` | until deleted |
@@ -473,7 +478,7 @@ computer it runs on, which models it loads); Puck switches that off before it lo
 | Where you are in a protocol: its name and the step | `protocol-runs.json` | until it is finished |
 | Which lab entries of the last two days Puck has looked over, by day and time of day, and whether its last questions about them were of any use (no words) | `entry-checks.json` | two days; the answers, the last 60 |
 | What it learned from your lab entries and your answers: how strong you make things, what is right as it stands, your hour for reminders | `notebook/usual.md` | until deleted: a line each, yours to change |
-| What you had Puck write for you: notes, lab entries, to-dos, reminders, wishes, routines, saved papers, and what each was before you changed it | `notebook/` | yours: until you take it out |
+| What you had Puck write for you: notes, lab entries, to-dos, reminders, wishes, bug reports, routines, saved papers, and what each was before you changed it | `notebook/` | yours: until you take it out |
 | Material from older installs or benchmarks | `archive/` | until deleted |
 | Receipts of what was deleted (no words in them) | `receipts/` | kept |
 | The key of the receipts' and the tombstones' hashes (readable by Puck's user only); the tombstones (a keyed hash of each deleted exchange's whole words and of its id: no words); when Puck was last reset | `forget.key`, `forgotten.jsonl`, `reset.json` | kept (a factory reset makes a new key, and deletes the tombstones) |
@@ -541,8 +546,8 @@ the copies of Puck that a night cut short left behind go too. A fix you approved
 receipt names it; the dashboard's conversations let go of the day they had worked out.
 
 What you had Puck write into your notebook is yours, and stays: the note (one still waiting for the notebook, too), the
-lab entry, the to-do, the reminder, the wish, the routine; and what an entry showed about how strong you make things
-(`usual.md`). The answer then says so, and how to take it out ("It's still in your
+lab entry, the to-do, the reminder, the wish, the bug report (one that only points at what was said goes with it), the
+routine; and what an entry showed about how strong you make things (`usual.md`). The answer then says so, and how to take it out ("It's still in your
 notebook, as the note you made. The dashboard's Notebook page can take it out.").
 
 **Then it is checked, not assumed.** Every file Puck keeps -- the data folder and the notebook, every byte, databases
@@ -638,7 +643,8 @@ their questions wait behind them.
 ## Nightly review: what Puck got wrong
 
 Every night at 03:30 (`systemd/puck-review.timer`) the server's log becomes a short report in the
-lab notebook, `notebook/puck-review/YYYY-MM-DD.md`. It lists what Puck said it couldn't do or
+lab notebook, `notebook/puck-review/YYYY-MM-DD.md`. It begins with how long the answers took, and how the last seven
+days compare with the seven before. It lists what Puck said it couldn't do or
 didn't understand, what someone had to say again, what its guards caught the model doing,
 questions about itself that went to the model or the web, slow answers, answers cut off, speech it
 heard no words in, and errors, each with the recording's path. Rules decide this, no model. Each
@@ -1096,7 +1102,8 @@ offered: a fix must then do that very thing.
 At 04:42 (`puck-fixes.timer`, after the wishes, once nobody has talked to Puck for
 ten minutes, at most two a night, no question to the model after 04:58) the box's own model drafts a fix for each one
 Puck still doesn't understand and never drafted before (`fixes/_night.py`) -- those that a wording can teach at all (a
-timer or a volume is made of its number, which none carries), the least tried first.
+timer or a volume is made of its number, which none carries), the least tried first. The bugs you reported come before
+them, and on a night with neither it practises (both below).
 **The model writes no code.** It is shown
 the patterns of `commands.py` that decide the command and answers with two lines: which pattern, and a new wording for
 it -- a regular expression. Puck checks the wording (it compiles, can't run away, has no flags of its own, matches no
@@ -1608,6 +1615,40 @@ searches for what you asked, without any word it has only from your notes or an 
 conversations (`own.talk_pages`) leave out commands, and what was said on a day before "clear your memory".
 What Puck itself said back then is shown to the model as its own old answer, which may have been wrong.
 
+### The bug list, gone through every night
+
+"Report a bug: the timer read out the wrong name." puts it on Puck's bug list (`bugs.md` in your notebook, beside your
+notes and not among them). Right after something went wrong, "that was a bug" is enough: Puck puts down when that was and
+which exchange, and asks what it should have done. The answer may be the order itself ("Turn off the flashlight."): it is
+carried out, and kept as what Puck should have understood. "What's on the bug list?" reads it with what became of each;
+"take the first bug off the list" and "the timer bug is fixed" end one. The dashboard has the list under Puck's own, and an
+exchange you flag there goes on it too. No report holds a copy of what was said when it happened, only which exchange that
+was: deleting that exchange deletes it here as well.
+
+At 04:42, before anything else, the night looks at each new report (`fixes/_reported.py`): what was heard, what Puck made
+of it, what you say about it. What Puck should have understood is known from the order you gave as the answer, or from the
+same thing said again right after, if that worked; else the box's model may pick one of the sentences Puck understands, and
+is then asked again, blind, whether you wanted just that. That makes a fix like any other, for your yes on the watch. A
+sentence that no pattern can be widened for (a machine's, the weather's) goes with the sentence it means into a list,
+`commands._SAME_AS`, which is looked through last: so it takes nothing that was understood before, nor anything
+that went to the language model in the last two weeks. Only the very words that were taken for the wrong thing come first.
+Never taught this way: what deletes, starts a print, lets code in, or writes your words down.
+
+Most bugs aren't about words: an answer took too long or was wrong, a word was misheard, the screen went dark. **No code
+that a model wrote is run for those.** The night writes under the bug what it could measure, and Puck tells you in the
+morning, once, that it can't fix that one itself. `tools/puck bugs` prints each for whoever works on Puck's code, with what
+was heard, understood and said, how long it took, and what came before; `tools/puck bugs fixed 2 in version 1.35` ticks the
+second one off, and Puck tells you so.
+
+### Practice, on a night with nothing to fix
+
+With no report and nothing from the review, Puck practises (`fixes/_practice.py`). It takes something it understands, what
+you ask for most first, and has the box's model put it in a dozen other ways. Those it doesn't understand at once are shown to
+the model again, blind, among everything Puck can be asked for and with a few sentences mixed in whose answer is known: only
+what plainly means that one thing counts. Three or more make one fix, at most two a night, and none while three fixes wait
+for you. The sentences are Puck's own and the model's, never yours: a fix ends up in Puck's code, which is public. A question
+Puck understands takes it about a second; one it has to hand to the model takes several.
+
 ### Online
 
 Puck searches the web in these cases:
@@ -1977,7 +2018,7 @@ hearing and voice, who is connected, the box's processor, memory and disk, what 
 jobs), the notebook (read, search, add, change or take out an entry: the version it replaced is kept in
 `notebook/.history/<day>/`, and can be put back or deleted for good), the memory (facts, recent conversations, the
 receipts of what was deleted for good), the settings that may be tuned, your machines, a tab of its own for each that has
-one, Puck's skills, routines, wishes and fixes, the to-do list, your reminders, and Puck's own log and nightly reports.
+one, Puck's skills, routines, wishes, bug list and fixes, the to-do list, your reminders, and Puck's own log and nightly reports.
 
     tools/puck dash --copy                 # on the laptop: the token from the box, on the clipboard; and the address
     https://<the box>.<tailnet>.ts.net:8444/dash/   # the page (tools/puck dash says where): paste the token once

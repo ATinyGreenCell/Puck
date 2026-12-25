@@ -23,11 +23,11 @@ COMMANDS_PY = Path(commands.__file__)
 
 
 def kinds_the_parser_can_make() -> set[str]:
-    """Every Command("kind") built anywhere in commands.py -- and in the parsers it hands sentences to, routines.py
-    and wishes.py --, read from the source itself: a new one appears here the moment it is written, which is the
+    """Every Command("kind") built anywhere in commands.py -- and in the parsers it hands sentences to, routines.py,
+    wishes.py and bugs.py --, read from the source itself: a new one appears here the moment it is written, which is the
     point."""
     source = "\n".join(p.read_text() for p in (COMMANDS_PY, COMMANDS_PY.with_name("routines.py"),
-                                                COMMANDS_PY.with_name("wishes.py"),
+                                                COMMANDS_PY.with_name("wishes.py"), COMMANDS_PY.with_name("bugs.py"),
                                                 COMMANDS_PY.parent / "machines" / "__init__.py"))
     found = set(re.findall(r'Command\(\s*"([a-z_]+)"', source))
     found |= set(re.findall(r'replace\(\w+,\s*kind="([a-z_]+)"', source))

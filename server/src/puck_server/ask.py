@@ -350,7 +350,7 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
     trace.add("typed", text=text, by=name)
     _ask_on(s, name)
     try:
-        cmd = s.command_for(text)
+        cmd, about_a_bug = s.command_for(text), s._bug_ask
         if not session_mod.keeps_the_offer(cmd):
             s._close_questions()   # (answered now, or they have moved on)
         trace.add("understood", asked=text, command=cmd.kind if cmd else None, route="command" if cmd else "model")
@@ -382,6 +382,7 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
             raise Gone()
         if cmd is not None:
             s.remember_command(cmd, text, sentences)
+        await s._note_should(about_a_bug, cmd, text)
         _keep_asked(s, name)
         return {"say": " ".join(sentences), "sentences": sentences, **({"timer": timers[0]} if timers else {})}, \
             (shared, before, mine, s)
