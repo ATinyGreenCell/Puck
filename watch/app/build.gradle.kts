@@ -12,8 +12,8 @@ android {
         applicationId = "net.puck.watch"
         minSdk = 30          // Wear OS 3: Galaxy Watch 4 and later, every Pixel Watch
         targetSdk = 34
-        versionCode = 36
-        versionName = "1.9.0"
+        versionCode = 37
+        versionName = "1.10.0"
         buildConfigField("String", "PUCK_SERVER", "\"${project.property("puckServer")}\"")
         buildConfigField("String", "PUCK_AWAY", "\"${project.property("puckAway")}\"")
     }
@@ -30,7 +30,11 @@ android {
         }
     }
     // src/test/java/android: the few Android classes that PuckClient and Timers touch, standing in on this machine.
-    testOptions { unitTests.isReturnDefaultValues = true; unitTests.all { it.maxHeapSize = "768m" } }
+    // Four test classes at a time: one after another they took six and a half minutes (./gradlew -PtestForks=1: as before).
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.all { it.maxHeapSize = "768m"; it.maxParallelForks = (findProperty("testForks") as String?)?.toInt() ?: 4 }
+    }
     buildFeatures {
         compose = true
         buildConfig = true

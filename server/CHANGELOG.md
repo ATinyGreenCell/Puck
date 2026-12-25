@@ -10,6 +10,23 @@
 
 ---
 
+## [1.33.0] — 2026-12-24
+
+The watch gets through to Puck in about a second after a tap, also when its Wi-Fi was asleep. The watch app is 1.10.0.
+
+### The watch
+
+- **No more long galaxy before the first answer.** After a while without a question, the first one could sit in the swirling
+  galaxy for six seconds or more. While your phone is near, the watch keeps its Wi-Fi asleep; Puck woke it and gave it up to
+  five seconds before it tried your phone's connection, which had been there all along. Now the phone's connection goes first
+  while Wi-Fi sleeps, and Wi-Fi when it is up. It also takes one secure connection to get through instead of two.
+- **The first question of a conversation doesn't wait for the model to read.** Before it can answer, the box reads some 1,500
+  words of instructions. It keeps only what it read last, so more than half of all conversations began with two seconds of
+  that. Now it reads them again while nobody is talking.
+- **The nightly report says how long the watch took to get through,** the usual time and the longest, and over what.
+
+---
+
 ## [1.32.0] — 2026-12-24
 
 Puck looks your lab entries over: it asks about a number that doesn't fit, reminds you of what you'll do later, puts a

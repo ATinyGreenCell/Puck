@@ -15,7 +15,7 @@ import quick
 import test_brain
 from test_realtime import ClosableWS, setUpModule, tearDownModule  # noqa: F401
 from test_session import FakeCtx
-from puck_server import bodies
+from puck_server import bodies, review
 from puck_server.app import Context, UNIFIED_KEY
 from puck_server.brain import Conversation
 from puck_server import session as session_mod
@@ -29,6 +29,26 @@ WATCH_HELLO = {"type": "hello", "body": {
 
 
 class WhatTheBodySays(unittest.TestCase):
+    def test_a_hello_says_what_the_start_took(self):
+        """"Many seconds" of galaxy, asked about on 2026-12-24, and the log couldn't say what they were spent on."""
+        def line(**start):
+            return bodies.start_line({"type": "hello", "body": {"kind": "watch", "start": start}})
+        said = line(over="phone", wifi_up=False, found_ms=740, open_ms=1050)
+        self.assertEqual(said, "the watch was through 1.1 s after the tap: over the phone, Wi-Fi asleep "
+                               "(0.7 s to find the way, 0.3 s to open it)")
+        self.assertIn("over Wi-Fi, Wi-Fi up (0.1 s to find the way, 0.1 s to open it, the app itself up 0.6 s before)",
+                      line(over="wifi", wifi_up=True, found_ms=60, open_ms=140, app_ms=620))
+        for text in (said, line(over="wifi", wifi_up=True, found_ms=60, open_ms=140, app_ms=620)):
+            self.assertTrue(review._THROUGH.match(text), text)
+        for junk in ({}, {"over": "the moon", "found_ms": 1, "open_ms": 2}, {"over": "wifi", "found_ms": "1", "open_ms": 2},
+                     {"over": "wifi", "found_ms": 5, "open_ms": 2}, {"over": "wifi", "found_ms": True, "open_ms": 2},
+                     {"over": "wifi", "found_ms": 1, "open_ms": 10**9}, {"over": "wifi", "found_ms": -1, "open_ms": 2}):
+            self.assertEqual(line(**junk), "", junk)
+        for hello in ({}, {"body": None}, {"body": []}, {"body": {"start": "soon"}}, [], None):
+            self.assertEqual(bodies.start_line(hello), "", hello)
+        self.assertIn("the app itself", line(over="wifi", found_ms=1, open_ms=2, app_ms=3))
+        self.assertNotIn("the app itself", line(over="wifi", found_ms=1, open_ms=2, app_ms="3"))
+
     def test_the_watch(self):
         b = bodies.from_hello(WATCH_HELLO)
         self.assertEqual((b.kind, b.model), ("watch", "Pixel Watch 4"))
@@ -198,6 +218,14 @@ class ThroughTheSession(quick.Case):
         self.assertEqual(said, ["Your heart rate is 81 beats a minute."])
         self.assertEqual(asked, [("self.body.status", {"measure": True})])
         self.assertEqual(ctx.body_log.recent()["heart_rate"], 81)
+        await s.close()
+
+    async def test_what_the_watch_s_start_took_is_in_the_log(self):
+        s = Session(ClosableWS(), FakeCtx(), "02:00:00:00:00:0a")
+        hello = {**WATCH_HELLO, "body": {**WATCH_HELLO["body"], "start": {"over": "phone", "wifi_up": False, "found_ms": 700, "open_ms": 1000}}}
+        with self.assertLogs("puck_server.session", "INFO") as logs:
+            await s.handle_text(json.dumps(hello))
+        self.assertTrue(any("the watch was through 1.0 s after the tap: over the phone, Wi-Fi asleep" in line for line in logs.output))
         await s.close()
 
     async def test_from_the_puck_it_is_the_watch_s_last_reading(self):

@@ -39,7 +39,7 @@ class AlertsTest {
     private lateinit var puck: PuckClient
 
     @Before fun up() {
-        World.reset(); server = ClientTest.Server(18999); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset()
+        World.reset(); server = ClientTest.Server(PORT); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset()
         while (PuckService.soon.tryReceive().isSuccess) Unit   // (what other tests left asked)
         while (PuckService.now.tryReceive().isSuccess) Unit
     }

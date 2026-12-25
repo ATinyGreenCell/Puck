@@ -76,6 +76,7 @@ MAX_CONVERSATIONS = 16    # as many as devices.json keeps: a device id comes fro
 # never be the real one's (sixteen of them pushed the day's conversation out, and the next save took it off disk).
 MAX_SIM_CONVERSATIONS = 4
 FORGET_CHECK_S = 60       # how often an ended conversation is dropped from memory and from the file
+KEEP_READ_EVERY_S = 20.0  # between conversations: does the box still have the beginning of the next one read (_keep_read)
 # Voice channels. A body says hello the moment its channel opens (and gives up on ours after 10 s): one that
 # hasn't by then is closed, since a session's idle watchdog starts at its hello and nothing else would end it.
 HELLO_WITHIN_S = 10.0
@@ -2313,6 +2314,19 @@ async def _say_when_talking(ctx) -> None:
         was = now
 
 
+async def _keep_read(ctx) -> None:
+    """While nobody is talking, the box keeps the beginning of the next conversation read (TiinyBrain.keep_read)."""
+    keep = getattr(getattr(ctx, "brain", None), "keep_read", None)
+    while keep is not None:
+        await asyncio.sleep(KEEP_READ_EVERY_S)
+        if _live_sessions(ctx) or talking.now():
+            continue
+        try:
+            keep(ctx.likely_next())
+        except Exception:  # noqa: BLE001 -- (it only saves time)
+            log.exception("couldn't see to the box's reading")
+
+
 async def _printer_alerts_later(ctx, taken_up: asyncio.Event | None = None) -> None:
     """The printer alerts' watch, a little after the start (a server up for a test's few seconds never looks)."""
     from .machines import alerts
@@ -2426,6 +2440,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
         # new sentence came: the first command guess or notes search after a start waited for it (1.8 s, box).
         app["meaning_model"] = asyncio.create_task(asyncio.to_thread(meaning.load))
         app["forgetting"] = asyncio.create_task(forget_ended_conversations())
+        app["keep_read"] = asyncio.create_task(_keep_read(ctx))
         # Your machines that need a look now and then to stay well (machines.tend: an OT-2 left alone ten days).
         app["tending"] = asyncio.create_task(machines.tend_forever())
         # A print that stops for you, or ends, said on your watch at once (machines/alerts.py)
@@ -2508,7 +2523,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await ctx.papers.close()
         if "voice_loader" in app:
             app["voice_loader"].cancel()
-        for name in ("forgetting", "pinning", "tending", "printer_alerts", "reminders", "entry_checks", "fix_confirmed", "talking", "papers_again"):
+        for name in ("forgetting", "keep_read", "pinning", "tending", "printer_alerts", "reminders", "entry_checks", "fix_confirmed", "talking", "papers_again"):
             if name in app:
                 app[name].cancel()
         if "printer_alerts" in app:   # (who has had which since the last look: not given again after a restart)

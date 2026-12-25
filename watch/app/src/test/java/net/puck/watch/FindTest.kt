@@ -80,7 +80,7 @@ class FindTest {
     private fun prefs() = c.getSharedPreferences("puck", 0)
     private fun watch(set: String, paired: Boolean): PuckClient {
         prefs().edit().putString("key", key).putBoolean("paired", paired).commit()
-        return PuckClient(c, home = set, away = "https://127.0.0.1:18998").also { puck = it }   // away: nothing there
+        return PuckClient(c, home = set, away = "https://127.0.0.1:${PORT - 1}").also { puck = it }   // away: nothing there
     }
     private fun waitFor(what: String, ms: Long = 10_000, ok: () -> Boolean) {
         val end = System.nanoTime() + ms * 1_000_000

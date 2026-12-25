@@ -402,6 +402,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         // Taken here, not in the coroutine: a double tap opened two connections.
         if (closed || !_phase.compareAndSet(from, Phase.Connecting)) return false
         if (!again) callBefore = onACall()
+        start = if (again) null else Start.ofTap()
         val before = talking   // one that was hushed cleans up after itself first
         // A connection made quietly (a fix's face, the look back after one went in) is given up, not waited for: the
         // microphone starts with the talk, and the talk makes its own connection (a review, 2026-12-21: the first words
@@ -410,6 +411,8 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         talking = scope.launch { quiet?.cancelAndJoin(); before?.join(); startTalking(goOn, again) }
         true
     }
+
+    @Volatile private var start: Start? = null   // the tap that a conversation is being opened for
 
     /** Puck is on the screen again. If something had covered it in the middle of a lab entry (a call), they feel that
      *  it is waiting, once. Never a word aloud: nobody knows who is there now. */
@@ -583,6 +586,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 dropSocket()
                 val (found, voice) = findServer()
                 way = found
+                start?.found(found.wifi)
                 Log.i(TAG, "reached the server: $found")
                 if (!found.wifi) releaseNetwork()   // Wi-Fi didn't come, or led nowhere
                 openSocket(found, voice)
@@ -668,52 +672,37 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private class NoConnection : java.io.IOException("no Wi-Fi and no phone")
     private class Gone : java.io.IOException("the conversation is over")
 
-    /** Wi-Fi first: the LAN at home, Funnel elsewhere. If Wi-Fi takes long or leads nowhere (a
-     *  hotel's login page), the phone's connection. */
+    /** Over Wi-Fi (the LAN at home, Funnel elsewhere) or the phone's connection: which goes first, Prefer says. The other
+     *  is tried beside it soon after, or at once if the first leads nowhere (a hotel's login page, no phone nearby). */
     private suspend fun findServer(): Pair<Way, ServerCheck.Voice> {
         val wasPaired = prefs.getBoolean("paired", false)
         return try {
-            firstOf(phoneAfterMs(), ::overWifi, ::overPhone).also { (way, _) -> noteWay(way) }
+            firstWay(wasPaired)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             // Paired when we asked, and the server says no longer: its answers at home aren't signed
             // any more, and were refused. Once more, knowing that.
-            if (wasPaired && !prefs.getBoolean("paired", false)) firstOf(PHONE_AFTER_MS, ::overWifi, ::overPhone).also { (way, _) -> noteWay(way) } else throw e
+            if (wasPaired && !prefs.getBoolean("paired", false)) firstWay(paired = false) else throw e
         }
     }
 
-    /** Out with the phone there is no Wi-Fi to wait for, and waiting for it was 3 s of every question. Once
-     *  it came to nothing the phone goes first for a while, then Wi-Fi is given its chance again. At home, Wi-Fi
-     *  gets longer (Prefer). */
-    private fun phoneAfterMs() = Prefer.wifiHeadStartMs(android.os.SystemClock.elapsedRealtime(), phoneFirstUntil,
-        System.currentTimeMillis(), prefs.getLong(HOME_AT, 0L))
-
-    private fun noteWay(way: Way) {
-        if (way.wifi) {
-            phoneFirstUntil = 0
-            if (!way.away) prefs.edit().putLong(HOME_AT, System.currentTimeMillis()).putInt(SLOW_WAKES, 0).apply()   // home
-        } else {
-            // Twice running the phone's link won where Wi-Fi had its longer start: not a slow wake-up but out of the
-            // house (the Wi-Fi asked for is called off when the phone wins, so it never says it found nothing).
-            // (Kept with home, not in this object: a new Puck screen is a new one, and counting started again there
-            // let a long time away from home wait 5 s for Wi-Fi at every first question. An audit.)
-            if (Prefer.atHomeLately(System.currentTimeMillis(), prefs.getLong(HOME_AT, 0L))) {
-                val slow = prefs.getInt(SLOW_WAKES, 0) + 1
-                if (slow >= 2) notHome() else prefs.edit().putInt(SLOW_WAKES, slow).apply()
-            }
-            phoneFirstUntil = Prefer.phoneFirstUntil(android.os.SystemClock.elapsedRealtime(), phoneFirstUntil,
-                System.currentTimeMillis(), prefs.getLong(HOME_AT, 0L))
-        }
+    private suspend fun firstWay(paired: Boolean): Pair<Way, ServerCheck.Voice> {
+        val up = wifiIsUp()
+        start?.wifi(up)
+        val (wifiFirst, headStartMs) = Prefer.order(up, paired)
+        return if (wifiFirst) firstOf(headStartMs, ::overWifi, ::overPhone) else firstOf(headStartMs, ::overPhone, ::overWifi)
     }
 
-    /** Wi-Fi came to nothing, or to a network that isn't home: out, so Wi-Fi gets no more than anywhere else. */
-    private fun notHome() {
-        if (prefs.getLong(HOME_AT, 0L) != 0L || prefs.getInt(SLOW_WAKES, 0) != 0) prefs.edit().remove(HOME_AT).remove(SLOW_WAKES).apply()
+    /** Is there a Wi-Fi connection now, without having to ask for one? */
+    private fun wifiIsUp(): Boolean {
+        if (network != null) return true
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")   // the callback that replaces it is for watching, not for asking once
+        return runCatching { cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true } }.getOrDefault(false)
     }
-    @Volatile private var phoneFirstUntil = 0L
 
     private suspend fun overWifi(): Pair<Way, ServerCheck.Voice> {
-        val net = acquireWifi() ?: run { notHome(); throw NoConnection() }
+        val net = acquireWifi() ?: throw NoConnection()
         val http = clientOn(net)
         // The watch's own addresses on this Wi-Fi: what is home here, and what may be asked. Null: not known.
         val own = context.getSystemService(ConnectivityManager::class.java).getLinkProperties(net)
@@ -735,10 +724,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                     throw e
                 }
             }
-        } else {
-            notHome()
-            if (mayLook) lookFor(net, http, own!!)
-        }
+        } else if (mayLook) lookFor(net, http, own!!)
         ways += { Way(http, net, wifi = true, away = true) to server.away(http) }
         if (mayLook) ways += {
             Way(http, net, wifi = true, away = false) to (lookFor(net, http, own!!).await() ?: throw IOException("no Puck of ours on this network"))
@@ -914,6 +900,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                     JSONObject().put("type", "hello").put("version", 1).put("transport", "websocket")
                         .put("features", JSONObject().put("mcp", true))
                         .put("body", Body.hello(context)   // which body this is (server: bodies.py)
+                            .apply { start?.let { put("start", it.json()) } }
                             .put("protocol", protocol.open.value?.slug.orEmpty())
                             .put("protocol_step", protocol.open.value?.takeIf { it.told }?.step ?: 0))
                         .put("audio_params", JSONObject().put("format", "opus").put("sample_rate", IN_RATE)
@@ -1071,6 +1058,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private suspend fun connectQuietly(view: Boolean) {
         try {
             muted = false   // what came of a yes is said out loud too
+            start = null     // (nobody is waiting to talk)
             val (found, voice) = findServer()
             way = found
             Log.i(TAG, "reached the server ${if (view) "for a fix" else "to hear of a fix"}: $found")
@@ -1645,9 +1633,6 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         const val NO_OPUS = "This watch can't encode Opus, so Puck can't hear you."
         private const val AWAY_AFTER_MS = 1500L   // the LAN's head start, where it could be home
         private const val FOUND_AFTER_MS = 500L   // the address set up's, over where a look last found Puck
-        private const val PHONE_AFTER_MS = Prefer.WIFI_MS   // Wi-Fi's, over the phone's link (more at home: Prefer)
-        private const val HOME_AT = "home_at"     // when Puck was last reached over home Wi-Fi (wall clock)
-        private const val SLOW_WAKES = "slow_wakes"   // the phone's link won since, though Wi-Fi had home's head start
         const val FOUND_HOME = "found_home"   // where a look last found Puck on the Wi-Fi, answering as ours (paired only)
         const val FOUND_ID = "found_id"       // ...and the id it announced: which instance to try first next time, no more
         /** Said by a ready-made build before it has been told where its Puck is (Setup). */

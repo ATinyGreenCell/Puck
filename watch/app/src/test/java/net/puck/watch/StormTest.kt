@@ -17,7 +17,7 @@ class StormTest {
         val rounds = System.getProperty("rounds")?.toInt() ?: System.getenv("ROUNDS")?.toInt() ?: 40
         val r = Random(System.getenv("SEED")?.toLong() ?: 1L)
         val bad = ArrayList<String>()
-        val server = ClientTest.Server(18999)
+        val server = ClientTest.Server(PORT)
         val c = FakeContext(Files.createTempDirectory("puck").toFile())
         val puck = here(c)
         fun rest(round: Int, what: String) {

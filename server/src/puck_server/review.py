@@ -244,6 +244,7 @@ class Day:
     refused: list[str] = field(default_factory=list)
     installs: list[str] = field(default_factory=list)
     strangers: list[tuple[datetime, float]] = field(default_factory=list)   # every "a voice I don't know"
+    starts: list[tuple[float, str]] = field(default_factory=list)   # the watch, from the tap to being through, and over what
     flagged: list[tuple[Turn, str]] = field(default_factory=list)   # of earlier days, on this one (flagged_before)
 
     def worth_a_report(self) -> bool:
@@ -298,6 +299,7 @@ _DISCONNECTED = re.compile(r"puck (\S+) disconnected$")
 _SEARCHED = re.compile(r"searched \S+ for (.*): (\d+) pages in ", re.S)
 _DROPPED_GREETING = re.compile(r"our own greeting leaked in front of what they said; dropped it: (.*)", re.S)
 _INSTALLED = re.compile(r"(\S+) installed the update: now running (\w+)")
+_THROUGH = re.compile(r"the watch was through ([\d.]+) s after the tap: over (Wi-Fi|the phone), Wi-Fi (up|asleep)")   # bodies.start_line
 # The second look at a sentence nothing parsed (meant.py's own line first, then the session's)
 _SOUNDS_LIKE = re.compile(r"(.*) sounds like (.*) \(-?[\d.]+, next (-?[\d.]+)\)", re.S)
 _MEANS = re.compile(r"(.*) means '(\w+)' \(-?[\d.]+, next (-?[\d.]+)\)", re.S)
@@ -431,6 +433,8 @@ def assemble(lines: Iterable[Line], day: date) -> Day:
                 d.wakes += 1
             elif text.startswith("no words for"):
                 d.noise_ends += 1
+            elif (m := _THROUGH.match(text)) and not line.device.startswith("sim:"):
+                d.starts.append((float(m[1]), m[2]))
         if turn is None:  # between turns: greetings, timers going off, sessions ending
             if lg == "puck_server.session" and text.startswith("say: ") and connected \
                     and not greeting.get(connected[-1]):
@@ -992,6 +996,16 @@ def _waits(turns: list[Turn]) -> str:
     return ", ".join(parts)
 
 
+def _starts(d: Day) -> str:
+    """How long the watch took to reach Puck after a tap (app 1.10.0 on), and over what."""
+    if not d.starts:
+        return ""
+    took = [s for s, _ in d.starts]
+    by = [f"{sum(w == over for _, w in d.starts)} over {over}" for over in ("the phone", "Wi-Fi") if any(w == over for _, w in d.starts)]
+    longest = f", {max(took):.1f} s at most" if len(took) > 1 else ""
+    return f"Typical wait from a tap on the watch until it was through to Puck: {median(took):.1f} s{longest} ({', '.join(by)})."
+
+
 def render(d: Day) -> str:
     turns = d.turns
     mark_again(turns)
@@ -1020,6 +1034,8 @@ def render(d: Day) -> str:
     out.append(f"{len(turns)} things heard in {d.sessions} conversations{away}: {', '.join(by)}.")
     if waits := _waits(turns):
         out.append(f"Typical wait from the end of speech to the first word: {waits}.")
+    if starts := _starts(d):
+        out.append(starts)
     if guessed:
         reworded = sum(t.guess.why == "meaning" for t in guessed if t.guess)
         offers = [t for t in guessed if t.command == "meant_offer"]

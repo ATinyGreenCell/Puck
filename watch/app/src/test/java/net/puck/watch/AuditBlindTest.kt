@@ -29,7 +29,7 @@ class AuditBlindTest {
     private lateinit var c: Watch
     private lateinit var puck: PuckClient
 
-    @Before fun up() { World.reset(); server = ClientTest.Server(18999); c = Watch(); puck = here(c); World.reset() }
+    @Before fun up() { World.reset(); server = ClientTest.Server(PORT); c = Watch(); puck = here(c); World.reset() }
     @After fun down() { PuckService.stopEverything(c); puck.close(); Thread.sleep(50); runCatching { server.http.shutdown() } }
     private fun waitFor(what: String, ms: Long = 5000, ok: () -> Boolean) {
         val end = System.nanoTime() + ms * 1_000_000

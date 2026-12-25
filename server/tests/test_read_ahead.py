@@ -184,6 +184,53 @@ class BehindTheScenes(Reads):
             await ask()
             self.assertTrue(health.server_checks(types.SimpleNamespace(brain=self.brain))["brain"])
 
+    async def kept(self, convo=None):
+        self.brain.keep_read(convo or self.convo)
+        if self.brain._reading is not None:
+            await asyncio.wait_for(self.brain._reading, 5)
+        return len(self.bridge.requests)
+
+    async def test_between_conversations_the_next_one_s_beginning_stays_read(self):
+        """40 of 66 conversations began with the box reading everything again, 2 s (2026-12-20 to 24)."""
+        self.assertEqual(await self.kept(), 1)
+        self.assertEqual(await self.kept(), 1, "still there: nothing is asked")
+        self.bridge.extract = {"applies": False}
+        await self.brain._extract("dilution", "Dilute it", [])   # another prompt of Puck's own: gone
+        self.assertEqual(await self.kept(), 3)
+        self.brain._read = (time.monotonic() - tiiny_brain.KEPT_READ_S - 1, self.brain._read[1])
+        self.assertEqual(await self.kept(), 4, "another program may have been at it: looked now and then")
+
+    async def test_another_topic_by_now_begins_without_the_last_one(self):
+        """What the box kept is how the last conversation ended; a quarter of an hour on, no question begins so."""
+        await self.turn("How do tomatoes root?")
+        await self.kept()
+        self.assertIn("How do tomatoes root?", [m["content"] for m in self.sent()])
+        n = len(self.bridge.requests)
+        for m in self.convo.messages:
+            m["at"] = m.get("at", time.time()) - brain.TOPIC_GAP_S - 60
+        self.assertEqual(await self.kept(), n + 1)
+        read = self.sent()
+        self.assertNotIn("How do tomatoes root?", [m["content"] for m in read])
+        self.goes_on_from(read, await self.turn("Why does agarose melt?"))
+
+    async def test_a_box_that_is_busy_at_night_is_no_trouble_of_anybody_s(self):
+        self.bridge.status = 500
+        with self.assertNoLogs("puck_server.tiiny_brain", "WARNING"):
+            await self.kept()
+        self.assertIsNone(self.brain.last_failure_at)
+        self.bridge.status = 200
+        self.assertEqual(await self.kept(), 2, "and it is tried again")
+
+    async def test_somebody_who_begins_to_talk_meanwhile_is_next(self):
+        other = Conversation()
+        other.messages = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "Yes."}]
+        self.brain.keep_read(self.convo)
+        self.brain.get_ready(other)
+        self.brain.keep_read(self.convo)   # (one is being read: nothing more)
+        await asyncio.wait_for(self.brain._reading, 5)
+        self.assertEqual(self.sent()[-1]["content"], "one")
+        self.assertEqual(len(self.bridge.requests), 2)
+
     async def test_stopping_the_server_stops_it(self):
         self.brain.get_ready(self.convo)
         reading = self.brain._reading
@@ -191,6 +238,38 @@ class BehindTheScenes(Reads):
         with self.assertRaises(asyncio.CancelledError):
             await reading
 
+
+
+class WhileNobodyTalks(unittest.IsolatedAsyncioTestCase):
+    async def test_only_then(self):
+        from puck_server import app, talking
+        convo, asked = Conversation(), []
+        ctx = types.SimpleNamespace(brain=types.SimpleNamespace(keep_read=asked.append), likely_next=lambda: convo)
+        with mock.patch.object(app, "KEEP_READ_EVERY_S", 0.001), mock.patch.object(talking, "now", return_value=False) as now:
+            task = asyncio.create_task(app._keep_read(ctx))
+            try:
+                await self.until(lambda: len(asked) > 2)
+                self.assertIs(asked[0], convo)
+                app._live_sessions(ctx)["02:00:00:00:01:01"] = object()
+                await asyncio.sleep(0.01)
+                n = len(asked)
+                await asyncio.sleep(0.02)
+                self.assertEqual(len(asked), n, "someone is talking")
+                app._live_sessions(ctx).clear()
+                now.return_value = True   # (a typed question)
+                await asyncio.sleep(0.02)
+                self.assertEqual(len(asked), n)
+                now.return_value = False
+                await self.until(lambda: len(asked) > n)
+            finally:
+                task.cancel()
+
+    async def until(self, so):
+        for _ in range(2000):
+            if so():
+                return
+            await asyncio.sleep(0.001)
+        self.fail("never")
 
 
 class OnConnect(quick.Case):

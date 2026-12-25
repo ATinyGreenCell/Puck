@@ -502,19 +502,49 @@ class WayTest {
         assertTrue(e is TimeoutCancellationException)
     }
 
-    @Test fun `home wifi gets longer, and only at home`() {
-        val boot = 1_000_000L; val now = 1_700_000_000_000L
-        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, 0L))                        // never at home
-        assertEquals(Prefer.HOME_WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now - 60_000L))        // a minute ago
-        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now - Prefer.HOME_FOR_MS))  // too long ago
-        assertEquals(Prefer.WIFI_MS, Prefer.wifiHeadStartMs(boot, 0L, now, now + 86_400_000L))        // a clock set back
-        assertEquals(Prefer.PHONE_FIRST_MS, Prefer.wifiHeadStartMs(boot, boot + 1, now, 0L))           // Wi-Fi just failed
+    @Test fun `wifi that is up goes first, and while it sleeps the phone does`() {
+        assertEquals(Prefer.Order(wifiFirst = true, headStartMs = Prefer.FIRST_MS), Prefer.order(wifiUp = true, paired = true))
+        assertEquals(Prefer.Order(wifiFirst = false, headStartMs = Prefer.FIRST_MS), Prefer.order(wifiUp = false, paired = true))
+        assertTrue("the other way is tried soon", Prefer.FIRST_MS <= 1000)
     }
 
-    @Test fun `a slow wake-up at home does not send the next quarter hour through the phone`() {
-        val boot = 1_000_000L; val now = 1_700_000_000_000L
-        assertEquals(0L, Prefer.phoneFirstUntil(boot, 0L, now, now - 60_000L))
-        assertEquals(boot + Prefer.PHONE_FIRST_FOR_MS, Prefer.phoneFirstUntil(boot, 0L, now, 0L))     // out: the phone first
-        assertEquals(boot + 5, Prefer.phoneFirstUntil(boot, boot + 5, now, 0L))                        // (not extended)
+    /** From away an unpaired watch gets a code and no answer: sent there first, its question went the long way round. */
+    @Test fun `an unpaired watch goes by wifi, asleep or not`() {
+        for (up in listOf(true, false))
+            assertEquals(Prefer.Order(wifiFirst = true, headStartMs = Prefer.UNPAIRED_MS), Prefer.order(wifiUp = up, paired = false))
+    }
+
+    /** A conversation's check from away and its voice channel: one connection for both (2026-12-24: two of the six round
+     *  trips between a tap and being heard went on the second one's TCP and TLS). */
+    @Test fun `from away the voice goes over the connection that the check was made on`() = runBlocking {
+        watch.paired = true
+        funnel.enqueue(MockResponse().setBody(awayReply))
+        val open = CompletableDeferred<Boolean>()
+        funnel.enqueue(MockResponse().withWebSocketUpgrade(object : okhttp3.WebSocketListener() {}))
+        val voice = check.away(http)
+        val socket = http.newWebSocket(okhttp3.Request.Builder().url(voice.url).header("Authorization", "Bearer ${voice.token}").build(),
+            object : okhttp3.WebSocketListener() {
+                override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) { open.complete(true) }
+                override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) { open.completeExceptionally(t) }
+            })
+        try {
+            assertTrue(withTimeout(5000) { open.await() })
+            val asked = funnel.takeRequest(); val spoken = funnel.takeRequest()
+            assertEquals("/xiaozhi/ota/", asked.path); assertEquals("/xiaozhi/v1/", spoken.path)
+            assertEquals("the first on its connection", 0, asked.sequenceNumber)
+            assertEquals("the second on the same one", 1, spoken.sequenceNumber)
+        } finally { socket.cancel() }
+    }
+
+    @Test fun `what a start took is told in numbers, and only of an app the tap began`() {
+        var at = 5_000L
+        val start = Start { at }
+        start.wifi(up = false); at += 740; start.found(wifi = false); at += 310
+        val told = start.json()
+        assertEquals(setOf("over", "wifi_up", "found_ms", "open_ms"), told.keys().asSequence().toSet())
+        assertEquals("phone", told.getString("over")); assertEquals(false, told.getBoolean("wifi_up"))
+        assertEquals(740, told.getInt("found_ms")); assertEquals(1050, told.getInt("open_ms"))
+        val cold = Start(appMs = 620) { at }.apply { wifi(up = true); found(wifi = true) }.json()
+        assertEquals(620, cold.getInt("app_ms")); assertEquals("wifi", cold.getString("over")); assertEquals(true, cold.getBoolean("wifi_up"))
     }
 }

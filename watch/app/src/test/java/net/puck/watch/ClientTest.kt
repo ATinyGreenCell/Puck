@@ -26,7 +26,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 /** Always the stand-in on this machine: with the address the app is built with, a plain test run talked to the real Puck. */
-internal fun here(c: FakeContext) = PuckClient(c, home = "127.0.0.1:18999", away = "https://127.0.0.1:18998")
+/** Where the stand-in server listens: a port of its own in each of the processes the tests run in, side by side (Gradle
+ *  numbers them); and on the one below it nobody ever does. */
+internal val PORT = 18999 + 2 * ((System.getProperty("org.gradle.test.worker")?.toIntOrNull() ?: 0) % 1000)
+
+internal fun here(c: FakeContext) = PuckClient(c, home = "127.0.0.1:$PORT", away = "https://127.0.0.1:${PORT - 1}")
 
 /** The app's own PuckClient against a stand-in server that behaves as server/session.py does where it matters. */
 class ClientTest {
@@ -61,7 +65,7 @@ class ClientTest {
     private lateinit var c: FakeContext
     private lateinit var puck: PuckClient
 
-    @Before fun up() { World.reset(); server = Server(18999); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset() }
+    @Before fun up() { World.reset(); server = Server(PORT); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset() }
     @After fun down() { puck.close(); Thread.sleep(50); runCatching { server.http.shutdown() } }
     private fun waitFor(what: String, ms: Long = 5000, ok: () -> Boolean) { val end = System.nanoTime() + ms * 1_000_000; while (!ok()) { if (System.nanoTime() > end) throw AssertionError("never: $what (phase ${puck.phase.value})"); Thread.sleep(2) } }
     private fun tap() { World.say("TAP (screen says ${puck.phase.value})"); puck.tap() }

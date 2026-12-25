@@ -9,7 +9,7 @@ from datetime import date, datetime, time as dtime
 from pathlib import Path
 from unittest import mock
 
-from puck_server import entries, notebook, record, review, session, skills
+from puck_server import bodies, entries, notebook, record, review, session, skills
 
 # Puck's own skills only: the review reads yours from the data folder, and a test must never run a file of yours
 # (the second review found this one running an approved skill from a stand-in data folder).
@@ -261,6 +261,25 @@ class Report(unittest.TestCase):
                      rec("09:00:02", "command: Command(kind='volume', seconds=0, label='')"),
                      rec("09:00:03", "say: Volume 85 percent."), turn_line("09:00:03", 0.9)])
         self.assertIn("Nothing went wrong that the log can show.", review.render(d))
+
+
+class HowLongAStartTook(unittest.TestCase):
+    """The watch's hello says it (app 1.10.0 on): asked about on 2026-12-24, no log could tell."""
+
+    def day(self, *starts):
+        said = [(at, bodies.start_line({"body": {"start": {"over": over, "wifi_up": over == "wifi", "found_ms": ms // 2, "open_ms": ms}}}))
+                for at, over, ms in starts]
+        return the_day([rec(at, text) for at, text in said]
+                       + [rec("12:00:00", "heard 1.5s of speech at -36 dBFS: 'Louder.'"),
+                          rec("12:00:00", "command: Command(kind='volume', seconds=0, label='')"),
+                          rec("12:00:01", "say: Volume 85 percent."), turn_line("12:00:01", 0.9)])
+
+    def test_in_the_report(self):
+        text = review.render(self.day(("09:00:00", "phone", 1100), ("10:00:00", "phone", 6400), ("11:00:00", "wifi", 300)))
+        self.assertIn("Typical wait from a tap on the watch until it was through to Puck: 1.1 s, 6.4 s at most "
+                      "(2 over the phone, 1 over Wi-Fi).", text)
+        self.assertIn("until it was through to Puck: 0.3 s (1 over Wi-Fi).", review.render(self.day(("09:00:00", "wifi", 300))))
+        self.assertNotIn("until it was through", review.render(self.day()))
 
 
 class HowItWentOver(unittest.TestCase):

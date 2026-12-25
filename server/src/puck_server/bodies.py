@@ -23,7 +23,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
-WATCH_APP = "1.9.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
+WATCH_APP = "1.10.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
 SENSORS = ("heart_rate", "steps", "moving", "on_wrist", "activity",
@@ -166,6 +166,24 @@ def from_hello(msg: dict) -> Body:
     return Body(kind=kind, model=_text(raw.get("model")), haptics=raw.get("haptics") is True,
                 sensors=tuple(s for s in sensors if s in SENSORS),
                 readings=clean_readings(raw.get("readings")), at=time.time())
+
+
+def start_line(msg: dict) -> str:
+    """How long the watch took from the tap to this connection and over which way, as its hello says (app 1.10.0 on), for
+    the log and the nightly report (review._THROUGH). "" for a hello that says nothing of it, or nonsense."""
+    raw = msg.get("body") if isinstance(msg, dict) else None
+    raw = raw.get("start") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or raw.get("over") not in ("wifi", "phone"):
+        return ""
+    ms = [raw.get(k) for k in ("found_ms", "open_ms", "app_ms")]
+    if not all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 120_000 for x in ms[:2]) or ms[0] > ms[1]:
+        return ""
+    found, opened, app = ms
+    by_the_tap = f", the app itself up {app / 1000:.1f} s before" if isinstance(app, int) and not isinstance(app, bool) \
+        and 0 <= app <= 120_000 else ""
+    return (f"the watch was through {opened / 1000:.1f} s after the tap: "
+            f"over {'Wi-Fi' if raw['over'] == 'wifi' else 'the phone'}, Wi-Fi {'up' if raw.get('wifi_up') is True else 'asleep'} "
+            f"({found / 1000:.1f} s to find the way, {(opened - found) / 1000:.1f} s to open it{by_the_tap})")
 
 
 def _ago(seconds: float) -> str:

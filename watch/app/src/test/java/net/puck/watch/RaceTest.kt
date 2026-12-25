@@ -12,7 +12,7 @@ class RaceTest {
     private fun socketOf(p: PuckClient): WebSocket? { val f = PuckClient::class.java.getDeclaredField("socket"); f.isAccessible = true; return f.get(p) as WebSocket? }
     @Test fun sweep() {
         System.setProperty("codecStopMs", "20")   // what stopping a real codec may take
-        val server = ClientTest.Server(18999); val c = FakeContext(Files.createTempDirectory("puck").toFile()); val puck = here(c)
+        val server = ClientTest.Server(PORT); val c = FakeContext(Files.createTempDirectory("puck").toFile()); val puck = here(c)
         val bad = ArrayList<String>(); var n = 0
         fun talk() { puck.tap(); val end = System.nanoTime() + 3_000_000_000; while (!(puck.phase.value == Phase.Listening && World.mics.isNotEmpty()) && System.nanoTime() < end) Thread.sleep(1) }
         for (how in listOf("server closes", "quiet")) for (rep in 1..2) for (ms in 300..321 step 3) {

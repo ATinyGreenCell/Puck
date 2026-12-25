@@ -108,12 +108,14 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   when Puck is next used, and deleted only when the server says a piece is on disk
   (`{"type": "body_log", "id", "entries"}`, answered `{"type": "body_log", "id", "saved": true}`).
   Up to 16 MB waits on the watch, then the oldest goes.
-- Wi-Fi only while talking: the app asks Wear OS for Wi-Fi when tapped and lets it go when the server
-  closes the conversation, so the watch drops back to Bluetooth and its battery isn't spent on a
-  radio held up for nothing.
-- Away from home it goes through Tailscale Funnel, as the puck does (Way.kt; server/README.md, "Away
-  from home"): over any Wi-Fi the watch knows, or over the phone's connection (Bluetooth) when there is
-  no Wi-Fi after 3 s or it leads nowhere (then for 15 minutes the phone goes first, without the wait). If the watch's own address can't be on the server's network it
+- Which way (Way.kt, `Prefer`): Wi-Fi if it is up. Wear OS keeps it asleep while the phone is near, and waking it takes
+  up to five seconds and more, so then the phone's own connection (Bluetooth) goes first: through in about a second. The
+  other way is tried a second later, or at once if the first leads nowhere, and whichever answers first has the
+  conversation. Wi-Fi is held only while talking over it, so the battery isn't spent on a radio held up for nothing.
+  The hello says what a start took and over what; the server logs it ("the watch was through 1.1 s after the tap ...") and
+  counts it in the nightly report.
+- Anywhere but on the LAN it goes through Tailscale Funnel, as the puck does (server/README.md, "Away from home"), the
+  config check and the voice over one connection. If the watch's own address can't be on the server's network it
   doesn't try the LAN at all. The readings wait until an answer is done, so they don't slow it.
 
 ## Pairing it for away from home

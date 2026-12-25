@@ -25,7 +25,7 @@ class AuditTest {
 
     @Before fun up() {
         World.reset(); SensorManager.listening.clear()
-        server = ClientTest.Server(18999); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset()
+        server = ClientTest.Server(PORT); c = FakeContext(Files.createTempDirectory("puck").toFile()); puck = here(c); World.reset()
     }
     @After fun down() { puck.close(); Thread.sleep(50); runCatching { server.http.shutdown() } }
     private fun waitFor(what: String, ms: Long = 5000, ok: () -> Boolean) {

@@ -121,7 +121,11 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         val awayUrl = awayUrl()
         if (awayUrl.isEmpty()) throw NoAway()
         if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
-        val answer = ask(http, request(awayUrl, had.takeIf { alerts }).header("X-Puck-Key", who.key), 10_000)
+        // A conversation's own check goes over HTTP/1.1, as its voice channel will: OkHttp then opens the channel on the same
+        // connection. On one of its own it began with TCP and TLS all over again: two of the six round trips between a tap
+        // and being heard, some 0.15 s each over the phone's link (2026-12-24).
+        val over = if (alerts) http else http.newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+        val answer = ask(over, request(awayUrl, had.takeIf { alerts }).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
             // refusal on the way (Funnel's own, say) must not undo the pairing: unpaired, the watch
@@ -276,34 +280,47 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
     }
 }
 
-/** How long Wi-Fi has the way to itself before the phone's link is tried as well.
+/** Which way to Puck is tried first, and how long it has to itself before the other is tried beside it. Whichever answers
+ *  first has the conversation.
  *
- *  Wear OS keeps Wi-Fi asleep while the phone is near, and waking it takes a few seconds. At home the 3 s
- *  that suited everywhere was often too short: the phone's link won, every question went out through the
- *  internet and back in through Funnel, and for the next 15 minutes the phone went first. So where Puck was last reached over home Wi-Fi not long ago, Wi-Fi gets longer, and a phone that
- *  wins there is only a slow wake-up, not a sign of being out. Where Wi-Fi came to nothing, or to another
- *  network, or loses twice running, home is forgotten: out, nothing waits for Wi-Fi longer than before. */
+ *  Wear OS keeps Wi-Fi asleep while the phone is near, and waking it takes seconds, at home more than five at times. It was
+ *  waited for all the same: 3 s, and 5 s at home. So a conversation after a while without one began with six or seven
+ *  seconds of galaxy, and a whole question could be over before the watch was through. The phone's link is up all along,
+ *  and a second is enough to be through over it. So Wi-Fi that is up goes first; and while it sleeps the phone's link does, and Wi-Fi is only woken when that
+ *  isn't there or takes long.
+ *
+ *  An unpaired watch is answered at home alone (from away it only gets the code to pair it by): Wi-Fi, asleep or not. */
 object Prefer {
-    const val WIFI_MS = 3000L            // Wi-Fi's head start anywhere
-    const val HOME_WIFI_MS = 5000L       // ...where Puck was reached over home Wi-Fi in the last HOME_FOR_MS
-    const val PHONE_FIRST_MS = 250L      // ...and where Wi-Fi just came to nothing: the phone, almost at once
-    const val PHONE_FIRST_FOR_MS = 15 * 60_000L
-    const val HOME_FOR_MS = 4 * 3600_000L
+    const val FIRST_MS = 1000L      // the first way's head start
+    const val UNPAIRED_MS = 3000L   // ...Wi-Fi's, on an unpaired watch
 
-    /** Home seen this recently, by the wall clock (a clock set back is not "recent" for ever). */
-    fun atHomeLately(nowMs: Long, homeAtMs: Long) = homeAtMs > 0 && nowMs - homeAtMs in 0 until HOME_FOR_MS
+    data class Order(val wifiFirst: Boolean, val headStartMs: Long)
 
-    fun wifiHeadStartMs(sinceBootMs: Long, phoneFirstUntil: Long, nowMs: Long, homeAtMs: Long) = when {
-        sinceBootMs < phoneFirstUntil -> PHONE_FIRST_MS
-        atHomeLately(nowMs, homeAtMs) -> HOME_WIFI_MS
-        else -> WIFI_MS
+    fun order(wifiUp: Boolean, paired: Boolean) = when {
+        !paired -> Order(true, UNPAIRED_MS)
+        else -> Order(wifiUp, FIRST_MS)
     }
+}
 
-    /** After the phone's link won: until when it goes first. At home lately, never: Wi-Fi was only slow to wake. */
-    fun phoneFirstUntil(sinceBootMs: Long, phoneFirstUntil: Long, nowMs: Long, homeAtMs: Long) = when {
-        atHomeLately(nowMs, homeAtMs) -> 0L
-        sinceBootMs < phoneFirstUntil -> phoneFirstUntil
-        else -> sinceBootMs + PHONE_FIRST_FOR_MS
+/** Where the time went between a tap and its conversation, which the hello tells the server: "many seconds" of galaxy were
+ *  asked about on 2026-12-24, and nothing anywhere said what they were spent on. How long and over which way, nothing
+ *  else. [appMs]: how long the app had been running, if the tap started it. */
+class Start(private val appMs: Long? = null, private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() }) {
+    private val tap = now()
+    @Volatile private var wifiUp = false
+    @Volatile private var over = ""
+    @Volatile private var foundMs = 0L
+
+    fun wifi(up: Boolean) { wifiUp = up }
+    fun found(wifi: Boolean) { over = if (wifi) "wifi" else "phone"; foundMs = now() - tap }
+
+    fun json(): JSONObject = JSONObject().put("over", over).put("wifi_up", wifiUp).put("found_ms", foundMs)
+        .put("open_ms", now() - tap).apply { appMs?.let { put("app_ms", it) } }
+
+    companion object {
+        /** Of an app that began within this of the tap: begun by it. */
+        const val BY_THE_TAP_MS = 10_000L
+        fun ofTap() = Start((android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()).takeIf { it in 0 until BY_THE_TAP_MS })
     }
 }
 

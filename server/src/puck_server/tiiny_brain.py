@@ -310,6 +310,7 @@ _TOOL_HINTS = [
 # or with a short prompt of its own. Measured on the box: bench/20261218-lookup.
 ANSWER_SHARES_THE_PREFIX = True
 STILL_READ_S = 5.0       # read ahead this recently, with nothing of ours since: not again
+KEPT_READ_S = 300.0      # ...and between conversations (keep_read), where only another program can have come between
 MAX_SENTENCES = 6        # spoken chunks (a first clause counts as one); then offer the rest
 # ...when they asked for more. Otherwise the prompt's "a first sentence, at most one more", held to:
 # Qwen4 answered "why is my gel smiling?" with 25 seconds and a spoken list (2026-12-13).
@@ -1145,19 +1146,41 @@ class TiinyBrain:
         if self._reading is None or self._reading.done():
             self._reading = asyncio.create_task(self._read_ahead())
 
-    async def _read_ahead(self) -> None:
+    def keep_read(self, convo: Conversation | None = None) -> None:
+        """Nobody is talking to Puck: the box reads the beginning of the next conversation again, if it may have lost it.
+        It keeps the last prompt it read, and any other it reads from its first word. What it kept was the end of the
+        last conversation, which begins no prompt any more once that is another topic (brain.TOPIC_GAP_S); or a lab
+        entry's check, or the night's work. So 40 of 66 conversations began with 2 s of reading, and the first question
+        that needed the model waited for it (2026-12-20 to 24). Called every few seconds (app._keep_read): what is
+        still there costs nothing, and every KEPT_READ_S a tenth of a second, in case another program was at it."""
+        if self._reading is not None and not self._reading.done():
+            return
+        convo = convo if convo is not None else Conversation()
+        if self._ahead_of(convo) == self._read[1] and time.monotonic() - self._read[0] < KEPT_READ_S:
+            return
+        self._reading = asyncio.create_task(self._read_ahead(between=convo))
+
+    async def _read_ahead(self, between: Conversation | None = None) -> None:
+        if between is not None:
+            await self.warm(between, between=True)
         while (convo := self._read_next) is not None:
             self._read_next = None
             await self.warm(convo)
 
-    async def warm(self, convo: Conversation | None = None) -> None:
-        """The box reads everything that will stand in front of the next question, so that only the question
-        is left to read when it comes (OPENING). What it still has costs it 0.1 s to find out; one prompt of
-        anything else (a lookup's answer, another program) and it reads all of it again: 1.3 s and up."""
-        convo = convo if convo is not None else Conversation()
+    def _ahead_of(self, convo: Conversation) -> list[dict]:
+        """Everything that will stand in front of the next question in this conversation."""
         messages = self._begin(convo) + convo.window(with_found=True, ahead=True)
         while messages[-1]["role"] != "user":   # up to the last thing they said: a prompt ends there
             messages.pop()
+        return messages
+
+    async def warm(self, convo: Conversation | None = None, between: bool = False) -> None:
+        """The box reads everything that will stand in front of the next question, so that only the question
+        is left to read when it comes (OPENING). What it still has costs it 0.1 s to find out; one prompt of
+        anything else (a lookup's answer, another program) and it reads all of it again: 1.3 s and up.
+        [between]: nobody is talking (keep_read). A box that doesn't answer then is no trouble of anybody's: it may be busy
+        with the night's work, and the next one to talk finds out how it is, as ever."""
+        messages = self._ahead_of(convo if convo is not None else Conversation())
         t0 = time.monotonic()
         if messages == self._read[1] and t0 - self._read[0] < STILL_READ_S:
             return
@@ -1180,14 +1203,22 @@ class TiinyBrain:
                     if isinstance(answer, dict) and answer.get("error"):
                         trouble = f"bridge answered 200: {str(answer['error'])[:200]}"
                 if trouble:
+                    if between:
+                        log.debug("couldn't read ahead between conversations: %s", trouble)
+                        return
                     log.warning("couldn't read ahead: %s", trouble)
                     self._box_failed(RuntimeError(trouble), asked=False)
                     return
             self._read = (time.monotonic(), messages)
             self.last_worked_at, self.brain_fault = time.monotonic(), ""
-            log.info("read ahead in %.2fs (%d messages, prompt %s)", time.monotonic() - t0, len(messages),
-                     _fingerprint(messages))
+            took = time.monotonic() - t0
+            (log.debug if between and took < 0.5 else log.info)(
+                "read ahead%s in %.2fs (%d messages, prompt %s)", " between conversations" if between else "", took,
+                len(messages), _fingerprint(messages))
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if between:
+                log.debug("couldn't read ahead between conversations: %s", e or type(e).__name__)
+                return
             log.warning("couldn't read ahead: %s", e or type(e).__name__)
             self._box_failed(e, asked=False)
         finally:

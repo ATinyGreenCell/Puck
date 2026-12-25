@@ -2185,6 +2185,8 @@ class Session(followup.Reminding, entries.AboutEntries):
             if self.body.kind != "puck":
                 log.info("this body: %s %s, sensors %s, readings %s", self.body.kind, self.body.model,
                          list(self.body.sensors), self.body.readings)
+            if through := bodies.start_line(msg):
+                log.info("%s", through)
             body_log = getattr(self.ctx, "body_log", None)
             if body_log is not None and self.body.readings:
                 body_log.record(self.device_id, self.body.readings)
