@@ -346,5 +346,50 @@ class Asking(unittest.TestCase):
                          ["mint callus from the 6th"])
 
 
+class AWeekLastTuesday(unittest.TestCase):
+    """The day phrases that count back from another day, not from the entry. "a week last Tuesday" was read as last
+    Tuesday -- seven days out, in the one number "what needs moving on" is read off (2026-12-25)."""
+
+    on = date(2026, 12, 25)                 # a Friday
+
+    def day(self, said: str) -> str:
+        return cultures._day_gone_by(said, self.on)
+
+    def test_a_week_back_from_the_weekday(self):
+        self.assertEqual(self.day("a week last Tuesday"), "2026-12-15")
+        self.assertEqual(self.day("a week ago last Tuesday"), "2026-12-15")
+        self.assertEqual(self.day("two weeks last Tuesday"), "2026-12-08")
+        self.assertEqual(self.day("a fortnight last Tuesday"), "2026-12-08")
+
+    def test_the_weekday_it_lands_on_is_that_weekday(self):
+        for said in ("a week last Tuesday", "a week ago last Tuesday", "a fortnight last Tuesday"):
+            with self.subTest(said):
+                self.assertEqual(date.fromisoformat(self.day(said)).weekday(), 1)
+
+    def test_the_entrys_own_weekday_goes_a_week_further(self):
+        """Said on a Friday, "a week last Friday" is not today minus seven."""
+        self.assertEqual(self.day("a week last Friday"), "2026-12-11")
+
+    def test_the_plainer_phrases_are_unchanged(self):
+        for said, want in (("last Tuesday", "2026-12-22"), ("on Tuesday", "2026-12-22"), ("a week ago", "2026-12-18"),
+                           ("two weeks ago", "2026-12-11"), ("three days ago", "2026-12-22"),
+                           ("yesterday", "2026-12-24"), ("December 6th", "2026-12-06"), ("the 29th", "2026-11-29")):
+            with self.subTest(said):
+                self.assertEqual(self.day(said), want)
+
+    def test_a_week_that_names_no_day_is_no_day(self):
+        """"the week before last" is a week, not a day: Puck is not to pick one out of it."""
+        for said in ("the week before last", "last week", "a couple of weeks back", "earlier in the month"):
+            with self.subTest(said):
+                self.assertEqual(self.day(said), "")
+
+    def test_the_whole_phrase_is_taken_off_a_mention(self):
+        """find() strips the day before matching, so the "week" must not be left behind as a telling word."""
+        two = [cultures.Culture(name="fennel plate", what="fennel", moved="2026-12-15"),
+               cultures.Culture(name="borage plate", what="borage", moved="2026-12-22")]
+        self.assertEqual([c.name for c in cultures.find("the fennel plate a week last Tuesday", two)],
+                         ["fennel plate"])
+
+
 if __name__ == "__main__":
     unittest.main()

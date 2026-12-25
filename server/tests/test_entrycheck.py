@@ -310,5 +310,33 @@ class OnTheWay(unittest.TestCase):
             self.assertEqual(notebook.last_entry(root), ("2026-12-24 14:17", "I made it."))
 
 
+class TheMicroSign(unittest.TestCase):
+    """A quote carrying a micro sign. The model writes "50 uL" where they said "50 µL", and before the sign was folded
+    onto that "u" it was thrown away with the punctuation instead: the true quote matched nothing, and "50 L" -- a
+    millionfold out -- matched everything (2026-12-25)."""
+
+    ENTRY = "Plated the marjoram callus onto RM2 with 50 µL of nystatin stock and 2 µM BAP."
+
+    def test_the_sign_and_the_u_are_the_same_quote(self):
+        for wrote in ("50 µL of nystatin stock", "50 uL of nystatin stock", "50 μL of nystatin stock"):
+            with self.subTest(wrote):
+                self.assertEqual(ec.quoted(self.ENTRY, wrote), wrote)
+
+    def test_the_same_number_of_litres_is_not(self):
+        """The one that mattered: without the sign, "50 µL" and "50 L" read alike."""
+        self.assertEqual(ec.quoted(self.ENTRY, "50 L of nystatin stock"), "")
+        self.assertEqual(ec.quoted(self.ENTRY, "50 mL of nystatin stock"), "")
+
+    def test_a_strength_keeps_its_prefix(self):
+        self.assertEqual(ec.quoted(self.ENTRY, "2 uM BAP"), "2 uM BAP")
+        for wrote in ("2 mM BAP", "2 M BAP", "2 nM BAP"):
+            with self.subTest(wrote):
+                self.assertEqual(ec.quoted(self.ENTRY, wrote), "")
+
+    def test_flat_folds_it(self):
+        self.assertEqual(ec.flat("50 µL"), ec.flat("50 uL"))
+        self.assertNotEqual(ec.flat("50 µL"), ec.flat("50 L"))
+
+
 if __name__ == "__main__":
     unittest.main()

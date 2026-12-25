@@ -252,10 +252,16 @@ def _rows(listed: dict | None, name: str) -> list[dict]:
 # model is asked to copy -- a name, a medium, a sentence about how something looks -- is held to it by these, which
 # cultures.py and recipes.py are built on: a register of things that were never said would be worse than no register.)
 
+# The micro sign and the Greek mu, as the "u" a model writes in their place. Without this they were thrown away with
+# the punctuation, so "50 µL of nystatin" read the same as "50 L of nystatin" -- a quote a millionfold out was taken
+# for one of theirs -- while the "50 uL" the model really does write matched nothing at all (2026-12-25).
+_MICRO = str.maketrans({"\u00b5": "u", "\u03bc": "u"})
+
+
 def flat(text: str) -> str:
     """Words and numbers only, so what the model writes back can be compared with what they said whatever it does to
-    the spacing, the case and the punctuation."""
-    return re.sub(r"[^a-z0-9]+", " ", quickparse.normalize(text).lower()).strip()
+    the spacing, the case, the punctuation and the micro sign."""
+    return re.sub(r"[^a-z0-9]+", " ", quickparse.normalize(text).lower().translate(_MICRO)).strip()
 
 
 def _haystacks(words: str) -> tuple[str, str]:

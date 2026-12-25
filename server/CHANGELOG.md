@@ -10,6 +10,15 @@
 
 ---
 
+## [1.37.2] — 2026-12-25
+
+Two ways a register could write down the wrong thing, shut before they did.
+
+### Fixes
+
+- **"A week last Tuesday" was written down as last Tuesday**, seven days out — and that is the one number "what needs moving on?" is read off, so a plate would have been called a week fresher than it is. "A week ago last Tuesday" was worse: it landed on a Friday. A week named before a weekday now counts back from that weekday, not from the day of the entry. A week that names no day at all — "the week before last" — still gives no day, because it is not one.
+- **A quote carrying a micro sign could be read as a thousand times itself.** "50 µL of nystatin" was compared with your entry as "50 L of nystatin": the sign was thrown away with the punctuation, so an amount a millionfold out counted as your own words, and the "50 uL" that is really written in its place matched nothing at all. The sign now counts as that "u", as it already did everywhere else Puck weighs and converts.
+
 ## [1.37.1] — 2026-12-25
 
 A culture's name begins a sentence again.

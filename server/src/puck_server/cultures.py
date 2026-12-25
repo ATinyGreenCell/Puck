@@ -237,6 +237,11 @@ _A_DAY = re.compile(
     r"|(?P<iso>\d{4}-\d\d-\d\d)"
     # "100 days ago" read as "00 days ago", which is the day of the entry: the engine skipped the first digit
     # (2026-12-25). Hence the boundary, and the same one on a bare ordinal.
+    # "a week last Tuesday" is the Tuesday before last, and was read as last Tuesday -- seven days out, and the number
+    # "what needs moving on" is read off (2026-12-25). It has to be tried before the rule below, which would otherwise
+    # take the "a week ago" of "a week ago last Tuesday" and leave the Tuesday standing.
+    r"|(?<!\d)(?P<span_n>\d{1,2}|a|an|one|two|three|four|five)\s+(?P<span>day|week|month|fortnight)s?\s+"
+    r"(?:ago\s+)?last\s+(?P<span_day>monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
     r"|(?<!\d)(?P<ago>\d{1,3}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
     r"(?P<unit>day|week|month|fortnight)s?\s+ago"
     r"|(?:on\s+|last\s+)?(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
@@ -268,6 +273,12 @@ def _day_gone_by(said: str, on: date) -> str:
             said = m["ago"].lower()
             n = int(said) if said.isdigit() else _HOW_MANY[said]
             got = on - timedelta(days=n * _UNIT_DAYS[m["unit"].lower()])
+        elif m["span_day"]:
+            # "a week last Tuesday": a week back from last Tuesday, not from the day of the entry.
+            back = (on.weekday() - _WEEKDAYS.index(m["span_day"].lower())) % 7
+            said = m["span_n"].lower()
+            n = int(said) if said.isdigit() else _HOW_MANY[said]
+            got = on - timedelta(days=(back or 7) + n * _UNIT_DAYS[m["span"].lower()])
         elif m["weekday"]:
             # "last Tuesday", "on Tuesday": the most recent one before the entry's own day (a week back when the
             # entry is of that weekday, since a culture is not moved on and written up as last week's).
