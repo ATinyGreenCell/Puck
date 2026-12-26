@@ -27,6 +27,8 @@ RED = """
   const frozen = async () => { page.touch(stop()); page.letGo(stop()); await says('Frozen'); };
   const presses = () => page.net.sent.filter(([path]) => path.endsWith('/freeze'));
   const sent = (what) => page.net.sent.filter(([path]) => path.endsWith(what)).map(([, body]) => body);
+  // This order gets lost, and nothing else: were a look lost before it, the button would be gone from under the finger.
+  const lose = (what) => { page.net.before = (method, path) => { if (path.endsWith(what)) throw new TypeError('Failed to fetch'); }; };
 """
 
 
@@ -439,10 +441,11 @@ class OnThePage(Pages, Both):
           await page.until(() => stop()); await frozen(); await says('homes itself');
           const row = (name) => page.$$('.redbar .row').find((r) => r.textContent.startsWith(name));
           const words = [];
+          lose('/kill');
           for (const name of ['the Prusa', 'Jacques']) {
-            page.touch(await page.ready(page.button('Kill', row(name)))); await page.sleep(400); page.net.down = true;
+            page.touch(await page.ready(page.button('Kill', row(name))));
             words.push(await page.until(() => /No answer/.test(page.toast()) && page.toast() !== words[0] && page.toast(), 6000));
-            page.net.down = false; await page.until(() => !bar().className.includes('rests') && !bar().textContent.includes("isn't answering"), 9000);
+            await page.until(() => !bar().className.includes('rests'), 9000);
           }
           return words;
         """)
@@ -454,7 +457,7 @@ class OnThePage(Pages, Both):
         robot = await self.robot()
         out = await self.page(RED + """
           await page.until(() => stop()); await frozen();
-          page.touch(await page.ready(page.button('Resume'))); await page.sleep(400); page.net.down = true; await page.sleep(500);
+          lose('/resume'); page.touch(await page.ready(page.button('Resume')));
           return page.until(() => page.toast());
         """)
         self.assertIn("Keep clear of them", out)

@@ -1077,7 +1077,10 @@ class RedClientTest {
         waitFor("Puck has it") { puck.done.isNotEmpty() }
     }
 
-    private fun far() { World.wifi = false; World.phone = true }
+    private fun far() {
+        World.wifi = false; World.phone = true
+        World.names["localhost"] = listOf("127.0.0.1")   // (one address, whatever this computer has for it: at GitHub ::1 as well)
+    }
 
     @Test fun `one address of Puck's name down, the next one is asked at once`() {
         far()

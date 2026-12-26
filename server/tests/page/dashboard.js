@@ -32,7 +32,8 @@ doc.follow = (href) => { location.hash = href; };
 
 // ── the network, which a scenario may slow down, cut, or watch ──
 // (gone: Puck is, and `tailscale serve` is there and answers for it, with nothing in it; out: the sign-in has run out)
-const net = { down: false, gone: false, out: false, before: null, after: null, asked: [], sent: [], open: 0 };
+// (orders: how many of what isn't a mere look are on their way right now)
+const net = { down: false, gone: false, out: false, before: null, after: null, asked: [], sent: [], open: 0, orders: 0 };
 async function pageFetch(path, init = {}) {
   net.open++;
   try { return await fetched(path, init); } finally { net.open--; }
@@ -45,7 +46,10 @@ async function fetched(path, init) {
   if (net.gone) return new Response(null, { status: 502 });
   if (net.out && path !== '/api/v1/login') return new Response('{"error": "sign in"}', { status: 401 });
   if (net.before) await net.before(method, path);
-  const r = await fetch(base + path, { ...init, headers: { ...init.headers, Origin: base, Authorization: `Bearer ${token}` } });
+  const order = method === 'GET' ? 0 : 1;
+  let r;
+  net.orders += order;
+  try { r = await fetch(base + path, { ...init, headers: { ...init.headers, Origin: base, Authorization: `Bearer ${token}` } }); } finally { net.orders -= order; }
   if (net.after) await net.after(method, path);
   return r;
 }
@@ -137,5 +141,7 @@ process.on('unhandledRejection', (e) => { console.error('nothing on the page cau
   vm.runInContext(fs.readFileSync(appFile, 'utf8'), browser, { filename: 'app.js' });
   const AsyncFunction = (async () => {}).constructor;
   const out = await new AsyncFunction('page', scenario)(page);
+  // The page isn't closed on an order that is still on its way: on a slower computer it never got to Puck (GitHub, 1.39.0).
+  for (const since = Date.now(); net.orders && Date.now() - since < 5000;) await sleep(5);
   process.stdout.write(`\n@@${JSON.stringify(out === undefined ? null : out)}\n`, () => process.exit(0));
 })().catch((e) => { console.error(e.stack); process.exit(3); });

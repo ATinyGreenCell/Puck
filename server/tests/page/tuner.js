@@ -41,9 +41,12 @@ class AudioContext {
   createBuffer() { return { copyToChannel() {} }; }
   createBufferSource() { return { connect() {}, start() {}, stop() {} }; }
 }
+let orders = 0;   // (how many of what isn't a mere look are on their way right now)
 async function pageFetch(to, init = {}) {
-  asked.push(`${init.method || 'GET'} ${to}`);
-  return fetch(new URL(to, base), { ...init, headers: { ...init.headers, Origin: base, Authorization: `Bearer ${token}` } });
+  const method = init.method || 'GET', order = method === 'GET' ? 0 : 1;
+  asked.push(`${method} ${to}`);
+  orders += order;
+  try { return await fetch(new URL(to, base), { ...init, headers: { ...init.headers, Origin: base, Authorization: `Bearer ${token}` } }); } finally { orders -= order; }
 }
 const browser = {
   document: doc, Node, Element, indexedDB, AudioContext, fetch: pageFetch, crypto, Blob, URL, performance, TextDecoder, TextEncoder,
@@ -95,5 +98,6 @@ process.on('unhandledRejection', (e) => { console.error('nothing on the page cau
   };
   const AsyncFunction = (async () => {}).constructor;
   const out = await new AsyncFunction('t', fs.readFileSync(0, 'utf8'))(t);
+  for (const since = Date.now(); orders && Date.now() - since < 5000;) await sleep(5);   // (as in dashboard.js: what is on its way gets there)
   process.stdout.write(`\n@@${JSON.stringify(out === undefined ? null : out)}\n`, () => process.exit(0));
 })().catch((e) => { console.error(e.stack); process.exit(3); });
