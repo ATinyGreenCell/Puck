@@ -57,6 +57,9 @@ class Kind:
     #                                       code". It is asked for once, and is key["token"] in a driver's act and panel
     # The dashboard's tab for it, if it has one: "module:NAME" of a panel.Panel, looked up when it is first wanted
     panel: str = ""
+    # How the emergency stop has it stand still, if it moves: "module:NAME" of a halts.Line, looked up the same way.
+    # A kind without one is left alone by a freeze, and isn't spoken of in one.
+    halts: str = ""
 
     @property
     def has_panel(self) -> bool:
@@ -87,7 +90,18 @@ def kind_of(kind: str) -> Kind | None:
 def panel_of(kind: str):
     """The panel of this kind (panel.Panel), or None."""
     k = kind_of(kind)
-    if k is None or not k.panel:
+    return _named(k.panel) if k is not None else None
+
+
+def halts_of(kind: str):
+    """How this kind is held in an emergency (a halts.Line), or None: nothing on it moves."""
+    k = kind_of(kind)
+    return _named(k.halts) if k is not None else None
+
+
+def _named(what: str):
+    """"module:NAME" of the modules here."""
+    if not what:
         return None
-    module, _, name = k.panel.partition(":")
+    module, _, name = what.partition(":")
     return getattr(importlib.import_module(f"{__package__}.{module}"), name)

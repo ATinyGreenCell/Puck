@@ -1,6 +1,7 @@
 package net.puck.watch
 
 import android.app.AlarmManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -262,8 +263,8 @@ class TimerReceiver : BroadcastReceiver() {
         // (the Stop button one tap deeper): bring the alert up directly. Allowed only while the app
         // is in front; otherwise this does nothing and the notification's full-screen intent works.
         // Not over a question or an answer, which it ended: there a tap or a flick stops the buzzing, and the
-        // timer is at the top of the screen.
-        if (!MainActivity.talking()) runCatching { context.startActivity(Intent(context, AlarmActivity::class.java).putExtra("id", id)
+        // timer is at the top of the screen. Nor over the red button's face, which says it too.
+        if (!MainActivity.talking() && !MainActivity.red()) runCatching { context.startActivity(Intent(context, AlarmActivity::class.java).putExtra("id", id)
             .putExtra("label", t.label).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)) }
     }
 }
@@ -303,9 +304,8 @@ object Alert {
         // Three long pulses and a pause, 27 times over (~90 s), then it ends by itself: one finite
         // pattern handed to the system, not a loop the app must remember to stop. (The first build
         // repeated forever with its stop on a timer in the app: a killed app buzzed until cancelled.)
-        val cycle = longArrayOf(500, 300, 500, 300, 500, 1200)
-        val pattern = LongArray(1 + cycle.size * 27)
-        for (k in 0 until 27) cycle.copyInto(pattern, 1 + k * cycle.size)
+        val pattern = longArrayOf(0) + rings(CYCLES)
+        ringsUntil = since + pattern.sum()
         // As an alarm: Android drops a vibration that doesn't say what it is for when the app isn't
         // on the screen, so a timer left running after Puck was stopped went off without a buzz.
         val effect = VibrationEffect.createWaveform(pattern, -1)
@@ -323,6 +323,48 @@ object Alert {
     /** Two short ones: felt, but nothing moved. */
     fun nudge(context: Context) = vibrator(context).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 40, 90, 40), -1))
 
+    private const val RED_NOTE = 401   // (PrinterAlert.NOTIFICATION is the one before it)
+
+    private val CYCLE = longArrayOf(500, 300, 500, 300, 500, 1200)
+    private const val CYCLES = 27
+    @Volatile private var ringsUntil = 0L   // (uptime) a timer's buzzing ends by itself then
+    private fun rings(cycles: Int) = LongArray(cycles * CYCLE.size) { CYCLE[it % CYCLE.size] }
+
+    /** The red button's knock, as a vibration is written down: off, on, off, on. With a timer that has [ringsMs] to go, the
+     *  rest of that after it: there is one vibration at a time, and a new one ends the last. (The button kept quiet instead,
+     *  for up to 95 s, and whoever pressed it felt nothing of what became of it: a review, 2026-12-25.) */
+    internal fun knock(what: RedButton.Felt, ringsMs: Long): LongArray {
+        val its = when (what) {
+            RedButton.Felt.Pressed -> longArrayOf(0, 70)
+            RedButton.Felt.Stands -> longArrayOf(0, 60, 110, 60)
+            RedButton.Felt.Trouble -> longArrayOf(0, 350, 120, 350, 120, 350)
+        }
+        val left = (ringsMs / CYCLE.sum()).coerceIn(0, CYCLES.toLong()).toInt()
+        return if (left == 0) its else its + 900L + rings(left)
+    }
+
+    /** The red button (RedButton): one hard knock, the touch was felt; two lighter ones, everything stands still; and a
+     *  long, rough one: a machine has to be stopped by hand. As an alarm, so that it is felt with the wrist down too. What the
+     *  trouble is ([words]) stands on Puck's screen; unless that is [seen], in a notification. */
+    fun red(context: Context, what: RedButton.Felt, words: String, seen: Boolean) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (what != RedButton.Felt.Trouble) runCatching { nm.cancel(RED_NOTE) }
+        else if (words.isNotEmpty() && !seen) runCatching {
+            nm.createNotificationChannel(NotificationChannel("red_button", "The red button", NotificationManager.IMPORTANCE_HIGH))
+            nm.notify(RED_NOTE, Notification.Builder(context, "red_button").setSmallIcon(R.drawable.ic_puck)
+                .setContentTitle("The machines").setContentText(words).setStyle(Notification.BigTextStyle().bigText(words))
+                .setCategory(Notification.CATEGORY_ALARM).setAutoCancel(true).setTimeoutAfter(10 * 60_000L)
+                .setContentIntent(PendingIntent.getActivity(context, RED_NOTE, Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)).build())
+        }.onFailure { android.util.Log.w("PuckRed", "no notification: $it") }
+        val times = knock(what, if (Timers(context).ringing()) ringsUntil - android.os.SystemClock.uptimeMillis() else 0L)
+        val strengths = IntArray(times.size) { if (it % 2 == 0) 0 else if (it == 1 && what == RedButton.Felt.Pressed) 255 else VibrationEffect.DEFAULT_AMPLITUDE }
+        val effect = VibrationEffect.createWaveform(times, strengths, -1)
+        if (Build.VERSION.SDK_INT >= 33) vibrator(context).vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM))
+        else @Suppress("DEPRECATION")
+            vibrator(context).vibrate(effect, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+    }
+
     fun stop(context: Context) {
         synchronized(this) { if (wrist != null) quietedAt = android.os.SystemClock.uptimeMillis(); wrist?.stop(); wrist = null }
         vibrator(context).cancel()
@@ -333,6 +375,9 @@ object Alert {
  *  is up joins it (there is one alert screen), and Stop stops everything that is ringing. */
 class AlarmActivity : ComponentActivity() {
     private val names = mutableStateOf("")
+    private val froze = mutableStateOf(false)   // the red button was pressed here, and Puck's own screen is on its way
+    /** For the red button only: how to reach Puck. */
+    private val puck by lazy { PuckClient(applicationContext) }
 
     private fun show() {
         val ringing = Timers(this).all().filter { it.ringing }.map { it.label.ifEmpty { "Timer" } }
@@ -375,11 +420,22 @@ class AlarmActivity : ComponentActivity() {
         // 2026-12-19, before blackout mode went out). Red only and as dim as Puck's own screen, like the rest.
         val blackout = Device.blackoutOn(this)
         if (blackout) window.attributes = window.attributes.apply { screenBrightness = Device.darkLevel(this@AlarmActivity) / 100f }
+        val freezes = RedButton.has(getSharedPreferences("puck", Context.MODE_PRIVATE))
+        // (made before it is pressed, with a connection to Puck: that is what takes the time)
+        if (freezes) kotlin.concurrent.thread { runCatching { puck.red.glance() } }
         setContent {
-            Column(Modifier.fillMaxSize().redOnly(blackout).padding(16.dp), verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally) {
+            androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().redOnly(blackout), contentAlignment = Alignment.Center) {
+            // (higher, and Stop a little narrower, beside the red button: a glove that means the one mustn't land on the other)
+            Column(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = if (freezes) 52.dp else 16.dp),
+                verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                // (On a watch that was just waking up it took four seconds until that was there, and this stood as if nothing
+                // had been pressed.)
+                if (froze.value) {
+                    Text("Freezing", color = Color.White, fontSize = 20.sp)
+                    return@Column
+                }
                 Text(names.value + " done", color = Color(0xFFFFB547), fontSize = 20.sp,
-                    textAlign = TextAlign.Center, maxLines = 4)
+                    textAlign = TextAlign.Center, maxLines = if (freezes) 3 else 4)
                 Text("or flick your wrist", color = Color(0xFF9DB0AA), fontSize = 12.sp)
                 androidx.compose.runtime.LaunchedEffect(Unit) {   // a flick stopped it: nothing left to show
                     while (Timers(this@AlarmActivity).all().any { it.ringing }) kotlinx.coroutines.delay(400)
@@ -391,10 +447,21 @@ class AlarmActivity : ComponentActivity() {
                     timers.dismiss(intent.getIntExtra("id", -1))
                     finish()
                 },
-                    modifier = Modifier.padding(top = 12.dp).size(width = 120.dp, height = 52.dp),   // for a glove
+                    modifier = Modifier.padding(top = 12.dp).size(width = if (freezes) 112.dp else 120.dp, height = 52.dp),   // for a glove
                     colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFFFB547))) {
                     Text("Stop", color = Color.Black)
                 }
+            }
+            // The red button is here too, on every screen of Puck's. The stop goes out from here, at once; Puck's own screen
+            // comes up for what becomes of it. (Its timer has been seen: it is on this screen.)
+            if (freezes) RedSpotButton {
+                val made = runCatching { puck.red.ahead() }.getOrDefault("")   // (then that one sends it)
+                startActivity(Intent(this@AlarmActivity, MainActivity::class.java).putExtra(MainActivity.EXTRA_FREEZE, true)
+                    .putExtra(MainActivity.EXTRA_PRESS, made).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                froze.value = true
+                Timers(this@AlarmActivity).dismissRinging()
+                finish()
+            }
             }
         }
     }

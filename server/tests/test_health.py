@@ -157,6 +157,13 @@ class WhatTheBrainLastDid(unittest.TestCase):
         ctx = types.SimpleNamespace(brain=brain, voice_ready=True, stt=None)
         return health.say_server_health(health.server_checks(ctx))
 
+    def test_a_voice_that_is_still_being_loaded_is_not_broken(self):
+        """(Puck can be asked things from its first second on now: its voice comes a quarter of a minute later.)"""
+        ctx = types.SimpleNamespace(brain=None, voice_ready=False, voice_error=None, stt=None)
+        self.assertIsNone(health.server_checks(ctx)["tts"])
+        ctx.voice_error = "RuntimeError: no speech model"
+        self.assertIs(health.server_checks(ctx)["tts"], False)
+
     def test_good_answers_since_a_failure_mean_that_it_works(self):
         """One failure as the watch connected, and it "wasn't working" for two minutes, whatever it answered since."""
         self.assertIn("all working", self.said(worked=5, failed=20))

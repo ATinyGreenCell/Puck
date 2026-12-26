@@ -252,7 +252,7 @@ class APrintWhileAnotherTimerRings(test_machines.Folder):
         self.enrol(id="prusa", called="the Prusa", kind="prusalink", address="127.0.0.1:9", scopes=("read", "act"), aliases=())
         s = test_audit_blind_asks.Session(test_audit_blind_asks.PuckWS(), test_audit_blind_asks.Recorder(), "test")
         s._ringing_at_wake = True
-        for rings, said, kind in ((["gel"], "Cancel the print, it failed.", "machine_act"), (["gel"], "Pause the print.", "machine_act"),
+        for rings, said, kind in ((["gel"], "Cancel the print, it failed.", "machine_kill"), (["gel"], "Pause the print.", "machine_act"),
                                   (["print"], "Cancel the print.", "stop"), (["gel"], "Cancel the timer, it failed.", "stop"),
                                   (["gel"], "Stop.", "stop"), ([], "Stop the print.", "stop")):
             with self.subTest(said, rings=rings):

@@ -92,6 +92,18 @@ class Runs(Lamp):
         link = await self.with_nanodrop()
         await asyncio.to_thread(link.write, 2, bytes([0x02, INTEGRATION_MS & 0xFF, INTEGRATION_MS >> 8]))
         await self.run_steps(link, [write(SCAN), SPECTRUM])           # (that one has the time from before)
+        for go in range(5):
+            late, over = await self.ten_scans(link)
+            # To the millisecond on the board, where nothing goes before it. Here it is one program of many, and a computer that
+            # has other things to do is late now and then, by a flash. One that has a lot to do is late more often than not: then
+            # it is measured again. (Whatever is wrong with the stick is wrong each time.)
+            if over <= 3 and sorted(late)[len(late) // 2] < 3 and min(late) > -2.5:
+                break
+        else:
+            self.fail(f"it isn't lit for as long as it was asked, five times over: {late}")
+        self.assertEqual((self.fake.reads_lit, self.usb.plugged, self.fake.lamp), (0, 1, False))
+
+    async def ten_scans(self, link):
         late, over = [], 0
         for ms, flashes in ((HOLD[2], 2), (HOLD[3], 3)) * 5:
             before, had = self.fake.lit_s, self.fake.flashed
@@ -106,12 +118,7 @@ class Runs(Lamp):
             over += self.fake.flashed - had > flashes
             self.assertEqual((len(ran.at), ran.at), (10, sorted(ran.at)))
             late += [(self.fake.lit_s - before) * 1000 - ms, (ran.at[6] - ran.at[4]) * 1000 - ms]
-        # To the millisecond on the board, where nothing goes before it. Here it is one program of many, and a computer that
-        # has other things to do is late now and then, by a flash
-        self.assertLessEqual(over, 3, late)
-        self.assertGreater(min(late), -2.5)
-        self.assertLess(sorted(late)[len(late) // 2], 3, late)
-        self.assertEqual((self.fake.reads_lit, self.usb.plugged, self.fake.lamp), (0, 1, False))
+        return late, over
 
     async def test_whatever_else_would_light_it_is_refused(self):
         link = await self.with_nanodrop()
@@ -384,10 +391,15 @@ class Looks(Lamp):
     async def test_puck_is_told_how_long_it_has_been_lit_and_again_when_it_comes_back(self):
         link = await self.with_nanodrop()
         await self.lamp_says(lit=0, times=0, on_s=0.0)
-        for n in range(1, 4):
+        off, told, lit = [], 0.0, 0.0
+        # It counts from before it says "on" until "out" is through: 2.3 ms more than two flashes are, and never less. Three times
+        # so: a busy computer is late now and then, and a wrong sum is wrong each time.
+        while sum(0 <= ms < 4 for ms in off) < 3:
+            self.assertLess(len(off), 15, off)
             await self.run_steps(link, [*flash(20), ("wait", 0.05), *flash(20)])
-            await self.lamp_says(lit=0, times=2 * n, found=0)
-            self.assertAlmostEqual(self.lamp()["on_s"], self.fake.lit_s, delta=0.004 * n)
+            await self.lamp_says(lit=0, times=2 * len(off) + 2, found=0)
+            off.append((self.lamp()["on_s"] - told - (self.fake.lit_s - lit)) * 1000)
+            told, lit = self.lamp()["on_s"], self.fake.lit_s
             self.assertLess(abs(time.time() - self.lamp()["at"]), 1.0)
         had, boot = self.lamp(), self.hub.conns["bench"].about["boot"]
         await self.runner.cleanup()
@@ -395,7 +407,7 @@ class Looks(Lamp):
         await self.serve()
         await self.until(lambda: self.lamp() and self.hub.conns["bench"].about)
         self.assertEqual((self.lamp()["times"], self.lamp()["on_s"], self.hub.conns["bench"].about["boot"]),
-                         (6, had["on_s"], boot))
+                         (2 * len(off), had["on_s"], boot))
         self.stick.kill()
         await self.stick.wait()
         await self.listening

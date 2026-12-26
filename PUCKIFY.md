@@ -39,6 +39,8 @@ how it will be found out.
 ! Never sent           what overwrites a calibration or a setting, what nobody could undo
 ! Wears out            a lamp, a seal, a lid's motor: how often is too often?
 ! If Puck goes away    does it go on by itself (a PCR), or is it made safe (a heater)?
+! Made to stand        if anything on it moves: what has it stand, what does it finish first, how does it go on again?
+                       And its power switch: where is it?
   By hand              what only a person can do: load it, close it, wipe it
   A right answer       something known to measure, and what it should say
   Not known yet        ... and how it will be found out
@@ -130,6 +132,21 @@ What every driver owes its machine:
 - **Not in the log:** a sample's name, a serial number, a password.
 - **Numbers keep their doubt.** If the machine can't tell, or it is out of its range, the reading says so.
 
+**If anything on it moves by itself, it belongs on the red button too** (Freeze, Resume, Kill: `machines/freeze.py`). What
+Puck itself is in the middle of there is stopped with every freeze already, by `job.go_on()`. A machine that works off a job
+of its own, as a printer, a robot or a cycler does, brings a `halts.Line` besides, and names it in its record:
+`halts="NAME:Line"`. That is two things:
+
+- `look()`: how it is, in one of seven words (`RUNS`, `BUSY`, `PAUSING`, `STILL`, `ENDING`, `NOTHING`, `THEIRS`), and which
+  job it is on. The smallest question it has, since it is asked while it should be busy stopping.
+- `tell(what, seen)`: "pause", "go on" or "stop", to that job and no other. True when it was *taken*. Whether it did anything
+  only the next `look()` says, and until then `freeze.py` tells it again.
+
+Everything else is there: one lost packet doesn't cost a second, it is told until it stands, it is said when it can't be
+reached. A `Line` runs on the event loop and never in a thread. `ENDS_ITS_MOVE_S` says how long it may still be moving after
+it has said that it is paused, and `HOMES_S` how long it may move by itself after a stop: an OT-2 homes, and nobody is sent to it
+while it does. Write down, with the version it is true of, what it finishes before it stands and what it does after a stop.
+
 ## 5. Its tab
 
 A `panel.Panel` is a list of `Control`s, a `live()` and a `do()`. The page draws it, and `GET /api/v1/machines/ID/panel`
@@ -169,6 +186,9 @@ at its own pace, says no as it does, and can go away in the middle. Held against
 - out of range, it never hears of it;
 - a connection that drops after the order was sent is `unsure`, and an order it refuses is neither done nor `unsure`;
 - it is asked by one at a time, however many look;
+- if it has a `halts.Line`: it stands after a freeze, also with its first answer lost, and goes on after a resume; it is
+  never started by a "go on" that comes too late; and it can be made to do what the real one does awkwardly, such as take a
+  stop and ignore it (`tests/fake_machines.py`, `tests/test_freeze.py`);
 - and its numbers: a known answer in, the right figure out.
 
 Then break the driver on purpose, one line at a time, and see that a test notices. One that doesn't is missing.
@@ -188,13 +208,16 @@ With somebody beside it, in this order, and no further when one of them isn't as
 3. That one stopped in the middle, its cable pulled in the middle, and Puck restarted in the middle. Is it as safe as the
    sheet says?
 4. Something known: is the answer right? How far off, how often? That goes in the driver's notes, with the date.
-5. What is left under *Not known yet* gets its answer, or a sentence in the driver that says it is still open.
+5. If it is on the red button: on something that may be ruined, with somebody at its power switch, frozen in the middle,
+   let go on, frozen again and ended. How long from the press until it stood? That goes in the `Line`'s notes.
+6. What is left under *Not known yet* gets its answer, or a sentence in the driver that says it is still open.
 
 ## 9. Done when
 
 - [ ] the sheet has no empty line, and what it says of the machine stands at the top of the driver
 - [ ] "how's the ...", its acts, and its tab work on the real one, over the address it will keep
 - [ ] stopped, unplugged and with Puck restarted in the middle, it is left as the sheet says
+- [ ] if anything on it moves: the red button has it stand, on the real one, and it says how long that takes
 - [ ] every test above, and each broken line was noticed
 - [ ] `THIRD-PARTY.md` names whose work it stands on
 - [ ] `tools/puck machines` says how one is enrolled, and Puck itself says what it can do there ("what can you do with
@@ -234,6 +257,7 @@ written on a ProFlex and an ATC, relatives of the SimpliAmp; that a SimpliAmp sp
 | **Never sent** | anything that isn't in the two lines above; nothing that writes its settings, calibration or files, except the protocol of the run being started |
 | **Wears out** | the Peltier elements, by cycling: no act heats or cools it to try something |
 | **If Puck goes away** | a run goes on (it even does after a power cut, by itself (T)). `last` stays empty, and Puck asks how it is when it is back |
+| **Made to stand** | not known yet: whether anything on it moves by motor, its lid for one, and whether a run can be paused from outside. Its relatives go on from a pause (P) |
 | By hand | the plate and the lid: a run is started only after "Is the plate in, and the lid closed?" |
 | A right answer | a run of known length, beside a clock, and its log; the block with a thermometer in a well |
 | Out loud | "how's the PCR?", "how long left on the cycler?", "is it holding?" first. Stopping a run can't be taken back, so it is on the tab, asked twice. Starting a protocol last, from the tab, by its name |

@@ -35,6 +35,32 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
   Puck starts, the timer notification, the watch face's mark and the complication, which tint it one colour.
   `PUCK_TILE=folder` with PortraitTest's `draw()` writes the pictures, the tile picker's preview among them, which a
   test keeps in step with Cloud.
+- **The red button** (since 1.11.0; RedButton.kt, RedFace.kt; server/README.md, "The emergency stop"): at four o'clock on the
+  tile and on every screen of Puck's, a timer's alert too, always in the same place, for as long as there is a machine that
+  Puck can stop. (Not while the watch is a light or a gauge: a tap anywhere ends those first.) What else a finger is meant to
+  hit keeps clear of it. It acts as the finger comes down, over a locked watch too, and needs no conversation:
+  - A press goes over every way to Puck there is, at once: at home over Wi-Fi, from away, over the phone's link, and through a
+    conversation that is open. It carries a number, so that it counts once. No answer for 0.6 s, and it goes out again beside
+    itself, for a minute, over a connection of its own and, from away, to the next address of Puck's name. After 2 s without
+    one the watch buzzes and says "I can't reach Puck! Stop them by hand!", and goes on trying; pressed again, it says so again.
+    From a timer's alert it goes out before Puck's own screen is up, which then takes the same press on by its number.
+  - Then its face: every machine and how it stands, as Puck hears it from the machine itself, and Resume and Kill, held down
+    for 0.7 s (the button fills up, and so do the dots at the edge). Each says whom it is for: a machine that is tapped is the
+    one, and stays it until they tap again, so that Kill held down once more never ends the other machine's job. The order
+    names the machines that the button does, always. They need the watch paired and unlocked, and they go by what was on the
+    screen as the finger came down: if anybody has frozen something since, Puck does nothing.
+  - Nothing moves under a finger: Resume (or Done) and Kill each have their place, and so has each machine for as long as it is
+    that freeze. A button that has only just come up, or is for others than a moment ago, is faint and takes nothing for 0.8 s.
+  - A tap beside it all puts the face away, and a line at the top says how it stands: "Jacques is frozen", "Not all stopped". It
+    comes back by itself for a machine that has to be stopped by hand, and for an order that nobody answered. With the wrist
+    down each such machine is felt too, and all of them stand in the notification.
+  - Nothing is said to be frozen that nobody knows about: 5 s without an answer from Puck, and the face is grey, with when it was
+    so and no buttons; after 8 s it says that Puck isn't answering.
+  - It is felt over a timer that rings (which goes on after it). That timer's alert doesn't cover the face: it is named on it.
+  - A freeze from somewhere else (the dashboard, another voice) brings the face up too: at once in a conversation, within five
+    seconds with Puck on the screen, and otherwise as soon as Puck is opened.
+  - From the tile, with Puck closed, it takes about a second until the machines are told (1.0 s on the emulator, 2026-12-25). On a
+    dimmed screen the first touch only wakes the watch: the system keeps that one to itself, whatever is under it.
 - **A lab entry** ("start a lab entry"; server/README.md, "The lab notebook"): the screen shows an open book and
   "Writing. Tap when done", and the microphone goes back on by itself once Puck has said "Go ahead" (the server's
   `tts stop` carries `"listening": true` whenever it is your turn). It goes on behind the watch face, which takes Puck's
@@ -195,7 +221,11 @@ signed image has no `adb root`: for timers and wrist readings to show, install t
 `shared_prefs/timers.xml` and `body.xml` through `run-as net.puck.watch`. `pm grant` every permission Puck asks for
 first, or its question covers the screen. The tile renderer logs `Dynamic type expression limit reached` when a
 tile has too many live values, and then nothing on it moves: check for it. `screenrecord` while tapping shows
-what a tap does frame by frame.
+what a tap does frame by frame. A touch that does nothing there may never have reached the app: the image's sensor service
+dies again and again, and each time the watch needs up to five seconds more to wake up, and until then the system throws
+every touch away (`Dropping event (non-button event in ambient mode)` in the log: 2026-12-25, when the red button on the
+tile seemed dead). Look for that before looking for a fault of Puck's. The Wear OS 7 image (`android-37.0`) doesn't come up
+at all on this computer: its display process crashes in a loop.
 
 Other watches (2026-12-20): round AVDs at 396 px (a 40 mm Galaxy Watch) and 450 px, 320 dpi, on Wear OS 6, 5
 (`system-images;android-34;android-wear;x86_64`), 4 (`android-33`, the same) and 3 (`system-images;android-30;android-wear;x86`).

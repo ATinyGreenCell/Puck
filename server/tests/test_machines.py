@@ -28,7 +28,7 @@ from pathlib import Path
 from unittest import mock
 
 from puck_server import claims, commands, homenet, machines
-from puck_server.machines import Machine, Reading, computers, instruments
+from puck_server.machines import Machine, Reading, computers, freeze, instruments
 
 import quick
 
@@ -45,6 +45,9 @@ class Folder(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         machines._STARTED.clear()   # (the prints another test has started a moment ago)
+        fresh = mock.patch.object(freeze, "FREEZER", freeze.Freezer())   # (what one test froze isn't frozen in the next)
+        fresh.start()
+        self.addCleanup(fresh.stop)
 
     def enrol(self, **kw) -> Machine:
         m = Machine(**{"id": "jacques", "called": "Jacques", "kind": "opentrons", "address": "192.0.2.5",
@@ -129,13 +132,14 @@ class Saying(Folder):
         self.enrol(id="incubator", called="the incubator", kind="reshape", aliases=())
         self.enrol(id="nanodrop", called="the NanoDrop", kind="nanodrop", aliases=())
         for said, which in {"Home Jacques Axes.": "jacques", "Can you home the robot, please?": "jacques",
-                            "Start the PCR protocol on Jacques.": "jacques", "Stop the OT-2!": "jacques",
-                            "Resume the print on the Prusa.": "prusa", "Turn off the Prusa.": "prusa",
+                            "Start the PCR protocol on Jacques.": "jacques",
                             "Heat the Prusa's bed to 60.": "prusa", "Set the incubator to 37 degrees.": "incubator",
                             "Set the temperature to 30 in the incubator.": "incubator"}.items():
             with self.subTest(said=said):
                 self.assertIsNone(commands.parse(said))
                 self.assertEqual(machines.cannot(said), commands.Command("machine_can", label=which, text="asked"))
+        # (It can't do that either, but it can have it stand meanwhile, and says where the power is: stop_words, "off")
+        self.assertEqual(commands.parse("turn off the prusa"), commands.Command("machine_freeze", label="prusa", text="off"))
         for said in ("How do I home Jacques?", "Don't home Jacques.", "Why can't you home Jacques?", "Home the axes.",
                      "Cool the Prusa is done.", "Cool, the Prusa is done.", "Put the plate in the incubator.",
                      "Run me through calibrating the pipette on Jacques.", "Open the paper on the OT-2.",

@@ -49,7 +49,7 @@ class TheirOwnPause(Alerts):
 
     async def test_asked_for_twice_it_is_no_news(self):
         """To be sure, or since the watch lost the first answer: the watch woke with "The Prusa paused rack"."""
-        self.assertIn("Paused. Resume it on the printer, or with prusalink resume.", await self.say("Pause the print."))
+        self.assertIn("Paused. Say resume when you want it to go on.", await self.say("Pause the print."))
         self.assertIn("The Prusa isn't printing, so there was nothing to pause.", await self.say("Pause the Prusa."))
         self.assertEqual(await self.told(), [])
 

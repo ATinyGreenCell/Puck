@@ -10,6 +10,46 @@
 
 ---
 
+## [1.39.0] — 2026-12-26
+
+One touch has all of your machines stand still, and they can go on afterwards. For the red button, install the watch app 1.11.0.
+
+### New features
+
+- **A red button stops your machines at once.** It is on Puck's tile, on Puck's screens on the watch, and at the top of the
+  dashboard. "Freeze!", "Stop everything!" and "Stop Jacques!" do the same, while you are still talking. Nothing is
+  announced first. You see how each machine is doing, and it counts as standing still only once it says so itself.
+- **A machine that Puck can't reach is named, so that you can stop it by hand.** Puck keeps trying for an hour. When the machine
+  is back and still running, Puck pauses it and tells you.
+- **Pressed by accident, nothing is lost.** Hold Resume down, or say "Resume" and then yes, and what was paused goes on: only
+  that, and not a print that was paused before. Kill, held down as well, ends the jobs for good. Tap a machine first, and
+  they are for that one. A machine that you had to stop by hand goes on only when you name it.
+- **It isn't the power switch.** Puck asks each machine's own software to stop. Jacques ends the move it is in first, and the
+  Prusa the moves it has already planned. For a fire, or a hand that is caught, pull the plug.
+- **Puck can let a print go on that it paused for you.** After "Pause the Prusa", say "Resume the Prusa". Until now you had to
+  walk to the printer for that.
+
+### Changes
+
+- **"Stop all the machines" now stops them.** It used to keep Puck from doing anything on them, and they ran on. "Stand down"
+  still does that.
+- **"Stop the print" pauses it at once, and so does "Cancel the print".** After "cancel", Puck asks whether to end it for good.
+  Until now it could only pause a print, and said so first.
+- **One calm "Stop" is still for Puck itself.** If a machine is running then, Puck tells you that "freeze" stops it.
+
+### Fixes
+
+- **On the watch the round edge cut off the beginning of a long question.** The words keep clear of it now.
+- **You approved a fix, talked on, and Puck hung up in the middle of it.** It had let your watch back in while it was already
+  restarting, and the restart took 41 seconds. Now nobody gets in then. The watch says "Puck is restarting: tap again in a
+  moment" instead of "Lost the connection".
+- **After every restart, nothing worked until Puck's voice was loaded.** The red button, the dashboard and your alerts are back
+  within a few seconds now. Only talking still waits for the voice, a quarter of a minute.
+- **After "Restart Puck", the dashboard's settings could say that speech isn't loaded, and stay like that.** They look again
+  by themselves now, until Puck and its voice are back.
+- **"What is a pulse?" was answered with your own heart rate.** Puck had drafted a fix by itself for "How fast is my heart
+  beating?", and it took too much. Now only what is about yours is answered with yours, and Puck turns such a draft down.
+
 ## [1.38.2] — 2026-12-25
 
 When Puck needs to know something before it can draft a skill you wished for, it asks you, and you can just answer.

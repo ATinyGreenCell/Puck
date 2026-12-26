@@ -348,6 +348,9 @@ def _status_forms(name: str, kind: str) -> list[str]:
              rf"what(?:'s| is) (?:going on|happening|new) with {n}",
              rf"(?:is|are) {n} (?:running|busy|free|done|finished|printing|idle|ok(?:ay)?|alive|up|on|working|still "
              rf"(?:running|printing|going))",
+             # (after a freeze: "Did Jacques stop?" went to the model, which can't see him)
+             rf"(?:is|are) {n} (?:still )?(?:paused|stopped|frozen|moving|standing(?: still)?|held)(?: now)?",
+             rf"(?:did|has|have) {n} (?:really )?(?:stop(?:ped)?|pause[d]?|fr[eo]eze|frozen|finish(?:ed)?)(?: yet| now| moving| printing| running)?",
              rf"(?:check on|check|look at|status of|any news from) {n}",
              rf"{n}(?:'s|')? status",
              rf"what(?:'s| is) {n} (?:printing|running|making|doing|up to)",
@@ -430,6 +433,21 @@ def _sample(hit: re.Match) -> str:
     return f"sample {called.replace(' ', '').upper()}" if called else ""
 
 
+def frozen(mid: str = "") -> bool:
+    """Does the emergency stop hold this machine (without one: any)? Then Puck does nothing on it (freeze.py)."""
+    from .freeze import FREEZER
+    return FREEZER.holds(mid) if mid else FREEZER.on
+
+
+def why_not_now(m: Machine) -> str:
+    """Why Puck does nothing on this machine now, out loud, or "" if it may: it is frozen, or Puck stands down."""
+    if frozen(m.id):
+        return f"{m.said} is frozen, so I won't. Say resume to let it go on."
+    if standing_down():
+        return "I'm standing down, so I won't. Say stand up to let me act on your machines again."
+    return ""
+
+
 def parse(text: str) -> commands.Command | None:
     """A sentence about your machines, or None. With none enrolled, only "how are my machines?" and "stand down"
     (which says there is nothing to act on) are taken."""
@@ -440,6 +458,9 @@ def parse(text: str) -> commands.Command | None:
     said = plain(commands.strip_wake(text) or "")
     if not said or len(said) > 160:
         return None
+    known = read()
+    if (cmd := stop_words.parse(said, known, text)) is not None:
+        return cmd
     if _STAND_DOWN.fullmatch(said) or _EVERYTHING.fullmatch(said) and under_way():
         return commands.Command("stand_down")
     if _STAND_UP.fullmatch(said):
@@ -451,7 +472,6 @@ def parse(text: str) -> commands.Command | None:
         return commands.Command("machine_all", text="online")
     if _WHAT_IS_THE_NET.fullmatch(said) or _NET.fullmatch(said):
         return commands.Command("machine_all", text="what the puck net is" if _WHAT_IS_THE_NET.fullmatch(said) else "puck net")
-    known = read()
     if _WHICH.fullmatch(said):
         return commands.Command("machine_can")
     if not known:
@@ -676,6 +696,14 @@ def _sounds_like(heard: str, whole: str = "", *, m: Machine) -> bool:
     return False
 
 
+def _shouted_like(heard: str, whole: str, *, m: Machine) -> bool:
+    """...for a stop, where a machine too many costs a word, and one too few an arm in a rack: a name a recognizer knows
+    counts too ("Stop Jack!"), if it sounds the very same. An ordinary word never does ("Stop the press.")."""
+    heard, whole = (_ARTICLE.sub("", w.lower()).strip() for w in (heard, whole or heard))
+    key = sounds(heard)
+    return len(key) >= 2 and _name_like(heard) and _name_like(whole) and key in {sounds(name) for name in _spoken_names(m)}
+
+
 _MARK = "SLOTMARK"   # (where a name goes in a pattern: each place a group of its own, a pattern may name it twice)
 
 
@@ -710,6 +738,12 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
     found: dict[str, tuple[commands.Command, str]] = {}
     acting = not standing_down()
     for m in known:
+        # (a stop isn't offered, it is done: "Stop Jack!" The other machine that sounds like it stands still for it too)
+        for kind, pattern in stop_words._one_forms(_MARK, m.kind).items() if stop_words._held([m]) else ():
+            hit = _slotted(pattern).fullmatch(said)
+            if hit is not None and (_sounds_like(*_slot(hit), m=m) or kind == stop_words.FREEZE and
+                                    _shouted_like(*_slot(hit), m=m)):
+                found.setdefault(m.id, (commands.Command(kind, label=m.id), f"{stop_words.OFFERED[kind]} {m.called}"))
         # (an act is offered only where a yes would get it done: never on a machine Puck may only look at, nor while
         # it stands down -- the review found both offered, then refused after the yes)
         says = known_kinds()[m.kind].says
@@ -726,6 +760,9 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
             hit = _slotted(pattern).fullmatch(said)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
                 found.setdefault(m.id, (commands.Command("machine_can", label=m.id), f"what I can do with {m.called}"))
+    stops = [cmd.label for cmd, _ in found.values() if cmd.kind == stop_words.FREEZE]
+    if stops:
+        return commands.Command(stop_words.FREEZE, label=",".join(stops)), found[stops[0]][1]
     if len(found) != 1:   # (none, or two machines that sound alike: nothing is guessed)
         return None
     return next(iter(found.values()))
@@ -767,6 +804,7 @@ class Reading:
     # stopped, busy, idle; and the print's name and how far along it is, when it has one
     state: str = ""
     job: str = ""
+    job_id: str = ""         # ...and what the printer itself knows that print by: a pause of Puck's is let go on by it (freeze.py)
     percent: int | None = None
     detail: dict | None = None   # an act's: what came of it in figures, for the dashboard's tab for the machine (panel.py)
 
@@ -883,6 +921,10 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
         stand_down(False)
         yield "Standing up: I can act on your machines again." if was else "I wasn't standing down."
         return
+    if cmd.kind in stop_words.KINDS:
+        async for line in stop_words.speak(cmd, offer):
+            yield line
+        return
     from . import alerts
     known = read()
     if not known and cmd.kind in ("machine_all", "machine_can"):   # (none, or a list that can't be read?)
@@ -891,6 +933,10 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
         except Unreadable:
             yield "I can't read the list of your machines, so I can't reach any. There's a mistake in that file."
             return
+    if cmd.kind == "machine_all" and cmd.text == "frozen":
+        async for line in stop_words.how_it_stands():
+            yield line
+        return
     if cmd.kind == "machine_all" and "puck net" in cmd.text:
         for line in _net_lines(known, explained=cmd.text != "puck net"):
             yield line
@@ -944,6 +990,8 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
         for m in gone:   # (told of the one print alone, they took it that the other was fine: a review, 2026-12-22)
             was = alerts.doing(alerts.WATCHER.last(m.id))
             yield f"I can't reach {m.called} just now. At my last look it was {was}."
+        if line := stop_words.frozen_line([m.id for m in chosen]):
+            yield line
         return
     # (lower case: the parser gives a label back as it was said, "Jacques", and an id is always lower case)
     m = next((k for k in known if k.id == cmd.label.lower()), None) if cmd.label else None
@@ -963,6 +1011,8 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
             yield f"And {len(chosen) - MOST_TOLD} more: ask me about each by name."
         if standing_down() and any(k.may("act") for k in chosen):
             yield "I'm standing down, though: I act on none of them until you say stand up."
+        elif frozen() and any(k.may("act") and frozen(k.id) for k in chosen):
+            yield f"{'Everything' if m is None else 'It'} is frozen, though: I start nothing until you say resume."
         return
     if cmd.kind == "machine_status":
         if m is None:
@@ -973,6 +1023,8 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
             return
         reading = await status(m)
         for line in reading.lines[:4]:
+            yield line
+        if line := stop_words.frozen_line([m.id]):
             yield line
         return
     if cmd.kind == "machine_act":
@@ -1081,10 +1133,11 @@ class Act:
         await self.announced.wait()
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), ACT_GRACE_S)
-        if self.stopped or standing_down():
+        if self.stopped or why_not_now(self.m):
             log.info("machine %s: not done, stopped before it began (%s)", self.m.id, self.what)
-            self.reading = Reading(["Okay, I didn't." if self.stopped else "I'm standing down now, so I didn't."],
-                                   ok=False)
+            self.reading = Reading(["Okay, I didn't." if self.stopped else
+                                    f"{self.m.said} is frozen now, so I didn't." if frozen(self.m.id) else
+                                    "I'm standing down now, so I didn't."], ok=False)
             self.begun.set()
             return
         self.begun.set()
@@ -1128,7 +1181,7 @@ def called_off(mid: str) -> bool:
     """Is the print on its way to this printer not to be started any more? Asked between the blocks of its file, in the
     thread that sends it (instruments.py): by a tap or a word from them (Act.stop), or a "stand down" from anywhere."""
     act = _STARTS.get(mid)
-    return act is not None and act.stopped or standing_down()
+    return act is not None and act.stopped or standing_down() or frozen(mid)
 
 
 def starting(act: Act) -> str:
@@ -1250,13 +1303,12 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
         if not stopped:
             yield f"I'm not doing anything on {m.called} just now, so there's nothing to stop."
         return
-    if cmd.text == "cancel":   # "cancel the print": one whose file is still going up. (One that prints is only paused.)
+    if cmd.text == "cancel":   # "cancel the print": one whose file is still going up. (One that prints: freeze.py.)
         async for line in call_off(m.id if m is not None else ""):
             yield line
         if not under_way:
-            yield (f"I can only pause a print, not stop it. Say pause {m.called}, or stop it at its screen."
-                   if m is not None else
-                   "I can only pause a print, not stop it. Say pause the print, or stop it at the printer's screen.")
+            yield (f"Nothing is on its way to {m.called} any more. If it's printing, say stop {m.called}." if m is not None else
+                   "No print is on its way any more. If one is running, say stop the print.")
         return
     if cmd.text == "pause" and under_way:
         # They see the last part still on the plate: no printer is asked anything first. (Said without its name, another
@@ -1303,8 +1355,8 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
     if not m.may("act"):
         yield f"I may only look at {m.called}, not change anything on it. You can let me act on it with tools/puck."
         return
-    if standing_down():
-        yield "I'm standing down, so I won't. Say stand up to let me act on your machines again."
+    if why := why_not_now(m):
+        yield f"{m.said} is frozen already. Say resume to let it go on." if action == "pause" and frozen(m.id) else why
         return
     async def do() -> Reading:
         if action == "pause":   # (Puck's own pause is no alert: alerts.py. From now, as it is sent...)
@@ -1331,6 +1383,9 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
             expected.pop(m.id)
             if before is not None:
                 expected[m.id] = before
+        if action == "pause" and reading.ok and reading.job_id:
+            from .freeze import FREEZER
+            FREEZER.paused(m.id, reading.job_id, "a voice")
         log.info("machine %s: %s (%s, %.1f s)", m.id, action, "done" if reading.ok else "not done",
                  time.monotonic() - started)
         return reading
@@ -1362,9 +1417,7 @@ def _may_start(m: Machine) -> str:
     if not m.may("start"):
         return (f"I may not start prints on {m.called}. You can let me, with tools/puck machines scopes {m.id} "
                 "read,act,start.")
-    if standing_down():
-        return "I'm standing down, so I won't. Say stand up to let me act on your machines again."
-    return ""
+    return why_not_now(m)
 
 
 async def _waiting(known: list[Machine]) -> AsyncIterator[str]:
@@ -1546,3 +1599,6 @@ async def _start_print(cmd: commands.Command, m: Machine, doing=None, heard=None
 def spoken_names() -> tuple[str, ...]:
     """The machines Puck can reach, as said: for "what can you reach?" (situation.py)."""
     return tuple(m.called for m in read())
+
+
+from . import stop_words  # noqa: E402 -- (it is made of the names and patterns above)

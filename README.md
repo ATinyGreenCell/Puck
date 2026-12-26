@@ -40,6 +40,12 @@ one person: read **Limits** before relying on it.
   "how are my machines?". A NanoDrop ND-1000 is blanked and read by voice, its spectrum drawn on the watch, through a
   small "Puck stick" beside it: a computer that puts the instrument's USB on the network for Puck. On the dashboard it
   has a tab of its own that does everything it can do: DNA, RNA, protein, cultures, whole spectra.
+- **An emergency stop you can take back.** One touch of the red button on the watch or the dashboard, or "Freeze!", "Stop
+  everything!", "Stop Jacques!", and the machines Puck may act on stand still, at once and with nothing announced first.
+  Resume lets go on what that paused, and nothing else; Kill ends the jobs. A machine counts as standing once it says so
+  itself, and one that can't be reached is named, for you to stop by hand. It asks each machine's own software over the
+  network: for a fire, or a hand that is caught, pull the plug. (Tried on stand-ins that act as the published firmware does,
+  not on real machines yet.)
 - **Your next machine.** [PUCKIFY.md](PUCKIFY.md) goes step by step from an instrument on the bench to one that Puck
   drives, over USB or Ethernet, through a stick or on your network: one Python file gives it its voice commands, its tab
   on the dashboard and its API. The sticks together are the Puck net, updated over Wi-Fi.

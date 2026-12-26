@@ -399,6 +399,13 @@ class TheWakePhraseInFront(unittest.TestCase):
     def test_then_the_command_parses(self):
         cmd = parse(commands.strip_wake("A buck, what's my heart rate?"))
         self.assertEqual((cmd.kind, cmd.text), ("body", "heart_rate"))
+        for said in ("How fast is my heart beating?", "How fast's my pulse right now?", "How many beats per minute am I at?",
+                     "How many beats a minute is my heart doing?"):
+            cmd = parse(said)
+            self.assertEqual((cmd and cmd.kind, cmd and cmd.text), ("body", "heart_rate"), said)
+        for said in ("What is a pulse?", "What is a heart rate?", "What is heart rate?", "Give me a pulse.", "How fast is a heart beating?",
+                     "How fast is the mouse's heart beating?", "How fast is my heart rate monitor?", "How many beats per minute is normal?"):
+            self.assertIsNone(parse(said), said)
         cmd = parse(commands.strip_wake("Haybook, add agarose to my to-do list."))
         self.assertEqual(cmd.kind, "todo_add")
 

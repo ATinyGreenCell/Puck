@@ -725,6 +725,16 @@ class Away:
                             hashlib.sha256).hexdigest()
         return same(proof.strip().lower(), expected) and self._proofs.first_time(nonce)
 
+    def red_ok(self, device: str, body: bytes, proof: str) -> bool:
+        """Does what the red button sent (app.freeze_from_device) come from the paired device itself: HMAC-SHA256 with its
+        key of "red:" + its Device-Id + a newline + the whole body? One that was overheard can be sent again; so what lets
+        a machine go on has a ticket in it, which counts once (red_button.Tickets)."""
+        key = self.key_for(device)
+        if key is None or not isinstance(proof, str):
+            return False
+        signed = b"red:" + device.encode("utf-8", "surrogateescape") + b"\n" + body
+        return same(proof.strip().lower(), hmac.new(bytes.fromhex(key), signed, hashlib.sha256).hexdigest())
+
     def reply(self, device: str, reported) -> dict:
         """The "puck_net" part of a config check's reply: whether this puck is paired, and when what
         it holds is out of date, the sealed update."""

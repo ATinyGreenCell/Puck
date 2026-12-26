@@ -461,7 +461,7 @@ class AnOrderBehindARemark(Bench):
                 ("My hands are full, turn on the flashlight.", "flashlight white"),
                 ("It's dark in here, turn on the flashlight.", "flashlight white"),
                 ("I can't see anything. Turn on the flashlight.", "flashlight white"),
-                ("The print is failing, stop the print.", "machine_act cancel"), ("That's enough, stop.", "stop"),
+                ("The print is failing, stop the print.", "machine_freeze branzino,prusa print"), ("That's enough, stop.", "stop"),
                 ("The gel is running. Open the miniprep protocol.", "protocol_start miniprep"),
                 ("I forgot, add agar to my list.", "todo_add agar"),
                 ("Gel's loaded. Twenty minute timer.", "timer_set 1200"),
@@ -525,7 +525,7 @@ class AnOrderWithItsReason(Bench):
                 ("Turn the volume down, you're too loud.", "volume -15"),
                 ("Pause the print, something is wrong.", "machine_act pause"),
                 ("Pause the print, I think it's failing.", "machine_act pause"),
-                ("Stop the print, the nozzle jammed.", "machine_act cancel"),
+                ("Stop the print, the nozzle jammed.", "machine_freeze branzino,prusa"),
                 ("Delete my last note, that was wrong.", "note_delete"), ("Delete my last note, I said it wrong.", "note_delete"),
                 ("Never mind, I found it.", "stop"),
                 ("Add gloves to my list, we're out.", "todo_add gloves"),
@@ -592,9 +592,9 @@ class WhatIsHeld(unittest.TestCase):
         volume. / Double the volume. / Maximum volume of the tip is 200. / Pause. / Pause it. / Pause for a second. /
         Pause for a minute. / Resume. / Resume it. / Continue. / Go on. / Go ahead. / Next. / Next one. / Skip. / Skip
         it. / Back. / Go back. / Stop that. / Stop there. / Stop right there. / Stop the pump. / Stop the shaker. /
-        Stop the centrifuge. / Stop the run. / Stop the reaction. / Stop the reaction with EDTA. / Stop the gel. /
-        Stop the water. / Stop the music. / Stop everything. / Cancel it. / Cancel that. / Cancel the order. / Cancel
-        the meeting. / Cancel the run. / Cancel the gel. / Cancel the job. / Cancel everything. / Clear. / Clear it. /
+        Stop the centrifuge. / Stop the reaction. / Stop the reaction with EDTA. / Stop the gel. /
+        Stop the water. / Stop the music. / Cancel it. / Cancel that. / Cancel the order. / Cancel
+        the meeting. / Cancel the gel. / Cancel the job. / Clear. / Clear it. /
         Clear the bench. / Delete it. / Delete that. / Delete the file. / Start. / Start it. / Start the gel. / Start
         the run. / Start the pump. / Start the centrifuge. / Start over. / Start again. / Restart. / Restart it. /
         Print the label. / Print the labels. / Print the protocol. / Print another one. / Run it. / Run it again. /
@@ -605,6 +605,14 @@ class WhatIsHeld(unittest.TestCase):
         second. / Wait five minutes. / Wait for five minutes. / Hold on. / Hold on a second. / Hang on. / One second.
         / One minute. / One sec. / Just a sec. / Just a minute. / In a minute. / In five minutes. / Five minutes. /
         Five more minutes. / Ten minutes left. / Ten minutes. / Two minutes. / Thirty seconds."""
+
+    def test_but_these_are_the_emergency_stop_now(self):
+        """(Since 2026-12-25. Said about a gel, with no machine running, they hold nothing: test_freezing.)"""
+        enrol(self)
+        for said, comes_to in (("Stop everything.", "machine_freeze"), ("Stop the run.", "machine_freeze jacques run"),
+                               ("Cancel the run.", "machine_kill jacques run"), ("Cancel everything.", "machine_kill it")):
+            with self.subTest(said):
+                self.assertEqual(asked(said), [comes_to])
 
     def test_but_talk_at_the_bench_is_no_command(self):
         enrol(self)

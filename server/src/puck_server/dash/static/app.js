@@ -75,8 +75,9 @@ const chip = (words, kind = '') => h('span', { class: `chip ${kind}` }, words);
 
 // ── talking to Puck ──
 class Refused extends Error { constructor(status, message, data) { super(message); this.status = status; this.data = data || {}; } }
-async function call(method, path, body) {
+async function call(method, path, body, within) {
   const init = { method, credentials: 'same-origin', headers: {} };
+  if (within) init.signal = AbortSignal.timeout(within);
   if (method !== 'GET') { init.headers['X-Puck'] = '1'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
   let r;
   try { r = await fetch(path, init); } catch (e) { throw new Refused(0, "Puck isn't answering: is the box on?"); }
@@ -105,7 +106,7 @@ document.addEventListener('pointerdown', (e) => {
   const b = e.target.closest('button, .days .row');
   if (!b || b.disabled) return;
   b.classList.add('pressed');
-  sparks(e.clientX, e.clientY, b.classList.contains('amber') ? 'amber' : '');
+  sparks(e.clientX, e.clientY, b.classList.contains('red') ? 'red' : b.classList.contains('amber') ? 'amber' : '');
   for (const c of clouds) c.kick(0.35);
   const off = () => setTimeout(() => b.classList.remove('pressed'), 110);
   b.addEventListener('pointerup', off, { once: true });
@@ -124,7 +125,7 @@ function toast(words, kind = '') {
   const t = h('div', { class: `toast ${kind}`, role: 'status' }, words);
   document.body.append(t);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.remove(), kind === 'amber' ? 6000 : 3200);
+  toastTimer = setTimeout(() => t.remove(), kind === 'amber' || kind === 'red' ? 6000 : 3200);
 }
 // A button that does something slow: busy while it runs, its answer as a toast, its error in amber (and to `refused`).
 async function doing(button, work, said, refused) {
@@ -311,6 +312,172 @@ function every(ms, fn) {
   return () => { p.sleep(); pollers.delete(p); };
 }
 
+// ── the red button: the emergency stop, on every page ──
+// It acts as the finger comes down, and waits for nothing: no question, no other answer that is still on its way. Puck counts
+// a press by its number once, so it is sent again and again until Puck has it. What lets a machine go on, or ends its job, is
+// held down for a moment, and goes with the ticket out of Puck's last answer (red_button.py). After one of those nothing is
+// taken for RED_RESTS_MS: held down once more, unsure whether it worked, it would be for whatever is left by then. Nor on one
+// that has only just come up, or is for others than a moment ago (RED_NEW_MS): that finger was for what was there before.
+const HOLD_MS = 700, RED_RESTS_MS = 1500, RED_NEW_MS = 800, RED_WITHIN_MS = 2500, RED_AGAIN_MS = 600, RED_TRIES_MS = 60000;
+const RED = '/api/v1/machines/freeze';
+const red = { told: null, at: 0, words: '', sending: 0, rests: 0, looking: false, timer: 0, parts: null, onChange: null };
+
+function redButton() {
+  const b = h('button', { class: 'btn red stop', type: 'button', title: 'All of your machines stand still, at once. They can go on afterwards.' }, 'Freeze');
+  b.addEventListener('pointerdown', (e) => { if (!e.button) redPress(); });
+  b.addEventListener('click', (e) => { if (!e.detail) redPress(); });   // (by the keyboard: a finger's was taken as it came down)
+  return b;
+}
+async function redPress() {
+  const press = Array.from(crypto.getRandomValues(new Uint8Array(8)), (x) => x.toString(16).padStart(2, '0')).join(''), since = Date.now();
+  let over = false;
+  red.sending++; red.words = 'Telling Puck…'; drawRed();
+  const go = async () => {
+    try {
+      const told = await call('POST', RED, { press }, RED_WITHIN_MS);
+      if (over) return;
+      over = true; redTake(told, Date.now());
+      if (told.none) toast('None of your machines can be stopped from here: use their own switches.', 'red');
+    } catch (e) {
+      if (over) return;
+      if (e.status === 401) { over = true; toast('That stop was NOT sent: this page was signed out. Say "freeze", or stop them by hand.', 'red'); return; }
+      red.words = "I can't reach Puck! Stop them by hand. I'm still trying."; drawRed();
+    }
+  };
+  while (!over && Date.now() - since < RED_TRIES_MS) { go(); await new Promise((r) => setTimeout(r, RED_AGAIN_MS)); }
+  red.sending--;
+  if (!over) { over = true; red.words = "Puck never got that stop. Stop them by hand!"; drawRed(); }
+  redLook();
+}
+function redTake(told, began) {
+  if (red.told && began < red.at && told.n < red.told.n) return;   // (a look from before the last press, back after it)
+  const was = red.told && [red.told.on, red.told.title].join();
+  red.told = told; red.at = Date.now(); red.words = '';
+  drawRed();
+  if (was !== [told.on, told.title].join() && red.onChange) red.onChange();   // (the page says it too: statusView, machinesView)
+}
+// The same in large letters, on the overview: as Puck has put it, and "frozen" only of what stands still. ("Your machines are
+// frozen", it said there, under a red bar with a printer in it that didn't answer: 2026-12-26.)
+function redSays() {
+  const title = red.told && red.told.on ? red.told.title : '';
+  return { Frozen: 'Your machines are frozen', Freezing: 'Freezing your machines', Stopping: 'Stopping your machines', Stopped: 'Your machines are stopped' }[title] ||
+    (title ? `Your machines: ${title.toLowerCase()}` : 'Freeze is on');
+}
+// Looks at how it stands: again and again while there is something to see, and every few seconds otherwise, for a stop that
+// was pressed on the watch, or said.
+async function redLook() {
+  clearTimeout(red.timer);
+  if (red.looking || !signed || document.visibilityState !== 'visible') return;
+  const shown = red.told && red.told.shown, began = Date.now();
+  red.looking = true;
+  try { redTake(await call('GET', shown ? `${RED}?seen=${red.told.n}` : RED, null, RED_WITHIN_MS), began); } catch (e) {
+    if (e.status === 0 && red.told && red.told.shown && !red.sending) { red.words = "Puck isn't answering: this is how it was. Look at the machines themselves."; drawRed(); }
+  }
+  red.looking = false;
+  if (signed) red.timer = setTimeout(redLook, red.words ? 1000 : red.told && red.told.shown ? 60 : 5000);
+}
+document.addEventListener('visibilitychange', redLook);
+
+async function redOrder(what, machines, b, ticket) {
+  const t = red.told || { machines: [] };
+  const arm = what === 'kill' && t.before_kill && t.machines.some((m) => machines.includes(m.id) && t.before_kill.includes(m.called));
+  red.rests++; b.classList.add('busy'); drawRed();
+  try { redTake(await call('POST', `/api/v1/machines/${what}`, { machines, ticket }, RED_WITHIN_MS), Date.now()); } catch (e) {
+    toast(e.status ? e.message : `No answer: I can't tell whether that got to Puck. ${what === 'resume' ? 'Keep clear of them, they may start.' : arm ? 'It may move by itself: keep your hands out!' : 'Look at the machines.'}`, 'red');
+  }
+  b.classList.remove('busy');
+  setTimeout(() => { red.rests--; drawRed(); }, RED_RESTS_MS);
+  redLook();
+}
+// Held down for a moment it does what it says; a touch by accident doesn't. It fills up meanwhile (app.css). Whom it is for,
+// and the ticket, are what they saw as the finger came down: if anybody freezes something meanwhile, that isn't good any more.
+function heldDown(kind, act) {
+  const b = h('button', { class: `btn hold ${kind}`, type: 'button', hidden: true, style: { '--hold': `${HOLD_MS}ms` } });
+  let timer = 0;
+  b.its = [];
+  const start = () => {
+    if (timer || red.rests || b.classList.contains('new')) return;
+    const ticket = red.told && red.told.ticket, its = b.its;
+    b.classList.add('holding');
+    timer = setTimeout(() => {
+      timer = 0; b.classList.remove('holding');
+      if (!b.hidden && !red.rests) act(b, ticket, its);   // (gone from under the finger: then it was for nothing any more)
+    }, HOLD_MS);
+  };
+  const stop = (e) => {
+    if (!timer) return;
+    clearTimeout(timer); timer = 0; b.classList.remove('holding');
+    if (e.type === 'pointerup' || e.type === 'keyup') toast('Hold it down for a moment.', kind);
+  };
+  b.addEventListener('pointerdown', (e) => { if (!e.button) start(); });
+  for (const over of ['pointerup', 'pointerleave', 'pointercancel', 'blur', 'keyup']) b.addEventListener(over, stop);
+  b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) start(); } });
+  b.addEventListener('contextmenu', (e) => e.preventDefault());   // (a long touch on a phone)
+  return b;
+}
+// What one says, and whom it is for: that is what goes with the order, always. ("Resume Jacques" held down for everything had
+// Puck let go of a printer that it couldn't reach yet, which then printed on: a review, 2026-12-26.) For nobody it isn't there,
+// and its place stays empty (app.css).
+function redFor(b, words, some) {
+  const its = some.map((m) => m.id);
+  b.hidden = !its.length;
+  if (its.length) b.textContent = words;
+  if (its.join() === b.its.join()) return;
+  b.its = its; b.classList.add('new');
+  clearTimeout(b.wait); b.wait = setTimeout(() => b.classList.remove('new'), RED_NEW_MS);
+}
+// Its place on the page. The parts stay the same ones while it goes on: a button drawn again under a finger would forget
+// that it is being held.
+function redPlace() {
+  const p = red.parts = { box: h('section', { class: 'redbar', hidden: true, role: 'alert' }), title: h('div', { class: 'title' }), by: h('div', { class: 'tiny dim grow' }), words: h('p', { class: 'red' }),
+    list: h('div'), rows: new Map(), before: h('div', { class: 'small amber' }), hint: h('div', { class: 'tiny faint', text: 'Resume and Kill are held down for a moment.' }) };
+  p.resume = heldDown('', (b, ticket, its) => redOrder('resume', its, b, ticket));
+  p.kill = heldDown('red', (b, ticket, its) => redOrder('kill', its, b, ticket));
+  p.leave = h('button', { class: 'btn quiet', type: 'button', onclick: () => redOrder('release', [], p.leave, red.told && red.told.ticket) }, 'Done');
+  p.all = [h('div', { class: 'split' }, p.title, p.by), p.words, p.list, h('div', { class: 'split', style: { 'margin-top': '8px' } }, p.resume, p.kill, h('div', { class: 'grow says' }, p.before, p.hint), p.leave)];
+  return p.box;
+}
+function redRow(p, m) {
+  let r = p.rows.get(m.id);
+  if (!r) {
+    r = { words: h('div', { class: 'small' }), name: h('strong') };
+    r.resume = heldDown('small', (b, ticket, its) => redOrder('resume', its, b, ticket));
+    r.kill = heldDown('small red', (b, ticket, its) => redOrder('kill', its, b, ticket));
+    r.el = h('div', { class: 'row dot' }, h('div', { class: 'grow' }, r.name, r.words), r.resume, r.kill);
+    p.rows.set(m.id, r); p.list.append(r.el);
+  }
+  r.name.textContent = m.called; r.words.textContent = m.name && m.how !== 'nothing' ? `${m.words} · ${m.name}` : m.words;
+  r.el.className = `row dot${m.trouble ? ' bad' : m.still ? '' : ' warn'}`;
+  redFor(r.resume, 'Resume', m.can.resume && !red.words ? [m] : []); redFor(r.kill, 'Kill', m.can.kill && !red.words ? [m] : []);
+}
+function drawRed() {
+  const p = red.parts, t = red.told;
+  if (!p || !p.box.isConnected) return;
+  const stands = t && t.shown;
+  p.box.hidden = !(stands || red.sending || red.words);
+  if (p.box.hidden) { clear(p.box); return; }
+  if (!p.box.firstChild) addTo(p.box, p.all);
+  p.title.textContent = red.sending && !stands ? 'Freezing' : (stands && t.title) || 'Your machines';
+  p.by.textContent = stands && t.on && t.by ? `by ${t.by}, ${t.ago_s < 60 ? 'just now' : `${span(t.ago_s)} ago`}` : '';   // (who froze it: not who let it go on)
+  p.words.textContent = red.words; p.words.hidden = !red.words;
+  p.box.classList.toggle('bad', Boolean(red.words || (stands && t.trouble)));
+  p.box.classList.toggle('calm', Boolean(stands && !t.on && !t.trouble && !red.words && !red.sending));
+  const its = stands ? t.machines : [];
+  for (const [id, r] of p.rows) if (!its.some((m) => m.id === id)) { r.el.remove(); p.rows.delete(id); }
+  for (const m of its) redRow(p, m);
+  const can = stands && !red.words ? t.can : {};   // (Puck isn't answering, or has yet to: nobody knows what it would be for)
+  p.box.classList.toggle('rests', red.rests > 0);
+  // Whom they are for: "all" that anything can be done with, "Jacques", "2 of 3" (a print that was paused on purpose goes
+  // on only by its own button, and so does one that somebody was sent to, to stop it by hand).
+  const busy = its.filter((m) => m.can.resume || m.can.kill).length;
+  const whom = (some) => (some.length === 1 ? some[0].called : some.length === busy ? 'all' : `${some.length} of ${busy}`);
+  const goes = can.resume ? its.filter((m) => m.can.with_all) : [], ends = can.kill ? its.filter((m) => m.can.kill) : [];
+  redFor(p.resume, `Resume ${whom(goes)}`, goes); redFor(p.kill, `Kill ${whom(ends)}`, ends);
+  p.leave.hidden = !can.release || Boolean(t.going && !t.trouble); p.leave.textContent = can.resume ? 'Leave them as they are' : 'Done';
+  p.before.textContent = (stands && t.hands) || (can.kill ? t.before_kill : ''); p.before.hidden = !p.before.textContent;
+  p.hint.hidden = !(can.resume || can.kill);
+}
+
 // ── markdown, safely: only shapes, never markup ──
 function inline(text) {
   const out = [], re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g;
@@ -375,7 +542,8 @@ function frame(here) {
   }
   const main = h('main');
   app.append(h('header', { class: 'top' }, mini, h('div', { class: 'brand' }, 'Puck', h('small', { text: 'dashboard' })),
-    h('div', { class: 'spacer' }), h('button', { class: 'btn quiet small', type: 'button', onclick: signOut }, 'Sign out')), nav, main);
+    h('div', { class: 'spacer' }), redButton(), h('button', { class: 'btn quiet small', type: 'button', onclick: signOut }, 'Sign out')), nav, redPlace(), main);
+  drawRed(); redLook();
   new Cloud(mini, 220);
   return main;
 }
@@ -384,6 +552,7 @@ async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* 
 const leave = () => { drafts.clear(); bench.clear(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
 function signedOut() {   // (by Puck, a sign-in that ran out: what was being written is there again after the next one)
   signed = false;
+  clearTimeout(red.timer); red.told = null; red.words = '';
   if (stopView) { stopView(); stopView = null; }
   clear(app);
   const input = h('input', { type: 'password', autocomplete: 'off', placeholder: "the dashboard's token", 'aria-label': 'token', spellcheck: 'false' });
@@ -455,7 +624,11 @@ function overview(main) {
     fill(slots.timers, h('h2', { text: 'Timers' }), connected ? [h('p', { class: 'small dim', text: 'They live on the watch: it is connected, so it can be asked.' }), ask, said] :
       h('p', { class: 'empty', text: 'They live on the watch: they can be asked for while it is connected.' }));
   };
-  let nightlyAt = 0, storageAt = 0;
+  let nightlyAt = 0, storageAt = 0, last = null, lastAt = 0;
+  // (the red bar hears of it within a second, and this page every eight: "Your machines are frozen" stood over two that were
+  // running again. Whichever of the two was told last)
+  const frozen = () => (red.told && red.at >= lastAt ? red.told.on : last.frozen);
+  red.onChange = () => { if (last) show(last); };
   const show = (s) => {
     const b = s.brain, sp = s.speech, sys = s.system, puck = s.puck;
     waitingFixes = s.fixes_waiting || 0;
@@ -466,6 +639,7 @@ function overview(main) {
     else if (badge) badge.remove();
     // (without its speech models nobody can talk to it: that comes before anything else)
     const [colour, words] = sp.ready === false ? (sp.trouble ? ['255,77,94', "Puck can't hear or speak"] : ['255,181,71', 'Puck is starting']) :
+      frozen() ? ['255,77,94', redSays()] :
       b.ok === false ? ['255,77,94', "Puck can't think right now"] : s.standing_down ? ['255,181,71', 'Puck is standing down'] : ['94,242,214', 'Puck is well'];
     cloud.colour(colour); head.textContent = words;
     said.textContent = `${puck.version ? `version ${puck.version}` : 'version unknown'} · up ${span(puck.up_s)} · ${s.bodies.filter((x) => !x.sim).length ? 'talking with you' : 'nobody connected'}`;
@@ -473,7 +647,7 @@ function overview(main) {
       chip(b.ok === false ? 'brain unreachable' : `brain: ${short(b.model)}`, b.ok === false ? 'bad' : ''),
       chip(sp.ready ? `hears with ${sp.hears_with || '?'}` : 'not hearing', sp.ready ? (sp.hearing_trouble ? 'warn' : '') : 'bad'),
       chip(sp.voice_on ? `voice on the ${sp.voice_on}` : 'no voice', sp.voice_on ? '' : 'warn'),
-      chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
+      frozen() ? chip(redSays() === 'Your machines are frozen' ? 'machines frozen' : 'freeze is on', 'bad') : chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
       waitingFixes ? chip(`${waitingFixes} fix${waitingFixes > 1 ? 'es' : ''} waiting on the watch`, 'warn') : null,
       s.reached_from_away ? chip('reachable from away') : chip('home only', 'off'));
     fill(slots.brain, h('h2', { text: 'Brain' }), kv(
@@ -513,7 +687,11 @@ function overview(main) {
     said.textContent = [why, slots.brain.firstChild ? 'below is how it was' : ''].filter(Boolean).join(' · ');
   };
   const stopStatus = every(8000, async () => {
-    try { show(await get('/api/v1/status')); } catch (e) { if (e.status !== 401) lost(e); }
+    const asked = Date.now();
+    try {
+      last = await get('/api/v1/status'); lastAt = asked; show(last);
+      if (red.told && last.frozen !== red.told.on) redLook();
+    } catch (e) { if (e.status !== 401) lost(e); }
     if (Date.now() - nightlyAt > 60000) { nightlyAt = Date.now(); get('/api/v1/nightly').then((n) => {
       fill(slots.nightly, h('h2', { text: 'Nightly jobs' }), n.jobs.length ? n.jobs.map((j) => h('div', { class: `row dot${j.result && j.result !== 'success' ? ' warn' : ''}${j.running ? '' : ''}` },
         h('div', { class: 'grow' }, j.about, h('div', { class: 'small dim', text: `last ${when(j.last)}${j.result && j.result !== 'success' ? ` (${j.result})` : ''} · next ${when(j.next)}${j.running ? ' · running now' : ''}` })))) :
@@ -828,14 +1006,17 @@ function settingsView(main) {
     });
     return [out, r];
   }
-  async function load() {
+  async function load(until = 0) {
     let s;
-    try { s = await get('/api/v1/settings'); } catch (e) { return fail(tuned, e); }
+    try { s = await get('/api/v1/settings'); } catch (e) {
+      if (Date.now() < until && tuned.isConnected) return setTimeout(() => load(until), 2000);   // (Puck restarts, and isn't back yet)
+      return fail(tuned, e);
+    }
     restart = s.restart;
     const waiting = s.tunables.some((t) => t.waiting && t.takes === 'restart');
     fill(tuned, h('h2', { text: 'Tuning' }), s.tunables.map(tunableView),
       h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('div', { class: `grow small ${waiting ? 'amber' : 'dim'}`, text: `${waiting ? 'Some changes wait for a restart. ' : ''}${s.restart.how}` }),
-        s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), 'Restarting: back in a few seconds.')) setTimeout(load, 9000); }) : null));
+        s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), 'Restarting: back in a few seconds.')) setTimeout(() => load(Date.now() + 60000), 9000); }) : null));
     if (s.personality) {
       const trait = (key, label, about) => {
         const [out, r] = slider(label, s.personality[key], { min: '0', max: '100' }, async (v) => (await post('/api/v1/settings/personality', { [key]: v }))[key],
@@ -844,18 +1025,7 @@ function settingsView(main) {
       };
       fill(persona, h('h2', { text: 'Personality' }), trait('humor', 'Humor', 'How often a dry joke gets in.'), trait('honesty', 'Honesty', 'How bluntly Puck says what it thinks.'));
     } else fill(persona, h('h2', { text: 'Personality' }), h('p', { class: 'empty', text: 'Not loaded.' }));
-    if (s.voice) {
-      // (one of Kokoro's own can be chosen by voice, and isn't on the list: with it in use none was marked, and it wasn't said which)
-      const names = h('div', { class: 'chips' }, [...new Set([...s.voice.names, s.voice.current])].map((n) => {
-        const b = h('button', { class: `btn small${n === s.voice.current ? ' on' : ''}`, type: 'button', 'aria-pressed': n === s.voice.current ? 'true' : 'false' }, n);
-        b.addEventListener('click', async () => { if (await doing(b, () => post('/api/v1/settings/voice', { name: n }), `Puck speaks as ${n} now.`)) load(); });
-        return b;
-      }));
-      const [pace, r] = slider('speaking pace', s.voice.speed_percent, { min: '50', max: '200' }, async (v) => (await post('/api/v1/settings/voice', { percent: v })).speed_percent,
-        (v) => `Pace ${v}%.`);
-      fill(voice, h('h2', { text: 'Voice' }), names, h('label', { class: 'field' }, 'Pace ', pace), r,
-        h('div', { class: 'tiny dim', text: 'Changing the voice has Puck record its greetings again: a few seconds of its voice.' }));
-    } else fill(voice, h('h2', { text: 'Voice' }), h('p', { class: 'empty', text: "Speech isn't loaded yet." }));
+    voiceView(s.voice);
     if (s.only_me) {
       const sw = switchFor(s.only_me.on, async (on, el) => {
         el.setAttribute('aria-checked', on ? 'true' : 'false');
@@ -874,6 +1044,30 @@ function settingsView(main) {
           sure('Sign out everywhere', 'Sure? Every browser', async (b) => { if (await doing(b, () => post('/api/v1/logout/everywhere'))) leave(); }),
           sure('New token', 'Sure? Agents need it again', async (b) => { if (await doing(b, () => post('/api/v1/token/new'))) leave(); }, 'small amber')));
     } catch (e) { fail(doors, e); }
+  }
+  function voiceView(v) {
+    if (!v) {
+      const not = h('p', { class: 'empty', text: "Speech isn't loaded yet." });
+      fill(voice, h('h2', { text: 'Voice' }), not);
+      // (a quarter of a minute after a start. Only this card is drawn again, so that nothing else moves under a finger)
+      setTimeout(async () => {
+        if (!not.isConnected) return;
+        let now = null;
+        try { now = (await get('/api/v1/settings')).voice; } catch (_) { /* (asked again) */ }
+        if (not.isConnected) voiceView(now);
+      }, 4000);
+      return;
+    }
+    // (one of Kokoro's own can be chosen by voice, and isn't on the list: with it in use none was marked, and it wasn't said which)
+    const names = h('div', { class: 'chips' }, [...new Set([...v.names, v.current])].map((n) => {
+      const b = h('button', { class: `btn small${n === v.current ? ' on' : ''}`, type: 'button', 'aria-pressed': n === v.current ? 'true' : 'false' }, n);
+      b.addEventListener('click', async () => { if (await doing(b, () => post('/api/v1/settings/voice', { name: n }), `Puck speaks as ${n} now.`)) load(); });
+      return b;
+    }));
+    const [pace, r] = slider('speaking pace', v.speed_percent, { min: '50', max: '200' }, async (to) => (await post('/api/v1/settings/voice', { percent: to })).speed_percent,
+      (to) => `Pace ${to}%.`);
+    fill(voice, h('h2', { text: 'Voice' }), names, h('label', { class: 'field' }, 'Pace ', pace), r,
+      h('div', { class: 'tiny dim', text: 'Changing the voice has Puck record its greetings again: a few seconds of its voice.' }));
   }
   function tunableView(t) {
     const preview = h('div'), key = `set ${t.key}`, dropped = () => { drafts.delete(key); load(); };
@@ -925,9 +1119,11 @@ function machinesView(main) {
       });
       const title = h('h2'), says = h('div', { class: 'small dim' });
       const stand = (down) => {   // (all three by what Puck answered: only the switch was, under a heading that said the opposite)
+        const frozen = red.told ? red.told.on : m.frozen;
+        red.onChange = () => stand(down);
         sw.setAttribute('aria-checked', down ? 'false' : 'true');
-        title.textContent = down ? 'Standing down' : 'Puck may act on them'; title.className = down ? 'amber' : '';
-        says.textContent = down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run. A machine with a tab of its own is worked from there.';
+        title.textContent = frozen ? 'Puck starts nothing on them' : down ? 'Standing down' : 'Puck may act on them'; title.className = frozen || down ? 'amber' : '';
+        says.textContent = frozen ? 'Not before you let them go on, or leave them as they are, in the red bar above.' : down ? 'Puck acts on none of your machines until it stands up again.' : 'Within what each may be asked: read, the safe acts you allowed, and a print you queued, started by voice on your watch after it asks whether the bed is clear. Never a run. A machine with a tab of its own is worked from there.';
       };
       stand(m.standing_down);
       const ask = h('button', { class: 'btn small', type: 'button' }, 'Ask them again');
@@ -959,6 +1155,7 @@ function machinesView(main) {
     if (r) draw(Object.fromEntries(r.machines.map((x) => [x.id, x])));
   }
   load(false);
+  return () => { red.onChange = null; };
 }
 
 // ── a machine's own tab: how it is, what can be asked of it, and what came of it ──

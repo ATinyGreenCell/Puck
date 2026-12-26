@@ -3,6 +3,7 @@
 import asyncio
 import io
 import logging
+import socket
 import tempfile
 import time
 import types
@@ -12,12 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from aiohttp import web
+from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from puck_server import app as app_mod
-from puck_server import away, bodies, devicelog, weather
-from puck_server.machines import panel
+from puck_server import away, bodies, dash, devicelog, weather
+from puck_server.machines import panel, sticks
 
 import quick
 
@@ -29,7 +30,6 @@ def packed_zeros(mb: int) -> bytes:
 
 class PackedBodies(quick.Case):
     async def test_a_stranger_cannot_freeze_puck_with_one(self):
-        import socket
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -60,14 +60,17 @@ class PackedBodies(quick.Case):
     def test_the_one_at_home_is_set_up_the_same(self):
         # (and not the server's logging either: it would write this test run into Puck's own log, data/log. Nor the token of
         # Puck's own user, which it made in data/ wherever there was none yet: on GitHub, 2026-12-23)
-        with mock.patch.object(app_mod.web, "run_app") as run, mock.patch.object(app_mod, "Context"), \
+        with mock.patch.object(app_mod.web, "run_app") as run, mock.patch.object(app_mod, "Context") as made, \
                 mock.patch.object(app_mod, "build_app"), mock.patch.object(app_mod, "current_release"), \
                 mock.patch.object(app_mod.privlog, "setup"), mock.patch.object(app_mod.logging, "getLogger"), \
                 mock.patch.object(app_mod.forget_mod, "upgrade_receipts", return_value=0), \
-                mock.patch.object(app_mod, "own_token") as token:
+                mock.patch.object(app_mod, "own_token") as token, mock.patch.object(app_mod, "atexit") as as_it_ends:
             app_mod.main()
         self.assertFalse(run.call_args.kwargs["auto_decompress"])
         token.assert_called_once_with(make=True)
+        # (its voice takes a quarter of a minute on the box, and Puck took no call before that: not a Freeze either, 2026-12-26)
+        self.assertEqual(made.call_args.kwargs, {"load_voice": False})
+        as_it_ends.register.assert_called_once_with(app_mod._without_the_voice)
 
 
 class TheLog(unittest.TestCase):
@@ -156,6 +159,101 @@ class Stopping(quick.Case):
         self.assertLess(time.monotonic() - t, 3)
         for r in await asyncio.gather(*doing):
             self.assertFalse(r.ok)
+
+
+class TheDoorsAsItEnds(quick.Case):
+    """2026-12-26: a restart that was to take "a few seconds" took 41. Twelve of them were spent on connections that nobody
+    had closed, and one of those had been let in after Puck had said that it was restarting."""
+
+    async def asyncSetUp(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.away = s.getsockname()[1]
+        self.ctx = types.SimpleNamespace(settings=types.SimpleNamespace(away_port=self.away, dash_lan=False),
+                                         away=types.SimpleNamespace(start=lambda: None))
+        app = app_mod.build_app(self.ctx, warm_up=False)
+
+        async def from_away(_app):
+            await app_mod.start_away_listener(app, self.ctx)
+            app["voice_loader"] = self.loading = asyncio.create_task(asyncio.Event().wait())
+        app.on_startup.append(from_away)
+        self.runner = web.AppRunner(app, **app_mod.LISTENER)   # (as main() runs it)
+        await self.runner.setup()
+        self.addAsyncCleanup(self.runner.cleanup)
+        await web.TCPSite(self.runner, "127.0.0.1", 0).start()
+        self.home = self.runner.addresses[0][1]
+
+    async def ended_in(self) -> float:
+        t = time.monotonic()
+        await self.runner.cleanup()
+        return time.monotonic() - t
+
+    async def test_a_stick_is_not_waited_for(self):
+        async with ClientSession() as s:
+            ws = await s.ws_connect(f"http://127.0.0.1:{self.home}{sticks.PATH}")
+            self.assertEqual((await ws.receive_json())["type"], "challenge")
+            # (and nobody listens at the stick's end: it may be busy with its instrument)
+            self.assertLess(await self.ended_in(), 2.5, "aiohttp waits six seconds for it")
+            said = await ws.receive()
+            self.assertEqual((said.type, said.data), (WSMsgType.CLOSE, 1001))
+        self.assertFalse(sticks.HUB._open)
+
+    async def test_nor_one_that_has_gone_quiet(self):
+        async def never(**_):
+            await asyncio.Event().wait()
+        gone_quiet = mock.Mock(close=mock.Mock(side_effect=never))
+        with mock.patch.object(sticks.HUB, "_open", {gone_quiet}):
+            t = time.monotonic()
+            await sticks.HUB.let_go()
+        self.assertLess(time.monotonic() - t, 1)
+        gone_quiet.close.assert_called_once_with(code=1001, message=b"restarting")
+
+    async def test_nobody_comes_in_from_away_as_it_ends(self):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.away)   # (a proxy keeps one for the next request)
+        self.addCleanup(writer.close)
+        asks = b"GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n"
+        writer.write(asks)
+        await reader.readuntil(b"404: Not Found")   # (all of the answer)
+        came = []
+
+        async def while_a_machine_is_left_safe():
+            await asyncio.sleep(0.5)
+            came.append(self.ctx.going_down)   # (whoever is on their way in is told so)
+            try:
+                came.append((await asyncio.open_connection("127.0.0.1", self.away))[1])
+            except ConnectionRefusedError:
+                came.append("refused")
+            writer.write(asks)
+            await asyncio.sleep(0.5)
+        with mock.patch.object(app_mod.machine_panel, "let_go", while_a_machine_is_left_safe):
+            self.assertLess(await self.ended_in(), 2.5)
+        self.assertEqual(came, [True, "refused"], "it was let in, and cut off")
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"", "nor over a connection that was there already")
+
+    async def test_nor_does_it_begin_to_load_its_voice_as_it_ends(self):
+        async def while_a_machine_is_left_safe():
+            await asyncio.sleep(0.05)
+            self.assertTrue(self.loading.cancelled(), "told to end in its first seconds, it would load now")
+            seen.append(True)
+        seen = []
+        with mock.patch.object(app_mod.machine_panel, "let_go", while_a_machine_is_left_safe):
+            await self.ended_in()
+        self.assertTrue(seen)
+
+    async def test_a_live_page_is_not_waited_for(self):
+        page = dash.exchanges._Stream(who="token", since=0.0, transport=None)
+        with mock.patch.object(dash.exchanges, "_open", [page]):
+            await self.ended_in()
+        self.assertTrue(page.ended.is_set() and page.restarts)
+
+    async def test_a_conversation_on_its_way_in_is_told_so(self):
+        self.ctx.settings.token, self.ctx.going_down = "t", True
+        async with ClientSession() as s:
+            with mock.patch.object(app_mod, "_home_or_here", lambda request: True):
+                ws = await s.ws_connect(f"http://127.0.0.1:{self.home}/xiaozhi/v1/", headers={"Authorization": "Bearer t"})
+            said = await ws.receive()
+            self.assertEqual((said.type, said.data), (WSMsgType.CLOSE, 1001))
+        self.assertFalse(app_mod._open_channels(self.ctx))
 
 
 class FromAWebService(quick.Case):

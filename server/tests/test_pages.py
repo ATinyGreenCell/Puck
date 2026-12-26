@@ -3,9 +3,11 @@ that keeps something (pages.py runs them)."""
 
 import json
 import sys
+import types
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -13,7 +15,7 @@ import pages
 from pages import Pages
 import quick
 
-from puck_server import cultures, notebook, recipes, todo
+from puck_server import cultures, dash, notebook, recipes, todo
 
 # Each place, its heading, and words that only come with what it asked Puck for.
 PLACES = {"overview": ("", "Connected now"), "conversations": ("Conversations", "0 of 0 exchanges"), "notebook": ("Notebook", "Days"),
@@ -28,7 +30,7 @@ OPEN_EACH = """
   for (const [place, [, words]] of Object.entries(%s)) {
     await page.go(`#/${place}`);
     await page.until(() => page.text().includes(words));
-    await page.sleep(60);
+    await page.still();   // (a day's words are asked for after the list of days)
     const h1 = page.$('h1');
     out[place] = { h1: h1 ? h1.textContent : '', trouble: page.toast(), text: page.text() };
   }
@@ -77,6 +79,45 @@ class TheTunerOpens(quick.Case):
         """)
         self.assertTrue(out["words"])
         self.assertEqual((out["recipe"]["format"], out["recipe"]["mix"]), ("puck-voice", {"af_heart": 1}))
+
+
+
+class RestartedFromTheSettings(Pages):
+    async def test_the_page_sees_puck_come_back_and_then_its_voice(self):
+        """It looked once, nine seconds later: too early, it said that Puck didn't answer; between Puck and its voice, that
+        speech isn't loaded. Both stayed there."""
+        book = types.SimpleNamespace(current="tars", names=lambda: ["tars", "case"], speed_percent=lambda name: 100)
+        self.ctx.voices = book
+        with mock.patch.object(dash.look, "restarts", lambda: {"possible": True, "unit": "puck"}), \
+                mock.patch.object(dash.fixes, "restart_soon") as restarted:
+            seen = await self.page("""
+              page.hurry(20);
+              await page.go('#/settings');
+              await page.until(() => page.text().includes('speaking pace') || page.text().includes('Pace'));
+              await page.act('ends');
+              const looks = () => page.net.asked.filter((a) => a === 'GET /api/v1/settings').length, before = looks();
+              page.net.after = (method, path) => { if (path === '/api/v1/restart') page.net.down = true; };
+              page.button('Restart Puck').click();
+              page.button('Sure? A conversation going on ends').click();
+              await page.until(() => looks() >= before + 3);
+              const away = page.text();
+              page.net.down = false;
+              await page.until(() => page.text().includes("Speech isn't loaded yet"));
+              const tuning = page.$$('h2').find((h) => h.textContent === 'Tuning'), first = looks();
+              await page.until(() => looks() >= first + 2);
+              const mute = page.text();
+              await page.act('speaks');
+              await page.until(() => page.button('tars'));
+              const done = looks();
+              await page.sleep(500);
+              return { away, mute, voices: page.text(), same: tuning.isConnected, more: looks() - done };
+            """, ends=lambda: setattr(self.ctx, "voices", None) or {}, speaks=lambda: setattr(self.ctx, "voices", book) or {})
+        restarted.assert_called_once()
+        self.assertNotIn("Failed to fetch", seen["away"])
+        self.assertIn("Speech isn't loaded yet", seen["mute"])
+        self.assertNotIn("Speech isn't loaded yet", seen["voices"])
+        self.assertTrue(seen["same"], "the other cards were drawn again, under a finger perhaps")
+        self.assertEqual(seen["more"], 0, "and then it stops looking")
 
 
 if __name__ == "__main__":

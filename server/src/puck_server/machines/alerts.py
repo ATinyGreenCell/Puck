@@ -100,7 +100,7 @@ class Alert:
     id: int
     at: float                  # time.time()
     machine: str
-    kind: str                  # attention | error | paused | stopped | done | ended | lost | asked | test | reminder
+    kind: str                  # attention | error | paused | stopped | done | ended | lost | asked | test | reminder | freeze
     text: str
     given: set[str] = field(default_factory=set)   # the devices it went to: they may ask to hear it (by_ids)
     past: str = ""             # said later than SAID_AS_NEWS_S: with AGO where how long ago goes ("" adds it in front)
@@ -160,6 +160,7 @@ class Watcher:
     def __init__(self) -> None:
         self.alerts: deque[Alert] = deque(maxlen=30)
         self.seen: dict[str, _Seen] = {}
+        self.known: dict[str, tuple[bool, float]] = {}     # was a print on when it last answered, and when was that (time.time())?
         self.expected: dict[str, tuple[str, float]] = {}
         self.busy = False          # a print was on at the last look
         self.printing = False      # ...and going: printing, or busy (not paused, nor waiting at its screen)
@@ -181,7 +182,12 @@ class Watcher:
         """Puck itself just started a print there: it is on from now. (A print that fails in its first minute, before a
         look has seen it printing, would otherwise go from "idle" to "needs you": no print of ours, no alert.)"""
         self.seen[machine] = _Seen("printing", job, started=time.monotonic())
+        self.known[machine] = (True, time.time())   # (out of reach a moment later, it "wasn't printing": freeze.py)
         self.busy = self.printing = True
+
+    def held(self, machine: str) -> None:
+        """The emergency stop has it after all (freeze.py): "stop it by hand!" isn't so any more."""
+        self._drop(machine, "freeze")
 
     def _was_expected(self, machine: str, state: str) -> bool:
         """Puck caused it: its own pause, and what a paused printer asks of whoever is at it next (the filament
@@ -230,6 +236,7 @@ class Watcher:
             job = r.job or (before.job if before is not None and state != "idle" else "")
             now = _Seen(state, job, r.percent if r.percent is not None else (before.percent if before else None))
             self.seen[mid] = now
+            self.known[mid] = state in ON, time.time()
             # It answers again: "I can't reach it" isn't news any more for whoever hasn't heard it -- it was given
             # to the watch at its next check, buzzing over a print going on as before (the review, 2026-12-21).
             self._drop(mid, "lost")
@@ -261,8 +268,9 @@ class Watcher:
         # was last seen of it, printing, kept the watch asking every 20 s for as long as Puck ran -- and enrolled
         # again, its first look was compared with that (the second review, 2026-12-21). `readings` is every printer
         # enrolled (look_once).
-        for gone in {*self.seen, *(a.machine for a in self.alerts if a.kind in LASTS)} - readings.keys():
+        for gone in {*self.seen, *self.known, *(a.machine for a in self.alerts if a.kind in LASTS)} - readings.keys():
             self.seen.pop(gone, None)
+            self.known.pop(gone, None)
             self._drop(gone, *LASTS)
         # (one that can't be reached isn't known to be printing: a Prusa switched off at the wall once its print was
         # done kept the watch asking every 20 s, all night -- the review, 2026-12-21. Back, it is looked at again.)
@@ -444,7 +452,7 @@ class Watcher:
         filament ran out as Puck restarted for a deploy: its first look, which had nothing to hold that against, made no
         alert, and nobody was told: a review, 2026-12-22.)"""
         to_wall_clock = time.time() - time.monotonic()
-        return {"looked": self.looked,
+        return {"looked": self.looked, "known": self.known,
                 "seen": {mid: {"state": s.state, "job": s.job, "percent": s.percent, "misses": s.misses, "lost": s.lost}
                          for mid, s in self.seen.items()},
                 # (Paused by Puck, which was restarted before it looked again: its own pause was an alarm.)
@@ -466,6 +474,7 @@ class Watcher:
             # (with when that was: started again before its first look, Puck kept a last look of no time at all, too old
             # for the next start, and a print that had stopped meanwhile was never told of -- a review, 2026-12-22)
             self.seen, self.looked = seen, kept["looked"]
+        self.known = {str(mid): (bool(on), float(at)) for mid, (on, at) in kept.get("known", {}).items()}   # (however long ago)
         for mid, (state, until) in kept.get("expected", {}).items():
             if 0 < (left := until - time.time()) <= EXPECT_S:
                 self.expect(mid, state, left)

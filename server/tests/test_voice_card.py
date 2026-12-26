@@ -1,7 +1,9 @@
 """Speaking with the graphics card (voice_card.py): the same sound, and never less of it. The process on the
 card is played by a small script here; the real one needs the card."""
 
+import subprocess
 import sys
+import threading
 import time
 import unittest
 import unittest.mock
@@ -79,6 +81,35 @@ class Speaking(unittest.TestCase):
                 self.until(lambda: v.worker)
                 self.assertEqual(v.run(None, PHRASE)[0].tolist(), [1])
                 v.close()
+
+    def test_puck_ends_while_it_is_still_loading(self):
+        """Python waits for the thread that reads from it: Puck's own restart took as long as the model did to load (a review,
+        2026-12-26). In a process of its own, as only its end shows it."""
+        began = time.monotonic()
+        said = subprocess.run([sys.executable, "-c", "import sys, time; from puck_server.voice_card import CardVoice\n"
+                               "v = CardVoice(None, 'model', command=[sys.executable, '-c', 'import time; time.sleep(100)'])\n"
+                               "while v._starting is None: time.sleep(0.01)\n"
+                               "v.close(); print('closed', v._starting, v.worker)"],
+                              capture_output=True, text=True, timeout=50)
+        self.assertEqual((said.returncode, said.stdout, said.stderr), (0, "closed None None\n", ""))
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_nor_does_one_stay_that_begins_just_then(self):
+        go, made, began = threading.Event(), [], card.subprocess.Popen
+        v = CardVoice(Here(), Path("model"), go.is_set, [sys.executable, "-c", "import time; time.sleep(100)"])
+        self.addCleanup(lambda: [p.kill() for p in made])
+
+        def begins(*a, **kw):
+            made.append(began(*a, **kw))
+            v.close()
+            return made[0]
+        with mock.patch.object(card.subprocess, "Popen", begins), self.assertNoLogs("puck_server"):
+            go.set()
+            self.until(lambda: made and made[0].poll() is not None)
+            for t in threading.enumerate():
+                if t.name == "card-start":
+                    t.join(5)
+        self.assertEqual((v.worker, len(made)), (None, 1))
 
     def test_hearing_gets_the_card_first(self):
         hearing = []

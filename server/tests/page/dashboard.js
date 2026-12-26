@@ -32,10 +32,15 @@ doc.follow = (href) => { location.hash = href; };
 
 // ── the network, which a scenario may slow down, cut, or watch ──
 // (gone: Puck is, and `tailscale serve` is there and answers for it, with nothing in it; out: the sign-in has run out)
-const net = { down: false, gone: false, out: false, before: null, after: null, asked: [] };
+const net = { down: false, gone: false, out: false, before: null, after: null, asked: [], sent: [], open: 0 };
 async function pageFetch(path, init = {}) {
+  net.open++;
+  try { return await fetched(path, init); } finally { net.open--; }
+}
+async function fetched(path, init) {
   const method = init.method || 'GET';
   net.asked.push(`${method} ${path}`);
+  if (method !== 'GET') net.sent.push([path, JSON.parse(init.body || '{}')]);
   if (net.down) throw new TypeError('Failed to fetch');
   if (net.gone) return new Response(null, { status: 502 });
   if (net.out && path !== '/api/v1/login') return new Response('{"error": "sign in"}', { status: 401 });
@@ -90,10 +95,11 @@ class EventSource extends Target {
 Object.assign(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2, all: [] });
 
 const copied = [];   // what was put on the clipboard
+let hurry = 1;       // (how much faster the page's own waits of a second and more go by)
 const browser = {
   navigator: { clipboard: { writeText: async (words) => { copied.push(words); } } },
   document: doc, Node, Element, location, history, fetch: pageFetch, EventSource, TextDecoder, URLSearchParams,
-  console, setTimeout, clearTimeout, setInterval, clearInterval, devicePixelRatio: 1,
+  console, setTimeout: (f, ms, ...a) => setTimeout(f, ms >= 1000 ? ms / hurry : ms, ...a), clearTimeout, setInterval, clearInterval, devicePixelRatio: 1, AbortSignal, crypto: globalThis.crypto,
   matchMedia: () => ({ matches: true }), requestAnimationFrame: () => 0,   // (reduced motion, and nothing is drawn)
   addEventListener: (t, f) => win.addEventListener(t, f), removeEventListener: (t, f) => win.removeEventListener(t, f),
 };
@@ -102,7 +108,7 @@ vm.createContext(browser);
 
 const main = () => doc.querySelector('main');
 const page = {
-  copied, net, visited, doc, win, EventSource, Ev, sleep, main, TextEncoder,
+  copied, net, visited, doc, win, EventSource, Ev, sleep, main, TextEncoder, hurry: (n) => { hurry = n; },
   $: (selector, inside = doc) => inside.querySelector(selector), $$: (selector, inside = doc) => inside.querySelectorAll(selector),
   text: (el = main()) => (el ? el.textContent : ''),
   toast: () => (doc.querySelector('.toast') || { textContent: '' }).textContent,
@@ -111,6 +117,10 @@ const page = {
   button: (words, inside = doc) => inside.querySelectorAll('button').find((b) => b.textContent.trim() === words),
   type: (box, words) => { box.focus(); box.value = words; box.dispatchEvent(new Ev('input')); },
   press: (el, key) => el.dispatchEvent(new Ev('keydown', { key })),
+  touch: (el) => el.dispatchEvent(new Ev('pointerdown', { button: 0, clientX: 1, clientY: 1 })),   // a finger comes down, and goes up again:
+  letGo: (el) => { el.dispatchEvent(new Ev('pointerup')); el.dispatchEvent(new Ev('click', { detail: 1 })); },
+  ready: async (el) => { await page.until(() => !el.classList.contains('new')); return el; },   // (one that has just come up takes nothing yet)
+  hold: async (el, ms = 900) => { page.touch(await page.ready(el)); await sleep(ms); page.letGo(el); },
   set: (el, value) => { el.value = value; el.dispatchEvent(new Ev('input')); el.dispatchEvent(new Ev('change')); },   // a slider let go, a list picked from
   file: (name, bytes) => ({ name, size: bytes.length, text: async () => new TextDecoder().decode(bytes),   // (Blob.text(): always as UTF-8)
     arrayBuffer: async () => Uint8Array.from(bytes).buffer }),
@@ -118,6 +128,7 @@ const page = {
     for (const since = Date.now(); Date.now() - since < ms; await sleep(15)) { const v = await is(); if (v) return v; }
     throw new Error(`waited in vain for ${is}\non the page: ${page.text().slice(0, 1500)}\ntoast: ${page.toast()}`);
   },
+  still: async () => { for (let quiet = 0; quiet < 5; await sleep(15)) quiet = net.open ? 0 : quiet + 1; },   // all it asked for is there, and what came of that
   act: async (name) => (await fetch(`${acts}/${name}`, { method: 'POST' })).json(),   // something on Puck's side (pages.py)
 };
 

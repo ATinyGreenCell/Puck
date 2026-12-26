@@ -206,6 +206,19 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     /** To approve with tools/puck-net pair, so that Puck works away from home; "" once it is. */
     val pairCode: StateFlow<String> = server.code
 
+    /** The emergency stop for the machines Puck can reach, with a conversation or without (RedButton.kt). */
+    val red = RedButton(prefs, ::roads, overTalk = { sendJson(it) }, locked = { lockedNow() }, wifi = ::redWifi,
+        felt = { what, words -> Alert.red(context, what, words, seen = MainActivity.shows(this)) }, awake = ::keptAwake, changed = { Glance.refresh(context) })
+
+    /** The red button. What is in the way of it goes: a light, a gauge, and what Puck is saying. [made]: pressed on a timer's
+     *  alert, and sent from there (RedButton.ahead). */
+    fun freeze(made: String = "") {
+        red.press(made)
+        device.torch.value = ""
+        gauges.close()
+        if (_phase.value == Phase.Speaking) tap()
+    }
+
     init {
         require(ServerCheck.httpsOrNone(away)) { "the key goes over https only" }
         outputIndex = prefs.getInt("voice_output", 0).coerceIn(0, OUTPUTS.size - 1)
@@ -528,6 +541,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     /** The screen is gone for good: nothing keeps running behind it, least of all the microphone. */
     fun close() {
         closed = true
+        red.watch(RedButton.Watch.Off)   // (a stop on its way goes on: RedButton.WORK)
         val open = socket
         socket = null   // from here on its events are nobody's
         unsaid(lost = false)
@@ -647,13 +661,20 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     private fun couldntReach(e: Exception): String {
         val why = e.failures()   // of every way: the last to fail may not be the one that matters
         return when {
-            e is Gone -> "Lost the connection."
             why.any { it is ServerCheck.NotPaired } -> "Not paired for away from home yet."   // the code is on the screen
             setHome().isEmpty() && setAway().isEmpty() -> NOT_SET_UP   // a ready-made build, before Setup
             why.all { it is NoConnection } -> "No Wi-Fi, and no phone nearby."
+            restarting() -> RESTARTING
+            e is Gone -> "Lost the connection."
             else -> "Can't reach Puck's server."
         }
     }
+
+    /** Puck has said that it restarts: for so long that is why it can't be reached, unless it is back before. "Lost the
+     *  connection", said to somebody who had just approved a fix, sounded as if that had gone wrong (2026-12-26). */
+    @Volatile private var backBy = Long.MIN_VALUE
+    internal var restartMs = RESTART_MS   // (less in a test)
+    private fun restarting() = android.os.SystemClock.elapsedRealtime() < backBy
 
     private fun dropSocket() {
         val old = socket
@@ -813,6 +834,103 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         return Way(http, net, wifi = false, away = true) to server.away(http)
     }
 
+    // ---- the red button's ways ----
+
+    private val redLock = Any()
+    @Volatile private var redNet: Network? = null   // Wi-Fi that was asked for because of it
+    private var redAsked: ConnectivityManager.NetworkCallback? = null
+    private var redClients = mapOf<Network, OkHttpClient>()
+
+    /** Wi-Fi for the red button, a request of its own: a conversation's comes and goes as that does. */
+    private fun redWifi(on: Boolean): Unit = synchronized(redLock) {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        if (!on) {
+            redAsked?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+            redAsked = null
+            redNet = null
+        } else if (redAsked == null) {
+            val asked = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(n: Network) { if (redAsked === this) redNet = n }
+                override fun onLost(n: Network) { if (n == redNet) redNet = null }
+            }
+            redAsked = asked
+            runCatching {
+                cm.requestNetwork(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), asked)
+            }.onFailure { redAsked = null; Log.w(TAG, "no Wi-Fi for the red button: $it") }
+        }
+    }
+
+    /** Every way to Puck over what is up now, for the red button, which tries them all at once: at home over the Wi-Fi, at
+     *  the address set up and where a look last found it; from away, over that and over the phone's link. A paired watch
+     *  tries home over the phone's link too: where the phone hands it on it is the shortest way, and only an answer signed
+     *  with this watch's key counts. */
+    private fun roads(): List<RedButton.Road> {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")   // the callback that replaces it is for watching, not for asking once
+        val nets = (listOfNotNull(network, redNet) + runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())).distinct()
+        val paired = prefs.getBoolean("paired", false)
+        val homes = listOf(setHome(), if (paired) prefs.getString(FOUND_HOME, "").orEmpty() else "").filter { it.isNotEmpty() }.distinct()
+        val away = setAway().isNotEmpty()
+        return nets.flatMap { net ->
+            val has = cm.getNetworkCapabilities(net)
+            val isWifi = net == network || net == redNet || has?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            if (!isWifi && has?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return@flatMap emptyList()
+            val own = if (isWifi) cm.getLinkProperties(net)?.linkAddresses?.map { it.address to it.prefixLength } else null
+            val here: (String) -> Boolean = if (isWifi) hereOn(own) else { _ -> false }
+            val over = if (isWifi) "Wi-Fi" else "the phone's link"
+            homes.filter { if (isWifi) own == null || ServerCheck.onSameNetwork(it, own) else paired }.map { at ->
+                RedButton.Road("$at over $over ($net)") { asked, again ->
+                    server.redAtHome(redClient(net, again), "http://$at", asked, RedButton.HOME_MS, here)
+                }
+            } + if (!away) emptyList() else listOf(RedButton.Road("away over $over ($net)") { asked, again ->
+                server.redFromAway(redClient(net, again), asked, RedButton.AWAY_MS)
+            })
+        }
+    }
+
+    /** For each network one, kept, with its connections: a press goes over the one that the look before it made. [again]: one
+     *  whose connections are all new, and that waits for no lookup of a name. HTTP/1.1, where a request that hangs holds up
+     *  nothing but itself; and no queue of OkHttp's: with five to one host under way, or five lookups that hang, the next go
+     *  waited for them (8 s, a review, 2026-12-25). */
+    private fun redClient(net: Network, again: Boolean): OkHttpClient {
+        val one = synchronized(redLock) {
+            redClients[net] ?: clientOn(net).newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).dns(RedNames(net, again = false))
+                .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 200; maxRequestsPerHost = 200 }).build().also { made ->
+                    redClients = redClients.entries.toList().takeLast(3).associate { it.key to it.value } + (net to made)
+                }
+        }
+        return if (again) one.newBuilder().dns(RedNames(net, again = true)).connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.MILLISECONDS)).build() else one
+    }
+
+    /** Puck's name from away, looked up for the red button. A go beside one that hangs takes the addresses that were found
+     *  last (kept over a restart of the app), and begins with another of them each time: a lookup can hang for as long as no
+     *  stop can wait, and one address of several can be down. A wrong one does no harm: the certificate has to be the name's. */
+    private inner class RedNames(private val net: Network, private val again: Boolean) : okhttp3.Dns {
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            val known = if (again) known(hostname) else emptyList()
+            if (known.isNotEmpty()) return (redTurn.incrementAndGet() % known.size).let { known.drop(it) + known.take(it) }
+            val found = net.getAllByName(hostname).toList()
+            val kept = found.mapNotNull { it.hostAddress }.joinToString(" ")
+            if (kept != hostname && kept != prefs.getString(RED_NAME + hostname, "")) prefs.edit().putString(RED_NAME + hostname, kept).apply()
+            return found
+        }
+
+        // (addresses, written down as such: nothing is looked up for them)
+        private fun known(hostname: String): List<java.net.InetAddress> = runCatching {
+            prefs.getString(RED_NAME + hostname, "").orEmpty().split(' ').filter { it.isNotEmpty() }.map { java.net.InetAddress.getByName(it) }
+        }.getOrDefault(emptyList())
+    }
+    private val redTurn = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The watch kept awake while a stop is on its way, or a machine still on its way to standing, with the wrist down too. */
+    private fun keptAwake(limitMs: Long): () -> Unit {
+        val lock = context.getSystemService(android.os.PowerManager::class.java)
+            .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "puck:red button")
+        lock.acquire(limitMs)
+        return { if (lock.isHeld) lock.release() }
+    }
+
     /** Connections and name lookups on this network, whatever the system's default is by then. */
     private fun clientOn(net: Network): OkHttpClient = http.newBuilder()
         .socketFactory(net.socketFactory)
@@ -922,6 +1040,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                             delay(listWaitMs)
                             if (socket === webSocket && fixes.unlisted()) fixes.reset()
                         }
+                        backBy = Long.MIN_VALUE
                         opened.complete(true)
                         sendBodyLog(webSocket)   // what the watch kept in the background since last time
                     }
@@ -930,6 +1049,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                         sendBodyLog(webSocket)   // and the next piece
                     }
                     "protocol" -> protocol.heard(msg)
+                    "freeze" -> red.heard(msg)
                     "fixes" -> fixes.shown(msg)
                     "fix" -> {
                         fixes.heard(msg)
@@ -948,6 +1068,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             // restarts. A question it was thinking about went back to "Tap to talk", without a word (2026-12-22).
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
+                if (code == 1001) backBy = android.os.SystemClock.elapsedRealtime() + restartMs
                 ended(webSocket, lost = code != 1000)
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket, lost = code != 1000)
@@ -1002,7 +1123,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             releaseIfUnused()
             val now = _phase.value
             if (now == Phase.Connecting || now == Phase.Error) return@launch   // tapped again meanwhile
-            if (midway && (lost || writing) || crossed) fail("Lost the connection.")
+            if (midway && (lost || writing) || crossed) fail(if (restarting()) RESTARTING else "Lost the connection.")
             else _phase.compareAndSet(now, Phase.Idle)
         }
     }
@@ -1634,6 +1755,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         private const val AWAY_AFTER_MS = 1500L   // the LAN's head start, where it could be home
         private const val FOUND_AFTER_MS = 500L   // the address set up's, over where a look last found Puck
         const val FOUND_HOME = "found_home"   // where a look last found Puck on the Wi-Fi, answering as ours (paired only)
+        private const val RED_NAME = "red_name "   // ...and a name's addresses, as last looked up for the red button
         const val FOUND_ID = "found_id"       // ...and the id it announced: which instance to try first next time, no more
         /** Said by a ready-made build before it has been told where its Puck is (Setup). */
         const val NOT_SET_UP = "Puck's address isn't set up on this watch yet."
@@ -1643,6 +1765,8 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         const val LIST_WAIT_MS = 8_000L
         /** A fix's button, tapped with no conversation open: one is on its way for it. */
         const val CONNECTING_FOR_FIX = "Reaching Puck: tap again in a moment."
+        const val RESTARTING = "Puck is restarting: tap again in a moment."
+        const val RESTART_MS = 45_000L
         /** A printer alert taken once is not taken again for this long: the same one brought twice comes within a second. */
         const val ALERT_ONCE_MS = 30_000L
         /** ...and one that was quieted, or left, before it was said to the end, for this long. */

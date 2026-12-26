@@ -2,10 +2,10 @@ package fakes;
 import java.util.*; import java.util.concurrent.*;
 /** What the stand-in Android did, and how it should behave. */
 public class World {
-    public static final List<String> log = Collections.synchronizedList(new ArrayList<>());
+    public static final List<String> log = new CopyOnWriteArrayList<>();   // (read by a test while others still write to it)
     public static volatile long t0 = System.nanoTime();
     public static void say(String s) { String l = String.format("%6d ms  %s", (System.nanoTime() - t0) / 1_000_000, s); log.add(l); System.out.println(l); }
-    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); late.clear(); audioMode = 0; notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); contexts = 0; online = true; notifyRefused = false; pending.clear(); shown.clear(); denied.clear(); started.clear(); wakeLocks.set(0); android.net.nsd.NsdManager.reset(); }
+    public static void reset() { log.clear(); t0 = System.nanoTime(); alarms.clear(); late.clear(); audioMode = 0; notes.clear(); vibrating = false; vibrations = 0; mics.clear(); tracks.clear(); wifiHeld = 0; wifiDelayMs = 20; wifi = true; trackWriteMs = -1; services.clear(); noOpus = false; link = here(); names.clear(); lookupMs = 0; lookups.set(0); contexts = 0; online = true; phone = false; phoneOnline = true; notifyRefused = false; pending.clear(); shown.clear(); denied.clear(); started.clear(); wakeLocks.set(0); android.net.nsd.NsdManager.reset(); }
     /** AudioManager.getMode(): 0 as ever, 1 a phone rings, 2 a call, 3 a call of an app's own. */
     public static volatile int audioMode = 0;
     // alarms: id -> when
@@ -25,6 +25,8 @@ public class World {
     public static android.net.LinkProperties here() { return new android.net.LinkProperties(Collections.singletonList(new android.net.LinkAddress(java.net.InetAddress.getLoopbackAddress(), 8))); }
     /** Names the stand-in Wi-Fi resolves, to addresses ("127.0.0.2"): never a real lookup for these. */
     public static final Map<String, List<String>> names = new ConcurrentHashMap<>();
+    /** How long a name lookup hangs, whatever becomes of who asked for it; and how many have. */
+    public static volatile long lookupMs; public static final java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
     public static volatile int contexts;   // made with createConfigurationContext
     public static final java.util.concurrent.atomic.AtomicInteger wakeLocks = new java.util.concurrent.atomic.AtomicInteger();   // held now
     public static final List<String> started = new CopyOnWriteArrayList<>();   // foreground services started (by class), not stopped since
@@ -32,6 +34,7 @@ public class World {
     public static volatile boolean notifyRefused;   // the system refuses to post a notification (a revoked permission)
     public static final Map<Integer, android.app.Notification> shown = new ConcurrentHashMap<>();   // notifications up, by id
     public static final Map<String, Object> pending = new ConcurrentHashMap<>();   // PendingIntents made, the newest of each key
+    public static volatile boolean phone, phoneOnline = true;   // the phone's link is up, and has the internet behind it
     public static volatile boolean online = true;   // a network up by itself (ConnectivityManager.getActiveNetwork)
     public static final List<Object> audioCallbacks = new CopyOnWriteArrayList<>();   // watching which speaker is there (kept by reset(): a client registers as it is made)
 }

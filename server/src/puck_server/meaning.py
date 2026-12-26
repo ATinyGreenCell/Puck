@@ -248,7 +248,7 @@ def _work() -> None:
 
 
 @atexit.register
-def _finish() -> None:
+def finish() -> None:
     """The one text being taken in now is finished, the rest is left for next time. A process that ends with
     the model still loading or working is brought down by it: "terminate called without an active exception"."""
     _closing.set()

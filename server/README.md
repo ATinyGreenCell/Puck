@@ -1145,7 +1145,8 @@ them, and on a night with neither it practises (both below).
 **The model writes no code.** It is shown
 the patterns of `commands.py` that decide the command and answers with two lines: which pattern, and a new wording for
 it -- a regular expression. Puck checks the wording (it compiles, can't run away, has no flags of its own, matches no
-ordinary talk) and writes the one line that adds it, with the wording as a string literal
+ordinary talk, and where you said "my pulse" it doesn't take "a pulse" too: that is a question about the world, and no
+test failed on it) and writes the one line that adds it, with the wording as a string literal
 (`_ABOUT = re.compile("(?:" + _ABOUT.pattern + ")|" + _all_said('...'), _ABOUT.flags)   # learned: fix ID`: it counts
 only as the whole of what is said, a "please" apart), and the sentence into `tests/test_learned.py`. In a copy of
 Puck, `test_learned` and `test_commands` must then pass, and the
@@ -1160,7 +1161,8 @@ conversation open, the watch reaches Puck for it, without the microphone). It sh
 it ("I'll turn the flashlight off": as the checked copy does), and how it was checked. Approve and Decline each ask for
 a second tap at the top, half a second later; a tap anywhere else closes it. The watch signs its answer with its pairing
 key, over a nonce the server sent with the list, good once: a device that only says it is your watch gets nothing done.
-After an approval, the watch looks back quietly once Puck is up again, and shows "The fix is in".
+After an approval, the watch looks back quietly once Puck is up again, and shows "The fix is in". A tap before that says that
+Puck is restarting.
 
 Approved, Puck puts the checked files in place (keeping the old ones twice: beside the fix, and in the note it writes
 before it starts), says so, and restarts. `fixes/guard.py`, which systemd runs before every start of Puck, puts the old
@@ -1205,9 +1207,9 @@ Puck reaches beyond itself only to machines you enrolled, each with what it may 
 
 | Machine | How Puck reaches it | Read | Act |
 | --- | --- | --- | --- |
-| An Opentrons OT-2 | its robot server on the local network (port 31950) | its last run, the protocol, its health check, the deck lights | switch the deck lights |
-| A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print; with the start scope, start a print from its queue |
-| An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print |
+| An Opentrons OT-2 | its robot server on the local network (port 31950) | its last run, the protocol, its health check, the deck lights | switch the deck lights; freeze a run, let it go on, end it |
+| A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print, let it go on, end it; with the start scope, start a print from its queue |
+| An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print, let it go on, end it |
 | A NanoDrop ND-1000 | its own USB protocol, through a Puck stick (below), or plugged into the machine Puck runs on | whether it is plugged in, when it was blanked, and how long its lamp has been lit in all | blank it; measure DNA, RNA or single-stranded DNA; check whether it is clean. From its tab on the dashboard also protein, cultures, any wavelengths, a look with the lamp out |
 | The reShape incubator | reShape's cloud API, with a key from reShape (the one machine reached over the internet) | the latest imaging job and its analysis | nothing |
 | Your computers | Puck's agent on them, over SSH, with a key that can run the agent and nothing else | uptime, how busy, memory, disks, the graphics card, failed services | nothing |
@@ -1228,7 +1230,87 @@ A blank or a measurement can still be stopped once it has begun, between two of 
 or by "stop the NanoDrop", whoever asked for it and wherever. Its lamp is out then, its arm up, and nothing was kept.
 (While Puck answers it doesn't listen, and that answer lasts as long as the measurement: there, it is the tap. If the
 watch went dark meanwhile, the measurement goes on, and "stop" is heard when you look at it again.) Any machine that has a
-tab is stopped so. "Stop all the machines" is the same as "stand down".
+tab is stopped so. "Stop all the machines" is the emergency stop, just below.
+
+### The emergency stop: Freeze, Resume, Kill
+
+**Freeze** has every machine that Puck may act on stand still, at once: nothing is announced, and there is no moment to
+call it off. **Resume** lets go on what it paused, and only that. **Kill** ends the jobs for good. It is a request over the
+network to each machine's own software, and no switch in the power line: for a fire, or a hand that is caught, pull the plug.
+
+| | Where | Who |
+| --- | --- | --- |
+| Freeze | the red button: on Puck's tile, on Puck's screens on the watch (a light or a gauge ends with a tap first), at the top of the dashboard. And by voice | anybody: over a locked watch, whoever's voice it is, and whoever is on your home network |
+| Resume, Kill | on the watch and the dashboard, held down for a moment. By voice Puck asks first, and only a clear yes counts | your own paired watch, unlocked, and the dashboard |
+
+The buttons say whom they are for ("Resume all", "Kill Jacques"), and are for nobody else: "Resume Jacques" leaves a printer
+that can't be reached to be told on. On the watch a machine that is tapped is the one, until you tap again. On the dashboard
+each has buttons of its own. For a moment after one of them nothing is taken: held down once more, because you aren't sure that
+it worked, it would be for whatever is left. Nor does a button take anything in the first moment after it has come up, or when it
+is for others than just before: that finger was on its way to what was there. Each keeps its place.
+
+**What you can say.** The stop goes out while you are still talking, as soon as the words are there:
+
+- "Freeze!", "Halt!", "Abort!", "Emergency stop!", "Stop everything!", "Stop all the machines!": all of them. ("Freeze the
+  samples" is about samples, so "Freeze" by itself waits a little over half a second for more.) "Cut the power!" too, and Puck
+  says that the power itself is at the plug.
+- "Stop Jacques!", "Pause Jacques", "Stop the run", "Stop the arm": that one. "Stop the print": every printer.
+- "Stop it!" and "Stop, stop!": all of them, unless a timer rings or Puck is in the middle of something. Then it is about that.
+- "Kill the print", "Cancel the print", "End the run on Jacques", "Kill everything": paused at once, and then Puck asks whether to
+  end it for good.
+- "Resume", "Let Jacques go on", "Continue the print": asked first. "What's frozen?" says how each of them stands.
+- "Pause the print", "Pause the Prusa": no emergency. It is said first, as every act is, and nothing else is frozen. "Resume the
+  Prusa" lets it go on. If everything is frozen meanwhile, "Resume" leaves that print paused (somebody may have a hand in there):
+  it goes on when you name it.
+- One calm "Stop." is for Puck itself, as ever. If a machine is running, Puck says so, and that "freeze" stops it.
+
+While Puck talks it hears nothing. Then it is the button.
+
+**What each machine does** was read in the published source of the versions they run (`machines/halts.py`, 2026-12-25), and
+tried on stand-ins that do the same (`tests/fake_machines.py`), not on the machines yet:
+
+| | Freeze | Kill |
+| --- | --- | --- |
+| OT-2 | it ends the move it is in, and holds before the next | the motors stop in the middle of a move. Then it homes by itself, over the trash first if it holds a tip: keep your hands out |
+| Prusa MK4S | it ends the moves it has already planned, lifts and parks. A bed that is being probed is probed to the end first. Heating up to go on after a long pause it takes no other: Puck pauses it as soon as it moves | it stops at once, but not while it is still pausing: Puck says it again until the printer says that it has stopped |
+| Elegoo | it ends the lift or the descent it is in | the same, and the print is over |
+| what Puck does itself on a machine with a tab | stopped between two steps, and the lamp out | |
+
+What somebody moves by hand from the Opentrons app can't be stopped from outside. Puck says so.
+
+**How it is fast, and how it is sure:**
+
+- All of them are told at the same time. No answer in a third of a second, and a second request goes out beside the first.
+- A machine stands still when it says so itself, not when it has taken the request: until then Puck asks and tells it again.
+- One that doesn't answer is named after two seconds ("stop it by hand"), and tried on for an hour: when it is back and still at
+  the same job, Puck pauses it and says so. After two minutes out of reach a kill is only a freeze: nothing ends by itself, long
+  after you asked for it. What somebody has begun there meanwhile is left alone, unless you have pressed Freeze since the kill:
+  then it is held. After the hour Puck says that it has stopped trying.
+- One that you were sent to like that goes on only by its own name, or its own button: you may be standing there.
+- Whatever starts again in the first seconds after it stood is paused again. After that, whoever starts a machine at its own
+  screen has the say.
+- From a freeze on, Puck starts nothing on those machines and changes nothing there. A print on its way to a printer is stopped.
+- Resume lets go on what you could see standing when you asked for it. A machine that couldn't be reached then is still told to
+  pause, and Puck says so. With only that one left, "Resume" is about it: Puck stops telling it.
+- What nobody knows any more isn't said. When Puck stops answering, the watch goes grey within five seconds, says when it was
+  so, and takes no order.
+- Nothing goes on by itself. A "go on" that doesn't get through within a few seconds is given up, and isn't delivered later
+  either. If nobody can tell whether it got there, Puck says to keep clear. After a restart of Puck a freeze and a kill are
+  taken up again (`data/freeze.json`), a resume never.
+- As Puck starts, the button comes first: it answers about two seconds after the start, and the speech models, a quarter of a
+  minute on the box, are loaded after that (`app._load_voice_until_ready`). A press made while Puck was away is taken then.
+- A print that heats up to go on takes no pause: Puck pauses it as soon as it moves, also when you have pressed "Done" by then.
+- The watch sends a press over every way to Puck it has, all at once, and it counts once. On a timer's alert it goes out from
+  there, before Puck's own screen is up. No answer for two seconds, and the watch buzzes and says "I can't reach Puck! Stop them
+  by hand!", while it goes on trying for a minute. With the wrist down it follows on, and buzzes for each machine that you have
+  to stop yourself.
+
+It is over when they go on, when the last one that was held has been let go or has ended, or with "Done" (on the dashboard "Leave
+them as they are"): then they stay as they are, and Puck may act on them again. "Stand down" is something else: it keeps Puck
+from acting on anything, and pauses no machine.
+
+Agents: `GET` and `POST /api/v1/machines/freeze`, and `POST /api/v1/machines/resume`, `/kill` and `/release` with the ticket out
+of an answer that is a few seconds old at most.
 
 **The NanoDrop's lamp.** It is a xenon flash lamp, next to impossible to replace, and it wears out by being lit, so Puck
 lights it as little as there is any use in: for one burst of two flashes per scan, about 24 milliseconds, with the dark
@@ -1255,8 +1337,7 @@ only for the same file, by its hash. "Not yet" keeps it waiting; "okay" and "yes
 so has a yes with something else in it ("yes, start it, and set a timer for 28 minutes": the timer is set first). It
 is asked of your own watch or puck only, never a Shortcut. The file goes up in one signed request and starts; Puck
 watches until it is under way, then moves it out of the queue so it is never sent twice. While it goes up, a minute or
-two, a tap stops it, and so do "stop", "cancel the print" and "stand down": Puck says whether that was in time. (A print
-that runs it can only pause.) "Pause the print" is about that one too then: Puck says how to stop it, and pauses no
+two, a tap stops it, and so do "stop", "cancel the print" and "stand down": Puck says whether that was in time. "Pause the print" is about that one too then: Puck says how to stop it, and pauses no
 other that you didn't name. If you didn't hear the answer to your yes, say it again: Puck says what became of that
 print. If the connection breaks on the way, Puck looks at the printer before it says anything, and where that doesn't
 settle it, it says it can't tell whether the print started. If Puck itself was restarted
@@ -2128,6 +2209,8 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
 - **A machine's tab** (`machines/panel.py`) works it as your voice does, and is held to the same: only where you gave
   the act scope, never while Puck stands down, and one thing at a time, whoever asks. What is under way can be stopped
   between two steps. Starting a print or a robot's run is on no tab.
+- **Freeze**, the red button at the top of every place on the page, is the emergency stop ("Your machines", above). What came of
+  it is in a bar under it, with Resume and Kill, which are held down for a moment.
 - **Live conversations** are Server-Sent Events: six streams open at most, every listener's together. When all six
   are taken, the oldest of the same sign-in makes way (a page gone without closing, most likely: a phone that
   slept) and is told so; another sign-in's never does.
@@ -2143,8 +2226,8 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
 - **What you are writing** (an entry, a change to one, a fact, a flag's note, a setting not saved yet) stays when the page
   draws itself again or you look at another place on it, until it is sent or given up: in the page's own memory only,
   never in the browser's storage, so a reload or signing out drops it.
-- **What it never does:** approve a fix to Puck's code (only the watch's screen, signed with its key), start anything
-  on a machine (it can stand Puck down from them), or ask the box's model or NPU for anything.
+- **What it never does:** approve a fix to Puck's code (only the watch's screen, signed with its key), start a print
+  or a robot's run (it can stop them, let go on what was paused, and stand Puck down from them), or ask the box's model or NPU for anything.
 - **The Voice tab** is the voice tuner (`voice-tuner/`), served by Puck itself (`dash/voice.py`), so it reaches no
   other host:
   - It runs Kokoro in your browser from the very model files Puck speaks with, starting from the one your Puck
@@ -2165,6 +2248,8 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
 - `/api/v1/...`, `/dash/`: the dashboard (above); `GET /api/v1` lists every endpoint
 - `POST /xiaozhi/ota/`: the puck asks where its voice server is (answers with the WebSocket URL and a token in `data/device_token`, on a home network only, or its own token when it is paired), and is offered the published firmware if it runs something else
 - `POST /puck/ask`: a typed question from a Siri Shortcut (`ask.py`), with a token made for that listener
+- `POST /puck/freeze`: the watch's red button (`red_button.py`), at home and from away: freeze, look, resume, kill, release. At
+  home a freeze needs no key, as talking to Puck there doesn't; a web page can't send one. The rest needs the watch's own key
 - `GET /xiaozhi/v1/`: the voice WebSocket (XiaoZhi protocol, binary v1 = raw Opus frames)
 - `GET /puck/firmware.bin`, `GET /puck/assets.bin`: the published release, for the puck to download
   (404 without a complete release; each file is re-checked against the manifest as it is sent)

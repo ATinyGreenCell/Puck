@@ -891,7 +891,7 @@ class InAConversation(conversations.OnAWatch):
         def run(steps):
             got = type(self.fake).run(self.fake, steps)
             self.begun.set()
-            time.sleep(0.04)              # (a scan takes the real one a third of a second)
+            time.sleep(0.3)               # (as long as the real one takes. With 0.04 it had flashed to its end on a busy computer)
             return got
         self.fake.run = run
         for where, what, value in ((nanodrop.NANODROP, "_link", lambda m: self.fake), (nanodrop, "SETTLE_S", 0.0),

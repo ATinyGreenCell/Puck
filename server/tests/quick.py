@@ -12,9 +12,10 @@ that needs such a date to be another one.)
 
 What is being done outside the loop takes real time, and no time is skipped while it is: work handed to a thread, a
 thread of its own, and a child process, however it was started. A thread that only sleeps does nothing: it is woken when
-its time has come. Sockets are in between: whoever is at the other end is mostly this very loop, but may be a thread or
-a program that answers in its own time, so time only runs faster there (FASTER) instead of jumping. A test that needs
-the real clock all the same (a browser) stays a plain unittest.IsolatedAsyncioTestCase, and says why."""
+its time has come. So are sockets, where this very loop is at the other end too: between two of one computer's own, what
+was sent is there when `send` comes back. Where a thread answers them (a test's server) it does so in its own time, and
+time only runs faster (FASTER) instead of jumping. A test that needs the real clock all the same (a browser) stays a
+plain unittest.IsolatedAsyncioTestCase, and says why."""
 
 import asyncio
 import concurrent.futures.thread
@@ -29,7 +30,7 @@ import time
 import unittest
 import weakref
 
-FASTER = 40.0        # with a socket open: how many seconds go by in one
+FASTER = 40.0        # with a socket open that a thread may answer: how many seconds go by in one
 _LEAST_S = 0.0005    # ...and what an answer gets at least to arrive in
 _LOOK_S = 0.004      # so often to see whether whoever was at work still is: a thread may end without a word to the loop
 
@@ -107,6 +108,10 @@ def _running(child: subprocess.Popen) -> bool:
         return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
     except ChildProcessError:   # (fetched already, by asyncio)
         return False
+
+
+def _serves(thread: threading.Thread) -> bool:
+    return getattr(getattr(thread, "_target", None), "__name__", "") == "serve_forever"
 
 
 def _on_its_own(thread: threading.Thread) -> bool:
@@ -190,12 +195,17 @@ class _Skipping(selectors.DefaultSelector):
             return super().select(None)
         until = min(x for x in (until, first) if x is not None)
         if len(self.get_map()) > self.loop.own_files:   # a socket
-            left, began = max(0.0, until - _monotonic()), _real()
-            events = super().select(max(left / FASTER, min(_LEAST_S, left)))
-            if events:
-                took = _real() - began
-                _skip(min(left, took * FASTER) - took)
-                return events
+            if any(map(_serves, threading.enumerate())):
+                left, began = max(0.0, until - _monotonic()), _real()
+                events = super().select(max(left / FASTER, min(_LEAST_S, left)))
+                if events:
+                    took = _real() - began
+                    _skip(min(left, took * FASTER) - took)
+                    return events
+            else:   # (on its way, if the computer is so busy that it hands over even that later)
+                os.sched_yield()
+                if events := super().select(0):
+                    return events
         if _next_awake(until) is None:
             _skip(until - _monotonic())
         return []

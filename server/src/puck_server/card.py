@@ -42,10 +42,13 @@ class Worker:
     """One process on the card. On its stdin a request, on its stdout a length in bytes and then JSON,
     {"ready": name} first of all. Used from one thread at a time."""
 
-    def __init__(self, command: list[str]) -> None:
+    def __init__(self, command: list[str], begun: Callable[["Worker"], None] | None = None) -> None:
+        """begun: given it as soon as it runs, long before it is ready."""
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=with_cuda(command[0]))
         self.reader = ThreadPoolExecutor(1, thread_name_prefix="card")
         try:
+            if begun is not None:
+                begun(self)
             self.name = str(self._answer(LOAD_S).get("ready", "?"))
         except BaseException:
             self.stop()
@@ -122,6 +125,7 @@ class Kept:
         """after: not before this is true (or a minute has gone by): another one has first call on the card."""
         self.command = command
         self.worker: Worker | None = None
+        self._starting: Worker | None = None
         self.trouble: str | None = "still starting"   # why it isn't there, or None
         self._after = after
         self._failures = 0
@@ -130,6 +134,12 @@ class Kept:
 
     def up(self, worker: Worker, took_s: float) -> None:
         """It is ready: for the log."""
+
+    def _begun(self, worker: Worker) -> None:
+        with self._lock:
+            if self._closed.is_set():
+                raise Failed("closed meanwhile")
+            self._starting = worker
 
     def _start(self, after: Worker | None = None) -> None:
         threading.Thread(target=self._keep_trying, args=(after,), name="card-start", daemon=True).start()
@@ -147,8 +157,10 @@ class Kept:
                     return
             t = time.monotonic()
             try:
-                worker = Worker(self.command)
+                worker = Worker(self.command, self._begun)
             except Exception as e:   # also: no such program, no memory
+                if self._closed.is_set():
+                    return
                 self._failures += 1
                 self.trouble = str(e)
                 log.warning("%s didn't start (%s): %s", self.what, e, self.otherwise)
@@ -157,7 +169,7 @@ class Kept:
                 if self._closed.is_set():
                     worker.stop()
                     return
-                self.worker, self.trouble = worker, None
+                self.worker, self._starting, self.trouble = worker, None, None
             self.up(worker, time.monotonic() - t)
             return
 
@@ -169,8 +181,11 @@ class Kept:
         self._start(after=worker)   # (stopped over there: somebody is waiting)
 
     def close(self) -> None:
+        """Ended, and one that is still starting too: Python waits for the thread that reads from it, so Puck's own restart took
+        as long as the model did to load, with every door closed (a review, 2026-12-26)."""
         self._closed.set()
         with self._lock:
-            worker, self.worker = self.worker, None
-        if worker is not None:
-            worker.stop()
+            both, self.worker, self._starting = (self.worker, self._starting), None, None
+        for worker in both:
+            if worker is not None:
+                worker.stop()

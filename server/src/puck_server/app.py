@@ -1,6 +1,8 @@
 """HTTP + WebSocket entry point: the OTA/config endpoint and the puck's voice channel."""
 
 import asyncio
+import atexit
+import contextlib
 import hashlib
 import io
 import itertools
@@ -27,7 +29,8 @@ from . import away as away_mod
 from . import forget as forget_mod
 from . import talking
 from . import bodies, changelog, commands, devicelog, dictation, entries, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
-from . import dash, fixes, machines, skills
+from . import dash, fixes, machines, red_button, skills
+from .machines import freeze, stop_words
 from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
 from .machines import stickware, wire
@@ -100,6 +103,11 @@ MAX_UNFINISHED_OFFERS = 4   # downloads it began and never finished; or reboots 
 # to Puck compresses what it sends.
 LISTENER = {"access_log": None, "shutdown_timeout": 3, "auto_decompress": False}
 VOICE_RETRY_S = 60  # how often to retry speech models that failed to load
+VOICE_WAIT_S = 4.0  # ...and how long a conversation waits for them as Puck starts (the watch gives a connection five seconds)
+CALLS_FIRST_S = 1.2  # ...and how long they wait for whoever tried meanwhile: the door is open within 0.4 s, and a watch with a
+#                      freeze to tell asks again every 0.6 s. One of the models holds everything else up for two seconds
+FREEZE_FIRST_S = 2.0  # ...and for a freeze or a kill, that one or one Puck went down in the middle of, to be done
+VOICE_LOADER = "voice-loader"   # the thread that loads them
 
 TTS_CACHE_SIZE = 128
 MAX_DEVICES = 16          # devices.json entries: a LAN client can't grow it without bound
@@ -479,16 +487,20 @@ class Context:
                 self.tts = TextToSpeech(self.settings.voice, self.settings.speed)
                 if hasattr(self.tts, "use_card"):   # (hearing has first call on it)
                     self.tts.use_card(after=lambda: getattr(self.stt, "trouble", None) != "still starting")
-            if self.voices is None:
+            book = self.voices
+            if book is None:
                 try:  # a voices problem must never cost Puck its speech: it keeps PUCK_VOICE then
-                    self.voices = voices.VoiceBook(DATA_DIR / "voices.json", self._default_voice(),
-                                                   kokoro_ids=getattr(self.tts, "kokoro_ids", None))
+                    book = voices.VoiceBook(DATA_DIR / "voices.json", self._default_voice(),
+                                            kokoro_ids=getattr(self.tts, "kokoro_ids", None))
                     if hasattr(self.tts, "use"):
-                        self.tts.use(self.voices.now())  # the voice chosen last time, across restarts
+                        self.tts.use(book.now())  # the voice chosen last time, across restarts
                 except Exception:
                     log.exception("voices couldn't be set up: speaking with PUCK_VOICE only")
-                    self.voices = None
+                    book = None
             self.tts.synthesize("Ready.")   # (a voice that doesn't work is found out here)
+            # Only now can another voice be chosen or tried: that speaks on tts_pool, and two threads at once in the one
+            # synthesizer left it at the wrong pitch until the next restart, or without the NPU (a review, 2026-12-26).
+            self.voices = book
         except Exception as e:  # any failure: keep serving updates, retry later
             self.voice_error = f"{type(e).__name__}: {e}"
             log.exception("speech models failed to load; config checks and updates keep working")
@@ -1664,8 +1676,9 @@ async def machine_knock(request: web.Request) -> web.Response:
             raise ValueError("which ports? One to 32 of them")
         if ask and (len(ports) > 1 or len(ask) > 8 or any(not 0 < len(line) <= 200 for line in ask)):
             raise ValueError("to be asked something: one port, and up to 8 lines")
-        if ask and machines.standing_down():   # (nobody but whoever types it knows what a line does there)
-            raise wire.WireError("Puck is standing down: it says nothing to any of your machines")
+        if ask and (machines.frozen() or machines.standing_down()):   # (nobody but whoever types it knows what a line does there)
+            raise wire.WireError(f"{'Your machines are frozen' if machines.frozen() else 'Puck is standing down'}: "
+                                 "it says nothing to any of them")
         found = await asyncio.to_thread(wire.knock, request.query.get("address", ""), ports, ask=ask)
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e}\n") from None
@@ -1673,6 +1686,44 @@ async def machine_knock(request: web.Request) -> web.Response:
         raise web.HTTPConflict(text=f"{e}\n") from None
     return web.json_response({"ports": [{"port": k.port, "answers": k.answers, "words": k.words, "said": k.said}
                                         for k in found]})
+
+
+async def freeze_from_device(request: web.Request) -> web.Response:
+    """POST /puck/freeze: the red button on the watch (red_button.py), at home and from away, without a conversation.
+
+    A stop is taken from anybody at home, as it is by voice; off it, and to let anything go on, from a paired device
+    alone: by its key, which from away it shows (https), and at home proves it has (X-Puck-Proof: HMAC-SHA256 with it of
+    "red:" + Device-Id + newline + the body). The answer is signed for the number asked with (X-Puck-Nonce), so that
+    nobody else on the Wi-Fi can say "Frozen" in Puck's place."""
+    ctx: Context = request.app["ctx"]
+    _not_a_web_page(request)
+    if (request.content_length or 0) > red_button.LONGEST_BODY:
+        raise web.HTTPRequestEntityTooLarge(red_button.LONGEST_BODY, request.content_length)
+    raw = await request.read()
+    asked = await _body(request)
+    device = _device_id(request)
+    away: Away | None = getattr(ctx, "away", None)
+    if request.app.get("away"):
+        if (refused := _away_refusal(request, away, device)) is not None:
+            return refused
+        own = True
+    else:
+        paired = _paired_as(ctx, device)
+        own = paired == device and away.red_ok(device, raw, request.headers.get("X-Puck-Proof", ""))
+        if not own and not _home_or_here(request):
+            _warn_rarely("freeze", "refused the red button from %s as %s, off home: no proof of its key", request.remote, device)
+            return web.json_response({"error": "not a home network"}, status=403)
+    if own:
+        privlog.STRANGER.set(None)
+    try:
+        told, status = await red_button.carried_out(asked, "the watch" if own else "somebody at home", device, own), 200
+    except red_button.Refused as e:
+        told, status = {"error": e.words, **freeze.FREEZER.told()}, e.status
+    body, headers = json.dumps(told).encode(), {}
+    nonce = request.headers.get("X-Puck-Nonce", "")
+    if away is not None and away_mod.NONCE.fullmatch(nonce) and (sig := away.sign_lan(device, body, f"red:{nonce}")):
+        headers["X-Puck-Sig"] = sig
+    return web.Response(body=body, status=status, content_type="application/json", headers=headers)
 
 
 async def _stick_job(request: web.Request, job) -> web.StreamResponse:
@@ -2243,9 +2294,10 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
             raise web.HTTPUnauthorized()
     if proved:
         privlog.STRANGER.set(None)
-    if not getattr(ctx, "voice_ready", True):
-        log.warning("refused a voice connection from %s: speech models not loaded (%s)", request.remote,
-                    getattr(ctx, "voice_error", None) or "still loading")
+    if not await _voice_comes(ctx):
+        why = getattr(ctx, "voice_error", None)
+        log.log(logging.WARNING if why else logging.INFO, "refused a voice connection from %s: speech models not loaded (%s)",
+                request.remote, why or "still loading")
         raise web.HTTPServiceUnavailable(text="voice not ready\n")
     if full := _no_room(ctx, device, address, own_key, proved):
         _warn_rarely("voice-full", "refused a voice connection from %s (%s): %s", address, device, full)
@@ -2256,6 +2308,9 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
     await ws.prepare(request)
     if own_key and not proved and _own_is_open(ctx, device):   # (it came in while this one was being opened)
         await ws.close(code=4003, message=b"that device is talking to Puck already")
+        return ws
+    if getattr(ctx, "going_down", False):   # (on its way in as the doors closed: on_shutdown knows nothing of it)
+        await ws.close(code=1001, message=b"restarting")
         return ws
     _open_channels(ctx).add(ws)
     _channel_info(ctx)[ws] = (address, device, own_key, proved)
@@ -2319,13 +2374,51 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
 
 
 async def _load_voice_until_ready(ctx: Context) -> None:
+    """The speech models, loaded behind the open door, and tried again if they can't be. They take a quarter of a minute on
+    the box, and until 1.39.0 Puck took no call before that: a Freeze pressed as it restarted waited for its voice."""
     loop = asyncio.get_running_loop()
-    while True:
+    await asyncio.sleep(CALLS_FIRST_S)
+    await freeze.FREEZER.settled(FREEZE_FIRST_S)
+
+    async def loaded() -> bool:
+        """load_voice's answer, from a thread that nobody waits for when Puck ends (_without_the_voice)."""
+        answer = loop.create_future()
+
+        def work() -> None:
+            it_is = False
+            try:
+                it_is = ctx.load_voice()
+            finally:
+                with contextlib.suppress(RuntimeError):   # (Puck has ended meanwhile)
+                    loop.call_soon_threadsafe(lambda: answer.done() or answer.set_result(it_is))
+        threading.Thread(target=work, name=VOICE_LOADER, daemon=True).start()
+        return await answer
+    while not await loaded():
+        log.error("voice is unavailable (%s): everything else works, and the speech models are tried again every %d s",
+                  ctx.voice_error, VOICE_RETRY_S)
         await asyncio.sleep(VOICE_RETRY_S)
-        if await loop.run_in_executor(None, ctx.load_voice):
-            log.info("speech models loaded: voice connections are accepted again")
-            await ctx.pin_lines()
-            return
+    log.info("speech models loaded: voice connections are accepted")
+    await ctx.pin_lines()
+
+
+def _without_the_voice() -> None:
+    """Puck ends, and its voice is still being loaded: nobody waits for that. A thread of asyncio's is waited for, a quarter of
+    a minute here; and a model that loads while Python ends brings it down (meaning.finish). All that had to be done is done
+    by now, and what was being written in other threads is written."""
+    if any(t.name == VOICE_LOADER for t in threading.enumerate()):
+        meaning.finish()
+        logging.shutdown()
+        os._exit(0)
+
+
+async def _voice_comes(ctx: Context) -> bool:
+    """Is the voice there, or here in a moment? Whoever comes to talk as Puck starts waits that long for it."""
+    until = time.monotonic() + VOICE_WAIT_S
+    while not getattr(ctx, "voice_ready", True):
+        if getattr(ctx, "voice_error", None) or getattr(ctx, "going_down", False) or time.monotonic() >= until:
+            return False
+        await asyncio.sleep(0.05)
+    return True
 
 
 async def _say_when_talking(ctx) -> None:
@@ -2432,6 +2525,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/local/sticks/ethernet", stick_ethernet)
     app.router.add_post("/puck/local/try", machine_try)
     app.router.add_post("/puck/local/knock", machine_knock)
+    app.router.add_post("/puck/freeze", freeze_from_device)
     app.router.add_post("/puck/ask", ask_by_text)
     app.router.add_post("/puck/debug/reset-offer", reset_offer)
     app.router.add_post("/puck/debug/snapshot", request_snapshot)
@@ -2463,6 +2557,13 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             ctx.forget_expired()
 
     async def on_startup(_app: web.Application) -> None:
+        # What was frozen before this start still is, and a machine that wasn't reached yet is told on (freeze.py)
+        freeze.FREEZER.ctx = ctx
+        try:
+            freeze.FREEZER.take_up()
+        except Exception:  # noqa: BLE001 -- never a reason not to start
+            log.exception("couldn't take up what was frozen")
+        app["stop_words"] = asyncio.create_task(asyncio.to_thread(stop_words.warm))
         write_unsaved()   # the notes that couldn't be written when they were made
         dictation.recover(keep_note)   # a lab entry the server went down in the middle of
         ctx.note_untold = bool(write_unsaved())
@@ -2547,13 +2648,28 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     async def on_shutdown(_app: web.Application) -> None:
         """Every conversation, on both listeners, ended now and properly (a lab entry being dictated is
         saved): left to aiohttp, they were waited for one listener after the other, longer than systemd
-        waits before it kills the server. What is being done on a machine is stopped meanwhile, and left safe."""
-        machines_let_go = asyncio.ensure_future(machine_panel.let_go())
+        waits before it kills the server. What is being done on a machine is stopped meanwhile, and left safe.
+
+        Whatever else stays open is ended here too: aiohttp gives each such connection its shutdown_timeout twice, so the
+        sticks alone cost six seconds of every restart. And nobody is let in again. The listener at home is closed by now,
+        but the one from away went on taking calls: a watch that had just been told "restarting" was back within a second,
+        listened, was cut off, and cost another six (2026-12-26, a fix that you had approved)."""
+        ctx.going_down = True
+        if "voice_loader" in app:   # (told to end in its first seconds, it would begin to load now)
+            app["voice_loader"].cancel()
+        for name in ("away_runner", "dash_runner"):
+            if name in app:
+                await _let_nobody_in(app[name])
+        dash.exchanges.let_go()
+        machines_let_go = asyncio.gather(machine_panel.let_go(), freeze.FREEZER.let_go(), return_exceptions=True)
         channels = list(_open_channels(ctx))
         if channels:
             await asyncio.wait([asyncio.ensure_future(ws.close(code=1001, message=b"restarting")) for ws in channels],
                                timeout=2)
         await machines_let_go
+        # Last: what a machine on a stick is told now goes out over that. What it answers isn't heard any more (aiohttp has
+        # stopped reading by now), so the stick sees to it by itself that it is left safe (its "lost" and "last").
+        await stick_hub.HUB.let_go()
 
     app.on_shutdown.append(on_shutdown)
 
@@ -2570,8 +2686,6 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
             await ctx.weather.close()
         if getattr(ctx, "papers", None) is not None:
             await ctx.papers.close()
-        if "voice_loader" in app:
-            app["voice_loader"].cancel()
         for name in ("forgetting", "keep_read", "pinning", "tending", "printer_alerts", "reminders", "entry_checks", "fix_confirmed", "talking", "papers_again"):
             if name in app:
                 app[name].cancel()
@@ -2624,7 +2738,16 @@ def build_away_app(ctx: Context) -> web.Application:
     app.router.add_get("/puck/assets.bin", assets_download)
     app.router.add_post("/puck/snapshot", snapshot_upload)  # one-time key, as on the LAN
     app.router.add_post("/puck/ask", ask_by_text)            # a Shortcut's token, as on the LAN (ask.py)
+    app.router.add_post("/puck/freeze", freeze_from_device)  # the red button on the watch, with its key (red_button.py)
     return app
+
+
+async def _let_nobody_in(runner: web.AppRunner) -> None:
+    """Puck is about to end: this listener takes no more calls, and answers none over the connections that were kept for more."""
+    for site in list(runner.sites):
+        await site.stop()
+    if runner.server is not None:
+        runner.server.pre_shutdown()
 
 
 async def start_away_listener(app: web.Application, ctx: Context) -> None:
@@ -2729,12 +2852,10 @@ def main() -> None:
     logging.getLogger("phonemizer").setLevel(logging.ERROR)
     settings = Settings.load()
     own_token(make=True)
-    ctx = Context(settings)  # loads the speech models; a failure leaves updates and config working
-    if not ctx.voice_ready:
-        log.error("voice is unavailable (%s): serving config checks and updates only, retrying the "
-                  "speech models every %d s", ctx.voice_error, VOICE_RETRY_S)
+    ctx = Context(settings, load_voice=False)   # (the speech models come once the door is open: _load_voice_until_ready)
     current_release()  # log now if the published release is incomplete
     log.info("config URL  http://%s.local:%d/xiaozhi/ota/ (this laptop, now %s; the firmware has it built in)",
              socket.gethostname(), settings.port, settings.public_host)
     log.info("voice URL   %s", settings.websocket_url)
     web.run_app(build_app(ctx), host="0.0.0.0", port=settings.port, print=None, **LISTENER)
+    atexit.register(_without_the_voice)   # (Python calls it once the threads that are waited for are done)

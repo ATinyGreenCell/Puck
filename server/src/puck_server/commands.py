@@ -2994,7 +2994,11 @@ _WHATS_NEW = re.compile(
 _HEART_RATE = re.compile(
     r"(?:(?:what'?s|what is|how'?s|how is|tell me|check|measure|read|take|give me|get)\s+)?"
     r"(?:me\s+)?my\s+(?:heart\s*rate|pulse|bpm|heartbeat)(?:\s+(?:now|right now|please|at the moment))?\s*[?.!]*"
-    r"|what'?s my heart\s*rate (?:at|right) now\s*[?.!]*", re.I)
+    r"|what'?s my heart\s*rate (?:at|right) now\s*[?.!]*"
+    # (always theirs: Puck's own draft for these took "What is a pulse?" as well, 2026-12-26)
+    r"|how\s+fast(?:'?s| is)\s+my\s+(?:heart(?:\s*rate)?|pulse)(?:\s+(?:beating|going|right now))*\s*[?.!]*"
+    r"|how\s+many\s+beats\s+(?:per|a)\s+minute\s+(?:am\s+i\s+(?:at|doing)|is\s+my\s+heart\s+(?:at|beating|doing))(?:\s+right now)?\s*[?.!]*",
+    re.I)
 _STEPS = re.compile(
     r"(?:how many steps (?:have i|did i|i'?ve)\s+(?:taken|take|done|walked|did)(?:\s+today)?"
     r"|(?:what'?s|what is|tell me|check)\s+my\s+step\s*count(?:\s+today)?"
@@ -3247,9 +3251,10 @@ def _stops_it(words: str) -> Command | None:
 def stops_no_print(cmd: Command) -> bool:
     """"Stop the print", with nothing on its way to a printer (one that prints can only be paused). To a ringing timer,
     that is the timer, which they called "print": it rang on, and the Prusa was spoken of (a review, 2026-12-22). And so
-    is "stop the NanoDrop", with nothing being done there."""
+    is "stop the NanoDrop", with nothing being done there. (A print that does run is stopped before this is asked, unless
+    the timer is called that: Session._a_stop.)"""
     from . import machines
-    return (cmd.kind, cmd.text) == ("machine_act", "cancel") and not machines._STARTS and \
+    return (cmd.kind in ("machine_freeze", "machine_kill") and cmd.text == "print") or (cmd.kind, cmd.text) == ("machine_act", "cancel") and not machines._STARTS and \
         not (cmd.label and machines.under_way(cmd.label.lower()))
 
 
@@ -3727,7 +3732,7 @@ def is_bed_clear(text: str) -> bool:
 
 # Acts that are hard to take back, or that a machine does: for these "okay" is what people say while they think, or to
 # someone else, and Puck asks once more.
-_TAKES_A_CLEAR_YES = frozenset({"machine_print_go", "machine_act", "unremember", "forget_last", "skill_approve",
+_TAKES_A_CLEAR_YES = frozenset({"machine_print_go", "machine_act", "machine_resume_go", "machine_kill_go", "unremember", "forget_last", "skill_approve",
                                 "skill_decline", "fix_undo", "fix_decline", "reminder_cancel",
                                 "culture_forget", "recipe_forget"})
 _A_MOMENT = r"(?:a|1|another|half a|a few|a couple of) (?:more )?(?:second|sec|moment|minute|min|tick)s?"
@@ -3786,6 +3791,22 @@ _ITS_OWN = {
                 rf"(?:print|start|run)(?: (?:{_THAT_ONE}|the print|printing|the printer))?|begin"),
         # ("You can go." is said to a colleague, "Okay, that's clear." to whoever has explained something)
         ("agrees", rf"(?:{_THAT_ONE}|everything)(?:'s| is| looks) {_CLEAR}|go(?! ahead| for)")),
+    # ("Let Jacques go on? Say yes if everything is clear.")
+    "machine_resume_go": (
+        ("later", rf"(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'s| is) (?:not|nearly|almost) {_CLEAR}(?: yet)?|not {_CLEAR}(?: yet)?|"
+                  r"it isn't(?: yet)?|it(?:'s| is) not(?: yet)?"),
+        ("no", rf"(?:stay|keep (?:{_THAT_ONE}|them)) (?:frozen|paused|still)|(?:leave|keep) them(?: (?:as they are|alone|be|there))?"),
+        # ("Resume the print." is one as well, if it is that print that was asked about: Freezing._says_which. It let the robot go)
+        ("act", rf"(?:(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'s| is| looks) )?{_CLEAR}|"
+                rf"(?:resume|unfreeze|unpause|continue)(?: (?:{_THAT_ONE}|them))?|carry on|"
+                rf"let (?:{_THAT_ONE}|them|him|her) go(?: on)?|go on")),
+    # ("End the print on the Prusa for good? Say yes to end it.": "Cancel it." is said to take that back, too: asked again)
+    "machine_kill_go": (
+        ("no", rf"(?:leave|keep) (?:{_THAT_ONE}|them)(?: (?:paused|frozen|as (?:it is|they are)))?|(?:don't|do not) (?:end|kill|stop|cancel) (?:{_THAT_ONE}|them)"),
+        # ("End the print." is one as well, if it is that print: Freezing._says_which. "Abort!" and "Stop the run!" never are:
+        # shouted at the other machine, they ended this one's job)
+        ("act", rf"(?:end|kill|terminate)(?: (?:{_THAT_ONE}|them))?(?: for good)?|(?:stop|cancel) (?:{_THAT_ONE}|them) for good|for good"),
+        ("doubts", rf"(?:cancel|stop)(?: (?:{_THAT_ONE}|them))?")),
     "unremember": (("either", rf"(?:forget|delete|remove|{_ERASE}) (?:about )?{_THAT_ONE}{_FOR_GOOD}"),),
     "forget_last": (("act", rf"(?:delete|remove|{_ERASE}) (?:{_THAT_ONE}|all of (?:it|that)|"
                             rf"what i said(?: (?:before|earlier|then))?){_FOR_GOOD}"),
@@ -4290,7 +4311,8 @@ def points_behind(question: str) -> str:
     return cmd.kind if cmd is not None else ""
 
 
-_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask", "machine_print")   # (one at a time, and last)
+_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask", "machine_print",
+              "machine_kill", "machine_resume")   # (one at a time, and last)
 # Of Puck itself, in a line or two. (Behind a question for the model they are the model's too: "What's EDTA? Who are
 # you?")
 _OF_ITSELF = frozenset({"about", "about_net", "about_firmware", "abilities", "health", "wifi", "memory", "noise",
@@ -4305,7 +4327,7 @@ _CAN_FOLLOW = _ONLY_TOLD | {*POINTS, "note_delete",
     "todo_add", "todo_done", "todo_remove", "reminder_set", "reminder_cancel", "reminder_move", "reminder_once",
     "entry_fix", "entry_right", "entry_later", "entry_back", "entry_checks", "usual_forget",
     "flashlight", "screen_mode", "screen_brightness", "volume", "whisper_on", "whisper_off", "whisper_back",
-    "whisper_louder", "machine_act"}
+    "whisper_louder", "machine_act", "machine_freeze"}
 # ...and of these, what asks nothing back, nor offers anything, and what asks before it does anything (behind_a_yes)
 _DONE_AT_ONCE = _CAN_FOLLOW - {"machine_act", "note_delete", "unremember", "todo_done", "todo_remove", "reminder_cancel",
                                "reminder_move"} | {"not_done"}
@@ -4436,8 +4458,8 @@ _NO_REASON = re.compile(
 _CAN_YOU = re.compile(r"\W*(?:\w+\W+){0,2}(?:can|could|would|will) you\b", re.I)
 _WANTED_FOR = _ONLY_TOLD - _OF_ITSELF | {
     "timer_cancel", "timer_extend", "timer_clock", "todo_add", "todo_ask", "todo_done", "todo_remove", "flashlight",
-    "screen_mode", "screen_brightness", "volume", "machine_act", "machine_print", "note_delete", "protocol_start",
-    "stop"}
+    "screen_mode", "screen_brightness", "volume", "machine_act", "machine_print", "machine_freeze", "machine_kill",
+    "machine_resume", "note_delete", "protocol_start", "stop"}
 
 
 # ("Cancel the gel timer, that's wrong." may be about what Puck has just done. A note is what is wrong itself.)
@@ -4500,7 +4522,7 @@ def _is_an_order(cmd: Command | None, words: str) -> bool:
         return True
     if cmd.kind in ("remember", "unremember"):
         return re.match(_POLITELY + r"(?:remember|forget) that\b", words, re.I) is not None
-    return cmd.kind == "machine_act" or cmd.kind in ("flashlight", "screen_mode", "screen_brightness", "volume") and \
+    return cmd.kind in ("machine_act", "machine_freeze", "machine_kill", "machine_resume") or cmd.kind in ("flashlight", "screen_mode", "screen_brightness", "volume") and \
         re.search(r"\b(?:flashlight|torch|blackout|brightness|screen|volume)\b", words, re.I) is not None
 
 
@@ -4911,7 +4933,8 @@ def parse_forget_last(text: str, maybe: bool = False) -> Command | None:
 
 def parse_machine(text: str) -> Command | None:
     """Asking about, or acting on, an enrolled machine (machines/): Command("machine_status"), Command("machine_all"),
-    Command("machine_act"), Command("stand_down"), Command("stand_up")."""
+    Command("machine_act"), Command("machine_freeze"), Command("machine_resume"), Command("machine_kill"),
+    Command("stand_down"), Command("stand_up")."""
     from . import machines   # (it reads its sentences with this module's helpers)
     return machines.parse(text)
 
@@ -4979,6 +5002,8 @@ def parse_fix(text: str) -> Command | None:
 _SAME_AS: list[tuple[str, str]] = []
 _SAME_AS.append(('what (?:can|do) (?:you (?:help me with|help with|help|do|handle|cover|offer|do for me|be useful for)|i (?:ask you for|use you for|get out of you|get from you|ask for))', 'what can you do'))   # learned: fix 20261225-0443-1
 _SAME_AS.append(("faster(?: please| than that)?|quicker|talk faster|speak faster|talk quicker|speak quicker|pick up the pace|pick up the speed|hurry up|hurry it up|don't drag on|stop dragging|you're dragging|you are dragging|ramp up the speed|speed up", 'talk faster'))   # learned: fix 20261225-0446-1
+_SAME_AS.append(('(?:turn|switch|flip) (?:on|up) the flashlight|(?:turn|switch|flip) the flashlight (?:on|up)|light (?:up )?the flashlight|get the flashlight going|give me a light|light up|flashlight on', 'flashlight on'))   # learned: fix 20261226-0443-1
+_SAME_AS.append(('(?:how fast is|what is|what s|give me) my(?: heart| pulse)(?: rate| beating| beat| reading)?(?: am i at)?(?: right now)?|how many beats per minute am i at', "what's my heart rate"))   # learned: fix 20261226-0830-1
 
 
 def words_of(text: str) -> str:

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -385,7 +386,46 @@ class Night(Folder):
                     "x?" * 9, "where(are)", "a{2,}"):
             self.assertTrue(_night.check_wording(bad), bad)
 
-    def drafting(self, answers: list[str]):
+    def test_a_question_about_the_world_is_not_answered_with_what_is_theirs(self):
+        """2026-12-26: "how fast is my heart beating", drafted and through every test, took "what is a pulse" too."""
+        case = _night.Case("How fast is my heart beating?", "body", "", "", "what's my heart rate", more=("how many beats per minute am i at",))
+        that = ("(?:how fast is|what is|what s|give me)(?: my| a)?(?: heart| pulse)(?: rate| beating| beat| reading)?(?: am i at)?"
+                "(?: right now)?|how many beats per minute am i at")
+        self.assertEqual(_night.check_wording(that), "", "nothing else is wrong with it")
+        self.assertIn('"how fast is a heart beating"', _night.takes_more_than_theirs(case, that))
+        self.assertIn('"how fast is heart beating"', _night.takes_more_than_theirs(case, that.replace("| a)", ")")))
+        self.assertEqual(_night.takes_more_than_theirs(case, that.replace("(?: my| a)?", " my")), "")
+        self.assertIn('"give me a pulse"', _night.takes_more_than_theirs(_night.Case("Give me my pulse!", "body", "", ""), "give me (?:my|a) pulse"))
+        # (nor when theirs was no question, or the "my" stood elsewhere: a review, the same day)
+        for said, like, wording, general in (
+                ("Check my step count for today.", "", "(?:check|what is|what's|give me|tell me)(?: my| a)? step count(?: for today)?", "what is a step count"),
+                ("How fast does my heart beat?", "", "how fast (?:is|does) (?:my|a) heart beat(?:ing)?", "how fast does a heart beat"),
+                ("Check my alarm.", "", "(?:check|tell me about)(?: my| an)? alarms?", "tell me about an alarm"),
+                ("How many beats per minute am I at?", "what's my heart rate",
+                 "how many beats per minute am i at|what(?:'s| is)(?: my)? heart rate", "what's heart rate")):
+            case = _night.Case(said, "body", "", "", like)
+            self.assertTrue(re.fullmatch(wording, commands.words_of(said), re.I), said)
+            self.assertIn(f'"{general}"', _night.takes_more_than_theirs(case, wording))
+        for said, wording in (("light up the flashlight", "light (?:up )?(?:the |a )?(?:flash)?light"),
+                              ("Check my step count for today.", "(?:check|what is|what's|give me|tell me) (?:my|today's) step count(?: for today)?"),
+                              ("Put gloves on my to-do list.", "put gloves on (?:my |the |a )?to do list"),
+                              ("How much time is left on my timer?", "how much time is left on (?:my|the|a) timer")):
+            case = _night.Case(said, "", "", "")
+            self.assertTrue(re.fullmatch(wording, commands.words_of(said), re.I), said)
+            self.assertEqual(_night.takes_more_than_theirs(case, wording), "", said)
+
+    def test_nor_by_anything_that_it_has_learned_so_far(self):
+        for wording, like in commands._SAME_AS:   # (one that was drafted before Puck looked for this was approved, and in)
+            self.assertEqual(_night.takes_more_than_theirs(_night.Case(like, "", "", "", like), wording), "")
+
+    def test_and_a_wording_that_would_goes_back_with_why(self):
+        case = _night.Case("How quick is my ticker going?", "body", "2026-12-26", "01:12", "what's my heart rate")
+        mine = "how quick is my ticker(?: going| beating)?"
+        fix, asked, _ = self.drafting(["ADD: (?:how quick is|what is)(?: my| a)? ticker(?: going)?", f"ADD: {mine}"], case)
+        self.assertIn('It takes "how quick is a ticker going" as well', asked[1])
+        self.assertEqual((fix.alternative, len(asked)), (mine, 2))
+
+    def drafting(self, answers: list[str], case=None):
         real = Path(self.tmp.name) / "real"
         shutil.copytree(SERVER / "src", real / "src")
         shutil.copytree(SERVER / "tests", real / "tests")
@@ -396,7 +436,7 @@ class Night(Folder):
             return answers[min(len(asked), len(answers)) - 1]
         work = Path(self.tmp.name) / "work"
         work.mkdir()
-        fix = _night.draft(self.case(), real, work, types.SimpleNamespace(tiiny_model="stand-in"), ask)
+        fix = _night.draft(case or self.case(), real, work, types.SimpleNamespace(tiiny_model="stand-in"), ask)
         return fix, asked, real
 
     def test_a_good_answer_is_kept_waiting_as_one_written_line(self):

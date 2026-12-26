@@ -46,6 +46,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from http.client import HTTPException
@@ -96,6 +97,7 @@ ADD: <the regular expression, on one line, without quotes>"""
 
 # Never taught by a wording: what is deleted, shared, printed or let into Puck's code by it, and what is said in their own words.
 NOT_TAUGHT = frozenset({"forget", "forget_last", "fix_approve", "skill_approve", "machine_print", "machine_print_go", "stand_up", "voiceprint_only",
+                        "machine_resume", "machine_resume_go", "machine_kill", "machine_kill_go",
                         "bug_none", "bug_should", "meant_offer", "not_done"}) | commands._IN_THEIR_WORDS
 
 _CASE = re.compile(r'^    \((".*")\s*,\s*"([a-z_]+)"\),\s+# (\d\d:\d\d)(?:, as (".*"))?\s*$')
@@ -437,6 +439,33 @@ def check_wording(wording: str, pattern: str = "") -> str:
     return ""
 
 
+def takes_more_than_theirs(case: Case, wording: str) -> str:
+    """'' when a wording for something of theirs takes it as theirs alone. The one for "how fast is my heart beating" had the
+    "my" as optional, or an "a" in its place: "What is a pulse?" was answered with their own heart rate. Every test had passed,
+    and the watch, where it was approved, shows only the sentence (2026-12-26). ("Put it on a to-do list" is no such question.)"""
+    for said in map(commands.words_of, (case.heard, *case.more, case.like)):
+        general = next((g for g in _about_the_world(said) if re.fullmatch(wording, g, re.I)), "")
+        if general:
+            return (f"It takes {json.dumps(general, ensure_ascii=False)} as well, a question about the world, and would answer "
+                    "it with what is theirs. Keep the \"my\" in every alternative.")
+    return ""
+
+
+def _about_the_world(said: str) -> Iterator[str]:
+    """The questions about the world nearest to a sentence about something of theirs. For "how fast is my heart beating": how fast
+    is a heart beating, what is a heart. Also when theirs was no question: the wording for "check my step count" had "check" and
+    "what is" side by side, so it took "what is a step count" (a review, the same day)."""
+    for instead in (r"\1 a", r"\1 an", r"\1"):
+        if (general := re.sub(r"\b(is|are|was|were|s|me|do|does|did) my\b", instead, said, flags=re.I)) != said:
+            yield general
+    for my in re.finditer(r"\bmy\b", said, re.I):
+        words = said[my.end():].split()[:5]
+        for n in range(1, len(words) + 1):
+            for asked in ("what is", "what's", "what s", "what are", "tell me about", "explain"):
+                for a in ("a ", "an ", ""):
+                    yield f"{asked} {a}{' '.join(words[:n])}"
+
+
 def _env(tree: Path) -> dict[str, str]:
     data = tree / "data"
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
@@ -601,7 +630,7 @@ def _drafted(fix_id: str, case: Case, root: Path, work: Path, settings, ask, thi
             pattern, wording, said_wrong = read_same(answer) if same else read_answer(answer, names)
         seconds = time.monotonic() - started
         answers.append(answer)
-        said_wrong = said_wrong or check_wording(wording, pattern)
+        said_wrong = said_wrong or check_wording(wording, pattern) or takes_more_than_theirs(case, wording)
         if said_wrong:
             log.info("a case: the model's answer can't be used (%s)", said_wrong[:80])
             continue

@@ -1014,9 +1014,10 @@ class TheNotebookCannotBeWritten(Entry):
         await self.one_that_ended_by_itself()
         await self.tap(quiet_s=0)
         await self.say("What time is it?")
-        self.assertNotIn("notebook", " ".join(self.spoken()))
         await asyncio.sleep(0.8)
-        self.assertEqual(" ".join(self.spoken()[-2:]), session_mod.UNSAVED)
+        said = self.spoken()
+        self.assertTrue(said[0].startswith("It's "), said)
+        self.assertEqual(" ".join(said[1:]), session_mod.UNSAVED)
 
     async def test_talked_over_it_is_said_again_at_the_next_tap(self):
         await self.one_that_ended_by_itself()

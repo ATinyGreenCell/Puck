@@ -1060,6 +1060,17 @@ class Conversations(Dash):
             self.assertIn('event: ended\ndata: {"signed_out": true}', said)
             self.assertNotIn("Rivera", said)
 
+    async def test_a_live_stream_ends_with_puck_and_its_page_comes_back(self):
+        """Nobody ended it as Puck restarted, and Puck waited six seconds for it (2026-12-26). An "ended" event would tell the
+        page to stay away."""
+        self.write_day()
+        r = await self.client.get("/api/v1/conversations/live", headers=self.agent())
+        while not (await asyncio.wait_for(r.content.readline(), 5)).startswith(b"event: ready"):
+            pass
+        dash.exchanges.let_go()
+        self.assertNotIn(b"event: ended", await asyncio.wait_for(r.content.read(), 5))   # (to its end)
+        self.assertFalse(dash.exchanges._open)
+
     async def test_a_page_that_made_its_stream_again_is_sent_the_whole_day(self):
         """An answer that isn't the stream ends an EventSource for good (tailscale serve's 502 while Puck restarts): the
         page stayed "reconnecting" and never showed what was heard meanwhile (the audit, 2026-12-21, in a browser). It

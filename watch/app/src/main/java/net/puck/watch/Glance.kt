@@ -109,6 +109,7 @@ class PuckTile : TileService() {
         val face = TileFace.layout(packageName, screen.screenWidthDp.toFloat(), screen.screenHeightDp.toFloat(),
             Timers(this).all(), wrist, System.currentTimeMillis(), red, TileFace.lively(renderer.major, renderer.minor),
             TileFace.ticking(renderer.major, renderer.minor, android.os.Build.VERSION.SDK_INT),
+            RedButton.has(getSharedPreferences("puck", Context.MODE_PRIVATE)),
             TileFace.endsAt(android.text.format.DateFormat.is24HourFormat(this)))
         val tile = TileBuilders.Tile.Builder()
             .setResourcesVersion(TileFace.version(red))
@@ -139,6 +140,7 @@ class PuckTile : TileService() {
 object TileFace {
     const val PUCK = "puck"
     const val PUCK_SHUT = "puck-shut"
+    const val FREEZE = "freeze"
     /** Puck a little smaller than in the app: room for a timer above and the wrist below. */
     const val SCALE = 0.74f
     const val LIFT = 0f
@@ -153,19 +155,22 @@ object TileFace {
 
     /** The pictures for each mode under a version of their own: a change of mode is a change of version, and the
      *  renderer asks for them again. A change to the pictures themselves needs a new number. */
-    fun version(red: Boolean) = if (red) "puck-2-red" else "puck-2"
+    fun version(red: Boolean) = if (red) "puck-3-red" else "puck-3"
 
     private val made = HashMap<String, ByteArray>()
 
     fun resources(version: String, size: Int): ResourceBuilders.Resources {
         val red = version.endsWith("-red")
         val out = ResourceBuilders.Resources.Builder().setVersion(version)
-        for ((id, shut) in listOf(PUCK to false, PUCK_SHUT to true)) {
-            val png = synchronized(made) { made.getOrPut("$size $red $shut") { Portrait.png(size, SCALE, LIFT, red, shut) } }
+        fun add(id: String, px: Int, make: () -> ByteArray) {
+            val png = synchronized(made) { made.getOrPut("$px $red $id", make) }
             out.addIdToImageMapping(id, ResourceBuilders.ImageResource.Builder().setInlineResource(
-                ResourceBuilders.InlineImageResource.Builder().setData(png).setWidthPx(size).setHeightPx(size)
+                ResourceBuilders.InlineImageResource.Builder().setData(png).setWidthPx(px).setHeightPx(px)
                     .setFormat(ResourceBuilders.IMAGE_FORMAT_UNDEFINED).build()).build())
         }
+        for ((id, shut) in listOf(PUCK to false, PUCK_SHUT to true)) add(id, size) { Portrait.png(size, SCALE, LIFT, red, shut) }
+        val spot = (size * RedSpot.SIZE / 240f).roundToInt()
+        add(FREEZE, spot) { RedSpot.png(spot, red) }
         return out.build()
     }
 
@@ -196,16 +201,18 @@ object TileFace {
      */
     fun scale(widthDp: Float) = (widthDp / 240f).coerceIn(0.8f, 1.2f)
 
-    /** [ticking]: see ticking(); without it, [endsAt] says when the timer ends ("pcr at 14:32"), which can't go stale. */
+    /** [ticking]: see ticking(); without it, [endsAt] says when the timer ends ("pcr at 14:32"), which can't go stale.
+     *  [freeze]: there are machines that Puck can stop, and the red button is on it (RedSpot). */
     fun layout(app: String, widthDp: Float, heightDp: Float, timers: List<Timers.Timer>, wrist: Wrist, now: Long,
-               red: Boolean, lively: Boolean = true, ticking: Boolean = true,
+               red: Boolean, lively: Boolean = true, ticking: Boolean = true, freeze: Boolean = false,
                endsAt: (Long) -> String = { "%tR".format(it) }): LayoutElementBuilders.LayoutElement {
         fun c(argb: Int) = if (red) Device.redOnly(argb) else argb
         val k = scale(widthDp)
-        val talk = ModifiersBuilders.Clickable.Builder().setId("talk").setOnClick(
+        fun opens(what: String) = ModifiersBuilders.Clickable.Builder().setId(what).setOnClick(
             ActionBuilders.LaunchAction.Builder().setAndroidActivity(
                 ActionBuilders.AndroidActivity.Builder().setPackageName(app).setClassName(MainActivity::class.java.name)
-                    .addKeyToExtraMapping(MainActivity.EXTRA_TALK, ActionBuilders.booleanExtra(true)).build()).build()).build()
+                    .addKeyToExtraMapping(what, ActionBuilders.booleanExtra(true)).build()).build()).build()
+        val talk = opens(MainActivity.EXTRA_TALK)
         val face = LayoutElementBuilders.Box.Builder().setWidth(expand()).setHeight(expand())
             .setModifiers(ModifiersBuilders.Modifiers.Builder()
                 .setClickable(talk)
@@ -230,7 +237,26 @@ object TileFace {
                 .setModifiers(ModifiersBuilders.Modifiers.Builder().setPadding(ModifiersBuilders.Padding.Builder().setBottom(dp(25f * k)).build()).build())
                 .addContent(wristLine(wrist, c(NUMBER), c(UNIT), k)).build())
         }
+        if (freeze) face.addContent(spot(opens(MainActivity.EXTRA_FREEZE), k))
         return face.build()
+    }
+
+    /** The red button, where it is in the app too: over all the rest, and what is under it isn't tapped with it. */
+    private fun spot(press: ModifiersBuilders.Clickable, k: Float): LayoutElementBuilders.LayoutElement {
+        val touch = RedSpot.touch(k)
+        val button = LayoutElementBuilders.Box.Builder().setWidth(dp(touch)).setHeight(dp(touch))
+            .setModifiers(ModifiersBuilders.Modifiers.Builder().setClickable(press)
+                .setSemantics(ModifiersBuilders.Semantics.Builder().setContentDescription("Freeze the machines")
+                    .setRole(ModifiersBuilders.SEMANTICS_ROLE_BUTTON).build())
+                .setBackground(ModifiersBuilders.Background.Builder().setColor(argb(0x00000000))
+                    .setCorner(ModifiersBuilders.Corner.Builder().setRadius(dp(touch / 2)).build()).build())
+                .build())
+            .addContent(picture(FREEZE, RedSpot.SIZE * k, RedSpot.SIZE * k)).build()
+        // In the middle of what is left of the screen: that far right of its own middle, and that far down.
+        return LayoutElementBuilders.Box.Builder().setWidth(expand()).setHeight(expand())
+            .setModifiers(ModifiersBuilders.Modifiers.Builder().setPadding(ModifiersBuilders.Padding.Builder()
+                .setStart(dp(2 * RedSpot.RIGHT * k)).setTop(dp(2 * RedSpot.DOWN * k)).build()).build())
+            .addContent(button).build()
     }
 
     /**

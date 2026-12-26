@@ -12,9 +12,10 @@ What it may change: the notebook (each change keeps the version it replaced: not
 to-do list, the settings that may be tuned (config.TUNABLES, kept in data/settings.json), Puck's personality and
 voice (and, in its Voice tab, the voice tuner -- voice.py), whether it only answers you, and whether it stands down
 from your machines. And it may ask of a machine with a tab of its own what its panel offers (panels.py): a NanoDrop's
-blanks and measurements, since 2026-12-23. What it never does: approve a fix to Puck's code (only the watch's screen
-does, signed with its key), start a print or a robot's run (a print starts by voice, after "Is the bed clear?"), or ask
-the box's model or NPU for anything -- that is Puck's voice's, which comes first.
+blanks and measurements, since 2026-12-23. On every page is the emergency stop (red_button.py, since 2026-12-25): it
+freezes what your machines are doing, lets go on what it froze, and ends it for good. What it never does: approve a fix to
+Puck's code (only the watch's screen does, signed with its key), start a print or a robot's run (a print starts by voice,
+after "Is the bed clear?"), or ask the box's model or NPU for anything -- that is Puck's voice's, which comes first.
 """
 
 import asyncio
@@ -33,6 +34,7 @@ from aiohttp import web
 
 from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, todo, usual, wishes
 from .. import forget as forget_mod
+from .. import red_button
 from ..brain import text_of
 from ..machines.kinds import kind_of
 from . import auth, look
@@ -440,7 +442,7 @@ def _counts() -> dict:
             out[name] = count()
         except Exception:  # noqa: BLE001 -- a count that can't be had is left out, not made up
             out[name] = None
-    out["standing_down"] = machines.standing_down()
+    out["standing_down"], out["frozen"] = machines.standing_down(), machines.frozen()
     return out
 
 
@@ -1080,7 +1082,7 @@ async def machines_list(request, who):
     from ..machines import prints, sticks
     found = await asyncio.to_thread(machines.read)
     kept, now = await asyncio.to_thread(prints.kept), sticks.status()
-    return {"machines": [_machine(m) for m in found], "standing_down": machines.standing_down(),
+    return {"machines": [_machine(m) for m in found], "standing_down": machines.standing_down(), "frozen": machines.frozen(),
             "sticks": [{"stick": s["stick"], "fw": s["fw"], "since": s["since"], "devices": s["devices"],
                         "on_it": sticks.on_it(s, found), "ethernet": sticks.wire_said(s["wire"]) if s["wire"] else ""}
                        for s in now],
@@ -1123,6 +1125,55 @@ async def machines_stand_down(request, who):
     log.warning("dashboard: Puck %s from the machines", "stands down" if on else "stands up again")
     request.app["dash_readings"].pop("kept", None)
     return {"standing_down": machines.standing_down()}
+
+
+# ---- the emergency stop ----
+
+async def _red(request: web.Request, asked: dict) -> dict:
+    """What the red button asks (red_button.py), for whoever is signed in here: their owner."""
+    try:
+        told = await red_button.carried_out(asked, "the dashboard", "the dashboard", own=True)
+    except red_button.Refused as e:
+        raise Refused(e.status, e.words) from None
+    if asked["do"] != "look":
+        request.app["dash_readings"].pop("kept", None)
+    return told
+
+
+@route("GET", "/api/v1/machines/freeze", "The emergency stop, as it stands: what is frozen, how each of those machines is "
+                                         "(asked of it now), and the ticket that resume, kill and release want. ?seen=N, the "
+                                         "n of your last look: waits for news, a second at most.")
+async def freeze_look(request, who):
+    seen = request.query.get("seen", "")
+    return await _red(request, {"do": "look", **({"seen": int(seen)} if re.fullmatch(r"[0-9]{1,12}", seen) else {})})
+
+
+@route("POST", "/api/v1/machines/freeze", "THE EMERGENCY STOP: every machine that can stands still, now, and Puck does nothing "
+                                          "on any until it is let go. {machines: [ids]} for some of them only; {press: any "
+                                          "text} may be sent again and counts once.", writes=True)
+async def freeze_now(request, who):
+    try:
+        body = await _body(request)
+    except Refused:   # (in doubt, everything)
+        body = {}
+    return await _red(request, {**body, "do": "freeze"})
+
+
+@route("POST", "/api/v1/machines/resume", "Let go on what the freeze paused, and nothing else: {ticket} from a look a few "
+                                          "seconds ago at most, {machines: [ids]} for some of them only. Things MOVE.", writes=True)
+async def freeze_resume(request, who):
+    return await _red(request, {**await _body(request), "do": "resume"})
+
+
+@route("POST", "/api/v1/machines/kill", "End what they are doing FOR GOOD, prints and runs: {ticket}, {machines: [ids]}. An "
+                                        "OT-2 homes itself after that.", writes=True)
+async def freeze_kill(request, who):
+    return await _red(request, {**await _body(request), "do": "kill"})
+
+
+@route("POST", "/api/v1/machines/release", "Puck may act on them again, and what stands stays standing: {ticket}.", writes=True)
+async def freeze_release(request, who):
+    return await _red(request, {**await _body(request), "do": "release"})
 
 
 # ---- Puck's own lists ----

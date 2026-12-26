@@ -10,5 +10,8 @@ public class ConnectivityManager {
     public void unregisterNetworkCallback(NetworkCallback cb) { if (!held.remove(cb)) throw new IllegalArgumentException("not registered"); World.wifiHeld = held.size(); World.say("Wi-Fi let go"); }
     /** The network the watch is on by itself (no request): what the printer alerts' background check goes over. Null: none (airplane mode). */
     public Network getActiveNetwork() { return World.online ? new Network() : null; }
-    public LinkProperties getLinkProperties(Network n) { return World.link; } public NetworkCapabilities getNetworkCapabilities(Network n) { return null; } public Network[] getAllNetworks() { return new Network[0]; }
+    public LinkProperties getLinkProperties(Network n) { return World.link; } /** (Of the phone's link; of a Wi-Fi nothing is said, as before there was a link here.) */
+    public NetworkCapabilities getNetworkCapabilities(Network n) { return n == phone ? new NetworkCapabilities(NetworkCapabilities.TRANSPORT_BLUETOOTH, World.phoneOnline) : null; }
+    public Network[] getAllNetworks() { return World.phone ? new Network[] { phone } : new Network[0]; }
+    private final Network phone = new Network();
 }

@@ -97,6 +97,10 @@ class MainActivity : ComponentActivity() {
         // KeyguardManager: asked from the conversation's own thread, and nothing of this screen held by it.)
         val keyguard = applicationContext.getSystemService(android.app.KeyguardManager::class.java)
         client.lockedNow = { keyguard?.isKeyguardLocked == true }
+        // Not when Android only makes this screen again, or shows it from the recent apps: the old intent still says what
+        // it was first opened for.
+        val fresh = savedInstanceState == null && intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        val freezes = fresh && freezeIfAsked(intent)   // (before anything else: no other line here is as urgent)
         lifecycle.addObserver(androidx.wear.ambient.AmbientLifecycleObserver(this, ambientCallback))
         ContextCompat.registerReceiver(this, finish, android.content.IntentFilter(PuckService.ACTION_FINISH),
             ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -121,11 +125,10 @@ class MainActivity : ComponentActivity() {
                 add(Manifest.permission.BODY_SENSORS)
             }
         }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        // Not when Android only makes this screen again, or shows it from the recent apps: the old intent still says
-        // "talk", and the microphone came on by itself. With something still to allow, after that (its question
-        // covers the screen, which counts as leaving). A printer alert, at once (opening()).
-        val fresh = savedInstanceState == null && intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
-        val opening = opening(wanted = wanted.isNotEmpty(), alert = fresh && intent.getIntArrayExtra(EXTRA_ALERT) != null)
+        // Only when [fresh]: the old intent said "talk", and the microphone came on by itself. With something still to
+        // allow, after that (its question covers the screen, which counts as leaving). A printer alert, at once
+        // (opening()), and nothing asked over the red button's face.
+        val opening = opening(wanted = wanted.isNotEmpty(), alert = freezes || fresh && intent.getIntArrayExtra(EXTRA_ALERT) != null)
         if (fresh) {
             if (opening.now) talkIfAsked(intent) else talkOnceAllowed = intent.getBooleanExtra(EXTRA_TALK, false)
         }
@@ -140,9 +143,11 @@ class MainActivity : ComponentActivity() {
                 val blackout by client.device.blackout.collectAsState()
                 val dark by client.device.dark.collectAsState()
                 val gauge by client.gauges.gauge.collectAsState()
-                // Over the lock screen: an instrument (it may be off the wrist, and locked: a tap then only closes it), and a
-                // printer alert's own conversation until it ends, then the lock screen at once (OverLock).
-                LaunchedEffect(gauge != null, phase) {
+                val red by client.red.state.collectAsState()
+                // Over the lock screen: an instrument (it may be off the wrist, and locked: a tap then only closes it), a
+                // printer alert's own conversation until it ends, then the lock screen at once (OverLock), and the red
+                // button's face until it is put away.
+                LaunchedEffect(gauge != null, phase, red.open) {
                     overLock.moved(phase)
                     showOverLock()
                 }
@@ -151,11 +156,11 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(overLockOn.value) {
                     while (overLockOn.value) {
                         delay(500)
-                        onlyTheAlert.value = overLock.only(locked())
+                        onlyTheAlert.value = overLock.only(locked(), client.red.state.value.open)
                     }
                 }
-                LaunchedEffect(phase, torch, gauge != null) {
-                    if ((phase == Phase.Idle || phase == Phase.Error) && torch.isEmpty() && gauge == null) {
+                LaunchedEffect(phase, torch, gauge != null, red.busy) {
+                    if ((phase == Phase.Idle || phase == Phase.Error) && torch.isEmpty() && gauge == null && !red.busy) {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -179,7 +184,17 @@ class MainActivity : ComponentActivity() {
     // Opened from the tile or the complication: already listening, as a tap on the orb would.
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
-        talkIfAsked(intent)
+        if (!freezeIfAsked(intent)) talkIfAsked(intent)
+    }
+
+    /** The red button on the tile, or on a timer's alert: pressed there, so it is done, and what became of it is up, over the
+     *  lock screen too. */
+    private fun freezeIfAsked(intent: android.content.Intent?): Boolean {
+        if (intent?.getBooleanExtra(EXTRA_FREEZE, false) != true) return false
+        intent.removeExtra(EXTRA_FREEZE)
+        client.freeze(intent.getStringExtra(EXTRA_PRESS).orEmpty())
+        showOverLock()
+        return true
     }
 
     private fun talkIfAsked(intent: android.content.Intent?) {
@@ -212,17 +227,24 @@ class MainActivity : ComponentActivity() {
     private val onlyTheAlert = androidx.compose.runtime.mutableStateOf(false)
 
     private fun showOverLock() {
-        overLockOn.value = overLock.on
-        onlyTheAlert.value = overLock.only(locked())
-        setShowWhenLocked(overLock.on || client.gauges.gauge.value != null)
+        val red = client.red.state.value.open
+        overLockOn.value = overLock.on || red
+        onlyTheAlert.value = overLock.only(locked(), red)
+        setShowWhenLocked(overLock.on || red || client.gauges.gauge.value != null)
         setTurnScreenOn(overLock.on)
     }
 
     companion object {
         const val EXTRA_TALK = "talk"
+        const val EXTRA_FREEZE = "freeze"
+        const val EXTRA_PRESS = "press"    // ...that has been sent already, by this number (AlarmActivity)
         const val EXTRA_ALERT = "alert"
         /** Puck's screen is in front (a printer alert goes straight to it: PrinterAlert). */
         fun inFront() = front != null
+        /** ...and it is this one's: another, made since Puck was closed, knows nothing of what became of that one's press. */
+        fun shows(client: PuckClient) = front === client
+        /** The red button's face is up on it: no timer's alert goes over that (TimerReceiver). */
+        fun red() = front?.red?.state?.value?.open == true
         @Volatile private var front: PuckClient? = null
 
         /** Puck is on the screen, in the middle of a conversation. */
@@ -298,8 +320,8 @@ internal class OverLock {
 
     /** What the screen shows of Puck: only the alert's own conversation while it is on and the watch is [locked]. On an
      *  unlocked watch, the screen as ever: an alert in the middle of a protocol hid it, its flicks too, until that
-     *  exchange was over (the decision, 2026-12-21). */
-    fun only(locked: Boolean) = on && locked
+     *  exchange was over (the decision, 2026-12-21). With the red button's face up ([red]) it is as little as that. */
+    fun only(locked: Boolean, red: Boolean = false) = (on || red) && locked
 
     companion object {
         fun live(phase: Phase) = phase != Phase.Idle && phase != Phase.Error

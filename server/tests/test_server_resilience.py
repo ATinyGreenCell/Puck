@@ -4,10 +4,19 @@ that fails to load leaves the OTA routes up, and only PUCK_BRAIN=claude spends A
 
 import asyncio
 import json
+import os
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from puck_server import app as app_mod
 
@@ -121,8 +130,10 @@ class SpeechModelsFailing(quick.Case):
             body = {"application": {"version": "2.6.0", "elf_sha256": "a" * 64}, "board": {"type": "puck-os"}}
             resp = await client.post("/xiaozhi/ota/", json=body, headers={"Device-Id": PUCK})
             self.assertEqual(resp.status, 200, "the config check (and so a fix over Wi-Fi) still works")
+            began = time.monotonic()
             resp = await client.get("/xiaozhi/v1/", headers={"Authorization": "Bearer t"})
             self.assertEqual(resp.status, 503, "voice is refused cleanly, not a crash mid-session")
+            self.assertLess(time.monotonic() - began, 1, "at once: only a voice on its way is waited for")
             self.broken = False  # e.g. the model file is back: the retry loop picks it up
             app_mod.VOICE_RETRY_S = 0
             await asyncio.wait_for(app_mod._load_voice_until_ready(ctx), 5)
@@ -132,6 +143,132 @@ class SpeechModelsFailing(quick.Case):
             await client.close()
             ctx.stt_pool.shutdown()
             ctx.tts_pool.shutdown()
+
+    async def test_the_door_is_open_before_the_voice_is_there(self):
+        """Puck took no call before its voice was loaded, a quarter of a minute after it had begun: not a Freeze either."""
+        from aiohttp.test_utils import TestClient, TestServer
+        self.broken, there, make = False, threading.Event(), app_mod.make_stt
+        app_mod.make_stt = lambda model: make(model) if there.wait(20) else None
+        self.addCleanup(there.set)
+        ctx = app_mod.Context(self.settings, load_voice=False)
+        self.addCleanup(ctx.stt_pool.shutdown)
+        self.addCleanup(ctx.tts_pool.shutdown)
+        client = TestClient(TestServer(app_mod.build_app(ctx, warm_up=False)))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        loading = asyncio.create_task(app_mod._load_voice_until_ready(ctx))
+        resp = await client.post("/puck/freeze", json={"do": "look"}, headers={"Device-Id": PUCK})
+        self.assertEqual(resp.status, 200, "the red button waits for nothing")
+        with mock.patch.object(app_mod, "VOICE_WAIT_S", 0.1):
+            resp = await client.get("/xiaozhi/v1/", headers={"Authorization": "Bearer t"})
+            self.assertEqual(resp.status, 503, "it isn't here in a moment")
+        talk = asyncio.create_task(client.ws_connect("/xiaozhi/v1/", headers={"Authorization": "Bearer t"}))
+        await asyncio.sleep(0.2)
+        self.assertFalse(talk.done(), "whoever comes to talk waits for it, not long")
+        there.set()
+        ws = await asyncio.wait_for(talk, 5)
+        self.assertTrue(ctx.voice_ready)
+        await ws.close()
+        await asyncio.wait_for(loading, 5)
+
+    async def test_no_other_voice_before_it_has_made_sure_of_its_own(self):
+        """The loading thread still spoke when another voice could be chosen: two at once in the one synthesizer, which kept
+        the wrong pitch until the next restart, or lost the NPU (a review, 2026-12-26)."""
+        self.broken, seen, mute = False, [], [True]
+        ctx = app_mod.Context(self.settings, load_voice=False)
+        self.addCleanup(ctx.stt_pool.shutdown)
+        self.addCleanup(ctx.tts_pool.shutdown)
+
+        def says(text):
+            seen.append(ctx.voices)
+            if mute:
+                raise RuntimeError("no sound")
+            return b"pcm"
+        app_mod.TextToSpeech = lambda voice, speed: types.SimpleNamespace(synthesize=says, use=lambda voice: seen.append(ctx.voices))
+        with self.assertLogs("puck", "ERROR"):
+            self.assertFalse(ctx.load_voice())
+        for changes in (ctx.set_voice("tars"), ctx.set_voice_speed(percent=120)):
+            with self.assertRaisesRegex(RuntimeError, "isn't loaded"):   # (nor between two tries)
+                await changes
+        mute.clear()
+        self.assertTrue(ctx.load_voice())
+        self.assertEqual(seen, [None] * 4)
+        self.assertTrue(ctx.voices.names())
+
+    def test_told_to_end_while_its_voice_is_loaded_it_ends(self):
+        """The whole of Puck, in a process of its own. It waited for the speech models before it was gone: 40 s on a busy
+        computer, and a stop button that nobody answered meanwhile."""
+        ports = []
+        for _ in range(3):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+        with tempfile.TemporaryDirectory() as own:
+            env = {**os.environ, "PYTHONPATH": str(Path(app_mod.__file__).parents[1]), "HOME": own, "PUCK_DATA_DIR": f"{own}/data",
+                   "PUCK_NOTEBOOK_DIR": f"{own}/notebook", "PUCK_MACHINES": f"{own}/machines.json", "PUCK_FIXES": f"{own}/fixes",
+                   "PUCK_ANNOUNCE": "off", "PUCK_LOOKUPS": "off", "PUCK_MODEL_URL": "http://127.0.0.1:9", "PUCK_PUBLIC_HOST": "127.0.0.1",
+                   **dict(zip(("PUCK_PORT", "PUCK_AWAY_PORT", "PUCK_DASH_PORT"), map(str, ports)))}
+            # (It goes when this test does, however that ends: one that was cut off left its Puck running for an hour.)
+            p = subprocess.Popen([sys.executable, "-c", "import os, threading, time; from puck_server import app; app.CALLS_FIRST_S = 0; "
+                                  "threading.Thread(target=lambda: os.read(0, 1) or os._exit(3), daemon=True).start(); "
+                                  "app.Context.load_voice = lambda self: print('loading', flush=True) or time.sleep(100); app.main()"],
+                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(p.stdout.close)
+            self.addCleanup(p.stdin.close)
+            self.addCleanup(p.kill)
+            said = []
+            while (line := p.stdout.readline()) and line != "loading\n":
+                said.append(line)
+            self.assertTrue(line, said)
+            look = urllib.request.Request(f"http://127.0.0.1:{ports[0]}/puck/freeze", json.dumps({"do": "look"}).encode(),
+                                          {"Content-Type": "application/json", "Device-Id": PUCK})
+            for _ in range(200):   # (the door opens a moment later)
+                try:
+                    with urllib.request.urlopen(look, timeout=20) as answer:
+                        self.assertEqual(answer.status, 200)
+                    break
+                except OSError:
+                    quick.real_sleep(0.1)
+            else:
+                self.fail("the red button isn't answered while its voice is loaded")
+            p.send_signal(signal.SIGTERM)
+            self.assertEqual(p.wait(30), 0)
+
+    async def test_whatever_goes_wrong_as_it_is_loaded_it_is_tried_again(self):
+        ctx = types.SimpleNamespace(load_voice=mock.Mock(side_effect=[SystemExit("a model's own idea"), True]), voice_error=None,
+                                    pin_lines=mock.AsyncMock())
+        with mock.patch.object(app_mod, "VOICE_RETRY_S", 0), self.assertLogs("puck", "ERROR"):
+            await asyncio.wait_for(app_mod._load_voice_until_ready(ctx), 10)
+        ctx.pin_lines.assert_awaited_once()
+
+    def test_nor_is_it_brought_down_by_the_voice_as_it_ends(self):
+        """A model that is being loaded while Python ends brings it down (meaning.finish): Puck goes before that."""
+        with mock.patch.object(app_mod.os, "_exit") as gone, mock.patch.object(app_mod.logging, "shutdown"), \
+                mock.patch.object(app_mod.meaning, "finish") as finished:
+            app_mod._without_the_voice()
+            gone.assert_not_called()   # (its voice is there: it ends as anything does)
+            there = threading.Event()
+            t = threading.Thread(target=there.wait, args=(20,), name=app_mod.VOICE_LOADER, daemon=True)
+            t.start()
+            app_mod._without_the_voice()
+            there.set()
+            t.join()
+        finished.assert_called_once()
+        gone.assert_called_once_with(0)
+
+    async def test_what_was_being_stopped_comes_before_the_voice(self):
+        """One of the models holds the whole of Puck up for two seconds as it is loaded: a press that was waiting for Puck to
+        come back is taken before that, and seen through."""
+        done, began = [], time.monotonic()
+
+        async def settled(within_s):
+            done.append(time.monotonic() - began >= 1)   # (a watch asks every 0.6 s, once the door is open: 0.4)
+            await asyncio.sleep(within_s)
+            done.append("stopped")
+        ctx = types.SimpleNamespace(load_voice=lambda: done.append("voice") or True, pin_lines=mock.AsyncMock())
+        with mock.patch.object(app_mod.freeze.FREEZER, "settled", settled):
+            await app_mod._load_voice_until_ready(ctx)
+        self.assertEqual(done, [True, "stopped", "voice"])
 
 
 if __name__ == "__main__":

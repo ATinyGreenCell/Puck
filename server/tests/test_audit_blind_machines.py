@@ -289,7 +289,7 @@ class WhatWasSentAndWhatWasDone(Lab):
         self.prusa.start("rack.gcode")
         self.prusa.lose_answer_to = "pause"
         self.assertEqual((await self.say("Pause the Prusa."))[-1],
-                         "Paused. Resume it on the printer, or with prusalink resume.")
+                         "Paused. Say resume when you want it to go on.")
 
         def unseen(m, secret, for_s, until=()):
             return after
@@ -578,7 +578,7 @@ class SaidToBeDoing(OnAWatch):
             await self.watch.until(lambda: self.watch._act is not None and self.watch._act.begun.is_set())
             await self.watch.tap()
             took.set()
-            await self.watch.until("Paused. Resume it on the printer")
+            await self.watch.until("Paused. Say resume")
         self.assertEqual(self.prusa.pauses, 1)
 
     async def test_a_pause_nobody_can_say_was_made_is_told_after_a_tap_too(self):
@@ -818,15 +818,14 @@ class OnItsWayToThePrinter(OnAWatch):
         self.assertEqual(self.prusa.printed, ["p4_case.gcode"])
         self.assertLess(self.prusa.took, 7_000_000)
 
-    async def test_a_print_that_runs_can_only_be_paused_and_puck_says_so(self):
-        """"Stop the print" went to the model, which said it had."""
+    async def test_a_print_that_runs_is_paused_and_only_ended_after_a_yes(self):
+        """"Stop the print" went to the model, which said it had. (Then "I can only pause a print, not stop it."; since
+        2026-12-25 it is the emergency stop, freeze.py.)"""
         self.prusa.start("rack.gcode")
-        self.assertEqual(await self.watch.ask("Stop the print."),
-                         "I can only pause a print, not stop it. "
-                         "Say pause the print, or stop it at the printer's screen.")
-        self.assertEqual(await self.watch.ask("Cancel the print on the Prusa."),
-                         "I can only pause a print, not stop it. Say pause the Prusa, or stop it at its screen.")
-        self.assertEqual(self.prusa.pauses, 0)
+        self.assertRegex(await self.watch.ask("Stop the print."), r"^Frozen\. The Prusa .*Say resume")
+        self.assertEqual((self.prusa.pauses, self.prusa.state), (1, "PAUSED"))
+        self.assertRegex(await self.watch.ask("Cancel the print on the Prusa."), r"^End the print on the Prusa.* for good\? Say yes to end it\.$")
+        self.assertEqual((self.prusa.pauses, self.prusa.state), (1, "PAUSED"), "and that was only a question")
 
 
 class Looks(Lab):
@@ -1231,7 +1230,7 @@ class ThePrint(Lab):
             self.prusa.start(name)
             self.prusa.state = "BUSY"
             self.assertEqual(await self.say(said), ["Pausing the print on the Prusa.",
-                                                    "Paused. Resume it on the printer, or with prusalink resume."])
+                                                    "Paused. Say resume when you want it to go on."])
             self.assertEqual(self.prusa.state, "PAUSED")
 
     async def test_one_that_won_t_pause_yet_is_said_so(self):
@@ -1312,10 +1311,8 @@ class ThePrint(Lab):
                 self.assertEqual((await self.say(said))[0], "Pausing the print on the Prusa.")
                 self.assertEqual(self.prusa.state, "PAUSED")
         self.prusa.start("rack.gcode")
-        self.assertEqual(await self.say("Stop the printer."),
-                         ["I can only pause a print, not stop it. Say pause the print, or stop it at the printer's "
-                          "screen."])
-        self.assertEqual(self.prusa.state, "PRINTING")
+        self.assertEqual((await self.say("Stop the printer."))[0], "Frozen.")
+        self.assertEqual(self.prusa.state, "PAUSED")
 
     async def test_not_every_word_of_a_printer_is_about_its_print(self):
         for said in ("Stop the printer alerts.", "Pause the printer timer.", "Pause the timer for the printer.",

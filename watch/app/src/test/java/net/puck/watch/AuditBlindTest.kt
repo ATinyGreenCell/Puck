@@ -219,7 +219,7 @@ class AuditBlindTest {
         val before = felt()
         server.ws!!.close(1001, "restarting")
         waitFor("told") { puck.phase.value == Phase.Error }
-        waitFor("said and felt") { puck.said.value == "Lost the connection." && felt() > before }
+        waitFor("said and felt") { puck.said.value == "Puck is restarting: tap again in a moment." && felt() > before }
     }
     private fun felt() = World.log.count { "nudge" in it }
 

@@ -278,7 +278,7 @@ class _Prusa:
         job, doing = (st or {}).get("job") or {}, ((st or {}).get("printer") or {}).get("state")
         if doing not in ("PRINTING", "BUSY") or not job.get("id"):
             return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
-        paused = Reading(["Paused. Resume it on the printer, or with prusalink resume."])
+        paused = _paused(str(job["id"]))
         try:
             status, _ = _get_json(f"http://{m.address}/api/v1/job/{int(job['id'])}/pause", opener=opener, method="PUT")
         except (OSError, http.client.HTTPException):
@@ -555,6 +555,11 @@ class _Cut(ConnectionError):
         self.whole = whole
 
 
+def _paused(job_id: str) -> Reading:
+    return Reading(["Paused. Say resume when you want it to go on." if job_id else "Paused. Resume it on the printer's screen."],
+                   job_id=job_id)
+
+
 def _pause_unanswered(m: Machine, still_printing: bool) -> Reading:
     """The answer to a pause was lost, and the printer wasn't seen to be paused since."""
     if still_printing:
@@ -634,13 +639,13 @@ class _Elegoo:
         layers, layer = info.get("TotalLayer"), info.get("CurrentLayer")
         percent = int(100 * layer / layers) if isinstance(layers, int) and layers > 0 and isinstance(layer, int) else None
         return Reading(lines, busy=busy, printing=printing, trouble=trouble, state=state, job=name if busy or sub in (8, 9)
-                       else "", percent=percent)
+                       else "", job_id=str(info.get("TaskId") or "") if busy else "", percent=percent)
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         reading = await self.status(m, secret)
         if not reading.printing:
             return Reading([f"{m.said} isn't printing, so there was nothing to pause."], ok=False)
-        paused = Reading(["Paused. Resume it on the printer's screen."])
+        paused = _paused(reading.job_id)
         try:
             data = await self._ask(m, 129, "response")
         except Exception:  # noqa: BLE001 -- sent, perhaps, and the answer lost: what it does now says whether it paused
@@ -752,13 +757,15 @@ KINDS = (
          never="I don't start runs on it.", forms=_lights_forms, its_words=r"\blights?\b",
          says={"lights_on": ("Turning on {}'s lights.", "turn on {}'s lights"),
                "lights_off": ("Turning off {}'s lights.", "turn off {}'s lights")},
-         address="its IP address (port 31950 is assumed)"),
+         address="its IP address (port 31950 is assumed)", halts="halts:OT2"),
     Kind("prusalink", "your Prusa printer", PRUSA,
          names=("prusa", "prusa printer", "mk4", "mk 4", "filament printer", "fdm printer"),
          reads="check how it is and how far along a print is",
-         starts="start a print you put in its queue, once you tell me the bed is clear", **_PRINTER),
+         starts="start a print you put in its queue, once you tell me the bed is clear", halts="halts:Prusa",
+         **_PRINTER),
     Kind("elegoo", "your resin printer", ELEGOO, names=("elegoo", "resin printer", "saturn", "mars"),
-         reads="check how it is and how far along a print is", address="its IP address", **_PRINTER),
+         reads="check how it is and how far along a print is", address="its IP address", halts="halts:Elegoo",
+         **_PRINTER),
     Kind("reshape", "your incubator", RESHAPE, names=("reshape", "incubator"), secret="its API key"),
 )
 

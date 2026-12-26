@@ -30,7 +30,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import config
+from .. import card, config
 from . import Refused, _body, _ctx, _names, _shared, _who, auth, route
 
 log = logging.getLogger(__name__)
@@ -107,8 +107,12 @@ def speaks_like(request: web.Request) -> str:
     box's NPU or a graphics card speaks (both follow it: speech.py, voice_card.py), else the file the processor
     speaks with (PUCK_VOICE_MODEL, as speech.VOICE_MODEL reads it). The quantized model reads about half a semitone
     under the full one, so a voice tuned on the other would come out that much off on this Puck."""
-    sess = getattr(getattr(getattr(_ctx(request), "tts", None), "kokoro", None), "sess", None)
+    tts = getattr(_ctx(request), "tts", None)
+    sess = getattr(getattr(tts, "kokoro", None), "sess", None)
     if type(sess).__name__ in ("NpuVoice", "CardVoice"):
+        return "kokoro-v1.0.onnx"
+    # Still loading, a quarter of a minute after a start: by what is going to speak. The tuner keeps what it is told first.
+    if tts is None and (os.environ.get("PUCK_VOICE_NPU") or card.PYTHON.exists()):
         return "kokoro-v1.0.onnx"
     return os.environ.get("PUCK_VOICE_MODEL", "kokoro-v1.0.onnx")
 

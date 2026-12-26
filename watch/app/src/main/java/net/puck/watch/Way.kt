@@ -148,6 +148,62 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         code.value = ""
     }
 
+    /** Puck's no to what the red button asked, in its own words, and how things stand ([told]). */
+    class Refused(val status: Int, val words: String, val told: JSONObject) : IOException("refused ($status): $words")
+
+    /**
+     * The red button (RedButton), at home: what is [asked] goes to [lan], with proof that this watch holds its key, and the
+     * answer counts as every one at home does: signed with that key once the watch is paired, for this very question; and to
+     * an unpaired watch only from its own Wi-Fi ([here]). "Frozen" is not a thing to take from anybody.
+     *
+     * A stop, or a look, goes out again by itself over a connection that turns out to be gone, as anything does that OkHttp
+     * sends: the sooner the better, and Puck counts a press by its number. What lets a machine go on doesn't: once it has
+     * begun to go out, that was it ([OnceOnly]). Another address of the same name is tried for either.
+     */
+    suspend fun redAtHome(http: OkHttpClient, lan: String, asked: JSONObject, limitMs: Long, here: (String) -> Boolean): JSONObject {
+        val proves = who.paired
+        val nonce = random(16)
+        val body = asked.toString()
+        val asking = red(lan, asked, body).header("X-Puck-Nonce", nonce)
+        if (proves) asking.header("X-Puck-Proof", hex(keyed().doFinal("red:${who.deviceId}\n$body".toByteArray())))
+        val answer = ask(http, asking, limitMs)
+        if (!signed("red:$nonce", answer)) {
+            if (proves) throw NotOurs()
+            if (answer.peer == null || !here(answer.peer)) throw NotHere(answer.peer)
+        }
+        return told(answer)
+    }
+
+    /** ...and from away, with the key, which only ever goes over https. */
+    suspend fun redFromAway(http: OkHttpClient, asked: JSONObject, limitMs: Long): JSONObject {
+        val awayUrl = awayUrl()
+        if (awayUrl.isEmpty()) throw NoAway()
+        if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
+        return told(ask(http, red(awayUrl, asked, asked.toString()).header("X-Puck-Key", who.key), limitMs))
+    }
+
+    private fun red(base: String, asked: JSONObject, text: String): Request.Builder {
+        val body = text.toRequestBody("application/json".toMediaType())
+        return Request.Builder().url("$base/puck/freeze").header("Device-Id", who.deviceId)
+            .post(if (asked.optString("do") in setOf("freeze", "look")) body else OnceOnly(body))
+    }
+
+    /** Sent once: OkHttp doesn't begin again with it, whatever becomes of the connection. */
+    private class OnceOnly(private val body: okhttp3.RequestBody) : okhttp3.RequestBody() {
+        override fun contentType() = body.contentType()
+        override fun contentLength() = body.contentLength()
+        override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
+        override fun isOneShot() = true
+    }
+
+    private fun told(answer: Answer): JSONObject {
+        val said = runCatching { JSONObject(String(answer.body)) }.getOrNull()
+        if (answer.status == 200 && said != null) return said
+        val why = said?.optString("error").orEmpty()
+        if (said == null || why.isEmpty()) throw IOException("the red button: ${answer.status}")
+        throw Refused(answer.status, why.take(200), said)
+    }
+
     private fun request(base: String, alertsHad: List<Int>? = null): Request.Builder = Request.Builder()
         .url("$base/xiaozhi/ota/")
         .header("Device-Id", who.deviceId)

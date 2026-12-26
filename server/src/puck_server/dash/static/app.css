@@ -106,7 +106,37 @@ nav button .count { display: inline-block; margin-left: 6px; min-width: 18px; pa
 .spark { position: fixed; z-index: 50; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; pointer-events: none;
   background: var(--teal); box-shadow: 0 0 10px var(--teal), 0 0 2px #fff; animation: spark .5s ease-out forwards; }
 .spark.amber { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+.spark.red { background: var(--red); box-shadow: 0 0 12px var(--red), 0 0 2px #fff; }
 @keyframes spark { to { transform: translate(var(--dx), var(--dy)) scale(.15); opacity: 0; } }
+
+/* ── the red button, and what it says ── */
+.btn.stop { font-weight: 600; padding: 9px 20px; background: rgba(255, 77, 94, .2); border-color: var(--red); color: #fff;
+  box-shadow: 0 0 18px rgba(255, 77, 94, .35), inset 0 0 12px rgba(255, 77, 94, .25); touch-action: none; }
+.btn.stop::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 9px; border-radius: 50%;
+  background: var(--red); box-shadow: 0 0 10px var(--red), 0 0 3px #fff; }
+.btn.red:hover { background: rgba(255, 77, 94, .22); box-shadow: 0 0 20px rgba(255, 77, 94, .45); }
+.btn.red.pressed { background: rgba(255, 77, 94, .5) !important; box-shadow: 0 0 34px rgba(255, 77, 94, .8) !important; }
+.redbar { position: sticky; top: 116px; z-index: 3; max-width: 1148px; margin: 0 auto 12px; padding: 14px 18px; border-radius: 22px;
+  background: rgba(16, 4, 6, .96); border: 1px solid rgba(255, 77, 94, .5); box-shadow: 0 0 34px rgba(255, 77, 94, .14); }
+.redbar[hidden], .redbar [hidden] { display: none; }
+.redbar.bad { border-color: var(--red); box-shadow: 0 0 44px rgba(255, 77, 94, .35); }
+.redbar.calm { background: rgba(8, 10, 8, .96); border-color: rgba(255, 181, 71, .4); box-shadow: 0 0 34px rgba(255, 181, 71, .1); }
+.redbar .title { font-size: 18px; font-weight: 600; color: #fff; }
+.redbar .row { align-items: center; }
+/* (held down, it fills up from the left: let go before it is full, and nothing is done) */
+.btn.hold { position: relative; overflow: hidden; -webkit-touch-callout: none; }
+.btn.hold::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--teal); opacity: .5;
+  transform: scaleX(0); transform-origin: left; pointer-events: none; }
+.btn.hold.red::before { background: var(--red); opacity: .75; }
+/* (an order is on its way, or only just was: nothing is taken for another) */
+.redbar.rests .btn.hold:not(.busy), .btn.hold.new:not(.busy) { opacity: .4; }
+/* Each keeps its place, there or not, and its width, whatever is written on it: nothing comes up under a finger that was on its
+   way to something else. */
+.redbar .btn.hold[hidden] { display: inline-block; visibility: hidden; }
+.redbar > .split > .btn.hold { min-width: 10.5em; }
+/* (on a phone, what to know before a kill goes below the buttons: beside them it was a column one word wide) */
+@media (max-width: 760px) { .redbar > .split > .says { flex-basis: 100%; } }
+.btn.hold.holding::before { transform: scaleX(1); transition: transform var(--hold, .7s) linear; }
 
 /* ── switches: a dot that slides and lights ── */
 .switch { appearance: none; cursor: pointer; position: relative; width: 52px; height: 28px; flex: none; border-radius: 999px;

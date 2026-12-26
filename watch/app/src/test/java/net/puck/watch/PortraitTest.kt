@@ -10,8 +10,9 @@ import java.util.zip.CRC32
 import java.util.zip.Inflater
 
 class PortraitTest {
-    /** The pixels back out of the PNG: its chunks checked, its rows unpacked and unfiltered (Sub, as written). */
-    private fun read(png: ByteArray): Pair<Int, IntArray> {
+    /** The pixels back out of the PNG: its chunks checked, its rows unpacked and unfiltered (Sub, as written). [alpha]: ARGB. */
+    private fun read(png: ByteArray, alpha: Boolean = false): Pair<Int, IntArray> {
+        val each = if (alpha) 4 else 3
         assertTrue(png.copyOfRange(0, 8).contentEquals(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)))
         val b = ByteBuffer.wrap(png, 8, png.size - 8)
         var size = 0; val packed = ByteArrayOutputStream(); val types = mutableListOf<String>()
@@ -21,21 +22,22 @@ class PortraitTest {
             val data = png.copyOfRange(at + 4, at + 4 + n)
             b.position(at + 4 + n)
             assertEquals("$type's check", CRC32().apply { update(png, at, 4 + n) }.value.toInt(), b.int)
-            if (type == "IHDR") { size = ByteBuffer.wrap(data).int; assertEquals(8.toByte(), data[8]); assertEquals(2.toByte(), data[9]) }
+            if (type == "IHDR") { size = ByteBuffer.wrap(data).int; assertEquals(8.toByte(), data[8]); assertEquals((if (alpha) 6 else 2).toByte(), data[9]) }
             if (type == "IDAT") packed.write(data)
         }
         assertEquals(listOf("IHDR", "IDAT", "IEND"), types)
-        val raw = ByteArray(size * (1 + size * 3))
+        val raw = ByteArray(size * (1 + size * each))
         Inflater().run { setInput(packed.toByteArray()); assertEquals(raw.size, inflate(raw)); assertTrue(finished()); end() }
         val px = IntArray(size * size)
         for (y in 0 until size) {
-            val row = y * (1 + size * 3)
+            val row = y * (1 + size * each)
             assertEquals(1.toByte(), raw[row])
-            var r = 0; var g = 0; var bl = 0
+            var r = 0; var g = 0; var bl = 0; var a = 0
             for (x in 0 until size) {
-                val q = row + 1 + x * 3
+                val q = row + 1 + x * each
+                if (alpha) a = (a + raw[q + 3]) and 0xFF
                 r = (r + raw[q]) and 0xFF; g = (g + raw[q + 1]) and 0xFF; bl = (bl + raw[q + 2]) and 0xFF
-                px[y * size + x] = (r shl 16) or (g shl 8) or bl
+                px[y * size + x] = (a shl 24) or (r shl 16) or (g shl 8) or bl
             }
         }
         return size to px
@@ -45,6 +47,19 @@ class PortraitTest {
         val (size, px) = read(Portrait.png(160))
         assertEquals(160, size)
         assertTrue(px.contentEquals(Portrait.pixels(160)))
+    }
+
+    @Test fun `the red button is red, round, and nothing beside its dots`() {
+        for (red in listOf(false, true)) {
+            val (size, px) = read(RedSpot.png(60, red), alpha = true)
+            assertEquals(60, size)
+            assertTrue(px.contentEquals(RedSpot.pixels(60, red)))
+            for ((x, y) in listOf(0 to 0, 59 to 0, 0 to 59, 59 to 59)) assertEquals("($x, $y): what is under it shows", 0, px[y * 60 + x])
+            val lit = px.filter { it ushr 24 > 128 }
+            assertTrue("lit: ${lit.size}", lit.size > 60 * 60 / 5)
+            assertTrue("red more than anything", lit.all { (it shr 16 and 0xFF) >= (it shr 8 and 0xFF) + 60 && (it shr 16 and 0xFF) >= (it and 0xFF) + 60 })
+            if (red) assertTrue("blackout: no other light", px.all { it and 0xFFFF == 0 })
+        }
     }
 
     @Test fun `Puck lit in the middle in its own teal, and the corners black`() {

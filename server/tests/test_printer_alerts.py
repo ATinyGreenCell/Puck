@@ -137,6 +137,31 @@ class Rules(unittest.TestCase):
             self.assertEqual((self.w.every("watch"), self.w.busy), (300, False))
             self.assertEqual(self.look(at("idle")), [], "enrolled again: a first look")
 
+    def test_whether_a_print_was_on_when_each_last_answered_is_kept_for_the_emergency_stop(self):
+        """freeze.py goes by it for one that doesn't answer: switched off with nothing on, or printing out of reach? A
+        restart mustn't make an idle one an alarm, nor one that prints "idle"."""
+        elegoo = Machine(id="elegoo", called="the Elegoo", kind="elegoo", address="192.0.2.10")
+        for state, on in (("printing", True), ("paused", True), ("attention", True), ("busy", True), ("idle", False), ("finished", False),
+                          ("stopped", False), ("error", False)):
+            self.w.look({"prusa": (PRUSA, at(state, 50)), "elegoo": (elegoo, at("idle"))})
+            self.assertEqual({mid: was for mid, (was, _) in self.w.known.items()}, {"prusa": on, "elegoo": False}, state)
+        self.w.look({"prusa": (PRUSA, at("printing", 51)), "elegoo": (elegoo, at("idle"))})
+        self.assertLess(time.time() - self.w.known["prusa"][1], 5)
+        then = self.w.known["prusa"]
+        for _ in range(4):
+            self.w.look({"prusa": (PRUSA, None), "elegoo": (elegoo, at("idle"))})   # no answer: as it was when it last gave one
+        self.assertEqual(self.w.known["prusa"], then)
+        kept = json.loads(json.dumps(self.w.kept()))
+        kept["looked"] -= 30 * 86400   # (Puck was off for a month: what was seen is no longer held against the next look...)
+        again = alerts.Watcher()
+        again.take(kept)
+        self.assertEqual((again.known, again.seen), (self.w.known, {}), "...and this still says when that was")
+        again.look({"elegoo": (elegoo, at("idle"))})
+        self.assertEqual(list(again.known), ["elegoo"], "taken out of Puck's machines")
+        older = alerts.Watcher()
+        older.take({k: v for k, v in kept.items() if k != "known"})   # (written before there was one)
+        self.assertEqual(older.known, {})
+
     def test_carrying_on_drops_what_nobody_heard_yet(self):
         self.look(at("printing", 73))
         self.look(at("attention", 73))
@@ -678,6 +703,17 @@ class InTheConversation(Folder, quick.Case):
         s.ctx.training_paused = {"kind": "wake_word", "place": 0, "counts": {"wake_word": 7}, "at": time.monotonic()}
         await self.start(s, alert=[4711], locked=True)
         self.assertEqual((self.said(s), s._training), ([], None))
+
+
+class JustStarted(unittest.TestCase):
+    def test_a_print_puck_has_just_started_is_on_as_far_as_anybody_knows(self):
+        """(Started, and out of reach a moment later: frozen then, the printer "wasn't printing".)"""
+        w = alerts.Watcher()
+        w.known["prusa"] = False, time.time() - 40
+        w.started("prusa", "cable_clip")
+        on, at = w.known["prusa"]
+        self.assertTrue(on)
+        self.assertLess(abs(time.time() - at), 5)
 
 
 if __name__ == "__main__":

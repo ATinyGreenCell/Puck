@@ -45,7 +45,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, usual, whisper
+from . import bugs, entries, followup, freezing, usual, whisper
 from . import brain as brain_mod
 from . import forget as forget_mod
 from . import privlog
@@ -57,6 +57,7 @@ from .audio import FRAME_MS, IN_RATE, OUT_RATE, Endpointer, OpusIn, OpusOut
 WAKE_CLIP_S = 2.0
 from .brain import split_first_clause
 from .config import DATA_DIR
+from .machines import stop_words
 from .text import speakable, voice_text
 from .tiiny_brain import LOOKING, LOOKING_HERE, SAID_IT_ALL
 
@@ -90,7 +91,7 @@ ONE_SHOT = {"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_
             "reminder_set", "reminder_cancel", "reminder_move", "reminder_none", "entry_fix", "entry_right", "entry_later",
             "entry_back", "entry_checks", "usual_forget", "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_none",
             "bug_should", "bug_gone", "machine_status", "machine_all",
-            "machine_act", "machine_can", "stand_down", "stand_up",
+            "machine_act", "machine_can", "machine_resume_go", "machine_kill_go", "stand_down", "stand_up",
             "flashlight", "location", "body"}
 LOCATE_FIRST_S = 0.4    # for where the puck is (kept for hours, so known at once), before the brain reads ahead
 TOOL_WAIT_S = 3.0       # for the puck to answer a tool call (timers): it replies in milliseconds
@@ -189,7 +190,7 @@ ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "reminder_ask", "reminder_o
              "hold_on"}
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on", "note_add_to",
                 "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_should", "bug_gone", "machine_act", "machine_print_go",
-                "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
+                "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                 "remember", "unremember", *commands.POINTS,
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
                 "reminder_set", "reminder_cancel", "reminder_move", "reminder_again", "entry_fix", "entry_right", "entry_later",
@@ -283,7 +284,7 @@ PRINT_ONLY_YOURS = "Starting a print is for your own watch or puck: I don't take
 # "say that again" (an answer from before), or the model (the second review of the watch, 2026-12-21). ("Stop" ends a
 # conversation, and stops a print whose file is still going up: so "cancel the print" may as well.)
 LOCKED_SAY = "Unlock your watch for that."
-LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "stop"})
+LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "machine_freeze", "machine_kill", "stop"})
 # Of the ways to end a conversation, those that stop a print on its way to a printer too: not "bye", nor "stop talking"
 STOPS_A_START = re.compile(r"\b(?:stop|cancel)\b(?! (?:listening|talking|whistling))", re.I)
 # A print's "Is the bed clear?" waits this long for its yes, from when it was said to the end (Session._offer): time to
@@ -325,12 +326,13 @@ ALERT_HEARS_THEM_OUT_S = 5.0
 BEHIND_AN_ALERT_S = 0.3   # a breath between an alert and what is told behind it
 # Offers that aren't guesses at what was meant (meant.py, a machine's name heard wrong): what Puck asked outright, and
 # the yes to it. The nightly review counts the yeses to its guesses only (review._SAID_YES).
-OFFERED_NOT_GUESSED = frozenset({"machine_print_go", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
+OFFERED_NOT_GUESSED = frozenset({"machine_print_go", "machine_resume_go", "machine_kill_go", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                                  "unremember", "forget_last", "timer_set", "reminder_set", "reminder_cancel",
                                  "reminder_move"})
 # Answering only the user (voiceprint.py) never covers these: stopping a ringing timer, or anything
-# about a timer at all. Whoever is standing nearest may be the one who has to stop it.
-ANYONE_MAY = ("stop", "timer_", "alarm_", "protocol_")
+# about a timer at all. Whoever is standing nearest may be the one who has to stop it. (So with the machines: to stop
+# them, not to have them go on.)
+ANYONE_MAY = ("stop", "timer_", "alarm_", "protocol_", "machine_freeze", "machine_kill")
 CARRY_MAX_S = 20.0        # a question pieced together across pauses stops growing here
 MAX_CONTINUATIONS = 3     # ...or after this many pieces (overheard talk would merge forever)
 # On the watch someone taps to ask, so a pause is more often thinking than the end (2026-12-16: long
@@ -378,7 +380,7 @@ ASKED_AGAIN_AT_MOST = 2   # "Okay.", "Yes, but ...": asked once more, this often
 # After these the offer is still open, and waits from when it was asked again.
 KEEPS_THE_OFFER = frozenset({"meant_offer", "offer_again", "offer_kept", "repeat", "hold_on"})
 # What is said to a printer that has just called for them, also while everything they say is written down or kept.
-TO_AN_ALERT = frozenset({"machine_act", "machine_status", "machine_all", "stand_down"})
+TO_AN_ALERT = frozenset({"machine_act", "machine_status", "machine_all", "machine_freeze", "stand_down"})
 NO_WORDS_LONG_S = 180.0   # ...and while dictating, training or recording on purpose
 NO_WORDS_CLOSE_S = 45.0   # only noise, never a word, for this long: end the session anyway
 UNDO_WINDOW_S = 45.0      # after setting a timer, "cancel that" / "make it ten" mean that timer
@@ -791,6 +793,8 @@ class Speculation:
         # call in front, so nothing said "the length is on its way" and the pause ended at 0.6 s.
         # (a call alone is judged as it was heard when that says more is coming: "Hey Puck," with its comma
         # is someone on the way to a question, and spelled right as "Hey Puck." the comma was gone: second review)
+        if asked:
+            s._freeze_at_once(asked, self.version)   # ("Stop everything!": that waits for no end of a sentence)
         on_the_way = asked in (commands.CALLED, commands.OKAYED) and turnend.finished(text) == "more"
         s._judge_the_pause(text if on_the_way else asked or text, self.version, self.heard_s)
         if asked and s.command_for(asked) is None:  # commands act: never on a guess
@@ -831,7 +835,8 @@ def _fields(cmd: commands.Command) -> dict:
     return {k: v for k, v in dataclasses.asdict(cmd).items() if v not in (None, "", 0, False, [], ())} | {"kind": cmd.kind}
 
 
-class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.AboutWishes, whisper.AboutWhispering):
+class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.AboutWishes, whisper.AboutWhispering,
+              freezing.Freezing):
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
@@ -1083,6 +1088,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             if self._dictation is None:
                 self._keep_conversation()  # "forget everything" must not outlive the session
         finally:
+            self._show_freezes(False)
             self._drop_speculation()
             self._carry = None
             await self.cancel()
@@ -1352,6 +1358,14 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         sentences = re.split(r"(?<=[.!?])\s+", text)
         for i, sentence in enumerate(sentences):
             sentence, over = commands.split_sentence_end(sentence)
+            if (stop := self._a_stop(sentence)) is not None:   # (sent off here: its answer waits its turn)
+                self._send_freeze(stop, sentence)
+                orders.append((sentence, stop))
+                if sentence and stop_words.may_be_an_entry(stop):
+                    written.append(sentence)
+                if not over:
+                    continue
+                sentence = ""
             cmd, words = self._how_long(sentence) if i == 0 else None, sentence   # ("Ten minutes.", to "For how long?")
             if cmd is None:
                 cmd, words = commands.order_in_an_entry(sentence)
@@ -2237,6 +2251,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             self._spawn(self._show_memory())
             self._steps_sent = None
             self._spawn(self._protocol_on_connecting(msg.get("body")))
+            self._show_freezes()
             self._spawn(self._fixes_to_watch())   # (the fixes waiting for its yes or no, to its screen)
             self._spawn(self._fixes_in_to_watch())   # (and one it approved that is in now)
             pending = getattr(self.ctx, "pending_tools", None)
@@ -2354,6 +2369,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                         self.start(self.speak_lines([resumed]))
                     else:
                         self.start(self.greet(), greeting=True)
+        elif kind == "freeze":   # the red button, in an open conversation too: whichever way is the quickest
+            self._freeze_from_watch(msg)
         elif kind == "gesture":
             await self._wrist_movement(msg)
         elif kind == "protocol":
@@ -2882,7 +2899,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 self.ctx.training_paused = None
                 self._training = None
             self._resumed_by_tap = False
-            if self._training in ("wake_word", "not_wake_word") and not maybe_echo:
+            if self._training in ("wake_word", "not_wake_word") and not maybe_echo and not (text and self._a_stop(text)):
                 # A recording, even one with no words in it ("okay", a cough: good negatives)
                 cmd = self.command_for(text) if text else commands.Command("training_sample")
                 if cmd is not None and cmd.kind == "training_sample":
@@ -2901,6 +2918,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 self._words_this_turn = False  # only noise: it doesn't keep the session open
                 self._drop_prepared(prepared)
                 prepared = None
+                if by_half := self._froze_by_half(None):
+                    await self.speak_lines([by_half])
                 return
             self._last_words = time.monotonic()
             self._utterance = text  # what a command answers, word for word (the notes search asks it)
@@ -2913,6 +2932,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             if cmd is None:
                 cmd = await self._guess_command(text)
             self._understood = tuple(commands.parts(cmd))
+            by_half = self._froze_by_half(cmd)
             trace.add("understood", asked=text, command=_fields(cmd) if cmd is not None else None,
                       route="command" if cmd is not None else "model")
             if not keeps_the_offer(cmd):
@@ -2933,15 +2953,21 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 self._drop_prepared(prepared)
                 prepared = None
                 log.info("alarm conversation: not a stop, ignored")
+                if by_half:
+                    await self.speak_lines([by_half])
                 return
             if cmd is None and self._overheard(text):
                 self._drop_prepared(prepared)
                 prepared = None
                 log.info("only agreeing, and Puck had asked nothing: no answer")
+                if by_half:
+                    await self.speak_lines([by_half])
                 return
             if not written and await self._someone_else(cmd, utt):
                 self._drop_prepared(prepared)
                 prepared = None
+                if by_half:
+                    await self.speak_lines([by_half])
                 return
             if self._locked and not self._may_while_locked(cmd):
                 if cmd is not None and cmd.kind == "meant_offer":
@@ -2950,7 +2976,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 prepared = None
                 log.info("the watch is locked: only the printers are answered (%s)",
                          cmd.kind if cmd is not None else "a question for the model")
-                await self.speak_lines([LOCKED_SAY])
+                await self.speak_lines([by_half, LOCKED_SAY] if by_half else [LOCKED_SAY])
                 return
             # Commit to answering: switch the puck to speaking now, while the brain thinks.
             await self.start_tts()
@@ -2967,7 +2993,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 await self._settle()
                 prepared = Prepared(self.ctx, self.carry_out(cmd, text, said))
                 self._read_ahead_after(prepared)
-                n, cut = await self._play_out(prepared, turn)
+                n, cut = await self._play_out(prepared, turn, first=by_half)
             elif cmd is not None:
                 self._drop_prepared(prepared)  # can't happen (speculation skips commands); be safe
                 kinds = {c.kind for c in commands.parts(cmd)}   # (several, asked for in one breath)
@@ -2986,7 +3012,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 if cmd.kind in ("lookup_own", "think", "repeat", "forget", "whats_new") or \
                         (skill is not None and "brain" in skill.needs):
                     self._read_ahead_after(prepared)   # (no other uses the brain)
-                n, cut = await self._play_out(prepared, turn)
+                n, cut = await self._play_out(prepared, turn, first=by_half)
                 if cut is not None and self._meant is not None and self._meant is not self._open_before["_meant"]:
                     self._half_asked = self._meant[0]
                 if commands.parts(cmd)[-1].kind in ("repeat", "offer_again", "offer_kept"):
@@ -3033,7 +3059,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 elif prepared.said_it_all is not None:
                     prepared.said_it_all.set()
                 self._read_ahead_after(prepared)
-                n, cut = await self._play_out(prepared, turn, first=noted)
+                n, cut = await self._play_out(prepared, turn, first=" ".join(filter(None, (by_half, noted))))
                 if n:   # (stopped before a word of it: "no, I meant the other one" puts no answer right)
                     self._model_answered_at = time.monotonic() if self._first_audio_sent else None
                 if n and about_a_bug is not None:
@@ -3800,6 +3826,10 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
 
     def command_for(self, text: str) -> commands.Command | None:
         now = time.monotonic()
+        if (stop := self._a_stop(text)) is not None:   # (whatever Puck has asked, or is ringing: freezing.py)
+            return self._stop_and_the_rest(stop, text)
+        if (yes := self._says_which(text) or self._stops_that(text)) is not None:
+            return yes
         # (a dozen protocols take a while to say)
         which_one = max(self._which_ask[1], self.conversation.spoke_at) if self._which_ask is not None else None
         if any(asked is not None and now - asked < TIMER_ASK_S for asked in (   # Puck has asked something, and waits
@@ -4146,7 +4176,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         if heard is not None:
             cmd, offer = heard
             log.info("nothing parsed; a machine's name, heard wrong: %s", cmd.kind)
-            if cmd.kind in ("machine_status", "machine_can"):   # (a question: answered, the machine named first)
+            if cmd.kind in ("machine_status", "machine_can", "machine_resume"):
+                # (a question: answered, the machine named first. And a resume asks by its name before it does anything)
                 return cmd
             self._meant = (cmd, time.monotonic(), offer)
             return commands.Command("meant_offer", text=offer)
@@ -5469,6 +5500,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                     async for line in told:
                         ringing = ""
                         yield line
+            if ringing is None and not self._stop_means_the_alarm and (still := await self._after_a_stop()):
+                self._end_after_reply, ringing = False, still   # (they stay, to say it)
             if ringing != "":
                 yield ringing or "Okay."
         elif cmd.kind.startswith(("culture_", "recipe_")):
@@ -5482,6 +5515,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 yield line
         elif cmd.kind in ("machine_print", "machine_print_go") and not self.own_key:
             yield PRINT_ONLY_YOURS
+        elif cmd.kind in stop_words.KINDS:   # (the emergency stop: freezing.py)
+            async for line in self._about_stopping(cmd):
+                yield line
         elif cmd.kind.startswith("machine_") or cmd.kind in ("stand_down", "stand_up"):
             if cmd.kind == "machine_act" and cmd.text.startswith("lights_"):
                 self._switched(cmd.label.lower())

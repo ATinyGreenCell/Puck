@@ -52,6 +52,7 @@ class _Stream:
     transport: object
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     done: bool = False
+    restarts: bool = False   # it ends because Puck does: the page is to come back by itself
 
 
 _open: list[_Stream] = []
@@ -75,6 +76,14 @@ def _make_way(me: _Stream) -> None:
         if not oldest.done and oldest.transport is not None:
             oldest.transport.abort()
     asyncio.get_running_loop().call_later(ENDING_S, let_go)
+
+
+def let_go() -> None:
+    """Puck is about to end: so does every live stream, without a word, and its page comes back once Puck is up. (Each one left
+    open kept Puck from ending for six seconds.)"""
+    for s in _open:
+        s.restarts = True
+        s.ended.set()
 
 
 def _signature(day: date) -> tuple:
@@ -266,7 +275,8 @@ async def conversations_live(request, who):
                 pass
             if me.ended.is_set():
                 # (a newer page of the same sign-in took its place, _make_way: said, so that the page doesn't come back)
-                await resp.write(b"event: ended\ndata: {}\n\n")
+                if not me.restarts:
+                    await resp.write(b"event: ended\ndata: {}\n\n")
                 break
             # (aiohttp doesn't cancel a handler whose page went away, and writing into a half-closed connection can
             # still succeed: the stream looks at its own connection each time instead)

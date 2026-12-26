@@ -25,7 +25,7 @@ object Portrait {
         // Its first frame: every dot in its place, looking straight out (Cloud.step from nothing). [shut]: the same
         // moment with the eyes shut, and nothing else different, to blink with.
         val cloud = Cloud().apply { eyesShut = shut; step(0f, resting(), 0f) }
-        val light = FloatArray(size * size * 3)
+        val glow = Glow(size, red)
         val half = size / 2f
         for (i in 0 until cloud.count) {
             val o = i * Cloud.FLOATS
@@ -33,9 +33,19 @@ object Portrait {
             val cy = (1f - cloud.dots[o + 1] * scale - lift) * half
             // gl_PointSize is that share of the width, edge to edge. Not made smaller with the rest: smaller, the
             // dots of a smaller Puck were too faint to make it out.
-            val r = cloud.dots[o + 2] * half
-            if (r < 0.3f) continue
-            var cr = cloud.dots[o + 3]; var cg = cloud.dots[o + 4]; var cb = cloud.dots[o + 5]
+            glow.dot(cx, cy, cloud.dots[o + 2] * half, cloud.dots[o + 3], cloud.dots[o + 4], cloud.dots[o + 5])
+        }
+        return glow.pixels()
+    }
+
+    /** A black square of [size] pixels that dots of light are added to. [red]: blackout mode (Device.RED_ONLY). */
+    class Glow(private val size: Int, private val red: Boolean) {
+        private val light = FloatArray(size * size * 3)
+
+        /** One at [cx], [cy], [r] pixels out to where nothing is left of it, in the colour [red0], [green], [blue] (0..1). */
+        fun dot(cx: Float, cy: Float, r: Float, red0: Float, green: Float, blue: Float) {
+            if (r < 0.3f) return
+            var cr = red0; var cg = green; var cb = blue
             if (red) { cr = Device.RED_ONLY[0] * cr + Device.RED_ONLY[1] * cg + Device.RED_ONLY[2] * cb; cg = 0f; cb = 0f }
             for (y in max(0, (cy - r).toInt())..min(size - 1, (cy + r).toInt())) {
                 for (x in max(0, (cx - r).toInt())..min(size - 1, (cx + r).toInt())) {
@@ -49,7 +59,15 @@ object Portrait {
                 }
             }
         }
-        return IntArray(size * size) { val p = it * 3; (byte(light[p]) shl 16) or (byte(light[p + 1]) shl 8) or byte(light[p + 2]) }
+
+        fun pixels() = IntArray(size * size) { val p = it * 3; (byte(light[p]) shl 16) or (byte(light[p + 1]) shl 8) or byte(light[p + 2]) }
+
+        /** The light alone, to lie over something else: ARGB, as see-through as it is dark. */
+        fun over() = IntArray(size * size) {
+            val p = it * 3
+            val a = max(light[p], max(light[p + 1], light[p + 2])).coerceIn(0f, 1f)
+            if (a < 1 / 255f) 0 else (byte(a) shl 24) or (byte(light[p] / a) shl 16) or (byte(light[p + 1] / a) shl 8) or byte(light[p + 2] / a)
+        }
     }
 
     fun png(size: Int, scale: Float = 1f, lift: Float = 0f, red: Boolean = false, shut: Boolean = false): ByteArray =
@@ -59,17 +77,18 @@ object Portrait {
     private fun core(d: Float): Float { val t = ((d - 0.55f) / (0.2f - 0.55f)).coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
     private fun byte(v: Float) = (v.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
 
-    /** A PNG of [rgb], [size] pixels square, eight bits a colour. */
-    fun encode(rgb: IntArray, size: Int): ByteArray {
-        val raw = ByteArray(size * (1 + size * 3))
+    /** A PNG of [rgb], [size] pixels square, eight bits a colour; with [alpha], also how see-through each one is (ARGB). */
+    fun encode(rgb: IntArray, size: Int, alpha: Boolean = false): ByteArray {
+        val raw = ByteArray(size * (1 + size * if (alpha) 4 else 3))
         var q = 0
         for (y in 0 until size) {
             raw[q++] = 1   // each byte as the difference from the one to its left: a glow is mostly small steps
-            var pr = 0; var pg = 0; var pb = 0
+            var pr = 0; var pg = 0; var pb = 0; var pa = 0
             for (x in 0 until size) {
                 val c = rgb[y * size + x]; val r = c shr 16 and 0xFF; val g = c shr 8 and 0xFF; val b = c and 0xFF
                 raw[q++] = (r - pr).toByte(); raw[q++] = (g - pg).toByte(); raw[q++] = (b - pb).toByte()
                 pr = r; pg = g; pb = b
+                if (alpha) { val a = c ushr 24; raw[q++] = (a - pa).toByte(); pa = a }
             }
         }
         val packed = ByteArrayOutputStream()
@@ -81,7 +100,7 @@ object Portrait {
         } finally { deflater.end() }
         val out = ByteArrayOutputStream()
         out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
-        val header = ByteArrayOutputStream().apply { int(size); int(size); write(byteArrayOf(8, 2, 0, 0, 0)) }   // 8 bits, RGB
+        val header = ByteArrayOutputStream().apply { int(size); int(size); write(byteArrayOf(8, if (alpha) 6 else 2, 0, 0, 0)) }   // 8 bits, RGB or RGBA
         out.chunk("IHDR", header.toByteArray())
         out.chunk("IDAT", packed.toByteArray())
         out.chunk("IEND", ByteArray(0))

@@ -316,7 +316,7 @@ class ClientTest {
     }
     @Test fun `go ahead, it says, and listens by itself, once it has finished talking`() {
         startEntry()
-        waitFor("listening again") { puck.phase.value == Phase.Listening && World.mics.size == 1 }
+        waitFor("listening again") { puck.phase.value == Phase.Listening && World.mics.size == 1 && listens().size > 1 }
         assertEquals(PuckClient.Note.Open, puck.note.value); assertEquals(2, listens().size); assertEquals(1, server.sockets)
         val on = World.log.indexOfLast { it.contains("MIC ON") }; assertTrue("into its own voice", World.log.indexOfLast { it.contains("SPEAKER OFF") } < on)
         // (waited for, not slept: 400 ms held fewer than four frames on a slow machine -- the public CI, 2026-12-22)
@@ -367,7 +367,20 @@ class ClientTest {
         startEntry(); waitFor("listening") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() }; Thread.sleep(2100)
         val before = felt(); server.ws!!.close(1001, "restarting")
         waitFor("an end") { puck.phase.value == Phase.Error }; Thread.sleep(100)
-        assertEquals("Lost the connection.", puck.said.value); assertEquals(PuckClient.Note.Left, puck.note.value); assertTrue(felt() > before); assertTrue(World.mics.isEmpty())
+        assertEquals("Puck is restarting: tap again in a moment.", puck.said.value); assertEquals(PuckClient.Note.Left, puck.note.value); assertTrue(felt() > before); assertTrue(World.mics.isEmpty())
+    }
+    // 2026-12-26: a fix approved, a tap ten seconds later, and "Lost the connection.": had the fix gone wrong?
+    @Test fun `while Puck restarts a tap is told so - and no longer once it is back, or has had its time`() {
+        fun gone(code: Int) { startTalking(); answered(); server.ws!!.close(code, ""); Thread.sleep(500); server.http.shutdown() }
+        fun told(): String { tap(); waitFor("told") { puck.phase.value == Phase.Error }; return puck.said.value }
+        gone(1001)
+        assertEquals("Puck is restarting: tap again in a moment.", told())
+        server = Server(PORT)
+        gone(1000)   // (it was back, and this is another matter)
+        assertEquals("Can't reach Puck's server.", told())
+        server = Server(PORT); puck.restartMs = 100
+        gone(1001)
+        assertEquals("Can't reach Puck's server.", told())
     }
     @Test fun `the server knows of one that was cut off`() {
         startTalking(); server.say("""{"type":"note","state":"left"}"""); waitFor("known") { puck.note.value == PuckClient.Note.Left }

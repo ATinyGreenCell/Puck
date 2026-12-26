@@ -45,7 +45,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 
-from . import Machine, Reading, secret, standing_down
+from . import Machine, Reading, frozen, secret, standing_down
 
 log = logging.getLogger(__name__)
 
@@ -241,7 +241,7 @@ class Job:
         """Raises Stopped if it isn't to: they have stopped it, called off what they had asked for out loud, or said
         "stand down". (Until the review of 2026-12-23 only the first counted, and a blank flashed on to its end after
         "I won't act on any machine".)"""
-        if self._called_off() or standing_down():
+        if self._called_off() or standing_down() or frozen(self.machine):
             self.stop()
         if self.stopping:
             raise Stopped(self.label)
@@ -391,6 +391,8 @@ def why_not(m: Machine) -> str:
     if not m.may("act"):
         return (f"Puck may only look at {m.called}, not act on it. You can let it: tools/puck machines scopes {m.id} "
                 "read,act")
+    if frozen(m.id):
+        return f"{m.said} is frozen: Puck does nothing there until you resume."
     if standing_down():
         return "Puck is standing down: it acts on none of your machines until it stands up again."
     return ""

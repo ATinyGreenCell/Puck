@@ -384,6 +384,7 @@ class Hub:
         self.loop_thread: threading.Thread | None = None
         self._tries: dict[str, list[float]] = {}
         self._closing: set[asyncio.Task] = set()   # held: a task nobody holds can be collected mid-way
+        self._open: set = set()                    # every connection there is, before it has proved itself too
         self.sent_back: dict[str, str] = {}        # why Puck didn't keep a stick's new program
 
     def here(self) -> None:
@@ -399,13 +400,27 @@ class Hub:
         return len(recent) > 12
 
     async def handle(self, request):
-        from aiohttp import WSMsgType, web
+        from aiohttp import web
         self.here()
         peer = request.remote or "?"
         if self._too_often(peer):
             return web.Response(status=429, text="too many tries\n")
         ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=MAX_MSG)
         await ws.prepare(request)
+        self._open.add(ws)
+        try:
+            return await self._serve(ws, peer)
+        finally:
+            self._open.discard(ws)
+
+    async def let_go(self, longest_s: float = 0.3) -> None:
+        """Puck is about to end: the sticks' connections are closed, and each stick comes back by itself once Puck is up. Nobody
+        closed them, and every restart waited six seconds for them (seen 2026-12-26). (Told at once; the wait is for its answer.)"""
+        if closing := [asyncio.ensure_future(ws.close(code=1001, message=b"restarting")) for ws in list(self._open)]:
+            await asyncio.wait(closing, timeout=longest_s)
+
+    async def _serve(self, ws, peer: str):
+        from aiohttp import WSMsgType
         nonce = secrets.token_hex(32)
         await ws.send_json({"type": "challenge", "v": 1, "nonce": nonce})
         try:
@@ -415,6 +430,8 @@ class Hub:
         # connection dropped, where a stick that proves nothing is turned away: the review, 2026-12-21)
         except (asyncio.TimeoutError, ValueError, TypeError, RecursionError):
             hello = None
+        if ws.closed:                     # (it went, or Puck is ending)
+            return ws
         if not isinstance(hello, dict):   # (nor a string or a number, which went up as errors too)
             hello = {}
         stick = str(hello.get("stick") or "")

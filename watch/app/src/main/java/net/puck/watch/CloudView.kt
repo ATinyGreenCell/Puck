@@ -33,6 +33,12 @@ class CloudView(context: Context, private val opening: Boolean = false) : GLSurf
         isClickable = false; isFocusable = false   // touches belong to the screen it is in
     }
 
+    /** How much of the ring at the edge is lit, in [fillColour], over what the scene says; below 0: what the scene says.
+     *  Something is being held down (RedFace): each frame, and not through the screen's state. */
+    fun fill(share: Float, colour: Int) { fillColour = colour; filled = share }
+    @Volatile private var filled = -1f
+    @Volatile private var fillColour = 0
+
     /** Everything flies outward a little and comes back. */
     fun kick(strength: Float) { push = strength }
 
@@ -78,7 +84,7 @@ class CloudView(context: Context, private val opening: Boolean = false) : GLSurf
             val dt = if (before == 0L) 0.03f else (now - before) / 1e9f
             before = now
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            val s = scene ?: return
+            val s = scene?.let { if (filled >= 0f) it.copy(ring = filled, parts = 0, edge = fillColour) else it } ?: return
             // Every dot starts from Puck at rest and goes from there to what Puck is doing. Opening, as the tile shows
             // it (Portrait, TileFace.SCALE), held a moment while the screen comes up, so that what was tapped is what
             // comes alive: tapped to talk, it grows into the listening ball. Back from dimmed, as the dimmed screen had

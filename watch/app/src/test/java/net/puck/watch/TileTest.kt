@@ -276,9 +276,34 @@ class TileTest {
         assertTrue(row, row.matches(Regex("""overnig at \d{1,2}:\d{2} [AP]M.*""")) || row.matches(Regex("""overni at \d{1,2}:\d{2} [AP]M.*""")))
     }
 
+    @Test fun `the red button is on it when there is something to stop, and a touch there freezes and doesn't talk`() {
+        assertTrue("nothing to stop, no button", all(face()).none { (it as? Image)?.resourceId?.value == TileFace.FREEZE })
+        for (w in listOf(192f, 240f, 288f)) {
+            val k = TileFace.scale(w)
+            val root = TileFace.layout("net.puck.watch", w, w, emptyList(), wrist, now, false, freeze = true) as Box
+            assertEquals("the rest of it still talks", MainActivity.EXTRA_TALK, opened(root))
+            val place = root.contents.last() as Box   // (the last one lies over the others)
+            val button = place.contents.single() as Box
+            assertEquals(MainActivity.EXTRA_FREEZE, opened(button))
+            assertEquals("Freeze the machines", button.modifiers!!.semantics!!.contentDescription!!.value)
+            assertEquals(TileFace.FREEZE, (button.contents.single() as Image).resourceId!!.value)
+            // Where it is in the app: in the middle of what the gaps leave, so by half of each from the screen's own middle.
+            val gaps = place.modifiers!!.padding!!
+            assertEquals(RedSpot.RIGHT * k, gaps.start!!.value / 2, 1e-3f)
+            assertEquals(RedSpot.DOWN * k, gaps.top!!.value / 2, 1e-3f)
+            val touch = (button.width as androidx.wear.protolayout.DimensionBuilders.DpProp).value
+            assertTrue("a finger's width at least: $touch", touch >= 44f)
+            assertTrue("and there is room for it", touch <= w - gaps.start!!.value && touch <= w - gaps.top!!.value)
+            // All of it on the round screen, inside the timer's ring.
+            assertTrue(kotlin.math.hypot(RedSpot.RIGHT, RedSpot.DOWN) + RedSpot.SIZE / 2 <= 113f)
+        }
+    }
+    private fun opened(b: Box) = (b.modifiers!!.clickable!!.onClick as ActionBuilders.LaunchAction).androidActivity!!.keyToExtraMapping.keys.single()
+
     @Test fun `the pictures it asks for are the ones for its mode`() {
         for (red in listOf(false, true)) {
             val r = TileFace.resources(TileFace.version(red), 120)
+            assertTrue("the red button too", r.idToImageMapping[TileFace.FREEZE]!!.inlineResource!!.data.contentEquals(RedSpot.png(15, red)))
             for ((id, shut) in listOf(TileFace.PUCK to false, TileFace.PUCK_SHUT to true)) {
                 val png = r.idToImageMapping[id]!!.inlineResource!!.data
                 assertTrue("$id red=$red", png.contentEquals(Portrait.png(120, TileFace.SCALE, TileFace.LIFT, red, shut)))

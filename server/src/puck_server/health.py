@@ -211,8 +211,7 @@ def server_checks(ctx) -> dict:
     checks["brain"] = _brain_works(brain)
     checks["brain_why"] = getattr(brain, "brain_fault", "") if checks.get("brain") is False else ""
     checks["brain_where"] = getattr(brain, "where", "") if isinstance(getattr(brain, "where", None), str) else ""
-    ready = getattr(ctx, "voice_ready", None)
-    checks["stt"] = checks["tts"] = True if ready else (None if ready is None else False)
+    checks["stt"] = checks["tts"] = True if getattr(ctx, "voice_ready", None) else None   # (None: they may be on their way)
     if getattr(ctx, "voice_error", None):
         checks["stt"] = checks["tts"] = False
     checks["hearing"] = bool(getattr(getattr(ctx, "stt", None), "trouble", None))   # cohere.py: on Parakeet alone

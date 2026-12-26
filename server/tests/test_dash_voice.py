@@ -78,9 +78,21 @@ class ThePage(Tab):
         self.assertEqual(data["paths"], {"ort": "/dash/voice/lib/", "phonemizer": "/dash/voice/lib/phonemizer.js"})
         self.assertEqual(data["host"]["has"], ["kokoro-v1.0.onnx", "voices-v1.0.bin"])   # (only what is there)
         self.assertEqual((data["host"]["puck"], data["host"]["engine"]), ("/api/v1/voices", "kokoro-v1.0"))
-        with mock.patch.dict("os.environ", {"PUCK_VOICE_MODEL": "kokoro-v1.0.int8.onnx"}):
+        with mock.patch.dict("os.environ", {"PUCK_VOICE_MODEL": "kokoro-v1.0.int8.onnx", "PUCK_VOICE_NPU": ""}), \
+                mock.patch.object(voice.card, "PYTHON", Path("/nowhere")):
             _, body = await self.page("/dash/voice/config.js")
-        self.assertIn('"prefer": "kokoro-v1.0.int8.onnx"', body.decode())
+            self.assertIn('"prefer": "kokoro-v1.0.int8.onnx"', body.decode())
+            # Before the voice is loaded, by what is going to speak: the tuner keeps what it is told first.
+            with mock.patch.dict("os.environ", {"PUCK_VOICE_NPU": "/data/puck/kokoro-npu"}):
+                _, body = await self.page("/dash/voice/config.js")
+                self.assertIn('"prefer": "kokoro-v1.0.onnx"', body.decode())
+                self.ctx.tts = types.SimpleNamespace(kokoro=types.SimpleNamespace(sess=None))   # (the NPU didn't start)
+                _, body = await self.page("/dash/voice/config.js")
+                self.assertIn('"prefer": "kokoro-v1.0.int8.onnx"', body.decode())
+                self.ctx.tts = None
+            with mock.patch.object(voice.card, "PYTHON", Path(sys.executable)):
+                _, body = await self.page("/dash/voice/config.js")
+                self.assertIn('"prefer": "kokoro-v1.0.onnx"', body.decode())
         self.ctx.tts = types.SimpleNamespace(kokoro=types.SimpleNamespace(sess=type("NpuVoice", (), {})()))
         with mock.patch.dict("os.environ", {"PUCK_VOICE_MODEL": "kokoro-v1.0.int8.onnx"}):
             _, body = await self.page("/dash/voice/config.js")
