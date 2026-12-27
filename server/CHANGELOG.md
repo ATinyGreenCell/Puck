@@ -20,6 +20,9 @@ When your phone comes back within reach just after you tapped, I now take its co
   and then waited eight seconds for the Wi-Fi alone. Now it waits for both, and takes the first one that comes.
 - **A tap just as Puck went quiet, and nothing on the screen.** In that very moment Puck put itself to rest over your tap: it
   listened, and the screen didn't show it. A moment of a few thousandths of a second, but a microphone that is on has to show.
+- **"Device memory is nearly full," over and over, while Puck's tests ran on your computer.** Nothing was full. A few of these tests
+  go over a small limit on purpose, and the desktop took each of them for a real shortage, three times over. It hears nothing of them
+  any more. When a program of yours is stopped because the whole computer has run out, it still says so.
 
 ## [1.40.0] — 2026-12-26
 

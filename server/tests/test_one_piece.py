@@ -1,7 +1,10 @@
 """tools/in-one-piece: something big gets its memory or doesn't start, and when it ends, however that is, nothing of it is left
 (2026-12-26: other work on the same computer kept running out of memory).
 
-With real processes and this computer's own systemd; how much memory is free, a file says that each test writes."""
+With real processes and this computer's own systemd; how much memory is free, a file says that each test writes. Two of the jobs
+here want more than their lid on purpose: that is the "Memory cgroup out of memory" of a puck-piece-N.scope with a limit of
+204800kB in the kernel's log, and one is ended the way systemd-oomd does it. (Somebody took them for a computer that was running out
+of memory, 2026-12-26.)"""
 import os
 import re
 import shutil
@@ -33,6 +36,7 @@ class InOnePiece(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.d = Path(folder.name)
+        self.addCleanup(self.tidy)
         self.free(9000)
         self.env = {**{k: v for k, v in os.environ.items() if k not in ("IN_ONE_PIECE", "ONE_PIECE_HAND")},
                     "MEMINFO": str(self.d / "meminfo"), "XDG_CACHE_HOME": str(self.d / "cache"),
@@ -56,6 +60,17 @@ class InOnePiece(unittest.TestCase):
         if p.poll() is None:
             p.kill()
         p.communicate()
+
+    def tidy(self) -> None:
+        """One that was killed outright leaves an empty slice to the next one with its lock: here there is none."""
+        if (self.d / "lock.job").exists():
+            self.run_it("true")
+
+    @staticmethod
+    def shown(unit: str, *what: str) -> dict[str, str]:
+        """What systemd says of it."""
+        said = subprocess.run(["systemctl", "--user", "show", *(x for w in what for x in ("-p", w)), unit], capture_output=True, text=True)
+        return dict(line.split("=", 1) for line in said.stdout.splitlines())
 
     def run_it(self, script: str, *how: str, **env: str) -> tuple[int, str, str]:
         p = self.start(script, *how, **env)
@@ -100,6 +115,7 @@ class InOnePiece(unittest.TestCase):
 
     # A helper that goes its own way, as Gradle's does: a session of its own, and nobody's child.
     HELPER = "(setsid sh -c 'echo $$ > helper.new; mv helper.new helper; exec sleep 300' >/dev/null 2>&1 &); "
+    OVER = "python3 -c 'x = bytearray(300 << 20); print(len(x))'; echo went on > on"   # (its lid is 200 MB)
 
     def test_what_it_says_and_how_it_ended_come_through(self):
         self.assertEqual(self.run_it("echo out; echo err >&2; exit 7"), (7, "out\n", "err\n"))
@@ -160,13 +176,25 @@ class InOnePiece(unittest.TestCase):
         self.assertEqual(self.left(), [], "its temporary files went with it")
         self.assertEqual(left, "0", "nothing of this script's own in what the command sees")
 
+    def test_it_still_goes_as_a_whole_after_a_daemon_reload(self):
+        """systemd sets that back to 0 then: over its lid, only a part of the job would have ended."""
+        self.assertEqual(self.run_it("g=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group; echo 0 > $g; cat $g; "
+                                     "for i in {1..80}; do [ $(cat $g) = 0 ] || break; sleep 0.05; done; cat $g"), (0, "0\n1\n", ""))
+
     def test_more_than_its_lid_and_all_of_it_ends(self):
-        code, _, err = self.run_it(self.HELPER + "until [ -s helper ]; do sleep 0.05; done; "
-                                   "python3 -c 'x = bytearray(300 << 20); print(len(x))'; echo went on > on")
+        # (what is left of the job in systemd's eyes stays for once, to be looked at)
+        path = self.programs(systemctl=f'[ "$2" != reset-failed ] || {{ echo "$3" > {self.d}/away; exit; }}; exec {shutil.which("systemctl")} "$@"')
+        code, _, err = self.run_it(self.HELPER + "until [ -s helper ]; do sleep 0.05; done; " + self.OVER, PATH=path)
         self.assertEqual(code, 75, err)
         self.assertIn("it wanted more than its 0.2 GB", err)
         self.assertFalse((self.d / "on").exists(), "the rest of it didn't go on without the part that was stopped")
         self.gone(int(self.said("helper")), within=2)
+        # What systemd calls "oom-kill", GNOME shows as "Device memory is nearly full", three times over and until somebody clicks it
+        # away: 125 jobs like this one on a single day (2026-12-26).
+        job = self.said("away")
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "reset-failed", job], capture_output=True)
+        self.assertRegex(job, r"^puck-piece-\d+\.scope$")
+        self.assertEqual(self.shown(job, "Result", "ActiveState"), {"Result": "success", "ActiveState": "inactive"})
 
     def test_what_it_leaves_behind_goes_whatever_it_is(self):
         (self.d / "theirs").write_text("x")
@@ -188,35 +216,45 @@ class InOnePiece(unittest.TestCase):
     def test_an_older_systemd(self):
         """OOMPolicy= for a scope came with 253, and --expand-environment with 254: nothing ran at all (Ubuntu 22.04 has 249)."""
         real = shutil.which("systemctl"), shutil.which("systemd-run")
-        # (Nor does one before 253 say of a scope that it was the memory: "success".)
-        says = ('if [ "$1" = --version ]; then echo "systemd %s (a stand-in)"; exit; fi; '
-                'case "$*" in *"-p Result"*) echo success; exit ;; esac; exec ' + real[0] + ' "$@"')
+        says = 'if [ "$1" = --version ]; then echo "systemd %s (a stand-in)"; exit; fi; exec ' + real[0] + ' "$@"'
+        # (Nor did one before 253 take any note of a scope that the kernel had ended for its memory.)
         path = self.programs(systemctl=says % "249", systemd_run='for a in "$@"; do case $a in OOMPolicy*|--expand*) '
-                             f'echo "Unknown assignment: $a" >&2; exit 1 ;; --) break ;; esac; done; exec {real[1]} "$@"')
+                             f'echo "Unknown assignment: $a" >&2; exit 1 ;; --) break ;; esac; done; exec {real[1]} -p OOMPolicy=continue "$@"')
         self.assertEqual(self.run_it("cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group", PATH=path), (0, "1\n", ""))
-        code, _, err = self.run_it("python3 -c 'x = bytearray(300 << 20); print(len(x))'; echo went on > on", PATH=path)
+        code, _, err = self.run_it(self.OVER, PATH=path)
         self.assertEqual((code, (self.d / "on").exists()), (75, False), err)
         self.assertIn("it wanted more than its 0.2 GB", err)
-        self.assertEqual(self.run_it("exit 137", PATH=path)[0], 75, "killed, for all it can tell")
         # From before 2019, or none at all: then as if this script weren't there.
         for none in (says % "237", "exit 1"):
             code, out, err = self.run_it("echo ${IN_ONE_PIECE:-alone}; exit 5", PATH=self.programs(systemctl=none))
             self.assertEqual((code, out, err), (5, "alone\n", ""))
 
-    def test_systemd_knows_why_a_moment_later(self):
-        """Asked in the very moment after the kill, it said "success", and whoever had started it got 137 and not a word of memory (at
-        GitHub, 2026-12-26)."""
-        asked = self.d / "asked"
-        path = self.programs(systemctl=f'case "$*" in *"-p ActiveState"*) echo >> {asked}; [ $(wc -l < {asked}) -gt 6 ] || {{ echo active; exit; }} ;; '
-                             f'*"-p Result"*) [ $(cat {asked} | wc -l) -gt 6 ] || {{ echo success; exit; }} ;; esac; '
-                             f'exec {shutil.which("systemctl")} "$@"')
-        code, _, err = self.run_it("python3 -c 'x = bytearray(300 << 20)'; echo went on > on", PATH=path)
-        self.assertEqual((code, (self.d / "on").exists()), (75, False), err)
-        self.assertIn("it wanted more than its 0.2 GB", err)
-        # Killed by somebody, and not for its memory: that stays what it is.
-        asked.unlink()
-        code, _, err = self.run_it("kill -9 $$", PATH=path)
+    def test_killed_by_somebody(self):
+        """...and not for its memory: that stays what it is."""
+        code, _, err = self.run_it("kill -9 $$")
         self.assertEqual((code, "in-one-piece" in err.replace("/in-one-piece", "")), (137, False), err)
+
+    def test_the_computer_itself_had_no_memory_left(self):
+        """The kernel ends this first then, and not because of its lid."""
+        (self.d / "slice").mkdir()
+        (self.d / "slice/memory.events").write_text("low 0\nhigh 0\nmax 7\noom 0\noom_kill 3\noom_group_kill 1\n")
+        path = self.programs(systemctl=f'case "$*" in *"-p ControlGroup"*) echo /../../..{self.d}/slice; exit ;; esac; exec {shutil.which("systemctl")} "$@"')
+        code, _, err = self.run_it("kill -9 $$", PATH=path)
+        self.assertEqual(code, 75, err)
+        self.assertIn("stopped: this computer had no memory left", err)
+
+    def test_ended_by_systemd_oomd(self):
+        """It ends what has everybody wait for memory for 20 s, as a job does that is stuck at its lid (2026-12-22). Here somebody does
+        just what it does: a note on the group, then the end of all of it. What systemd makes of that is real."""
+        if not subprocess.run(["journalctl", "--user", "-q", "-n", "1"], capture_output=True).stdout:
+            self.skipTest("the journal can't be read here")
+        code, _, err = self.run_it("""g=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+            python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.oomd_ooms", b"1"); os.setxattr(sys.argv[1], "user.oomd_kill", b"3")' $g || exit 9
+            echo 1 > $g/cgroup.kill; sleep 9""")
+        if code == 9:
+            self.skipTest("no notes on a group here")
+        self.assertEqual(code, 75, err)
+        self.assertIn("stopped by systemd-oomd", err)
 
     def test_started_by_something_that_says_little_of_itself(self):
         """cron: no word of where one's own systemd is."""
@@ -306,6 +344,9 @@ class InOnePiece(unittest.TestCase):
         out, _ = second.communicate(timeout=20)
         self.assertEqual((second.returncode, out), (0, "ran\n"))
         self.assertFalse(alive(main), "what was there is gone before the next one begins")
+        for p in first, second:
+            for unit in (f"puck-piece-{p.pid}.scope", f"app-puckpiece{p.pid}.slice"):
+                self.assertEqual(self.shown(unit, "ActiveState"), {"ActiveState": "inactive"}, unit)
 
     def test_what_was_cut_off_and_takes_its_time_to_go(self):
         first = self.start("trap '' TERM; echo $$ > main.new; mv main.new main; while :; do sleep 0.1; done")
@@ -362,9 +403,11 @@ class InOnePiece(unittest.TestCase):
         # (a minute is the least that can be asked for: this one is asked of systemd, not waited for)
         p = self.start("echo $IN_ONE_PIECE > unit.new; mv unit.new unit; sleep 300", "-t", "7")
         unit = self.said("unit")
-        said = subprocess.run(["systemctl", "--user", "show", "-p", "RuntimeMaxUSec", "-p", "BindsTo", f"{unit}.scope"], capture_output=True, text=True)
-        self.assertIn("RuntimeMaxUSec=7min", said.stdout)
-        self.assertRegex(said.stdout, r"BindsTo=\S*" + re.escape(unit) + r"-hand\.scope")
+        its = self.shown(f"{unit}.scope", "RuntimeMaxUSec", "BindsTo", "Description")
+        self.assertEqual(its["RuntimeMaxUSec"], "7min")
+        self.assertRegex(its["BindsTo"], re.escape(unit) + r"-hand\.scope")
+        # Whoever finds it in a list or in the log sees what it is, and where it comes from.
+        self.assertEqual(its["Description"], "bash -c echo $IN_ONE_PIECE > unit.new; mv unit.new unit; sleep 300 (at most 200 MB: tools/in-one-piece)")
         self.end(p)
 
     def test_asked_for_nothing_or_nonsense(self):

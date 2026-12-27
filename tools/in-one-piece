@@ -8,7 +8,7 @@
 # - One at a time: the next one waits for this one, up to an hour. (One that is started inside another is a part of that.)
 # - It starts once its MB are free and 2000 more, for everybody else's work (less on a computer with less than 14 GB), and waits
 #   up to half an hour for that.
-# - It gets no more than its MB, and none of the swap.
+# - It gets no more than its MB, and none of the swap. Over that the kernel ends it, all of it, and this says so.
 # - Whatever it has started goes with it, helpers in the background too: when it is done, when it is stopped, and when
 #   whoever started it is gone, a terminal for one (with `nohup` in front it goes on without them). systemd sees to that, so
 #   nothing here has to be left alive for it. Only what asks systemd for a unit of its own gets away, as tmux may.
@@ -37,12 +37,17 @@ mb=${BASH_REMATCH[1]} most=${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}
 systemd=$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9]*\).*/\1/p')
 [ "${systemd:-0}" -ge 244 ] && systemctl --user show-environment >/dev/null 2>&1 || { shift $((OPTIND - 1)); exec "$@"; }
 
-run=(systemd-run --user --scope --quiet) whole=()
+run=(systemd-run --user --scope --quiet) quiet=()
 # (From 254 on it reads "$$" and "${NAME}" in a command as its own: the command has to come through as it is.)
 [ "$systemd" -ge 254 ] && run+=(--expand-environment=no)
-[ "$systemd" -ge 253 ] && whole=(-p OOMPolicy=kill)   # (before that a scope can't be told: the job itself does it, below)
+# Whoever started a job that wants more than its lid hears of it from this script. If systemd took note of it too ("oom-kill"),
+# GNOME would say "Device memory is nearly full", three times over and until somebody clicks it away, though only the lid was
+# reached. (125 such jobs on 2026-12-26, all of them trials of this very script.) That all of the job ends, it sees to itself:
+# memory.oom.group, below.
+[ "$systemd" -ge 253 ] && quiet=(-p OOMPolicy=continue)   # (before that it takes no note of it in a scope)
 
-# This script in a scope of its own, and the job in another that is bound to it: when this one is empty, that one is stopped.
+# This script in a scope of its own, and the job in another that is bound to it: when this one is empty, that one is stopped. The
+# job's is in a slice of its own: what the kernel has counted there can still be read when the job is gone.
 [ -n "${ONE_PIECE_HAND:-}" ] ||
     ONE_PIECE_HAND=puck-piece-$$ exec "${run[@]}" --collect --unit="puck-piece-$$-hand" bash "$0" "$@"
 job=$ONE_PIECE_HAND
@@ -80,6 +85,10 @@ while [ "$p" -gt 1 ]; do
     above+=" $p:$born" p=$up
 done
 
+away() {   # whatever is left of a job, and until it is gone
+    systemctl --user stop "$1.scope" "app-${1//-/}.slice"
+    systemctl --user reset-failed "$1.scope"
+} 2>/dev/null
 lock=${ONE_PIECE_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/puck-one-piece}
 exec 9>>"$lock" || { say "$lock can't be written. Not started"; exit 1; }
 # (setpriv: when this is killed while it waits, no flock stays behind that waits on)
@@ -89,8 +98,9 @@ if ! flock -n 9; then
     turn -w $((2 * patience)) 9 || { say "that one isn't done after $((patience / 30)) min: not started"; exit 75; }
 fi
 # (one that was killed outright couldn't see its job off: first that)
-last=$(cat "$lock.job" 2>/dev/null) && { systemctl --user stop "$last.scope"; systemctl --user reset-failed "$last.scope"; } 2>/dev/null
-echo "$(basename "$1") ${*:2:3}, since $(date +%H:%M)" > "$lock.who"
+last=$(cat "$lock.job" 2>/dev/null) && away "$last"
+what="$(basename "$1") ${*:2:3}" what=${what//[^[:print:]]/ }
+echo "$what, since $(date +%H:%M)" > "$lock.who"
 ends=$((SECONDS + patience)) said=false
 while room; [ $free -lt $((mb + spare)) ]; do
     $said || say "waits for memory: $(gb $free) are free, it needs $(gb $mb) and leaves $(gb $spare) to the others"
@@ -103,8 +113,7 @@ done
 here=${XDG_CACHE_HOME:-$HOME/.cache}/puck-one-piece/${HOSTNAME:-here}${lock//\//-}   # (nobody else's: whoever has this lock is alone in it)
 clear() { find "$here" -type d ! -perm -u=rwx -exec chmod u+rwx {} \;; rm -rf "$here"; } 2>/dev/null   # (a file there may be a link to one elsewhere)
 ended() {   # however it ends: nothing of it stays
-    systemctl --user stop "$job.scope" 2>/dev/null            # (whatever is left of it, and until it is gone)
-    systemctl --user reset-failed "$job.scope" 2>/dev/null
+    away "$job"
     clear
     rm -f "$lock.job"
 }
@@ -122,6 +131,7 @@ watches() {
     its=$(cut -d: -f3 /proc/self/cgroup)
     all_of_it() { echo "$2" > "$here/$1"; echo 1 > "/sys/fs/cgroup$its/cgroup.kill" || systemctl --user kill -s KILL "$IN_ONE_PIECE.scope"; }
     while sleep 1; do
+        echo 1 > "/sys/fs/cgroup$its/memory.oom.group"   # (systemd sets it back whenever it reads its units anew: daemon-reload)
         room
         if [ $free -ge "$least" ]; then short=0; elif [ $((++short)) -ge 3 ]; then all_of_it short $free; fi
         for p in $above; do
@@ -132,26 +142,36 @@ watches() {
 }
 export -f watches room born
 export least meminfo here above
-"${run[@]}" --unit="$job" -p BindsTo="$job-hand.scope" -p After="$job-hand.scope" -p TimeoutStopSec=5 \
-    -p MemoryMax="${mb}M" -p MemorySwapMax=0 "${whole[@]}" -p RuntimeMaxSec=$((minutes * 60)) \
+began=$(date +%s)
+"${run[@]}" --unit="$job" --slice="app-${job//-/}.slice" --description="${what:0:100} (at most $mb MB: tools/in-one-piece)" \
+    -p BindsTo="$job-hand.scope" -p After="$job-hand.scope" -p TimeoutStopSec=5 \
+    -p MemoryMax="${mb}M" -p MemorySwapMax=0 "${quiet[@]}" -p RuntimeMaxSec=$((minutes * 60)) \
     bash -c '(watches </dev/null >/dev/null 2>&1 &); unset -f watches room born; unset least meminfo here above
              { echo 1 > "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group"; } 2>/dev/null
              echo 900 > /proc/self/oom_score_adj; exec "$@"' "$1" "$@" 9>&-   # (what it starts elsewhere would keep the others waiting)
 code=$?
-its() { systemctl --user show -p "$1" --value "$job.scope" 2>/dev/null; }
-if [ $code = 137 ] && ! [ -e "$here/short" -o -e "$here/alone" ]; then
-    # Killed outright. systemd knows why, but only once it has seen that nothing of it is left, and that may take it a moment.
-    # (Asked at once, on a busy computer at GitHub, it said that all was well: 137 and not a word of memory, 2026-12-26.)
-    for ((i = 0; i < 50; i++)); do case $(its ActiveState) in active | *ating | *ading) sleep 0.1 ;; *) break ;; esac; done
-fi
-why=$(its Result)
-[ $code = 137 ] && [ "$systemd" -lt 253 ] && [ "$why" != timeout ] && why=oom-kill   # (before that it doesn't look, for a scope)
+its() { systemctl --user show -p "$1" --value "$2" 2>/dev/null; }
+counted() {   # how often the kernel has noted that ("oom": it was at its lid; "oom_kill": a process of it was ended for want of memory)
+    local name n
+    while read -r name n; do [ "$name" != "$1" ] || echo "$n"; done < "/sys/fs/cgroup$(its ControlGroup "app-${job//-/}.slice")/memory.events"
+} 2>/dev/null
+pressed() {   # systemd-oomd ends what keeps the whole session waiting for memory. Only the journal says so, and a moment later
+    local i
+    for i in 1 2 3 4 5; do
+        journalctl --user -q -o cat --since "@$began" -u "$job.scope" | grep -q "systemd-oomd killed" && return
+        sleep 0.2
+    done
+    return 1
+} 2>/dev/null
 if [ -e "$here/short" ]; then
     say "given up: only $(gb "$(cat "$here/short")") were left for the others. Nothing of it is left; again when there is room."
     code=75
 elif [ -e "$here/alone" ]; then say "stopped: whoever had started it is gone"; code=75
-elif [ "$why" = oom-kill ]; then say "stopped: it wanted more than its $(gb "$mb")"; code=75
-elif [ "$why" = timeout ]; then say "stopped after $minutes min"; code=75
+elif [ "$(its Result "$job.scope")" = timeout ]; then say "stopped after $minutes min"; code=75
+elif [ $code != 137 ]; then :
+elif [[ $(counted oom_kill) -gt 0 && $(counted oom) -gt 0 ]]; then say "stopped: it wanted more than its $(gb "$mb")"; code=75
+elif [[ $(counted oom_kill) -gt 0 ]]; then say "stopped: this computer had no memory left"; code=75
+elif pressed; then say "stopped by systemd-oomd: everything here was waiting for memory"; code=75
 fi
 exit $code
 }
