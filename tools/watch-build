@@ -1,12 +1,13 @@
 #!/bin/bash
-# Builds the watch app with a lid on its memory: tools/watch-build [gradle arguments]   (none: the release build)
+# Builds the watch app in one piece: tools/watch-build [gradle arguments]   (none: the release build)
 #   tools/watch-build :app:testDebugUnitTest --tests 'net.puck.watch.ClientTest'
-# Left to itself Gradle keeps two helpers running for hours after a build, and a lid on the command doesn't hold them:
-# 2.6 GB of a 15 GB laptop, and the rest pushed into swap (2026-12-17). Here they live and end with the build.
+# Left to itself Gradle keeps a helper of 1.4 GB running for hours after a build, and a lid on the command doesn't hold it.
+# Here it gets LID MB (4000), waits until there is that much to spare, and nothing of it is left afterwards (in-one-piece).
 # Needs a JDK (JAVA_HOME, or one in ~/.local/jdk) and the Android SDK (ANDROID_HOME, else Android Studio's ~/Android/Sdk).
 set -eu
 [ -n "${JAVA_HOME:-}" ] || [ ! -d "$HOME/.local/jdk" ] || export JAVA_HOME="$HOME/.local/jdk"
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-cd "$(dirname "$0")/../watch"
+tools=$(cd "$(dirname "$0")" && pwd)
+cd "$tools/../watch"
 [ $# -gt 0 ] || set -- :app:assembleRelease
-exec systemd-run --user --scope -q -p MemoryMax="${LID:-4G}" -p MemorySwapMax=0 ./gradlew --no-daemon "$@"
+exec "$tools/in-one-piece" -m "${LID:-4000}" ./gradlew --no-daemon "$@"

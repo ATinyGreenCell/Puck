@@ -102,5 +102,19 @@ class Setup : BroadcastReceiver() {
             return "$SET home ${nowHome.ifEmpty { "none" }}, away ${nowAway.ifEmpty { "none" }}" +
                 if (otherServer && nowAway.isNotEmpty()) "; pair it again (puck-net pair, with the code it shows)" else ""
         }
+
+        /** What is wrong with an app that was built to look for Puck at [newHome] and [newAway], in the place of this one ("":
+         *  nothing). One built for another Puck, or a ready-made one, which has no address in it, would never find this
+         *  watch's again, and only a computer could mend that. What was set here outlasts an update, and wins. */
+        fun astray(prefs: SharedPreferences, newHome: String, newAway: String,
+                   builtHome: String = BuildConfig.PUCK_SERVER, builtAway: String = BuildConfig.PUCK_AWAY): String {
+            val setHome = prefs.getString(HOME, null)
+            val setAway = prefs.getString(AWAY, null)
+            val away = setAway ?: builtAway
+            // (The way from away works at home too: with that one as it was, Puck may have moved at home.)
+            val (was, now) = if (away.isNotEmpty()) away to (setAway ?: newAway) else (setHome ?: builtHome) to (setHome ?: newHome)
+            // (Puck may say this aloud: `watch-publish --status` has the addresses)
+            return if (was == now) "" else if (now.isEmpty()) "it was built without Puck's address" else "it was built for another Puck"
+        }
     }
 }

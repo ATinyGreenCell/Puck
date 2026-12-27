@@ -32,7 +32,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, todo, usual, wishes
+from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, todo, usual, watchapp, wishes
 from .. import forget as forget_mod
 from .. import red_button
 from ..brain import text_of
@@ -430,6 +430,18 @@ def _bodies(ctx) -> list[dict]:
     return out
 
 
+def _watch_app(ctx) -> dict:
+    """Which app each watch has, as it last said, and how the one published here gets on it (watchapp.py)."""
+    app, wrong = watchapp.look()
+    watches = []
+    for w in list(getattr(getattr(ctx, "watches", None), "all", {}).values()):
+        newer, why = watchapp.update_for(w)
+        watches.append({"app": w.version, "update": newer.version if newer is not None else "", "why_not": why, "when": w.goes_in(),
+                        "fetched": newer is not None and w.has == newer.code, "trouble": w.trouble})
+    return {"published": app.version if app is not None else "", "wrong": wrong,
+            "ahead_of_this_server": app is not None and watchapp.ahead(app), "watches": watches}
+
+
 def _counts() -> dict:
     """What is waiting or kept, counted: files read, off the loop."""
     out = {}
@@ -450,7 +462,7 @@ def _counts() -> dict:
                                 "the machine Puck runs on, what is waiting. Cheap: the page asks every few seconds.")
 async def status(request, who):
     ctx, app = _ctx(request), request.app
-    here = {"brain": _brain(ctx), "speech": _speech(ctx), "bodies": _bodies(ctx),
+    here = {"brain": _brain(ctx), "speech": _speech(ctx), "bodies": _bodies(ctx), "watch_app": _watch_app(ctx),
             "away_listener": bool(getattr(ctx, "away_listening", False)),
             "reached_from_away": bool(getattr(ctx, "away_listening", False)) and ctx.away.reached()}
 

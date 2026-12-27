@@ -58,15 +58,28 @@ class MainActivity : ComponentActivity() {
     private val ambientCallback = object : androidx.wear.ambient.AmbientLifecycleObserver.AmbientLifecycleCallback {
         override fun onEnterAmbient(ambientDetails: androidx.wear.ambient.AmbientLifecycleObserver.AmbientDetails) {
             ambient.value = true
+            placed()
         }
         override fun onExitAmbient() {
             ambient.value = false
+            placed()
         }
         override fun onUpdateAmbient() {}
     }
     private val inFront = androidx.compose.runtime.mutableStateOf(false)
-    override fun onResume() { super.onResume(); inFront.value = true; front = client; client.seen() }
-    override fun onPause() { inFront.value = false; front = null; super.onPause() }
+    override fun onResume() { super.onResume(); inFront.value = true; front = client; client.seen(); placed() }
+    override fun onPause() { inFront.value = false; front = null; if (isFinishing) updates.left(); placed(); super.onPause() }   // (swiped away)
+
+    /** Where this screen is now, for the app's own update: it comes first at a wake, and never in front of anything else. With the
+     *  screen gone dark on it, Puck is still what is there when the wrist comes up. */
+    private fun placed(away: Boolean = false) = updates.at(when {
+        away -> Updater.Place.Away
+        !screenLit() || ambient.value -> Updater.Place.Dark
+        inFront.value -> Updater.Place.Seen
+        else -> Updater.Place.Away
+    })
+    private val updates by lazy { Updates.of(applicationContext) }
+    override fun onUserInteraction() { super.onUserInteraction(); updates.used() }
 
     // The screen lit up and it isn't Puck that is on it: the watch face had taken its place with the wrist down,
     // and nothing (onStop came with the screen off) ended the conversation behind it.
@@ -83,6 +96,7 @@ class MainActivity : ComponentActivity() {
             Unseen.LookAgain -> window.decorView.postDelayed({ if (screenLit()) outOfSight(why) }, 1000)   // (dark: lit looks again)
             Unseen.Quiet -> client.hush(why, finish = true)
         }
+        if (!onScreen) placed(away = true)   // (the watch face has taken its place)
     }
     private fun screenLit() = getSystemService(android.os.PowerManager::class.java).isInteractive
 
@@ -92,7 +106,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        client = PuckClient(applicationContext)
+        client = PuckClient(applicationContext, updates = updates)
+        updates.front(client)
         // (An alert's own conversation tells the server whether the watch is locked: PuckClient.lockedNow. The app's
         // KeyguardManager: asked from the conversation's own thread, and nothing of this screen held by it.)
         val keyguard = applicationContext.getSystemService(android.app.KeyguardManager::class.java)
@@ -114,6 +129,7 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
             add(Manifest.permission.ACTIVITY_RECOGNITION)
+            if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)   // Puck at home, over the Wi-Fi
             if (Build.VERSION.SDK_INT >= 36) {
                 add("android.permission.health.READ_HEART_RATE")
                 add("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND")
@@ -144,6 +160,7 @@ class MainActivity : ComponentActivity() {
                 val dark by client.device.dark.collectAsState()
                 val gauge by client.gauges.gauge.collectAsState()
                 val red by client.red.state.collectAsState()
+                val updating = updates.face.collectAsState().value != null
                 // Over the lock screen: an instrument (it may be off the wrist, and locked: a tap then only closes it), a
                 // printer alert's own conversation until it ends, then the lock screen at once (OverLock), and the red
                 // button's face until it is put away.
@@ -159,8 +176,8 @@ class MainActivity : ComponentActivity() {
                         onlyTheAlert.value = overLock.only(locked(), client.red.state.value.open)
                     }
                 }
-                LaunchedEffect(phase, torch, gauge != null, red.busy) {
-                    if ((phase == Phase.Idle || phase == Phase.Error) && torch.isEmpty() && gauge == null && !red.busy) {
+                LaunchedEffect(phase, torch, gauge != null, red.busy, updating) {
+                    if ((phase == Phase.Idle || phase == Phase.Error) && torch.isEmpty() && gauge == null && !red.busy && !updating) {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -279,6 +296,7 @@ class MainActivity : ComponentActivity() {
     // which is what ended a session on the way to the hood (2026-12-18). Leaving is something they do.
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        updates.left()
         client.gauges.close()   // the sensors ran on for five minutes behind the watch face
         client.hush("left", finish = true, byHand = true)
     }
@@ -296,6 +314,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(finish) }
         runCatching { unregisterReceiver(lit) }
+        updates.gone(client)
         client.close()
         super.onDestroy()
     }
@@ -350,7 +369,7 @@ fun TimerLine(ambient: Boolean) {
         val left = ((it.endMs - at) / 1000).coerceAtLeast(0)
         val shown = if (it.ringing) "done" else if (ambient) "at " + android.text.format.DateFormat.getTimeFormat(context).format(it.endMs)
         else TileFace.clock(left, it.durationS)   // as the tile counts it: hours and minutes for a long one
-        (if (it.label.isNotEmpty()) it.label + " " else "") + shown
+        if (it.ringing && it.label.isNotEmpty()) it.done else (if (it.label.isNotEmpty()) it.label + " " else "") + shown
     } + if (timers.size > 1) "  +${timers.size - 1}" else ""   // the round top is narrow: ask for the others
     Text(text, fontSize = 13.sp * screenScale(), color = Color(0xFFFFB547), maxLines = 1, overflow = TextOverflow.Ellipsis)
 }

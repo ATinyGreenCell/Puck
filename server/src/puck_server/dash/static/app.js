@@ -624,6 +624,13 @@ function overview(main) {
     fill(slots.timers, h('h2', { text: 'Timers' }), connected ? [h('p', { class: 'small dim', text: 'They live on the watch: it is connected, so it can be asked.' }), ask, said] :
       h('p', { class: 'empty', text: 'They live on the watch: they can be asked for while it is connected.' }));
   };
+  // The app on the watch, by what it said when it last asked where its Puck is, and how its update gets on (watchapp.py).
+  const watchApp = (w) => !w ? [] : [
+    ...w.watches.map((x) => h('p', { class: 'small dim' + (x.trouble || x.why_not ? ' amber' : ''), text: [`the watch's app: ${x.app || 'unknown'}`,
+      !x.update ? null : x.why_not ? `${x.update} is out, but ${x.why_not}` : `${x.update} ${x.fetched ? 'is on the watch and goes in' : 'is out, and goes in'} ${x.when} when you aren't using it`,
+      x.trouble ? `last time it didn't: ${x.trouble}` : null].filter(Boolean).join(' · ') })),
+    w.wrong ? h('p', { class: 'small amber', text: `The watch app published here isn't offered: ${w.wrong}.` }) : null,
+    w.ahead_of_this_server ? h('p', { class: 'small dim', text: `The watch app ${w.published} waits here until this server is updated too.` }) : null].filter(Boolean);
   let nightlyAt = 0, storageAt = 0, last = null, lastAt = 0;
   // (the red bar hears of it within a second, and this page every eight: "Your machines are frozen" stood over two that were
   // running again. Whichever of the two was told last)
@@ -663,7 +670,7 @@ function overview(main) {
       s.bodies.length ? s.bodies.map((x) => h('div', { class: `row dot${x.busy ? ' warn' : ''}` }, h('div', { class: 'grow' },
         `${x.sim ? 'simulator' : x.kind}${x.model ? ` · ${x.model}` : ''}`, h('div', { class: 'small dim' },
           [x.away ? 'away, through Funnel' : 'at home', x.listening ? 'listening' : null, x.busy ? 'thinking or speaking' : null, x.app ? `app ${x.app}` : null].filter(Boolean).join(' · '))))) :
-        h('p', { class: 'empty', text: 'Nobody: the watch connects when you talk to Puck.' }));
+        h('p', { class: 'empty', text: 'Nobody: the watch connects when you talk to Puck.' }), ...watchApp(s.watch_app));
     drawTimers(s.bodies.some((x) => !x.sim && (x.kind === 'watch' || x.kind === 'puck')));
     const mem = sys.memory || {}, used = mem.total ? 1 - (mem.available || 0) / mem.total : 0;
     const disk = s.disk || {}, full = disk.total ? 1 - disk.free / disk.total : 0;

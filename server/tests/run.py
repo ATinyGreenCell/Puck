@@ -7,7 +7,8 @@
     ... run.py -j 4 --slowest 20                            four at a time, and which ones took longest
 
 Until 2026-12-24 they ran one after another in one process: 40 minutes on GitHub. Now each file runs in a process of its
-own, as many at once as there are processors, and whoever has nothing left to do helps with the file that has most to go.
+own, as many at once as there are processors and memory for (some is left for whatever else this computer does), and
+whoever has nothing left to do helps with the file that has most to go.
 Such a process is a copy of one that has loaded everything Puck needs from others, so it is ready in a tenth of a second.
 
 It has folders of its own too, for what Puck keeps, for what is temporary, and for its home: no test sees what another
@@ -25,6 +26,7 @@ import collections
 import contextlib
 import ctypes
 import faulthandler
+import fcntl
 import gc
 import io
 import json
@@ -47,6 +49,8 @@ SERVER = HERE.parent
 LIMIT_S = 120.0        # one test may take this long, by a real clock; then it is stopped, and said to hang
 MODEL_JOBS = 2         # that many at once with a model (the one that finds by meaning takes 1.7 GB)
 MOST_PARTS = 5000      # of one file
+EACH_MB = 150          # of memory, for one of these processes (all of them, 16 at once: 1.4 GB, 2026-12-26)
+OTHERS_MB = 2000       # stays free for everybody else's work (2026-12-26: a run beside others cost one of them its life)
 HELP_S = 0.5           # a file with more than this to go for each process at it gets another, once there is one to spare
 MOST_AGAIN = 20        # with more failures than this, it isn't the computer that was busy
 _SHOWN = 4000          # characters of what a failed test printed
@@ -367,6 +371,37 @@ class Run:
         shutil.rmtree(p.folder, ignore_errors=True)
 
 
+def _room_for(processors: int, meminfo: Path = Path("/proc/meminfo"), group: Path | None = None) -> int:
+    """As many at once as there is memory for: what is free, or what this may take at most (tools/in-one-piece -m)."""
+    try:
+        free = next(int(line.split()[1]) >> 10 for line in meminfo.read_text().splitlines() if line.startswith("MemAvailable:")) - OTHERS_MB
+    except (OSError, ValueError, IndexError, StopIteration):
+        return processors   # (a computer that doesn't say)
+    with contextlib.suppress(OSError, ValueError):   # ("max": no such limit)
+        group = group or Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().split("::", 1)[-1].strip())
+        free = min(free, int((group / "memory.max").read_text()) >> 20)
+    return max(1, min(processors, max(2, free // EACH_MB)))
+
+
+def _folder(where: Path) -> tuple[Path, io.TextIOWrapper]:
+    """One for this run, and the file in it that is locked for as long as anything of this run is left (the copies of this process
+    hold it too): by that others see that it is still at work (_of_runs_cut_off)."""
+    folder = Path(tempfile.mkdtemp(prefix=f"puck-tests-{os.getpid()}-", dir=where))
+    mine = open(folder / ".run.new", "w")
+    fcntl.flock(mine, fcntl.LOCK_EX)
+    os.rename(folder / ".run.new", folder / ".run")
+    return folder, mine
+
+
+def _of_runs_cut_off(where: Path) -> None:
+    """Folders of runs that were killed, as with the terminal they were in: /tmp is memory on many computers, and three of
+    these held 350 MB of it for two days. (Not by the number in the name: a run in a container has another one there.)"""
+    for p in where.glob("puck-tests-*-*"):
+        with contextlib.suppress(OSError), open(p / ".run") as its:   # (locked: at work, or not ours to look at)
+            fcntl.flock(its, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(p, ignore_errors=True)
+
+
 def wrote_there(since: float, folders: list[Path]) -> list[str]:
     """What was written into these folders since then: the real ones, which no test may touch. (Two did on every run,
     unnoticed for days: a lab entry, and a sample of a flick of the wrist, 2026-12-20.)"""
@@ -407,7 +442,7 @@ def _load_what_puck_needs() -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Runs Puck's tests, several at once.")
     ap.add_argument("names", nargs="*", metavar="test_file[.Class[.test]]", help="which ones (all of them)")
-    ap.add_argument("-j", type=int, default=0, metavar="N", help="how many at once (as many as there are processors)")
+    ap.add_argument("-j", type=int, default=0, metavar="N", help="how many at once (as many as there are processors, and memory for)")
     ap.add_argument("--models", action="store_true", help="then also the tests that need a speech or meaning model")
     ap.add_argument("--slowest", type=int, default=0, metavar="N", help="say which N took longest")
     ap.add_argument("--limit", type=float, default=LIMIT_S, metavar="S", help=f"stop a test after this long ({LIMIT_S:g})")
@@ -427,8 +462,12 @@ def main(argv: list[str] | None = None) -> int:
     sys.path[:0] = list(dict.fromkeys([str(SERVER / "src"), str(a.folder), str(HERE)]))
     os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(sys.path[:3]))
     processors = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    base = Path(tempfile.mkdtemp(prefix="puck-tests-"))
-    run = Run(a.j or processors, a.limit, a.verbose, base, a.folder)
+    jobs = a.j or _room_for(processors)
+    if jobs < min(processors, a.j or processors):
+        print(f"{jobs} at once instead of {processors}: that is what there is memory for", flush=True)
+    _of_runs_cut_off(Path(tempfile.gettempdir()))
+    base, _mine = _folder(Path(tempfile.gettempdir()))
+    run = Run(jobs, a.limit, a.verbose, base, a.folder)
     try:
         nowhere = base / "no-models"
         nowhere.mkdir()

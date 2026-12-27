@@ -30,9 +30,10 @@ $E shell dumpsys battery unplug   # or the charging screen covers everything
 $E install -r -g "$apk" | grep -q Success || { echo "couldn't install $apk" >&2; exit 1; }
 $E logcat -c   # from here on, all of it is kept (logcat.txt)
 # What Puck asks for on this version of Android, all of it allowed, or its question covers the screen. Below
-# Android 16 (Wear OS 6) it asks for BODY_SENSORS; from it, for the health.* permissions.
+# Android 16 (Wear OS 6) it asks for BODY_SENSORS; from it, for the health.* permissions; from 17, for the home network.
 for p in RECORD_AUDIO POST_NOTIFICATIONS ACTIVITY_RECOGNITION BODY_SENSORS BODY_SENSORS_BACKGROUND \
-         health.READ_HEART_RATE health.READ_HEALTH_DATA_IN_BACKGROUND health.READ_SKIN_TEMPERATURE; do
+         health.READ_HEART_RATE health.READ_HEALTH_DATA_IN_BACKGROUND health.READ_SKIN_TEMPERATURE \
+         ACCESS_LOCAL_NETWORK; do
   $E shell pm grant $pkg android.permission.$p >/dev/null 2>&1 || true   # one this Android doesn't have
 done
 $E shell run-as $pkg true || { echo "$apk isn't a debug build: run-as refuses it" >&2; exit 1; }

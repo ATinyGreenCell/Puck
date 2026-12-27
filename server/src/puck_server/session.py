@@ -45,7 +45,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, freezing, usual, whisper
+from . import bugs, entries, followup, freezing, updating, usual, whisper
 from . import brain as brain_mod
 from . import forget as forget_mod
 from . import privlog
@@ -191,7 +191,7 @@ ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "reminder_ask", "reminder_o
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on", "note_add_to",
                 "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_should", "bug_gone", "machine_act", "machine_print_go",
                 "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
-                "remember", "unremember", *commands.POINTS,
+                "update_now", "update_later", "remember", "unremember", *commands.POINTS,
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
                 "reminder_set", "reminder_cancel", "reminder_move", "reminder_again", "entry_fix", "entry_right", "entry_later",
                 "entry_back", "entry_checks", "usual_forget", "volume", "whisper_on", "whisper_off", "whisper_back", "whisper_louder", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
@@ -836,7 +836,7 @@ def _fields(cmd: commands.Command) -> dict:
 
 
 class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.AboutWishes, whisper.AboutWhispering,
-              freezing.Freezing):
+              freezing.Freezing, updating.Updating):
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
@@ -2197,7 +2197,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         (The puck listens on in any case, and ignores the word.)"""
         if self._tts_started_at is not None:
             self._tts_started_at = None
-            theirs = go_on or self._their_turn_next()
+            theirs = go_on or self._your_turn or self._their_turn_next()
+            self._your_turn = False
             # `capturing`: they are part way through something they started that the microphone has to
             # outlive -- a lab entry, a guided session, a minute of the room. The watch keeps the
             # session through the screen going off and the watch face taking over, which otherwise
@@ -2371,6 +2372,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                         self.start(self.greet(), greeting=True)
         elif kind == "freeze":   # the red button, in an open conversation too: whichever way is the quickest
             self._freeze_from_watch(msg)
+        elif kind == "update":   # its own app's update: may it go in now? (updating.py)
+            self._update_from_watch(msg)
         elif kind == "gesture":
             await self._wrist_movement(msg)
         elif kind == "protocol":
@@ -2727,6 +2730,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self._hold.set()
         if self._words_this_turn:  # a turn that was only noise doesn't keep the session open
             self._last_activity = self._last_words = time.monotonic()
+            if not self._continuing:
+                self._update_spoken_of = None   # (a "no" from here on is to this)
         self._words_this_turn = True
         if not self._continuing:
             self._continuations = 0
@@ -3640,6 +3645,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             return words
         if offered == "_protocol_suggested" and commands.answer_to_offer(words, "protocol_start") == "yes":
             return words
+        if self._says_of_the_update(words) is not None:   # ("Okay.", to the watch's "Updating to 1.13.0")
+            return words
         cmd = commands.parse(words)
         return words if cmd is not None and cmd.kind == "stop" else ""
 
@@ -3830,6 +3837,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             return self._stop_and_the_rest(stop, text)
         if (yes := self._says_which(text) or self._stops_that(text)) is not None:
             return yes
+        if (put_off := self._says_of_the_update(text)) is not None:   # ("Not now.", as the watch says that it updates)
+            return put_off
         # (a dozen protocols take a while to say)
         which_one = max(self._which_ask[1], self.conversation.spoke_at) if self._which_ask is not None else None
         if any(asked is not None and now - asked < TIMER_ASK_S for asked in (   # Puck has asked something, and waits
@@ -5513,6 +5522,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         elif cmd.kind.startswith("bug_"):
             async for line in self._bug(cmd):
                 yield line
+        elif cmd.kind.startswith("update_"):
+            async for line in self._about_the_update(cmd):
+                yield line
         elif cmd.kind in ("machine_print", "machine_print_go") and not self.own_key:
             yield PRINT_ONLY_YOURS
         elif cmd.kind in stop_words.KINDS:   # (the emergency stop: freezing.py)
@@ -5554,6 +5566,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 yield line
         elif cmd.kind == "about_firmware":
             describe = getattr(self.ctx, "describe_updates" if cmd.text == "updates" else "describe_firmware", None)
+            self._told_of_an_update()
             yield describe(self.device_id) if describe else "I can't tell which build I'm running."
         elif cmd.kind == "repeat":
             async for line in self._repeat():

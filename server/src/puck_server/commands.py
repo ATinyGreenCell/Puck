@@ -33,7 +33,7 @@ class Command:
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | whisper_on, _off, _ask, _back, _louder (whisper.py) | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
     # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py) |
-    # bug_* (bugs.py) | culture_* (cultures.py) | recipe_* (recipes.py)
+    # bug_* (bugs.py) | culture_* (cultures.py) | recipe_* (recipes.py) | update_now, _later (update_words.py)
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
@@ -2835,6 +2835,9 @@ def parse_sound(text: str) -> Command | None:
         return Command("about_net")
     if _ABOUT_FIRMWARE.fullmatch(bare):
         return Command("about_firmware")
+    from . import update_words   # (it makes its commands with this module)
+    if (cmd := update_words.parse(bare, text)) is not None:
+        return cmd
     if _ANY_UPDATES.fullmatch(bare):
         return Command("about_firmware", text="updates")
     if _WHATS_NEW_EXPLAINED.fullmatch(bare):
@@ -2842,6 +2845,8 @@ def parse_sound(text: str) -> Command | None:
     # (the whole of it too: "what's new in Puck?" had lost its "Puck" as if Puck were being spoken to)
     if _WHATS_NEW.fullmatch(bare) or _WHATS_NEW.fullmatch(_strip_lead(_clean(text))):
         return Command("whats_new")
+    if (of := _OF_THE_UPDATE.fullmatch(bare)) is not None:
+        return Command("whats_new", text="explain", label=bare[:LONGEST_COMMAND]) if of["does"] else Command("whats_new")
     return Command("forget") if _FORGET.fullmatch(s) else None
 
 
@@ -2922,6 +2927,11 @@ _WHATS_NEW_EXPLAINED = re.compile(
     rf"|what\s+do(?:es)?\s+{_ITS_UPDATES}\s+mean(?:\s+for me)?\s*[?.!]*"
     rf"|what(?:'?s| is)\s+your\s+(?:latest|newest|new|current)\s+(?:software|build|release|update)"
     rf"(?:\s+and\s+what(?:'?s| is| are| were)\s+{_ITS_UPDATES})?\s*[?.!]*", re.I)
+# ...and what is in the one that is coming, or what it will do: "the update", with nothing of what _WHATS_NEW knows.
+_OF_THE_UPDATE = re.compile(
+    rf"what(?:'?s| is| was)\s+(?:(?:new|different)\s+)?in\s+(?:{_ITS_UPDATES}|the\s+new\s+version)\s*[?.!]*"
+    rf"|(?P<does>what\s+(?:does|do|did|will|would)\s+(?:{_ITS_UPDATES}|the\s+new\s+version)\s+(?:do|change|bring|fix|add|include|contain)"
+    r"(?:\s+for me)?)\s*[?.!]*", re.I)
 # Whether there are any to be had: "Any new updates for you to download?" was searched for on the web, which has the release
 # notes of other assistants (2026-12-24). Nothing of anybody else's behind it: "any updates on the gel", "for the OT-2".
 _ITS_SOFTWARE = (r"(?:puck(?: (?:app|o\.?s\.?|software))?|(?:my|the) watch(?: app)?|your (?:own )?code|(?:your|puck'?s|the) (?:own )?"
@@ -2943,7 +2953,12 @@ _ANY_UPDATES = re.compile(
     rf"|(?:(?:do|can) you )?(?:update (?:yourself|{_ITS_SOFTWARE})|(?:get|download|install|fetch) (?:(?:any|the|your|own|new|latest|available) )*updates?)"
     r"(?: (?:by yourself|yourself|on your own|automatically|now))?"
     # (all by itself, and "Update Puck.": "I don't know what you'd like updated", with a new watch app waiting, 2026-12-24)
-    r"|(?:(?:self|auto)[- ]?)?updates?(?: now)?")
+    r"|(?:(?:self|auto)[- ]?)?updates?(?: now)?"
+    # (and how the last one went, or when the next one will)
+    rf"|(?:did|has|have|is|was) (?:(?:the|your|my|that|this) (?:(?:last|latest|new|watch|app|software) )*update|{_ITS_SOFTWARE}) (?:(?:already|all) )?"
+    r"(?:go(?:ne)? (?:in|through)|work(?:ed)?|install(?:ed)?|finish(?:ed)?|happen(?:ed)?|succeed(?:ed)?|successful|done|in|through|complete[d]?|(?:been |get )?updated?)(?: (?:yet|already|now|okay|ok))?"
+    r"|(?:did|have) you (?:(?:already|just) )?updated?(?: yourself)?(?: (?:yet|already|today))?|(?:should|shall|can|do|must) (?:i|we) (?:(?:need|have) to )?update(?: you)?(?: now)?"
+    rf"|when (?:will|do|does|are|is) (?:you|the (?:next |new )?update|{_ITS_SOFTWARE}) (?:going to )?(?:be )?(?:updat(?:e|ed|ing)(?: yourself)?|go(?:ing)? in|happen(?:ing)?|start(?:ing)?|installed)(?: next)?")
 _FOR_THEM = re.compile(r"\bfor (?:me|us)\b", re.I)
 # Puck by name, or as what it runs: "in the Puck OS", "with you", "about your software". And when: "today", "since
 # yesterday". What is new or updated in Puck, or bare and lately, is its own notes': "What is the latest with the Puck

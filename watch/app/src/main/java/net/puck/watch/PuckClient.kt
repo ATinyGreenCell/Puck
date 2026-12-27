@@ -63,7 +63,9 @@ import kotlin.coroutines.resume
  * as 24 kHz Opus, which plays here. Timers it sets arrive as tool calls (Timers.kt). When the
  * server closes the conversation (nothing said for a while), Wi-Fi is let go again.
  */
-class PuckClient(private val context: Context, private val home: String = BuildConfig.PUCK_SERVER, private val away: String = BuildConfig.PUCK_AWAY) {
+class PuckClient(private val context: Context, private val home: String = BuildConfig.PUCK_SERVER, private val away: String = BuildConfig.PUCK_AWAY,
+                 /** The app's own update, told of what each check says of it (Puck's screen's, and the service's). */
+                 internal val updates: Updater? = null) : Front {
 
     enum class Phase { Idle, Connecting, Listening, Thinking, Speaking, Error }
 
@@ -71,7 +73,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     enum class Note { None, Open, Left }
 
     private val _phase = MutableStateFlow(Phase.Idle)
-    val phase: StateFlow<Phase> = _phase
+    override val phase: StateFlow<Phase> = _phase
     private val _heard = MutableStateFlow("")
     val heard: StateFlow<String> = _heard        // what the server transcribed
     private val _said = MutableStateFlow("")
@@ -142,7 +144,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         if (!on) callBefore = false
         return on && !callBefore
     }
-    private fun onACall() = context.getSystemService(android.media.AudioManager::class.java)?.mode in CALLS
+    private fun onACall() = onACall(context)
     @Volatile private var callBefore = false
     /** Watching the wrist for the server, which keeps every movement it judges -- the ones the detector
      *  calls a flick and the ones it doesn't (gestures.py). Only while a session asks for it, and never past
@@ -202,7 +204,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 Log.i(TAG, if (value) "paired with the server" else "not paired with the server")
             }
         private val prefs get() = this@PuckClient.prefs
-    }, BuildConfig.VERSION_NAME)
+    }, BuildConfig.VERSION_NAME, updates?.let { it::application } ?: { JSONObject().put("version", BuildConfig.VERSION_NAME).put("name", "puck-watch") })
     /** To approve with tools/puck-net pair, so that Puck works away from home; "" once it is. */
     val pairCode: StateFlow<String> = server.code
 
@@ -398,8 +400,12 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         val net = context.getSystemService(ConnectivityManager::class.java).activeNetwork
             ?: return emptyList<ServerCheck.Note>() to -1
         val had = PrinterAlert.had(context)
-        val voice = server.away(clientOn(net), alerts = true, had = had)
-        return PrinterAlert.given(context, had, voice.alerts, voice.alertsStill) to voice.alertsEvery
+        val over = clientOn(net)
+        val voice = server.away(over, alerts = true, had = had)
+        val fresh = PrinterAlert.given(context, had, voice.alerts, voice.alertsStill)
+        // (An alert comes first, and an update waits for the next check: in the same moment, it took the alert's screen away.)
+        if (fresh.isEmpty()) updates?.checked(Found(voice.app, over, alone = true))
+        return fresh to voice.alertsEvery
     }
 
     /** The button, after a lab entry was cut off: they are dictating again at once, and nobody asks or says anything. */
@@ -413,6 +419,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     @SuppressLint("MissingPermission")   // checked by whoever calls it
     private fun begin(from: Phase, goOn: Boolean = false, again: Boolean = false): Boolean = synchronized(turn) {
         // Taken here, not in the coroutine: a double tap opened two connections.
+        plain = !goOn && !again && forAlert == null
         if (closed || !_phase.compareAndSet(from, Phase.Connecting)) return false
         if (!again) callBefore = onACall()
         start = if (again) null else Start.ofTap()
@@ -426,6 +433,29 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     }
 
     @Volatile private var start: Start? = null   // the tap that a conversation is being opened for
+    @Volatile override var plain = false; private set   // ...and it was a tap to talk, nothing else
+
+    // ---- the app's own update (Updater) ----
+
+    override fun busy(why: Updater.Why, seen: Boolean): String {
+        val now = red.state.value
+        val step = protocol.open.value
+        return when {
+            now.open || now.press == RedButton.Press.Telling || now.press == RedButton.Press.Unreached -> "the red button"
+            leaving != null -> "what they asked before they left"
+            why == Updater.Why.Asked -> ""   // (what else is on the screen, they have seen)
+            _note.value != Note.None -> "a lab note"
+            device.torch.value.isNotEmpty() -> "the flashlight"
+            gauges.gauge.value != null -> "an instrument"
+            readings.shown.value != null -> "a reading"
+            faceOpen -> "a fix that is being read"
+            step != null && (seen || System.currentTimeMillis() - step.moved < STEP_MS) -> "a protocol"
+            else -> ""
+        }
+    }
+    override fun tell(state: String, o: Offer) = sendJson(JSONObject().put("type", "update").put("state", state).put("version", o.version))
+    override fun leave() = hush("an update")
+    override fun talk() { if (mayListen()) _phase.value.let { if (it == Phase.Idle || it == Phase.Error) begin(it) } }
 
     /** Puck is on the screen again. If something had covered it in the middle of a lab entry (a call), they feel that
      *  it is waiting, once. Never a word aloud: nobody knows who is there now. */
@@ -605,6 +635,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 if (!found.wifi) releaseNetwork()   // Wi-Fi didn't come, or led nowhere
                 openSocket(found, voice)
                 if (socket?.send(listen) != true) throw IllegalStateException("the new connection refused it")
+                updates?.opened(if (voice.ours) Found(voice.app, found.http, alone = false) else null)
                 if (!found.away) scope.launch { askToPair(found.http) }
             }
             if (alert != null) sent(alert)
@@ -666,6 +697,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             why.all { it is NoConnection } -> "No Wi-Fi, and no phone nearby."
             restarting() -> RESTARTING
             e is Gone -> "Lost the connection."
+            !mayReachHome() && setHome().isNotEmpty() -> NOT_ALLOWED_HOME   // (asked for once, and declined)
             else -> "Can't reach Puck's server."
         }
     }
@@ -722,19 +754,23 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         return runCatching { cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true } }.getOrDefault(false)
     }
 
+    private fun mayReachHome() = android.os.Build.VERSION.SDK_INT < 37 ||
+        context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
     private suspend fun overWifi(): Pair<Way, ServerCheck.Voice> {
         val net = acquireWifi() ?: throw NoConnection()
         val http = clientOn(net)
         // The watch's own addresses on this Wi-Fi: what is home here, and what may be asked. Null: not known.
         val own = context.getSystemService(ConnectivityManager::class.java).getLinkProperties(net)
             ?.linkAddresses?.map { it.address to it.prefixLength }
-        val set = setHome()
+        // (Not allowed to reach anything on this network, from Android 17 on: a try would only time out. Then from away.)
+        val set = if (mayReachHome()) setHome() else ""
         val setHere = set.isNotEmpty() && (own == null || ServerCheck.onSameNetwork(set, own))
         // Only a paired watch goes anywhere but the address set up: where a look last found Puck on this Wi-Fi, and a look
         // when that and the address set up lead nowhere. An unpaired one would have to believe whoever answered.
         val paired = prefs.getBoolean("paired", false)
-        val found = if (paired && own != null) prefs.getString(FOUND_HOME, "").orEmpty().takeIf { Finder.onWifi(it, own) }.orEmpty() else ""
-        val mayLook = paired && own != null && (setHere || set.isEmpty())
+        val found = if (paired && own != null && mayReachHome()) prefs.getString(FOUND_HOME, "").orEmpty().takeIf { Finder.onWifi(it, own) }.orEmpty() else ""
+        val mayLook = paired && own != null && mayReachHome() && (setHere || set.isEmpty())
         val ways = mutableListOf<suspend () -> Pair<Way, ServerCheck.Voice>>()
         if (setHere || found.isNotEmpty()) {
             ways += {
@@ -870,7 +906,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         @Suppress("DEPRECATION")   // the callback that replaces it is for watching, not for asking once
         val nets = (listOfNotNull(network, redNet) + runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())).distinct()
         val paired = prefs.getBoolean("paired", false)
-        val homes = listOf(setHome(), if (paired) prefs.getString(FOUND_HOME, "").orEmpty() else "").filter { it.isNotEmpty() }.distinct()
+        val homes = if (!mayReachHome()) emptyList() else listOf(setHome(), if (paired) prefs.getString(FOUND_HOME, "").orEmpty() else "").filter { it.isNotEmpty() }.distinct()
         val away = setAway().isNotEmpty()
         return nets.flatMap { net ->
             val has = cm.getNetworkCapabilities(net)
@@ -932,12 +968,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
     }
 
     /** Connections and name lookups on this network, whatever the system's default is by then. */
-    private fun clientOn(net: Network): OkHttpClient = http.newBuilder()
-        .socketFactory(net.socketFactory)
-        .dns(object : okhttp3.Dns {
-            override fun lookup(hostname: String) = net.getAllByName(hostname).toList()
-        })
-        .build()
+    private fun clientOn(net: Network): OkHttpClient = http.on(net)
 
     /** Not paired yet: ask for a code to show, before they are away and need it. */
     suspend fun askToPair(with: OkHttpClient = http) {
@@ -1049,6 +1080,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                         sendBodyLog(webSocket)   // and the next piece
                     }
                     "protocol" -> protocol.heard(msg)
+                    "update" -> updates?.heard(msg)
                     "freeze" -> red.heard(msg)
                     "fixes" -> fixes.shown(msg)
                     "fix" -> {
@@ -1745,8 +1777,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             android.media.AudioDeviceInfo.TYPE_USB_HEADSET)
-        private val CALLS = setOf(android.media.AudioManager.MODE_RINGTONE, android.media.AudioManager.MODE_IN_CALL,
-            android.media.AudioManager.MODE_IN_COMMUNICATION)   // (the last: a call of an app's own)
+        private const val STEP_MS = 10 * 60_000L   // a protocol's step turned so lately: somebody is at it
         private const val NOTE_KEPT_MS = 3 * 3_600_000L   // an entry cut off longer ago isn't offered (server: dictation.py)
         const val SAVED = "Saved to your notebook."
         /** Said instead of "Something went wrong." on a watch with no Opus encoder: nothing Puck can mend, or the watch's
@@ -1759,6 +1790,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         const val FOUND_ID = "found_id"       // ...and the id it announced: which instance to try first next time, no more
         /** Said by a ready-made build before it has been told where its Puck is (Setup). */
         const val NOT_SET_UP = "Puck's address isn't set up on this watch yet."
+        const val NOT_ALLOWED_HOME = "Can't reach Puck at home: its \u201cNearby devices\u201d permission is off."   // (Android's name for it)
         /** After "Putting the fix in": when the watch looks back for word that it is in (Puck is up in about 20 s). */
         val LOOK_BACK_MS = listOf(25_000L, 25_000L, 30_000L)
         /** After a hello, how long a server that decides fixes over this connection takes to send its list, at most. */
@@ -1805,3 +1837,16 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         )
     }
 }
+
+/** A call rings or is on, by Android's audio mode. */
+internal fun onACall(context: Context) = context.getSystemService(android.media.AudioManager::class.java)?.mode in CALLS
+private val CALLS = setOf(android.media.AudioManager.MODE_RINGTONE, android.media.AudioManager.MODE_IN_CALL,
+    android.media.AudioManager.MODE_IN_COMMUNICATION)   // (the last: a call of an app's own)
+
+/** Connections and name lookups on this network, whatever the system's default is by then. */
+internal fun OkHttpClient.on(net: Network): OkHttpClient = newBuilder()
+    .socketFactory(net.socketFactory)
+    .dns(object : okhttp3.Dns {
+        override fun lookup(hostname: String) = net.getAllByName(hostname).toList()
+    })
+    .build()

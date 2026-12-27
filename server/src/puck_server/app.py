@@ -29,7 +29,7 @@ from . import away as away_mod
 from . import forget as forget_mod
 from . import talking
 from . import bodies, changelog, commands, devicelog, dictation, entries, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
-from . import dash, fixes, machines, red_button, skills
+from . import dash, fixes, machines, red_button, skills, watchapp
 from .machines import freeze, stop_words
 from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
@@ -402,6 +402,13 @@ def make_brain(settings: Settings):
                       own.Own(vault_url=f"{box}/tiiny/vault" if on_box else None))
 
 
+# How the watch app's update gets on, said (Context.describe_updates).
+WHEN_IT_GOES_IN = "when you aren't using me. Or say update now."
+SIGNED_OTHERWISE = "but it's signed with another key than the app on it, and Android doesn't take that"
+HAS_TO_BE_PUT_ON = ("it has to be installed from your computer this once, with Wireless debugging on. After that I put them in "
+                    "myself.")
+
+
 class Context:
     """Models and state shared by all sessions."""
 
@@ -461,6 +468,7 @@ class Context:
         self.snapshots_wanted = 0  # screenshots to take after the next replies (debug)
         self.devices: dict[str, dict] = self._load_devices()  # what each puck runs / has
         self.watch_apps: dict[str, str] = {}  # the app version each watch gave; it says so before every connection
+        self.watches = watchapp.Watches()     # ...and the rest of what it says of its app: what an update for it goes by
         # The way in from away (Funnel), pairing and the Wi-Fi list. A failure here must never stop
         # the LAN side (config checks and updates at home keep working without it).
         try:
@@ -687,8 +695,12 @@ class Context:
         release = changelog.latest()
         mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
         if device in self.watch_apps:
-            return f"{mine}, and your watch app is version {self.watch_apps[device]}." + \
-                (f" A newer one, {bodies.WATCH_APP}, is out." if bodies.older_app(self.watch_apps[device]) else "")
+            app = self.watch_apps[device]
+            newer, why = watchapp.update_for(self.watches.get(device))
+            more = "" if newer is None and not bodies.older_app(app) else f" A newer one, {bodies.WATCH_APP}, is out." if newer is None else \
+                f" A newer one, {newer.version}, is out, {SIGNED_OTHERWISE}." if why == watchapp.ANOTHER_KEY else \
+                f" A newer one, {newer.version}, is out: {HAS_TO_BE_PUT_ON}" if why else f" A newer one, {newer.version}, goes in {self.watches.get(device).goes_in()} {WHEN_IT_GOES_IN}"
+            return f"{mine}, and your watch app is version {app}.{more}"
         info = self.devices.get(device) or {}
         running = info.get("elf_sha256") or ""
         if not running:
@@ -708,17 +720,25 @@ class Context:
     def describe_updates(self, device: str) -> str:
         """For "any new updates for you to download?": what is newer than what runs, as far as it is known here, and how it
         gets on. (It went to the web, and read the release notes of other assistants, 2026-12-24.)"""
-        how = "I don't look for updates myself: they're installed from your computer."
         if (app := self.watch_apps.get(device)) is None:
-            return f"{self.describe_firmware(device)} {how}"
+            return f"{self.describe_firmware(device)} My own updates come from your computer."
         release = changelog.latest()
         mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
         if release is not None and release.when():
             mine += f", from {release.when().removeprefix('on ')}"
-        if bodies.older_app(app):
-            return (f"There's one for your watch: its app is {app}, and {bodies.WATCH_APP} is out. I can't put it on myself: it's "
-                    f"installed from your computer, while the watch has Wireless debugging on. {mine}.")
-        return f"None that I know of. {mine}, and your watch app is {app}, the newest. {how}"
+        newer, why = watchapp.update_for(self.watches.get(device))
+        if newer is None and bodies.older_app(app):
+            return (f"There's one for your watch: its app is {app}, and {bodies.WATCH_APP} is out. But I haven't got it here to "
+                    f"put in: it has to be published from your computer first. {mine}.")
+        if newer is None:
+            return f"None that I know of. {mine}, and your watch app is {app}, the newest. I look for one each time you wake me."
+        if why == watchapp.ANOTHER_KEY:
+            return f"There's one for your watch, {newer.version}, {SIGNED_OTHERWISE}. {mine}."
+        if why:
+            return (f"There's one for your watch: its app is {app}, and {newer.version} is out. {HAS_TO_BE_PUT_ON[0].upper()}{HAS_TO_BE_PUT_ON[1:]} "
+                    f"{mine}.")
+        trouble = f" It didn't go in last time: {its}." if (its := self.watches.get(device).trouble.rstrip(".")) else ""
+        return (f"There's one for your watch: its app is {app}, and {newer.version} goes in {self.watches.get(device).goes_in()} {WHEN_IT_GOES_IN}{trouble} {mine}.")
 
     def pucks_at(self, ip: str | None) -> list[str]:
         """The pucks whose last config check came from `ip`."""
@@ -1344,6 +1364,8 @@ async def ota(request: web.Request) -> web.Response:
     if board_type == "puck-watch" and believed and isinstance(version, str) and re.fullmatch(
             r"[\w.-]{1,32}", version) and (paired or device in ctx.watch_apps or len(ctx.watch_apps) < MAX_DEVICES):
         ctx.watch_apps[device] = version
+        if paired:
+            ctx.watches.heard(device, application)
     if board_type == BOARD and believed and device not in ctx.devices and len(ctx.devices) >= MAX_DEVICES:
         _make_room(ctx)
     known = device in ctx.devices or len(ctx.devices) < MAX_DEVICES
@@ -1426,6 +1448,17 @@ async def ota(request: web.Request) -> web.Response:
         talking = talking is not None and not talking.closed and getattr(talking, "own_key", False)
         reply["alerts"] = [a.public() for a in alerts_mod.WATCHER.give(device, alerts_mod.MOST_GIVEN, names, talking, on)]
         reply["alerts_every"] = alerts_mod.WATCHER.every(device)
+    # The app's own update (watchapp.py), for a paired watch that has shown it is that watch, in an answer it can trust: the
+    # first thing it hears of at every wake. Whether now is a moment to be without the red button is asked of the machines
+    # only in the background check and in one for the update alone ("update"), after which the watch decides by itself; in a
+    # conversation the session says (session._update_from_watch), and nobody waits for the machines before it.
+    if board_type == "puck-watch" and (from_away or proved) and (
+            app := watchapp.offer(ctx.watches.get(device))) is not None:
+        # (the link is signed at home too: the app has the addresses of this Puck in it, and is nobody else's business)
+        reply["app"] = {"version": app.version, "code": app.code, "size": app.size, "sha256": app.sha256,
+                        "url": links.base + away.sign(app.path, device)}
+        if (body.get("alerts") is True or body.get("update") is True) and (why := await watchapp.not_now()):
+            reply["app"]["hold"] = why
     if not from_away and away is not None and away_mod.MAC.fullmatch(device):
         body = json.dumps(reply).encode()
         nonce = request.headers.get("X-Puck-Nonce", "")
@@ -1522,6 +1555,44 @@ async def firmware_download(request: web.Request) -> web.StreamResponse:
     resp, complete = await _send_release_file(request, FIRMWARE_BIN, release["app"]["sha256"])
     if complete:  # one install attempt: counted here, not per offer (an offer may be put off)
         ctx.note_app_sent(request.remote, elf, signed)
+    return resp
+
+
+_REST_OF_IT = re.compile(r"bytes=(\d{1,12})-")
+
+
+async def watch_app_download(request: web.Request) -> web.StreamResponse:
+    """GET /puck/watch/<its SHA-256>.apk: the app published for the watch (watchapp.py), or the rest of it: a watch that
+    lost its connection half way goes on from there ("Range: bytes=1200000-"). By what is in it, so that the rest is
+    never another app's. Only by the signed link that a paired watch was given in its config check, at home as from away."""
+    away: Away | None = getattr(request.app["ctx"], "away", None)
+    signed = away.signed_device(request.path, request.query) if away is not None else None
+    if signed is None:
+        raise web.HTTPForbidden()
+    app = watchapp.published()
+    if app is None or request.match_info["sha256"] != app.sha256:
+        raise web.HTTPNotFound()
+    asked = request.headers.get("Range")
+    start, status = 0, 200
+    headers = {"Content-Type": "application/vnd.android.package-archive", "Accept-Ranges": "bytes", "ETag": f'"{app.sha256}"'}
+    if asked is not None and (m := _REST_OF_IT.fullmatch(asked)) is not None:   # (any other kind of range: all of it, as is allowed)
+        start, status = int(m[1]), 206
+        if start >= app.size:
+            raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{app.size}"})
+        headers["Content-Range"] = f"bytes {start}-{app.size - 1}/{app.size}"
+    if request.method == "GET":
+        log.info("the watch %s is fetching its app %s%s", signed, app.version, f", from {start / 1e6:.1f} MB on" if start else "")
+    resp = web.StreamResponse(status=status, headers=headers)
+    resp.content_length = app.size - start
+    await resp.prepare(request)
+    if request.method == "GET":
+        whole = memoryview(app.data)
+        try:
+            for i in range(start, app.size, 64 * 1024):
+                await resp.write(bytes(whole[i:i + 64 * 1024]))
+            await resp.write_eof()
+        except ConnectionError:   # (somebody talks, or left the house: no error of Puck's, and the night's report counts those)
+            log.info("the watch %s broke off fetching its app: it comes back for the rest", signed)
     return resp
 
 
@@ -2515,6 +2586,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/snapshot", snapshot_upload)
     app.router.add_get("/puck/firmware.bin", firmware_download)
     app.router.add_get("/puck/assets.bin", assets_download)
+    app.router.add_get("/puck/watch/{sha256:[0-9a-f]{64}}.apk", watch_app_download)
     app.router.add_post("/puck/debug/update", request_update)
     app.router.add_post("/puck/debug/flashed", mark_flashed)
     app.router.add_post("/puck/local/forget", forget_local)
@@ -2736,6 +2808,7 @@ def build_away_app(ctx: Context) -> web.Application:
     app.router.add_get("/xiaozhi/v1/", voice_channel)
     app.router.add_get("/puck/firmware.bin", firmware_download)
     app.router.add_get("/puck/assets.bin", assets_download)
+    app.router.add_get("/puck/watch/{sha256:[0-9a-f]{64}}.apk", watch_app_download)
     app.router.add_post("/puck/snapshot", snapshot_upload)  # one-time key, as on the LAN
     app.router.add_post("/puck/ask", ask_by_text)            # a Shortcut's token, as on the LAN (ask.py)
     app.router.add_post("/puck/freeze", freeze_from_device)  # the red button on the watch, with its key (red_button.py)

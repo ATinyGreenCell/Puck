@@ -111,10 +111,13 @@ class PuckService : Service() {
             .apply(applicationContext)
         note = builder.build().also { foreground(it, microphone = false) }
         running = true
+        if (watching?.isActive != true) takeOn(applicationContext)
         if (watching?.isActive != true) watching = scope.launch {
             PrinterAlert.again(applicationContext)
-            watchPrinters(PuckClient(applicationContext), { PrinterAlert.raise(applicationContext, it) }, PrinterWake(applicationContext))
+            watchPrinters(PuckClient(applicationContext, updates = Updates.of(applicationContext)), { PrinterAlert.raise(applicationContext, it) },
+                PrinterWake(applicationContext))
         }
+        UpdateJob.plan(applicationContext)
         return START_STICKY
     }
 
@@ -271,6 +274,7 @@ class PuckService : Service() {
          *  restart. */
         fun stopEverything(context: Context) {
             on(context, false)
+            Updates.of(context).off()
             running = false   // (first: the screen, closing, could start it again to say the microphone is off)
             context.stopService(Intent(context, PuckService::class.java))
             context.sendBroadcast(Intent(ACTION_FINISH).setPackage(context.packageName))
@@ -284,14 +288,36 @@ class PuckService : Service() {
          * media, phone call, microphone): this one starts as specialUse, and takes the microphone only from the screen.
          */
         fun cameBack(context: Context) {
-            if (!context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ON, false)) return
+            if (!isOn(context)) return
             runCatching { context.startForegroundService(Intent(context, PuckService::class.java)) }
                 .onFailure { android.util.Log.w("PuckService", "not back after the restart: $it") }
         }
 
+        /** The red button was pressed, and the app stopped before Puck had answered (RedButton.cutOff): the number of that press. */
+        fun pressed(context: Context): String {
+            val lives = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+            return RedButton.cutOff(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE), before = System.currentTimeMillis() - lives)
+        }
+        /** ...and it goes out again at once, whatever comes up. What becomes of it is on Puck's screen, if that may come up by
+         *  itself (Updates.cameBack); else it is felt, and stands in a notification. */
+        private fun takeOn(context: Context) {
+            val press = pressed(context)
+            if (press.isEmpty()) return
+            android.util.Log.w("PuckService", "the red button was pressed as the app was stopped: it goes out again")
+            val red = PuckClient(context).red
+            if (!android.provider.Settings.canDrawOverlays(context)) return red.press(press)
+            red.ahead(press)
+            runCatching {
+                context.startActivity(Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_FREEZE, true).putExtra(MainActivity.EXTRA_PRESS, press)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
+            }.onFailure { red.press(press) }
+        }
+
+        /** Puck was started, and not stopped by the user since. */
+        fun isOn(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ON, false)
         private fun on(context: Context, on: Boolean) =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(ON, on).apply()
         private const val PREFS = "puck"
-        private const val ON = "service_on"   // Puck was started, and not stopped by the user since
+        private const val ON = "service_on"
     }
 }

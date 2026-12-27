@@ -1,5 +1,6 @@
 """run.py, which runs all the others: what fails is said to, whatever way it fails, and nothing is left out."""
 
+import fcntl
 import os
 import re
 import subprocess
@@ -143,8 +144,47 @@ class StoppedFromOutside(unittest.TestCase):
             while not (pid.exists() and pid.read_text().endswith(" ")):
                 self.assertLess(time.monotonic(), until)
                 time.sleep(0.02)
+            # (one that is still at work is left alone)
+            again = [sys.executable, str(RUN), "--in", folder, "no_such_test"]
+            its = [p.name for p in Path(folder).glob("puck-tests-*")]
+            subprocess.run(again, env=env, stdout=subprocess.DEVNULL)
+            self.assertEqual([p.name for p in Path(folder).glob("puck-tests-*")], its)
             run.kill()
             run.wait()
             while os.path.exists(f"/proc/{int(pid.read_text())}"):
                 self.assertLess(time.monotonic(), until)
                 time.sleep(0.02)
+            # Nobody was left to clear its folder away: the next run does, and leaves one that is still at work alone, also
+            # where that has a number nobody here knows (in a container), and one that it knows nothing of.
+            left = [p.name for p in Path(folder).glob("puck-tests-*")]
+            self.assertEqual([x.split("-")[2] for x in left], [str(run.pid)])
+            others = [Path(folder) / f"puck-tests-{4 << 20}-{x}" for x in "xy"]
+            for other in others:
+                other.mkdir()
+            with open(others[0] / ".run", "w") as at_work:
+                fcntl.flock(at_work, fcntl.LOCK_EX)
+                subprocess.run(again, env=env, stdout=subprocess.DEVNULL)
+            self.assertEqual(sorted(p.name for p in Path(folder).glob("puck-tests-*")), [p.name for p in others])
+
+
+class HowManyAtOnce(unittest.TestCase):
+    def test_as_many_as_there_is_memory_for(self):
+        sys.path.insert(0, str(RUN.parent))
+        self.addCleanup(sys.path.remove, str(RUN.parent))
+        import run
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+
+            def fits(free_mb, lid="max", processors=16):
+                (d / "meminfo").write_text(f"MemTotal: 16000000 kB\nMemAvailable: {free_mb << 10} kB\n")
+                (d / "memory.max").write_text(f"{lid}\n")
+                return run._room_for(processors, d / "meminfo", d)
+            each, others = run.EACH_MB, run.OTHERS_MB
+            self.assertEqual(fits(60_000), 16)
+            self.assertEqual(fits(others + 5 * each + 10), 5)
+            self.assertEqual(fits(500), 2, "it goes on, if slowly")
+            self.assertEqual(fits(60_000, lid=(6 * each + 1) << 20), 6, "no more than it may take")
+            self.assertEqual(fits(others + 3 * each, lid=8_000 << 20), 3)
+            self.assertEqual(run._room_for(16, d / "no such file", d), 16)
+            self.assertEqual(run._room_for(4, d / "meminfo", d / "nor this"), 3)
+            self.assertEqual(fits(60_000, processors=1), 1)

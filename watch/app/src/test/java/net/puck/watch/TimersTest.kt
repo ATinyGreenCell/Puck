@@ -22,6 +22,11 @@ class TimersTest {
     private val soon get() = World.alarms.filterValues { it < System.currentTimeMillis() + 60_000 }
     private fun names() = t.all().map { it.label }
 
+    @Test fun `ten minutes are done, not ten minute`() {
+        val said = listOf("10 minute", "90 second", "2 hour", "1 minute", "1 hour", "11 minute", "gel", "", "2 hour digest").map { Timers.done(listOf(it)) }
+        assertEquals(listOf("10 minutes done", "90 seconds done", "2 hours done", "1 minute done", "1 hour done", "11 minutes done", "gel done", "Timer done", "2 hour digest done"), said)
+        assertEquals("gel, 5 minutes done", Timers.done(listOf("gel", "5 minute")))
+    }
     @Test fun `stop by voice stops the ringing one while another runs (as the puck does)`() {
         set("gel", 1); set("PCR", 3600)
         t.ring(t.all().first { it.label == "gel" }.id); Alert.start(c)

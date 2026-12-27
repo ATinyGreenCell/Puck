@@ -165,7 +165,7 @@ internal fun RedSpotButton(modifier: Modifier = Modifier, press: () -> Unit) {
  * at the screen's edge fill up meanwhile, where no finger covers them), or, when Puck can't be reached, that and nothing
  * else. A machine that is tapped is the one they are for, and says so on them; tapped again, they are for all of them. A tap
  * beside it all puts the face away (PuckScreen). [locked]: a stop is anybody's, the rest needs the watch unlocked. [talk]: what
- * Puck is doing in a conversation that is open under it. [rings]: a timer that is done, whose own alert stays away from here.
+ * Puck is doing in a conversation that is open under it. [rings]: "gel done", of a timer whose own alert stays away from here.
  * Dimmed ([ambient]), nobody looks at the machines: it says as of when it was so, and nothing can be held down until Puck has
  * looked again.
  */
@@ -242,7 +242,7 @@ internal fun RedFace(s: RedButton.State, locked: Boolean, ambient: Boolean, talk
             }
         }
         val hint = when {
-            rings.isNotEmpty() -> "$rings: done. A flick stops it"
+            rings.isNotEmpty() -> "$rings. A flick stops it"
             talk.isNotEmpty() -> talk
             shorts > 0 -> "Hold it down for a moment"
             s.words.isNotEmpty() -> asOf

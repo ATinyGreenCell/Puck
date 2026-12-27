@@ -1,24 +1,47 @@
 #!/bin/bash
-# Puts the built app on the watch: tools/watch-install [--wait] [--now]
+# Puts the built app on the watch over adb: tools/watch-install [--wait] [--now] [APK]
 #   --wait: until the watch turns up, up to 12 hours
 #   --now:  into the middle of a conversation too, and Puck opened again afterwards if it was open (an update may
 #           interrupt Puck, which then resumes). Never over a ringing timer.
+# Needed once: it also allows Puck to put its own updates in from then on, which nothing on the watch itself can (Wear OS has
+# no such page in its settings). After that they come over the air: tools/watch-publish.
 # It is only there while its screen is on and "Wireless debugging" is enabled (a restart of the watch turns that off).
 # A watch that is there and lets this computer in no more ends the waiting too: only pairing it again helps (it was waited
 # for in silence, two days, 2026-12-24).
 set -u
 wait_for_it=false; now=false
+built="$(dirname "$0")/../watch/app/build/outputs/apk/release/app-release.apk"
 for a in "$@"; do
-    case "$a" in --wait) wait_for_it=true ;; --now) now=true ;; *) echo "tools/watch-install [--wait] [--now]"; exit 2 ;; esac
+    case "$a" in --wait) wait_for_it=true ;; --now) now=true ;; -*) echo "tools/watch-install [--wait] [--now] [APK]"; exit 2 ;; *) built=$a ;; esac
 done
 export PATH="$PATH:${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools"   # adb
-apk="$(dirname "$0")/../watch/app/build/outputs/apk/release/app-release.apk"
-[ -f "$apk" ] || { echo "build it first: tools/watch-build"; exit 1; }
+[ -f "$built" ] || { echo "$built isn't there: build it first, tools/watch-build"; exit 1; }
+# (a copy: while this waits for the watch, the next build may be under way)
+kept=$(mktemp -d); trap 'rm -rf "$kept"' EXIT; apk="$kept/puck-watch.apk"; cp "$built" "$apk"
+# One that was built for a trial looks for Puck on the computer a virtual watch runs on (10.0.2.2). A real watch would never find
+# its Puck again with that, and no update would ever reach it.
+if python3 -c 'import sys, zipfile
+sys.exit("10.0.2.2" not in zipfile.ZipFile(sys.argv[1]).read("AndroidManifest.xml").decode("latin-1").replace("\0", ""))' "$apk" 2>/dev/null; then
+    echo "$built was built for a virtual watch: build it again, tools/watch-build"
+    exit 1
+fi
+# What only a computer can allow on a watch: that Puck puts its own updates in without a question, and is back on the screen by
+# itself afterwards ("display over other apps" is what Android calls that). And, from Android 17 on, that it reaches Puck's
+# server on the home network: the app asks for that too, but until somebody has answered, nothing at home would work.
+allow() {
+    adb -s "$1" shell appops set net.puck.watch REQUEST_INSTALL_PACKAGES allow
+    adb -s "$1" shell appops set net.puck.watch SYSTEM_ALERT_WINDOW allow
+    adb -s "$1" shell pm grant net.puck.watch android.permission.ACCESS_LOCAL_NETWORK >/dev/null 2>&1 || true   # (an older Android has none)
+    adb -s "$1" shell appops get net.puck.watch REQUEST_INSTALL_PACKAGES | grep -q "allow" ||
+        echo "The watch didn't take the permission for its own updates: they won't come over the air yet."
+}
 ends=$((SECONDS + 12 * 3600)); refused=0
 while :; do
     read -r watch at <<< "$(adb mdns services | awk '/_adb-tls-connect/ {print $1 "." $2, $3; exit}')"   # its name, its address
     [ -n "$watch" ] && adb connect "$watch" >/dev/null 2>&1
-    watch=$(adb devices | awk '$2 == "device" && !/emulator/ {print $1; exit}')
+    # (a watch, and not the phone that is charging on this computer)
+    watch=$(adb devices | awk '$2 == "device" && !/emulator/ {print $1}' | while read -r one; do
+        case "$(adb -s "$one" shell getprop ro.build.characteristics </dev/null)" in *watch*) echo "$one"; break ;; esac; done)
     if [ -n "$watch" ]; then
         shown=$(adb -s "$watch" shell dumpsys activity activities 2>/dev/null | grep -E "ResumedActivity")
         # Never over a ringing timer; not into a question or an answer either, unless --now.
@@ -26,7 +49,19 @@ while :; do
         if ! $now && adb -s "$watch" shell dumpsys activity services net.puck.watch | grep -q "types=400000[89]"; then sleep 20; continue; fi
         was_open=false
         echo "$shown" | grep -q "net.puck.watch/.MainActivity" && was_open=true
-        if adb -s "$watch" install -r "$apk"; then
+        said=$(adb -s "$watch" install -r "$apk" 2>&1); code=$?
+        echo "$said"
+        if [[ $code != 0 && $said =~ INSTALL_[A-Z_]+ ]]; then   # (Android's word on this app: it won't be another one in ten seconds)
+            case ${BASH_REMATCH[0]} in
+                *DOWNGRADE) why="there is a newer one on it" ;;
+                *INCOMPATIBLE) why="the one on it is signed with another key" ;;
+                *STORAGE) why="there is no room on it" ;;
+                *) why=${BASH_REMATCH[0]} ;;
+            esac
+            echo "The watch is there, and doesn't take this app: $why. Nothing has changed on it."
+            exit 4
+        elif [ $code = 0 ]; then
+            allow "$watch"
             adb -s "$watch" shell cmd package compile -m speed -f net.puck.watch   # ready at once, not after some nights
             # Back as it was: open, and idle (without "talk", opening it turns no microphone on: MainActivity.EXTRA_TALK)
             if $now && $was_open; then adb -s "$watch" shell am start -n net.puck.watch/.MainActivity >/dev/null; fi

@@ -47,7 +47,9 @@ class Timers(private val context: Context) {
     private val prefs = context.getSharedPreferences("timers", Context.MODE_PRIVATE)
 
     data class Timer(val id: Int, val label: String, val endMs: Long, val durationS: Int, val ringing: Boolean,
-                     val rangMs: Long = 0, val rings: Int = 0)
+                     val rangMs: Long = 0, val rings: Int = 0) {
+        val done get() = done(listOf(label))
+    }
 
     fun all(): List<Timer> {
         val arr = runCatching { JSONArray(prefs.getString("list", "[]")) }.getOrDefault(JSONArray())
@@ -205,6 +207,12 @@ class Timers(private val context: Context) {
     }
 
     companion object {
+        private val LENGTH = Regex("""(?!1 )\d+ (?:second|minute|hour)""")
+        /** The name of one that is over: "gel"; and of one without a name, which Puck calls after its length ("the 10 minute timer"), "10 minutes". */
+        fun over(label: String) = if (LENGTH.matches(label)) label + "s" else label
+        /** What the screen says of these that are over: "gel, 10 minutes done". */
+        fun done(labels: List<String>) = labels.joinToString(", ", postfix = " done") { over(it).ifEmpty { "Timer" } }
+
         private val LOCK = Any()
         const val RINGS = 4
         const val AGAIN_MS = 3 * 60_000L
@@ -213,12 +221,13 @@ class Timers(private val context: Context) {
 }
 
 /** The watch restarted, or Puck was updated: the alarms and the background readings, set up again, and Puck itself if
- *  it was on (its printer alerts). */
+ *  it was on (its printer alerts). After an update that it put in itself, its screen is back too, as it was (Updates). */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         Timers(context).restore(rebooted = true)   // an update ends the buzzing too
         PuckService.cameBack(context)
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) Updates.cameBack(context)
         val done = goAsync()   // Health Services answers in its own time: stay alive until it has
         Thread {
             runCatching { Body.register(context.applicationContext)?.get(8, java.util.concurrent.TimeUnit.SECONDS) }
@@ -248,7 +257,7 @@ class TimerReceiver : BroadcastReceiver() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(context, "timers")
             .setSmallIcon(R.drawable.ic_puck)
-            .setContentTitle(t.label.ifEmpty { "Timer" } + " done")
+            .setContentTitle(t.done)
             .setContentText(if (t.rings > 0) "$lateMin min ago. Flick your wrist, or tap Stop"
                 else if (lateMin >= 1) "$lateMin min ago, while the watch was off" else "Flick your wrist, or tap Stop")
             .setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -259,12 +268,12 @@ class TimerReceiver : BroadcastReceiver() {
             .setDeleteIntent(stop)
             .build()
         nm.notify(Timers.NOTIFICATIONS + id, n)
-        // With Puck open on the screen, Android shows a full-screen intent as a heads-up instead
-        // (the Stop button one tap deeper): bring the alert up directly. Allowed only while the app
-        // is in front; otherwise this does nothing and the notification's full-screen intent works.
+        // With the screen on, Android shows a full-screen intent as a heads-up instead (the Stop button one tap
+        // deeper): bring the alert up directly, over another app too, as the watch's own timers come. (Android lets it
+        // while Puck is in front, and with the "display over other apps" permission always: tools/watch-install.)
         // Not over a question or an answer, which it ended: there a tap or a flick stops the buzzing, and the
-        // timer is at the top of the screen. Nor over the red button's face, which says it too.
-        if (!MainActivity.talking() && !MainActivity.red()) runCatching { context.startActivity(Intent(context, AlarmActivity::class.java).putExtra("id", id)
+        // timer is at the top of the screen. Nor over the red button's face, which says it too; nor over a call.
+        if (!MainActivity.talking() && !MainActivity.red() && (MainActivity.inFront() || !onACall(context))) runCatching { context.startActivity(Intent(context, AlarmActivity::class.java).putExtra("id", id)
             .putExtra("label", t.label).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)) }
     }
 }
@@ -380,9 +389,8 @@ class AlarmActivity : ComponentActivity() {
     private val puck by lazy { PuckClient(applicationContext) }
 
     private fun show() {
-        val ringing = Timers(this).all().filter { it.ringing }.map { it.label.ifEmpty { "Timer" } }
-        names.value = ringing.ifEmpty { listOf(intent.getStringExtra("label").orEmpty().ifEmpty { "Timer" }) }
-            .joinToString(", ")
+        val ringing = Timers(this).all().filter { it.ringing }.map { it.label }
+        names.value = Timers.done(ringing.ifEmpty { listOf(intent.getStringExtra("label").orEmpty()) })
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -434,7 +442,7 @@ class AlarmActivity : ComponentActivity() {
                     Text("Freezing", color = Color.White, fontSize = 20.sp)
                     return@Column
                 }
-                Text(names.value + " done", color = Color(0xFFFFB547), fontSize = 20.sp,
+                Text(names.value, color = Color(0xFFFFB547), fontSize = 20.sp,
                     textAlign = TextAlign.Center, maxLines = if (freezes) 3 else 4)
                 Text("or flick your wrist", color = Color(0xFF9DB0AA), fontSize = 12.sp)
                 androidx.compose.runtime.LaunchedEffect(Unit) {   // a flick stopped it: nothing left to show

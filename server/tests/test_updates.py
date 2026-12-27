@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from puck_server import app as app_mod
+from puck_server import watchapp
 
 import quick
 
@@ -100,7 +101,7 @@ def make_ctx(devices=None):
         settings=types.SimpleNamespace(public_host="127.0.0.1", port=8000, token="t",
                                        websocket_url="ws://127.0.0.1:8000/xiaozhi/v1/"),
         devices={} if devices is None else devices, watch_apps={}, reboot_to_update=False, snapshot_keys=set(),
-        pending_tools=[], reboot_after_tools=False)
+        pending_tools=[], reboot_after_tools=False, watches=watchapp.Watches())
     for name in ("save_devices", "describe_firmware", "pucks_at", "note_app_sent", "note_assets_push", "pending_update",
                  "new_snapshot_key", "note_download_begun", "note_update_reboot", "_ignores_updates"):
         setattr(ctx, name, getattr(app_mod.Context, name).__get__(ctx))

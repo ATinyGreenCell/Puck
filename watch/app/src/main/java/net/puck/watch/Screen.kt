@@ -67,6 +67,8 @@ object Looks {
     const val TOPIC_MS = 5000L
     /** A fix to Puck's code on the screen: the dots make way for its words, a ring at the edge, as for a protocol's steps. */
     val FIX = Scene(Shape.Ring, TEAL, WHITE, ring = 1f, edge = TEAL)
+    /** The app's own update: the same, and as much of the ring as there is of it here. */
+    fun update(u: Updater.Face): Scene = FIX.copy(ring = u.share)
 
     /** The red button's face: the dots go to the edge, in red, a piece of it for each machine, lit when that one stands, and
      *  none of it when that isn't known any more. All of it, on and off ([blink]), while Puck can't be reached. */
@@ -169,6 +171,9 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
     val fixAnswer by client.fixes.answer.collectAsState()
     var fixOpen by remember { mutableStateOf(false) }   // opened from its line at the top, or when Puck says one waits
     val openWanted by client.fixes.openWanted.collectAsState()   // Puck said one is on this screen: open it once it's quiet
+    val updates = client.updates
+    val update = updates?.face?.collectAsState()?.value   // the app's own update, first thing at a wake (Updater)
+    val updateSays = updates?.words?.collectAsState()?.value.orEmpty()
     val reading by client.readings.shown.collectAsState()
     var putAway by remember { mutableStateOf(0L) }   // the reading a tap is putting away (its id), while its words fade
 
@@ -179,6 +184,7 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
     val opening = remember { java.util.concurrent.atomic.AtomicBoolean(true) }   // the first cloud since Puck opened, not one back from dimmed
     // Long enough to read: "The fix is in: I understand ... now." went by in 2.5 s like "Quiet" does.
     LaunchedEffect(flash) { if (flash.isNotEmpty()) { delay(flashMs(flash)); flash = "" } }
+    LaunchedEffect(updateSays) { if (updateSays.isNotEmpty()) { flash = updateSays; updates?.said() } }
     val answered by client.fixes.answered.collectAsState()
     // Puck's answer, each time: once nobody is talking ("The fix is in" came over a connection they had just opened to
     // ask something, and covered "Listening": a review, 2026-12-21).
@@ -294,12 +300,14 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
     var rings by remember { mutableStateOf("") }
     LaunchedEffect(redShown, ambient, inFront) {
         while (redShown && !ambient && inFront) {
-            rings = Timers(context).all().filter { it.ringing }.joinToString(", ") { it.label.ifEmpty { "Timer" } }
+            rings = Timers(context).all().filter { it.ringing }.map { it.label }.let { if (it.isEmpty()) "" else Timers.done(it) }
             delay(500)
         }
         rings = ""
     }
     LaunchedEffect(inFront, ambient) { if (inFront && !ambient) client.red.glance() }
+    // The app's own update: over everything that it may come up in front of at all (Front.busy), and never over the red button's.
+    val updateShown = update != null && !ambient && torch.isEmpty() && gauge == null && open == null && !redShown && !alertOnly
     val redAlarm = redShown && (redState.press == RedButton.Press.Unreached || redState.press == RedButton.Press.Never)
     var blink by remember { mutableStateOf(true) }
     LaunchedEffect(redAlarm) { blink = true; while (redAlarm) { delay(450); blink = !blink } }
@@ -320,6 +328,9 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
                         // clear"); and while Puck talks or listens, a tap is for that, as ever.
                         redShown && (client.red.fresh || redState.press == RedButton.Press.Telling || redState.ordering.isNotEmpty()) -> cloud?.kick(0.6f)
                         redShown && !talking -> { client.red.putAway(); cloud?.kick(1f) }
+                        // Beside "Not now": they want Puck. (Once it goes in, there is nothing left to tap for.)
+                        updateShown -> if (update?.step == Updater.Step.GoingIn) cloud?.kick(0.6f) else {
+                            cloud?.kick(1f); updates?.notNow(); if (!talking) tap() }
                         fixShown -> { fixOpen = false; cloud?.kick(0.6f) }   // a tap beside a fix's buttons: later, not talk
                         torch.isNotEmpty() -> client.device.torch.value = ""
                         client.gauges.close() -> Unit
@@ -334,6 +345,7 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
                     Taps.Means.Nothing -> Unit
                     Taps.Means.Quiet -> {
                         fixOpen = false
+                        updates?.notNow()
                         client.hush("three taps")
                         Timers(context).dismissRinging()
                         client.device.torch.value = ""
@@ -354,6 +366,7 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
 
         val scene = when {
             redShown -> Looks.red(redState, blink)
+            updateShown && update != null -> Looks.update(update)
             fixShown -> Looks.FIX
             readingShown && card != null -> Looks.reading(card)
             else -> Looks.scene(phase, topic, open, gauge, left, flash == QUIET, SystemClock.uptimeMillis(), if (alertOnly) Note.None else note)
@@ -368,7 +381,7 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
         else AndroidView(factory = { CloudView(it, opening = opening.getAndSet(false)).also { v -> cloud = v } }, modifier = Modifier.fillMaxSize(), onRelease = { it.run(false); cloud = null }, update = {
             it.scene = scene
             it.red = red   // its own surface: the red is in its shader, not in the layer the words are drawn through
-            it.lively = phase != Phase.Idle && phase != Phase.Error || gauge != null || flash.isNotEmpty() || topic != null || redShown
+            it.lively = phase != Phase.Idle && phase != Phase.Error || gauge != null || flash.isNotEmpty() || topic != null || redShown || updateShown
             it.run(inFront && torch.isEmpty())
         })
         LaunchedEffect(cloud) { client.level.collect { cloud?.level = it } }   // not through the screen's state: 16 times a second
@@ -392,6 +405,11 @@ fun PuckScreen(client: PuckClient, ambient: Boolean, inFront: Boolean, tap: () -
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         cloud?.kick(1.6f)
                         client.red.order(what, only, ticket)
+                    }
+                    updateShown && update != null -> UpdateFace(update, listening = talking, spot = redSpot) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cloud?.kick(1f)
+                        updates?.notNow()
                     }
                     o != null -> ProtocolFace(o, phase, note, heard, said, flash, ambient, client, frozen, redSpot, ::turned)
                     fixShown && fix != null -> FixFace(fix, fixes.size, sending == fix.id, redSpot, armed = { cloud?.kick(1f) }) { approve ->
@@ -539,6 +557,27 @@ private fun FixFace(f: Fixes.Fix, of: Int, sending: Boolean, spot: Boolean, arme
                 Button("Approve", colour = Color(0xFF5EF2D6), small = true) { approving = true; sureAt = SystemClock.uptimeMillis(); armed() }
             }
         }
+    }
+}
+
+/**
+ * The app's own update, on the screen before it goes in and until it does (Updater): the ring at the edge is as much of it as is
+ * here. Whoever needs Puck now has two ways out of it, and with the microphone on ([listening]) the first is only to talk. A tap
+ * that was still for Puck, before this came up, isn't one for the button.
+ */
+@Composable
+private fun UpdateFace(u: Updater.Face, listening: Boolean, spot: Boolean, notNow: () -> Unit) {
+    val k = screenScale()
+    val since = remember { SystemClock.uptimeMillis() }
+    val going = u.step == Updater.Step.GoingIn
+    Column(Modifier.fillMaxSize().padding(start = 30.dp * k, end = 30.dp * k, bottom = 20.dp * k), verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Updating to ${u.version}", fontSize = 17.sp * k, lineHeight = 21.sp * k, fontWeight = FontWeight.Medium, color = Color.White, textAlign = TextAlign.Center)
+        Text(if (listening && !going) "Need me now? Just talk." else "Back in a few seconds", fontSize = 12.sp * k, lineHeight = 16.sp * k,
+            color = Color(0xFF5EF2D6), textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp * k))
+    }
+    if (!going) Box(Modifier.fillMaxSize().padding(bottom = 38.dp * k, end = (if (spot) 36.dp else 0.dp) * k), contentAlignment = Alignment.BottomCenter) {
+        Button("Not now", colour = Color(0xFF9DB0AA)) { if (SystemClock.uptimeMillis() - since >= SURE_AFTER_MS) notNow() }
     }
 }
 

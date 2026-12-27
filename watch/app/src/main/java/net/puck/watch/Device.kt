@@ -104,7 +104,7 @@ class Device(private val context: Context, private val stream: () -> Int, privat
 
         /** Where blackout mode starts, in percent: the bench puck's own. */
         const val DARK = 15
-        private const val SCREEN = "screen"
+        const val SCREEN = "screen"   // (preferences)
 
         /** For a screen that is not Puck's main one (the timer alert): whether blackout mode is on, and how dim. */
         fun blackoutOn(context: Context) = context.getSharedPreferences(SCREEN, Context.MODE_PRIVATE).getBoolean("blackout", false)

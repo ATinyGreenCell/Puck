@@ -382,6 +382,15 @@ class ClientTest {
         gone(1001)
         assertEquals("Can't reach Puck's server.", told())
     }
+    // Android 17 asks whether Puck may reach the home network. Declined, and with no way from away, all it said was that it couldn't.
+    @Test fun `not allowed to reach anything at home - the screen says what is missing`() {
+        World.denied.add("android.permission.ACCESS_LOCAL_NETWORK")
+        try {
+            tap(); waitFor("told") { puck.phase.value == Phase.Error }
+            assertEquals(PuckClient.NOT_ALLOWED_HOME, puck.said.value)
+        } finally { World.denied.remove("android.permission.ACCESS_LOCAL_NETWORK") }
+        tap(); waitFor("there again") { server.ws != null }
+    }
     @Test fun `the server knows of one that was cut off`() {
         startTalking(); server.say("""{"type":"note","state":"left"}"""); waitFor("known") { puck.note.value == PuckClient.Note.Left }
         server.say("""{"type":"note","state":"none"}"""); waitFor("not any more") { puck.note.value == PuckClient.Note.None }

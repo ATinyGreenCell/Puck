@@ -1,0 +1,39 @@
+#!/bin/bash
+# The watch app goes over the air: tools/watch-publish [APK]   (none: the one that tools/watch-build made)
+#   --withdraw   none is offered any more (one that has gone in stays: Android takes no older one back)
+#   --status     which one is published
+# From then on Puck's server offers it to its watch, which fetches it and puts it in by itself: first thing when Puck is next
+# woken, or once Puck is left alone (watch/README.md, "Over the air"). Its server first, then the app: one that is newer than
+# the server goes with lies there until that is updated too. An app from before 1.12.0 can't do this yet, and Android has to be
+# told once that this one may: tools/watch-install does both.
+# Puck on this machine (tools/install), or on another one over ssh, such as a Tiiny box: BOX=user@host, in the
+# environment or in ~/.config/puck/box (with BOX_SSH_PORT, and BOX_DIR where it is installed there: /data/puck).
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+apk="$here/watch/app/build/outputs/apk/release/app-release.apk"; do=publish
+usage() { sed -n '2,4p' "$0"; exit 2; }
+[ $# -le 1 ] && [ -n "${1-none}" ] || usage   # ("": a name that didn't come through, and not "the one that was built")
+case "${1:-}" in --withdraw) do=withdraw ;; --status) do=status ;; -*) usage ;; ?*) apk=$1 ;; esac
+if [ $do = publish ]; then
+    [ -f "$apk" ] || { echo "$apk isn't there: build it with tools/watch-build" >&2; exit 1; }
+    # Whether the signature is right, Android's own tool says (the server looks at the rest). Without it, or without the Java
+    # that it runs on, the watch still does.
+    signer=$(ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+    if [ -n "$signer" ]; then
+        said=$(PATH="${JAVA_HOME:-$HOME/.local/jdk}/bin:$PATH" "$signer" verify --min-sdk-version 30 "$apk" 2>&1); code=$?
+        if [ $code -ge 126 ]; then echo "(Nobody here can say whether its signature is right, only the watch: $said)" >&2
+        elif [ $code != 0 ]; then echo "Not published: its signature isn't right. $said" >&2; exit 1; fi
+    fi
+else
+    apk=/dev/null
+fi
+exec < "$apk" || exit 1
+conf=${PUCK_CONFIG:-$HOME/.config/puck}
+if [ -z "${BOX:-}" ] && [ -r "$conf/box" ]; then . "$conf/box"; fi
+if [ -n "${BOX:-}" ]; then
+    dir=$(printf '%s' "${BOX_DIR:-/data/puck}" | sed "s/'/'\\\\''/g")
+    exec ssh -p "${BOX_SSH_PORT:-22}" -o BatchMode=yes "$BOX" \
+        "cd '$dir'/server && set -a && . ../puck.env && set +a && exec .venv/bin/python -m puck_server.watchapp $do"
+fi
+if [ -r "$conf/puck.env" ]; then set -a; . "$conf/puck.env"; set +a; fi
+cd "$here/server" && exec .venv/bin/python -m puck_server.watchapp $do

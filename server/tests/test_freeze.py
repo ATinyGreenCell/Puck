@@ -364,6 +364,37 @@ class Freezing(Bench):
         await self.until(lambda: self.how()["prusa"] == "paused", 30)
 
 
+class WhoRuns(Bench):
+    """freeze.running, for what had better wait until an arm stands still (watchapp.not_now)."""
+
+    async def test_of_which_kind_and_however_slow_to_answer(self):
+        from puck_server import watchapp
+        robot, prusa, resin = await self.all_three()
+        self.assertEqual(sorted(await freeze.running()), ["Branzino", "Jacques", "the Prusa"])
+        self.assertEqual(await freeze.running(kinds=watchapp.ARMS), ["Jacques"])
+        self.assertEqual(await watchapp.not_now(), "Jacques is running")
+        robot.delay = 1.0
+        self.assertEqual(await freeze.running(0.3, watchapp.ARMS), [], "not known by then")
+        self.assertEqual(await watchapp.not_now(), "Jacques is running")
+        robot.goes("paused")
+        self.assertEqual(await watchapp.not_now(), "", "prints go on for hours")
+        robot.goes("running")
+        robot.switch_off()
+        began = time.monotonic()
+        self.assertEqual(await watchapp.not_now(), "")
+        self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual([s.said() for s in (robot, prusa, resin)], [[], [], []], "asked, and told nothing")
+
+    async def test_nor_while_something_is_frozen(self):
+        from puck_server import watchapp
+        await self.robot(run="")
+        self.assertEqual(await watchapp.not_now(), "")
+        await self.prusa()
+        self.f.freeze("the watch")
+        await self.until(lambda: self.how().get("prusa") == "paused", 20)
+        self.assertEqual(await watchapp.not_now(), "something is frozen")
+
+
 class Network(Bench):
     """What a Wi-Fi does, and small computers."""
 

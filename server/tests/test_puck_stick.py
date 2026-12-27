@@ -47,7 +47,6 @@ echo "idf.py $*" >> "$CALLS"
 [ "$BREAKS" != "$(basename "$(dirname "$2")")" ] || { echo "main.c:1: error: no"; exit 2; }
 mkdir -p "$2"; echo "the program in $2" > "$2/puck_stick.bin"
 """,
-    "systemd-run": '#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
 }
 
 
@@ -73,6 +72,10 @@ class PuckStick(unittest.TestCase):
         for d in ("puck/tools", "puck/stick", "puck/server/.venv/bin", "bin", "seen", "run", "config/sticks", "cache"):
             (self.at / d).mkdir(parents=True)
         shutil.copy(TOOL, self.at / "puck" / "tools")
+        piece = self.at / "puck/tools/in-one-piece"
+        piece.write_text('#!/bin/bash\n[ "$1 $2" = "-m 4000" ] || exit 2\n[ -z "$WAITS" ] || echo "in-one-piece: waits for memory" >&2\n'
+                         '[ -z "$NOROOM" ] || exit 75\nshift 2; exec "$@"\n')
+        piece.chmod(0o755)
         (self.at / "puck" / "tools" / "idf-env.sh").write_text(f'PATH="{self.at}/bin:$PATH"; export PATH\n')
         for name in ("sdkconfig.defaults", "sdkconfig.rev1"):
             (self.at / "puck" / "stick" / name).write_text("")
@@ -126,6 +129,19 @@ class PuckStick(unittest.TestCase):
             "port": ("u16", "8000"), "ssid": ("string", 'Home, sweet "home"'), "allow": ("string", "2457:1002"),
             "psk": ("string", PASSWORD)})
         self.assertIn("write-flash 0x9000", self.calls.read_text())
+
+    def test_a_build_that_waits_says_so_and_what_it_says_itself_is_in_a_file(self):
+        """It said nothing for half an hour, and then that it didn't build."""
+        done = self.run_it("flash", WAITS="1")
+        self.assertEqual((done.returncode, "waits for memory" in done.stderr), (0, True), done.stderr)
+        self.assertIn("write-flash", self.calls.read_text())
+        self.calls.write_text("")
+        done = self.run_it("flash", BREAKS="rev3")
+        self.assertEqual(done.returncode, 1)
+        self.assertRegex(done.stderr, r"main\.c:1: error: no\n(?s:.*)it didn't build")
+        done = self.run_it("flash", NOROOM="1")
+        self.assertEqual((done.returncode, "when this computer has more room" in done.stderr, "didn't build" in done.stderr), (1, True, False), done.stderr)
+        self.assertNotIn("write-flash", self.calls.read_text())
 
     def test_the_password_and_the_key_are_on_no_command_line_and_nothing_is_left_of_them(self):
         for refuses in ("", "1"):

@@ -219,10 +219,11 @@ class RedButton(
 
     /** The same press, from a screen that goes with it: a timer's alert (Timers.kt). Puck's own screen takes a moment to come
      *  up, seconds on a watch that was asleep, and the stop doesn't wait for it. Sent, and no more than that: that screen takes
-     *  it on, and says what becomes of it ([press]: by the number that this gives back). */
-    fun ahead(): String {
-        felt(Felt.Pressed, "")
-        val made = ServerCheck.randomHex(8)
+     *  it on, and says what becomes of it ([press]: by the number that this gives back). [before]: one that was felt already, and
+     *  cut off ([cutOff]). */
+    fun ahead(before: String = ""): String {
+        if (before.isEmpty()) felt(Felt.Pressed, "")
+        val made = before.ifEmpty { ServerCheck.randomHex(8) }
         WORK.launch {
             val letSleep = runCatching { awake(triesMs + 10_000L) }.getOrDefault {}
             try {
@@ -245,6 +246,8 @@ class RedButton(
         val under = ConcurrentHashMap<String, AtomicInteger>()   // on each way, how many haven't answered yet
         val tried = ConcurrentHashMap.newKeySet<String>()
         val no = AtomicReference("")
+        val number = asked.getString("press")
+        val written = WORK.launch { if (!isKept(number)) kept.edit().putString(ON_ITS_WAY, "$number ${System.currentTimeMillis()}").commit() }   // (cutOff)
         supervisorScope {
             while (!answer.isCompleted && now() - began < triesMs) {
                 for (road in runCatching { roads() }.getOrDefault(emptyList())) {
@@ -274,6 +277,7 @@ class RedButton(
             }
             currentCoroutineContext().cancelChildren()
         }
+        WORK.launch { written.join(); if (isKept(number)) kept.edit().remove(ON_ITS_WAY).apply() }
         if (answer.isCompleted) return answer.getCompleted()
         if (!alone) never(no.get())
         return null
@@ -287,6 +291,7 @@ class RedButton(
     }
 
     private fun isLocked() = runCatching { locked() }.getOrDefault(true)
+    private fun isKept(press: String) = kept.getString(ON_ITS_WAY, "").orEmpty().startsWith("$press ")
 
     // ---- how it stands ----
 
@@ -524,6 +529,15 @@ class RedButton(
         private const val HAS = "red_button"
         /** Whether this watch has a red button (the tile asks, with no screen of Puck's up). */
         fun has(prefs: SharedPreferences) = prefs.getBoolean(HAS, false)
+
+        private const val ON_ITS_WAY = "red_press"
+        /** A press that Puck hadn't answered when the app was stopped, less than a minute ago: its number ("": none). An update of
+         *  the app may go in in that very moment, or it crashes; the app that comes back takes it on (PuckService). [before]: when
+         *  this one began, by the clock on the wall; what was pressed since is under way in it. */
+        fun cutOff(prefs: SharedPreferences, before: Long, now: Long = System.currentTimeMillis()): String {
+            val (press, at) = prefs.getString(ON_ITS_WAY, "").orEmpty().split(' ').takeIf { it.size == 2 } ?: return ""
+            return if (at.toLongOrNull().let { it != null && it <= before && now - it in 0 until TRIES_MS }) press else ""
+        }
 
         /** What a press sets off goes on when the screen it was made on is gone: pressed, and the crown right behind it. */
         private val WORK = CoroutineScope(SupervisorJob() + Dispatchers.IO)

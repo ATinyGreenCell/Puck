@@ -26,7 +26,8 @@ With its USB-C cable in this computer, the first time, and when nothing else wil
                           password saved here
   puck-stick flash        build the firmware for the chip that is plugged in, and put it on (its settings stay)
   puck-stick build [--rev1]
-                          only build it (--rev1: for a P4 older than v3.0)
+                          only build it (--rev1: for a P4 older than v3.0). It takes 4 GB of memory at most, or LID=... MB,
+                          and waits until there is room for that (tools/in-one-piece)
   puck-stick log [SECONDS] [--reset]
                           what it is saying (until Ctrl-C)
 
@@ -46,7 +47,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -106,20 +106,20 @@ def build(rev1: bool, quietly: bool = False) -> Path:
     config = where / "sdkconfig"
     if config.exists() and any((STICK / d).stat().st_mtime > config.stat().st_mtime for d in defaults):
         config.unlink()                 # (ESP-IDF makes it from the defaults once, and never looks at them again)
-    lid = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={os.environ.get('LID', '4G')}",
-           "-p", "MemorySwapMax=0", "--"] if shutil.which("systemd-run") else []
-    log = open(where / "build.log", "w+", encoding="utf-8", errors="replace") if quietly else None
-    with log or contextlib.nullcontext():
-        done = idf('cd "$1" && shift && exec "$@"', str(STICK), *lid, "idf.py", "-B", str(where / "build"),
-                   f"-DSDKCONFIG={config}", f"-DSDKCONFIG_DEFAULTS={';'.join(defaults)}", "build",
-                   **(dict(stdout=log, stderr=subprocess.STDOUT) if log else {}))
-        if done.returncode == 97:
-            raise Trouble("ESP-IDF isn't set up here (tools/idf-env.sh)")
-        if done.returncode:
-            if log:
-                log.seek(0)
-                print(log.read()[-3000:], file=sys.stderr)
-            raise Trouble("it didn't build")
+    # It gets its memory, and nothing of it stays. Quietly: what the build says goes into a file; that it waits, and for what, doesn't.
+    piece = [str(ROOT / "tools" / "in-one-piece"), "-m", os.environ.get("LID", "4000")]
+    log = where / "build.log"
+    into = ["bash", "-c", 'exec "$@" > "$0" 2>&1', str(log)] if quietly else []
+    done = idf('cd "$1" && shift && exec "$@"', str(STICK), *piece, *into, "idf.py", "-B", str(where / "build"),
+               f"-DSDKCONFIG={config}", f"-DSDKCONFIG_DEFAULTS={';'.join(defaults)}", "build")
+    if done.returncode == 97:
+        raise Trouble("ESP-IDF isn't set up here (tools/idf-env.sh)")
+    if done.returncode == 75:
+        raise Trouble("not built, and nothing of it is left: the same again when this computer has more room")
+    if done.returncode:
+        if quietly:
+            print(log.read_text(encoding="utf-8", errors="replace")[-3000:], file=sys.stderr)
+        raise Trouble("it didn't build")
     return where / "build"
 
 

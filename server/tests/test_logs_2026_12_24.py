@@ -22,7 +22,7 @@ from unittest import mock
 
 import numpy as np
 
-from puck_server import bodies, brain, changelog, commands, forget, machines, memory, notebook, papers, session as session_mod
+from puck_server import bodies, brain, changelog, commands, forget, machines, memory, notebook, papers, session as session_mod, watchapp
 from puck_server.app import Context
 from puck_server.machines import Reading
 from puck_server.session import Session
@@ -114,15 +114,18 @@ class ItsUpdates(unittest.TestCase):
     ASKED = ("Any new updates for you to download?", "Any new updates?", "Are there any updates for you?", "Do you have any updates?",
              "Is there an update available?", "Is there a new version of you?", "Are you up to date?", "Do you need an update?",
              "Can you check for updates?", "Is your software up to date?", "Is there a newer version of your software?",
-             "Update yourself.", "Is there an update for my watch app?", "Are you on the latest version?",
+             "Is there an update for my watch app?", "Are you on the latest version?",
              "Are you running the latest software?", "Do you have the latest update?", "Can you download updates by yourself?",
-             "Tell me if there are any updates.", "Is there a newer version of the watch app?", "Did you get any new updates today?",
-             "Update.", "Update Puck.", "Self-update.", "Puck, update now.")
+             "Tell me if there are any updates.", "Is there a newer version of the watch app?", "Did you get any new updates today?")
+    ORDERED = ("Update yourself.", "Update.", "Update Puck.", "Self-update.", "Puck, update now.")   # (since 1.40.0 it does: updating.py)
 
     def test_are_never_looked_for_on_the_web(self):
         for text in self.ASKED:
             with self.subTest(text):
                 self.assertEqual(parsed(text), ("about_firmware", "updates"))
+        for text in self.ORDERED:
+            with self.subTest(text):
+                self.assertEqual(parsed(text), ("update_now", ""))
         for text in ("Any updates on the callus experiment?", "Is there a new update for the OT-2?", "Is the protocol up to date?",
                      "Is there a new version of BLAST?", "Do you have any updates for me?", "Are you up to date on the literature?",
                      "Check for updates to the protocol.", "Update the notebook.", "Is this the latest version of the protocol?",
@@ -133,14 +136,15 @@ class ItsUpdates(unittest.TestCase):
         self.assertEqual(parsed("What's your current software version?"), ("about_firmware", ""))
 
     def test_it_says_what_is_newer_and_how_it_gets_on(self):
-        ctx = types.SimpleNamespace(watch_apps={"w": "1.0.0"}, devices={}, describe_firmware=lambda device: f"The build of {device}.")
+        ctx = types.SimpleNamespace(watch_apps={"w": "1.0.0"}, devices={}, watches=watchapp.Watches(),
+                                    describe_firmware=lambda device: f"The build of {device}.")
         with mock.patch.object(changelog, "latest", return_value=changelog.Release("9.1.0", date.today().isoformat(), "")):
             self.assertEqual(Context.describe_updates(ctx, "w"),
-                             f"There's one for your watch: its app is 1.0.0, and {bodies.WATCH_APP} is out. I can't put it on myself: it's "
-                             "installed from your computer, while the watch has Wireless debugging on. I'm Puck 9.1.0, from today.")
+                             f"There's one for your watch: its app is 1.0.0, and {bodies.WATCH_APP} is out. But I haven't got it here to put "
+                             "in: it has to be published from your computer first. I'm Puck 9.1.0, from today.")
             ctx.watch_apps["w"] = bodies.WATCH_APP
             self.assertIn(f"your watch app is {bodies.WATCH_APP}, the newest.", Context.describe_updates(ctx, "w"))
-            self.assertTrue(Context.describe_updates(ctx, "p").startswith("The build of p. I don't look"))
+            self.assertTrue(Context.describe_updates(ctx, "p").startswith("The build of p. My own updates come"))
         for older in ("1.7.5", "1.7.10", "0.9"):
             self.assertTrue(bodies.older_app(older), older)
         for not_older in (bodies.WATCH_APP, "99.0.0", bodies.WATCH_APP + "-debug"):

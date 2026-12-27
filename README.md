@@ -162,7 +162,7 @@ Every setting is listed in [server/README.md](server/README.md#running).
 tell it where Puck is, from your computer, with the watch on adb (Wireless debugging):
 
 ```sh
-adb install puck-watch.apk
+tools/watch-install puck-watch.apk
 adb shell am broadcast -a net.puck.watch.SETUP -n net.puck.watch/.Setup --es home 192.168.1.10:8000
 ```
 
@@ -172,13 +172,16 @@ approve on the server (`tools/puck-net pair`), and from then on it is paired: it
 its own key, and follows Puck by itself if Puck's address on your Wi-Fi changes. Only adb and the system can send
 that setup message.
 
+That is the last time you need adb for it. Give a later version to your server, `tools/watch-publish puck-watch.apk`, and
+the watch puts it in by itself, first thing when you next wake Puck ([how](watch/README.md#over-the-air)).
+
 **To build it yourself**, set `puckServer` (and `puckAway`, if any) in `watch/gradle.properties` and build a
 **release** build (debug builds decode audio too slowly):
 
 ```sh
-cd watch
-./gradlew :app:assembleRelease
-adb install -r app/build/outputs/apk/release/app-release.apk
+tools/watch-build
+tools/watch-install        # the first time, with the watch on adb
+tools/watch-publish        # from then on, over the air
 ```
 
 An app you build is signed with your own key, so it can't be installed over the ready-made one: uninstall

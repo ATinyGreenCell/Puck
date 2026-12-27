@@ -82,7 +82,7 @@ class TimerComplication : SuspendingComplicationDataSourceService() {
         else TimeDifferenceComplicationText.Builder(TimeDifferenceStyle.SHORT_DUAL_UNIT,
             CountDownTimeReference(Instant.ofEpochMilli(timer.endMs))).build()
         return ShortTextComplicationData.Builder(text, PlainComplicationText.Builder(
-            (timer.label.ifEmpty { "Timer" }) + if (timer.ringing) " done" else " timer").build())
+            if (timer.ringing) timer.done else timer.label.ifEmpty { "Timer" } + " timer").build())
             .setTitle(PlainComplicationText.Builder(TileFace.cut(timer.label, 8).ifEmpty { "timer" }).build())
             .setMonochromaticImage(icon).setTapAction(tap).build()
     }
@@ -398,7 +398,7 @@ object TileFace {
         val row = LayoutElementBuilders.Row.Builder().setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_BOTTOM)
         // As wide as the countdown's row, "at" and all: longer, it ran into the ring at the round top. A longer time ("2:32 PM")
         // leaves the label less room.
-        val label = cut(t.label.ifEmpty { "timer" }, if (at == null) 12 else (14 - at.length).coerceIn(4, 9))
+        val label = cut((if (t.ringing) Timers.over(t.label) else t.label).ifEmpty { "timer" }, if (at == null) 12 else (14 - at.length).coerceIn(4, 9))
         row.addContent(text("$label ", 13f * k, soft))
         row.addContent(LayoutElementBuilders.Text.Builder().setText(time.build()).apply {
             if (endsAt == null) setLayoutConstraintsForDynamicText(TypeBuilders.StringLayoutConstraint.Builder(if (t.durationS >= LONG_S) "00:00h" else "00:00")

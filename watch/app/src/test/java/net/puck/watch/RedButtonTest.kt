@@ -143,6 +143,31 @@ class RedButtonTest {
         assertTrue(state.told!!.on && state.told!!.machines.single().called == "The Prusa")
     }
 
+    /** The app's own update may go in at any moment, and stops the app for it: pressed just then, nothing had gone out. */
+    @Test fun `the app is stopped in the middle of a press - the next one knows of it`() {
+        fun left(before: Long = System.currentTimeMillis(), now: Long = System.currentTimeMillis()) = RedButton.cutOff(prefs, before, now)
+        assertEquals("", left())
+        goes = { _, _, _ -> awaitCancellation() }
+        red.press()
+        waitFor("written down") { left().isNotEmpty() }
+        val number = freezes().first().second.getString("press")
+        assertEquals(number, left())
+        assertEquals("made in this very app: it is under way", "", left(before = System.currentTimeMillis() - 5_000))
+        assertEquals("a minute ago, and nobody waits for that any more", "", left(now = System.currentTimeMillis() + 61_000))
+        val next = RedButton(prefs, roads = { listOf(RedButton.Road("home") { a, again -> asked += Triple("next", a, again); puck.answer(a) }) },
+            overTalk = {}, locked = { false }, wifi = {}, felt = { f, w -> felt += f to w }, now = { System.nanoTime() / 1_000_000 })
+        felt.clear()
+        assertEquals(number, next.ahead(number))
+        waitFor("Puck has it") { puck.done.toList() == listOf("freeze") }
+        assertEquals("the same press", number, asked.last { it.first == "next" }.second.getString("press"))
+        assertTrue("felt when it was pressed", felt.isEmpty())
+        waitFor("done with") { left().isEmpty() }
+        goes = { _, a, _ -> puck.answer(a) }   // (the first one, which was never stopped here, comes to its end)
+        waitFor("over") { state.press == Press.None }
+        red.press(); waitFor("answered") { state.press == Press.None }
+        waitFor("nothing left of it") { left().isEmpty() }
+    }
+
     @Test fun `one that hangs costs no time, another goes beside it over a connection of its own`() {
         goes = { _, a, again -> if (!again) awaitCancellation() else puck.answer(a) }
         val since = System.nanoTime()
@@ -1170,5 +1195,37 @@ class RedClientTest {
         assertEquals("resume [\"prusa\"] $ticket", puck.done.last())
         assertEquals(emptyList<String>(), wrong.toList())
         assertEquals(1, got.count { it.second.getString("do") == "resume" })
+    }
+
+    // ---- pressed as the app was stopped for its update (PuckService.takeOn) ----
+
+    private fun presses() = got.filter { it.second.getString("do") == "freeze" }.map { it.second.getString("press") }
+    private fun kept() = c.getSharedPreferences("puck", 0).getString("red_press", "")!!
+    private fun startedAgain(press: String, ago: Long) {
+        c.getSharedPreferences("puck", 0).edit().putString("key", key).putBoolean("paired", true).putString("set_home", "127.0.0.1:${home.port}")
+            .putString("set_away", "").putString("red_press", "$press ${System.currentTimeMillis() - ago}").commit()
+        PuckService.Companion::class.java.getDeclaredMethod("takeOn", android.content.Context::class.java).apply { isAccessible = true }.invoke(PuckService.Companion, c)
+    }
+
+    @Test fun `unanswered as the app was stopped - the new one sends the same press again, once`() {
+        android.os.Process.started = android.os.SystemClock.elapsedRealtime()
+        try {
+            for ((draws, press) in listOf(false to "00112233aabbccd1", true to "00112233aabbccd2")) {
+                android.provider.Settings.draws = draws
+                World.log.clear()
+                startedAgain(press, ago = 3_000)
+                waitFor("Puck has it") { press in presses() }
+                waitFor("done with") { kept().isEmpty() }
+                assertEquals("", PuckService.pressed(c))
+                assertEquals("on the screen, where that may come up", draws, World.log.any { "startActivity" in it })
+            }
+            assertEquals("two presses, whatever became of them", 2, puck.done.size)
+            assertEquals(emptyList<String>(), wrong.toList())
+            // Nobody waits for one of a minute ago any more, and one made in this very app is under way.
+            got.clear()
+            for (ago in listOf(61_000L, -50L)) { startedAgain("00112233aabbccd3", ago); assertEquals("", PuckService.pressed(c)) }
+            Thread.sleep(300)
+            assertEquals(emptyList<String>(), presses())
+        } finally { android.provider.Settings.draws = false; android.os.Process.started = 0 }
     }
 }

@@ -10,6 +10,36 @@
 
 ---
 
+## [1.40.0] — 2026-12-26
+
+From now on your watch app puts its own updates in, first thing when you wake me. This once it still has to come from your computer: version 1.12.0.
+
+### New features
+
+- **Your watch app updates itself, and you don't need a computer for it any more.** Each time you wake Puck it first looks for a new
+  one. The watch says "Updating to 1.12.1", and Puck is back a few seconds later. If you had tapped to talk, it is listening again.
+- **If you need Puck right then, just talk.** You are answered first, and the update waits until you leave Puck alone. "Not now"
+  does the same, tapped or said. "Not tonight" puts it off until the morning, and "Skip the update until Monday" until then.
+- **"Update yourself" puts it in at once.** "Any updates?" says whether one is waiting and when it goes in, or why the last
+  try didn't work. "Download latest" is enough then. Until now Puck said that it couldn't download updates.
+- **It waits for a good moment.** Puck is gone for a few seconds then, and your red button with it. So it doesn't go in in the middle
+  of an answer, a lab note or a protocol, nor while a timer rings or is about to, nor while Jacques is moving. In blackout mode it
+  waits until the screen is dark. Press the red button in the very last moment, and the machines are still stopped.
+- **A slow or broken connection doesn't hold you up.** The download goes on later, from where it stopped. And if a new version
+  ever couldn't start, the watch would put in the next one all by itself.
+
+### Changes
+
+- **The watch app is made for Android 17 now.** Until now it told your watch that it was made for Android 14. Android 17 asks
+  whether Puck may connect to "nearby devices": that is your home network. Say yes, or Puck goes the long way round, over the
+  internet.
+- **A timer that goes off now covers the whole screen, whatever app is open,** as the watch's own timers do. Until now it was only a
+  small notice there. During a call it still is.
+
+### Fixes
+
+- **A timer without a name was "10 minute done" on the watch.** It says "10 minutes done" now.
+
 ## [1.39.0] — 2026-12-26
 
 One touch has all of your machines stand still, and they can go on afterwards. For the red button, install the watch app 1.11.0.

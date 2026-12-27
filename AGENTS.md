@@ -87,7 +87,7 @@ For a coding agent, or a person, changing Puck. Read this before your first edit
 ## Tests
 
 ```sh
-server/.venv/bin/python server/tests/run.py                  # all of them, about 4,400, in a minute or two
+server/.venv/bin/python server/tests/run.py                  # all of them, about 5,500, in a minute or two
 server/.venv/bin/python server/tests/run.py test_commands    # one file; or test_file.Class, or test_file.Class.test_it
 server/.venv/bin/python server/tests/run.py --models         # also those that need a speech or meaning model
 server/.venv/bin/python server/tests/run.py --in stick/test  # the stick's

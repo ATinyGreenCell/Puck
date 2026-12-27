@@ -44,7 +44,9 @@ import kotlin.coroutines.resumeWithException
  * Either answer names where the voice goes; it must be the host that answered (or, at home, the address that
  * answered for a name), and nowhere else.
  */
-class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> String, private val who: Who, private val version: String) {
+class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> String, private val who: Who, private val version: String,
+                  /** What the app says of itself in every check (Updater.application). */
+                  private val application: () -> JSONObject = { JSONObject().put("version", version).put("name", "puck-watch") }) {
     /** Away as built, checked at once: an address that isn't https is never taken. */
     constructor(lanUrl: () -> String, awayUrl: String, who: Who, version: String) : this(lanUrl, { awayUrl }, who, version) {
         require(httpsOrNone(awayUrl)) { "the key goes over https only" }
@@ -61,9 +63,11 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
     }
 
     /** Where the voice goes, and with what. [pin]: at home, when [url] names its host by name, the address that answered
-     *  for it: the voice goes there and nowhere else (PuckClient.openSocket), not wherever the name leads by then. */
+     *  for it: the voice goes there and nowhere else (PuckClient.openSocket), not wherever the name leads by then. [ours]:
+     *  the answer was signed with this watch's key, or came over https; only such a one can name an update ([app]). */
     class Voice(val url: String, val token: String, val pin: String? = null,
-                val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1, val alertsStill: List<Int>? = null)
+                val alerts: List<Note> = emptyList(), val alertsEvery: Int = -1, val alertsStill: List<Int>? = null,
+                val ours: Boolean = false, val app: Offer? = null)
     /** Something Puck has to say unasked (a printer that needs you: the server's machines/alerts.py). [atS]: when the
      *  server made it (seconds since 1970; 0: not said). [kept]: by a server that keeps it for as long as it is so, and says
      *  so ("alerts_still"). [reminder]: one they asked for ("remind me on Friday to ..."), not a printer. */
@@ -110,22 +114,22 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         if (ours) paired()
         else if (who.paired || signedOnly) throw NotOurs()
         else if (answer.peer == null || !here(answer.peer)) throw NotHere(answer.peer)
-        return voice(answer, "ws://", lan, answer.peer, saltFor = nonce.takeIf { ours && proves })
+        return voice(answer, "ws://", lan, answer.peer, ours, saltFor = nonce.takeIf { ours && proves })
     }
     internal var random: (Int) -> String = { randomHex(it) }   // (a test's own numbers)
 
     /** [alerts]: the background check (PuckService), which asks for what Puck has to say unasked, and when to ask
      *  again. A conversation's own check never does: it would use them up unsaid. [had]: the ones this watch has had already
-     *  (PrinterAlert.had); the server gives one until it is named there. */
-    suspend fun away(http: OkHttpClient, alerts: Boolean = false, had: List<Int> = emptyList()): Voice {
+     *  (PrinterAlert.had); the server gives one until it is named there. [update]: asked for the app's own update alone. */
+    suspend fun away(http: OkHttpClient, alerts: Boolean = false, had: List<Int> = emptyList(), update: Boolean = false): Voice {
         val awayUrl = awayUrl()
         if (awayUrl.isEmpty()) throw NoAway()
         if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
         // A conversation's own check goes over HTTP/1.1, as its voice channel will: OkHttp then opens the channel on the same
         // connection. On one of its own it began with TCP and TLS all over again: two of the six round trips between a tap
         // and being heard, some 0.15 s each over the phone's link (2026-12-24).
-        val over = if (alerts) http else http.newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
-        val answer = ask(over, request(awayUrl, had.takeIf { alerts }).header("X-Puck-Key", who.key), 10_000)
+        val over = if (alerts || update) http else http.newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+        val answer = ask(over, request(awayUrl, had.takeIf { alerts }, update).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
             // refusal on the way (Funnel's own, say) must not undo the pairing: unpaired, the watch
@@ -138,7 +142,7 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
             }
         }
         if (answer.status != 200) throw IOException("config check from away ${answer.status}")
-        val voice = voice(answer, "wss://", awayUrl, null)   // by name only: the certificate vouched for the name
+        val voice = voice(answer, "wss://", awayUrl, null, ours = true)   // by name only: the certificate vouched for the name
         paired()
         return voice
     }
@@ -204,21 +208,21 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         throw Refused(answer.status, why.take(200), said)
     }
 
-    private fun request(base: String, alertsHad: List<Int>? = null): Request.Builder = Request.Builder()
+    private fun request(base: String, alertsHad: List<Int>? = null, update: Boolean = false): Request.Builder = Request.Builder()
         .url("$base/xiaozhi/ota/")
         .header("Device-Id", who.deviceId)
         .header("Client-Id", who.clientId)
         .post(JSONObject()
-            .put("application", JSONObject().put("version", version).put("name", "puck-watch"))
+            .put("application", application())
             .put("board", JSONObject().put("type", "puck-watch").put("name", "puck-watch"))
-            .apply { alertsHad?.let { put("alerts", true).put("alerts_had", org.json.JSONArray(it)) } }
+            .apply { alertsHad?.let { put("alerts", true).put("alerts_had", org.json.JSONArray(it)) }; if (update) put("update", true) }
             .toString().toRequestBody("application/json".toMediaType()))
 
     /** The voice channel an answer names: of [scheme], and on the host that was asked ([asked]), or at home on the address
      *  that answered ([peer]: a name was asked, and the server names itself by its address). Anywhere else, nothing goes:
      *  plain connections may go to any address now (network_security_config), so this is where they are held to Puck.
      *  [saltFor]: the nonce for which a salt counts, in place of a token (home); null: none does. */
-    private fun voice(answer: Answer, scheme: String, asked: String, peer: String?, saltFor: String? = null): Voice {
+    private fun voice(answer: Answer, scheme: String, asked: String, peer: String?, ours: Boolean, saltFor: String? = null): Voice {
         val json = try { JSONObject(String(answer.body)) } catch (e: org.json.JSONException) {
             throw IOException("an answer that isn't Puck's: $e")
         }
@@ -244,7 +248,8 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         if (host == null || host != askedHost && host != peer) throw IOException("a voice channel somewhere else ($host)")
         // Named by name, as asked: held to the address that just answered for that name (at home; away, TLS holds it).
         val byName = !host.all { it.isDigit() || it == '.' } && ':' !in host
-        return Voice(url, token, pin = if (byName && peer != null) peer else null, alerts = notes, alertsEvery = every, alertsStill = still)
+        val app = if (ours) Offer.read(json.optJSONObject("app"), "http" + scheme.removePrefix("ws")) { it == askedHost || it == peer } else null
+        return Voice(url, token, pin = if (byName && peer != null) peer else null, alerts = notes, alertsEvery = every, alertsStill = still, ours = ours, app = app)
     }
 
     private fun keyed(): Mac = Mac.getInstance("HmacSHA256").apply {

@@ -173,8 +173,11 @@ When the address is a name, the voice goes to the very address that answered, no
 Built from the sources as they are, the app has no addresses in it, and says so when tapped. Two commands, with the
 watch on adb (`adb pair`, under Build and install):
 
-    adb install puck-watch.apk
+    ../tools/watch-install puck-watch.apk
     adb shell am broadcast -a net.puck.watch.SETUP -n net.puck.watch/.Setup --es home 192.168.1.10:8000 --es away https://name.tailnet.ts.net
+
+(`adb install` alone would do too, but then no later version could put itself in: "Over the air", below. A later ready-made one goes
+to your server, `../tools/watch-publish puck-watch.apk`, and the watch fetches it from there.)
 
 `home` is the server's address on your Wi-Fi (an IPv4 address or a host name; port 8000 unless you give another),
 `away` its https address from away (Tailscale Funnel), if it has one. Leave one out to keep it as it is; give it empty
@@ -224,8 +227,18 @@ tile has too many live values, and then nothing on it moves: check for it. `scre
 what a tap does frame by frame. A touch that does nothing there may never have reached the app: the image's sensor service
 dies again and again, and each time the watch needs up to five seconds more to wake up, and until then the system throws
 every touch away (`Dropping event (non-button event in ambient mode)` in the log: 2026-12-25, when the red button on the
-tile seemed dead). Look for that before looking for a fault of Puck's. The Wear OS 7 image (`android-37.0`) doesn't come up
-at all on this computer: its display process crashes in a loop.
+tile seemed dead). Look for that before looking for a fault of Puck's. The first Wear OS 7 image (`android-37.0`) doesn't come up
+at all on this computer (its display process crashes in a loop); the one of 7.1 (`system-images;android-37.2;android-wear-signed;x86_64`)
+does, and is what the Pixel Watch 4 runs.
+
+The app's own update, on that emulator (2026-12-26): build it with `-PpuckServer=10.0.2.2:PORT -PpuckAway=https://10.0.2.2:PORT`, and a second
+one of the same code with `-PtrialCode=40` as well (its number, and 1.12.0.40 for a name). The emulator has no Wi-Fi of its own at first, so it goes the way from
+away, which is https: put something that speaks TLS in front of the server's listener for away, and have the app trust its certificate with
+`-PtrialRes=FOLDER` (a `res` folder with a `network_security_config.xml` of your own). For the way at home, give it a Wi-Fi (`adb shell cmd wifi
+set-wifi-enabled enabled`, then `cmd wifi connect-network AndroidWifi open`) and the server `PUCK_PUBLIC_HOST=10.0.2.2`: else that names this
+computer's own address for the conversation, and the app takes none but where it asked. `PUCK_AWAY_HOST=10.0.2.2` in front of `python -m puck_server.watchapp
+publish < next.apk` has that server take a trial's version, which it otherwise turns away, as `watch-install` does with such a build. The app's clock can't be
+turned forward: what counts as a wake is a minute without a touch, or the app's process killed.
 
 Other watches (2026-12-20): round AVDs at 396 px (a 40 mm Galaxy Watch) and 450 px, 320 dpi, on Wear OS 6, 5
 (`system-images;android-34;android-wear;x86_64`), 4 (`android-33`, the same) and 3 (`system-images;android-30;android-wear;x86`).
@@ -236,7 +249,7 @@ watch has one wasn't seen. `./emulator-look SERIAL APK OUT` does the whole look 
 the debug build, allows everything, gives it a timer and wrist readings, adds the tile, takes pictures of the tile and
 of Puck's screen, and fails on a crash or on the renderer's `Dynamic type expression limit`. The workflow
 (`.github/workflows/watch.yml`) builds the app with addresses that lead nowhere, runs the unit tests and that script on
-Wear OS 6 at 396 and 480 px and on Wear OS 3, on every change to watch/, and keeps the pictures.
+Wear OS 6 at 396 px, 7 at 480 px and 3, on every change to watch/, and keeps the pictures.
 
 Its sensors can be fed through its console (`sensor set acceleration x:y:z`), fast enough for the instruments; the
 gyroscope's values often arrive only once a second, so a flick that isn't noticed there proves nothing.
@@ -244,12 +257,63 @@ gyroscope's values often arrive only once a second, so a flick that isn't notice
 
 ## Build and install
 
-Needs JDK 17 and the Android SDK (platform 35, build-tools 35), found through JAVA_HOME and ANDROID_HOME
-(tools/watch-build falls back to ~/.local/jdk and ~/Android/Sdk, and caps the build's memory with systemd-run:
-elsewhere, `./gradlew :app:assembleRelease` here does the same build). The watch needs Developer options and
-Wireless debugging on. Then:
+Needs JDK 17 and the Android SDK (platform 37.2, build-tools 36; the build fetches them itself if the SDK's licences are
+accepted), found through JAVA_HOME and ANDROID_HOME (tools/watch-build falls back to ~/.local/jdk and ~/Android/Sdk, and keeps
+the build within 4 GB: elsewhere, `./gradlew :app:assembleRelease` here does the same build). The watch needs Developer options
+and Wireless debugging on. Then, the first time:
 
     ../tools/watch-build              # release (a debuggable build runs much slower on the watch), in 4 GB at most
     adb pair <watch-ip>:<pair-port>   # Developer options > Wireless debugging > Pair new device
     ../tools/watch-install            # finds the watch and installs it; --wait: as soon as the watch turns up. It says so
                                       # when the watch has forgotten this computer and wants to be paired again
+
+and from then on, without adb, Wireless debugging or a hand on the watch:
+
+    ../tools/watch-build && ../tools/watch-publish
+
+## Over the air
+
+The app puts its own updates in (Updates.kt has how, OnWatch.kt what of it is Android's; on the server watchapp.py has the
+app and updating.py the conversation). `watch-publish` gives the APK to the server, and the watch hears of it in the answer
+to the question it asks before every conversation anyway: which app there is, and its SHA-256, signed with the watch's own
+key at home and over https from away.
+
+- **First thing at a wake.** The first use after Puck was left alone for a minute: the update is on the screen ("Updating to
+  1.12.1"), is fetched if it wasn't yet, and goes in. Tapped to talk, the microphone is on all the while, and it goes in only
+  once nobody has said anything for 2.5 s. The screen is gone for a few seconds; Puck is back as it was, listening if it was.
+  Whoever leaves Puck in those seconds isn't fetched back.
+- **"I need Puck now":** just talk. Whoever begins to talk is answered, and the update is off the screen for ten minutes.
+  "Not now", tapped or said (or a tap beside it), does the same for an hour; "update tonight" or "not before 5" until then,
+  "not tonight" until the morning.
+- **By itself.** Found in the background, or put off, it goes in once Puck has been left alone for a minute (five, after it was
+  put off): with the wrist down, or with "Not now" on the screen for three seconds first. (The background check goes over https, the
+printer alerts' too. A watch that has no way from away hears of an update only when it is talked to.)
+- **"Update yourself"** puts it in at once.
+- **Never** in a conversation, over the red button, a protocol, an instrument or the flashlight, with a timer ringing or about
+  to, in a call, below 10 % of battery without the charger, or while a robot arm is moving (the server says so). It looks once
+  more in the last moment before Android has it. In blackout mode it waits for the wrist to go down with Puck closed: the watch
+  face and the app's icon, which come up while it goes in, aren't red.
+- **The red button comes before it.** A press that the update cut off, no machine having answered yet, goes out again as soon as
+  the app is back. An alert that came in with the news of an update is given first.
+- **As short as it can be.** Android compiles an app after it has stopped the old one, and Puck is gone for that long. So with
+  somebody waiting it is told to leave that for the night (`INSTALL_SCENARIO_FAST`). In a quiet moment it does it at once, by the
+  profile of what to compile that the build packs where Android looks for one (src/main/baseline-prof.txt; Android 15 and later).
+- What breaks off goes on where it was. One that doesn't go in says so in a line, Puck listens again, and it is tried again after
+  ten minutes, an hour, then once a day; why, `tools/puck-log` and the dashboard have.
+- **A version that can't start** would never fetch the one that mends it. So a job in a process of its own (UpdateJob) looks every
+  three hours, and ten minutes after each update, whether the app still asks for updates. If it doesn't, or if the same update
+  has been waiting for two days, the job puts in what is published, once the watch is dark and quiet.
+
+`tools/watch-install` is needed once, for what only a computer can allow on a watch: that the app puts updates in
+(`appops ... REQUEST_INSTALL_PACKAGES`) and comes back on the screen by itself (`SYSTEM_ALERT_WINDOW`; without it the wrist is
+nudged instead). Android itself then takes an update only from the same signing key, never an older version, and without
+a question only one that is made for a recent Android (`targetSdk`: 35 or newer on Android 17) and not twice within half a minute.
+
+**Always the build with your Puck's addresses in it.** After an update the app looks for Puck where that build says, unless you set the
+addresses on the watch itself (above). One without them, such as GitHub's ready-made one, or with another Puck's, would never find
+yours again, and only a computer could mend that. So the watch doesn't take such an app (`tools/puck-log` says why), and `watch-publish`
+turns away one that was built for another Puck.
+
+**Keep the signing key.** These builds are signed with the debug key of the computer that made them, `~/.android/debug.keystore`. An
+app signed with another one can't update the one that is there: it would have to be removed first, and paired again. A copy of
+that one file, somewhere else, is all it takes.

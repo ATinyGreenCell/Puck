@@ -8,6 +8,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- To ask Wear OS for Wi-Fi while talking (it prefers the phone's Bluetooth link otherwise). -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Puck at home is on the watch's own Wi-Fi: from Android 17 on an app reaches nothing there without this. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- The app puts its own updates in (Updates.kt), without a question once a computer has allowed it (tools/watch-install)... -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- ...and is back on the screen by itself afterwards. It never draws over other apps. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -44,6 +51,10 @@
         android:networkSecurityConfig="@xml/network_security_config">
 
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
+        <!-- Where this build looks for Puck. The app on the watch reads it before it lets another one take its place (OnWatch.wrong),
+             and so does the server before it offers one (watchapp.py). -->
+        <meta-data android:name="net.puck.watch.HOME" android:value="${puckServer}" />
+        <meta-data android:name="net.puck.watch.AWAY" android:value="${puckAway}" />
         <uses-library android:name="com.google.android.wearable" android:required="false" />
 
         <!-- Puck stays one tap away (an ongoing activity) until stopped. Idle, it does nothing. -->
@@ -89,6 +100,15 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <!-- Android's word on an update that was handed to it. -->
+        <receiver android:name=".UpdateStatus" android:exported="false" />
+        <receiver android:name=".UpdateStatusThere" android:exported="false" android:process=":update" />
+        <!-- The way out of a version that can't start any more, in a process that it can't take down (UpdateJob). -->
+        <service
+            android:name=".UpdateJob"
+            android:exported="false"
+            android:process=":update"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- Swipe from the watch face: talk, the timers, the wrist. -->
         <service
             android:name=".PuckTile"

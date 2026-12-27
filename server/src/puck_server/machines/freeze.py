@@ -1169,12 +1169,14 @@ def _on_its_way(mid: str) -> bool:
                                  (act.reading.ok or act.reading.unsure) for act, over in _STARTED)
 
 
-async def running(within_s: float = 0.6) -> list[str]:
-    """Which of their machines are in the middle of a job, by name: each is asked how it is, and told nothing."""
+async def running(within_s: float = 0.6, kinds: frozenset[str] | None = None) -> list[str]:
+    """Which of their machines (or of these kinds of them) are in the middle of a job, by name: each is asked how it is, and
+    told nothing."""
     async def runs(m: Machine) -> bool:
         async with halts_of(m.kind)(m, secret(m.id)) as line:
             return (await line.look()).how in (RUNS, BUSY)
-    asked = {m.called: asyncio.create_task(runs(m)) for m in read() if halts_of(m.kind) is not None and m.may("act")}
+    asked = {m.called: asyncio.create_task(runs(m)) for m in read()
+             if halts_of(m.kind) is not None and m.may("act") and (kinds is None or m.kind in kinds)}
     if asked:
         for late in (await asyncio.wait(asked.values(), timeout=within_s))[1]:
             late.cancel()

@@ -1,0 +1,150 @@
+#!/bin/bash
+# Runs something big (a build, all of the tests, a virtual watch) in one piece: it gets the memory it needs or doesn't start,
+# and when it ends, all of it ends and all of its memory is free again.
+#
+#   tools/in-one-piece [-m MB] [-t MINUTES] command...        -m: what it may take (4000); -t: how long it may last (60)
+#   tools/in-one-piece -m 2500-6500 command...                ...as much of that as there is room for when it starts
+#
+# - One at a time: the next one waits for this one, up to an hour. (One that is started inside another is a part of that.)
+# - It starts once its MB are free and 2000 more, for everybody else's work (less on a computer with less than 14 GB), and waits
+#   up to half an hour for that.
+# - It gets no more than its MB, and none of the swap.
+# - Whatever it has started goes with it, helpers in the background too: when it is done, when it is stopped, and when
+#   whoever started it is gone, a terminal for one (with `nohup` in front it goes on without them). systemd sees to that, so
+#   nothing here has to be left alive for it. Only what asks systemd for a unit of its own gets away, as tmux may.
+# - Should the others run short meanwhile (900 MB left), it is given up as a whole. If the kernel has to choose, it is taken
+#   first, and whole.
+# - Its temporary files lie on the disk (/tmp is memory on many computers), in a folder that goes too.
+# Exit 75: not done, for want of room or time, and nothing is left of it: the same command again, later.
+#
+# (2026-12-26: a Gradle helper of 1.4 GB outlived the terminal that had asked for it, beside a virtual watch and somebody
+# else's long test run, which the kernel then stopped.)
+set -u
+{   # (read to its end before anything is done: bash reads on while a script runs, and this file may change meanwhile)
+mb=4000 minutes=60
+while getopts "m:t:" o; do
+    case $o in m) mb=${OPTARG//G/000} ;; t) minutes=$OPTARG ;; *) exit 2 ;; esac   # (4G: 4000)
+done
+if [ $OPTIND -gt $# ] || ! [[ $minutes =~ ^[1-9][0-9]*$ && $mb =~ ^([1-9][0-9]*)(-([1-9][0-9]*))?$ ]]; then
+    sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+fi
+mb=${BASH_REMATCH[1]} most=${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}
+[ -n "${IN_ONE_PIECE:-}" ] && { shift $((OPTIND - 1)); exec "$@"; }
+# (cron, for one, doesn't say where one's own systemd is)
+[ -n "${XDG_RUNTIME_DIR:-}" ] || [ ! -S "/run/user/$UID/bus" ] || export XDG_RUNTIME_DIR="/run/user/$UID"
+# (No systemd of one's own, as on a Mac or in a container, or one from before 2019: then only what the command itself sees to.)
+systemd=$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9]*\).*/\1/p')
+[ "${systemd:-0}" -ge 244 ] && systemctl --user show-environment >/dev/null 2>&1 || { shift $((OPTIND - 1)); exec "$@"; }
+
+run=(systemd-run --user --scope --quiet) whole=()
+# (From 254 on it reads "$$" and "${NAME}" in a command as its own: the command has to come through as it is.)
+[ "$systemd" -ge 254 ] && run+=(--expand-environment=no)
+[ "$systemd" -ge 253 ] && whole=(-p OOMPolicy=kill)   # (before that a scope can't be told: the job itself does it, below)
+
+# This script in a scope of its own, and the job in another that is bound to it: when this one is empty, that one is stopped.
+[ -n "${ONE_PIECE_HAND:-}" ] ||
+    ONE_PIECE_HAND=puck-piece-$$ exec "${run[@]}" --collect --unit="puck-piece-$$-hand" bash "$0" "$@"
+job=$ONE_PIECE_HAND
+unset ONE_PIECE_HAND
+shift $((OPTIND - 1))
+say() { echo "in-one-piece: $*" >&2; }
+gb() { printf '%d.%d GB' $(($1 / 1000)) $(($1 % 1000 / 100)); }
+room() {   # what this computer has, and what of it is free, in MB, without starting anything for it
+    local name kb rest
+    free=0
+    while read -r name kb rest; do
+        case $name in MemTotal:) total=$((kb / 1024)) ;; MemAvailable:) free=$((kb / 1024)); return ;; esac
+    done < "$meminfo"
+}
+born() {   # when process $1 was started, and by whom ($up)
+    local line
+    born='' up=0
+    read -r line 2>/dev/null < "/proc/$1/stat" || return 0
+    set -- ${line##*) }
+    [[ $1 = [ZX] ]] || up=$2 born=${20}   # (dead, and only not yet missed by its own parent)
+}
+meminfo=${MEMINFO:-/proc/meminfo} patience=${PATIENCE_S:-1800} total=0
+room
+spare=${SPARE_MB:-$((total < 14000 ? total / 7 : 2000))} least=${LEAST_MB:-$((total < 14000 ? total * 9 / 140 : 900))}
+[ $((mb + spare)) -le $total ] ||
+    { say "it needs $(gb $mb) and leaves $(gb $spare) to the others: this computer has $(gb $total) in all. Not started"; exit 75; }
+
+# Whoever started this, and whoever started that: an agent's shell, for one, has a session of its own, and is told nothing when the
+# terminal under it goes. (Not when a hangup is to be ignored: nohup.)
+above='' p=$PPID
+[ -z "$(trap -p HUP)" ] || p=0
+while [ "$p" -gt 1 ]; do
+    born "$p"
+    [ -n "$born" ] || break
+    above+=" $p:$born" p=$up
+done
+
+lock=${ONE_PIECE_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/puck-one-piece}
+exec 9>>"$lock" || { say "$lock can't be written. Not started"; exit 1; }
+# (setpriv: when this is killed while it waits, no flock stays behind that waits on)
+turn() { if command -v setpriv >/dev/null; then setpriv --pdeathsig KILL flock "$@"; else flock "$@"; fi; }
+if ! flock -n 9; then
+    say "waits for another: $(cat "$lock.who" 2>/dev/null)"
+    turn -w $((2 * patience)) 9 || { say "that one isn't done after $((patience / 30)) min: not started"; exit 75; }
+fi
+# (one that was killed outright couldn't see its job off: first that)
+last=$(cat "$lock.job" 2>/dev/null) && { systemctl --user stop "$last.scope"; systemctl --user reset-failed "$last.scope"; } 2>/dev/null
+echo "$(basename "$1") ${*:2:3}, since $(date +%H:%M)" > "$lock.who"
+ends=$((SECONDS + patience)) said=false
+while room; [ $free -lt $((mb + spare)) ]; do
+    $said || say "waits for memory: $(gb $free) are free, it needs $(gb $mb) and leaves $(gb $spare) to the others"
+    said=true
+    [ $SECONDS -lt $ends ] || { say "no room after $((patience / 60)) min ($(gb $free) free): not started"; exit 75; }
+    sleep 2
+done
+[ $((free - spare)) -gt $mb ] && mb=$((free - spare < most ? free - spare : most))
+
+here=${XDG_CACHE_HOME:-$HOME/.cache}/puck-one-piece/${HOSTNAME:-here}${lock//\//-}   # (nobody else's: whoever has this lock is alone in it)
+clear() { find "$here" -type d ! -perm -u=rwx -exec chmod u+rwx {} \;; rm -rf "$here"; } 2>/dev/null   # (a file there may be a link to one elsewhere)
+ended() {   # however it ends: nothing of it stays
+    systemctl --user stop "$job.scope" 2>/dev/null            # (whatever is left of it, and until it is gone)
+    systemctl --user reset-failed "$job.scope" 2>/dev/null
+    clear
+    rm -f "$lock.job"
+}
+clear   # (what one that was killed left behind)
+trap ended EXIT
+echo "$job" > "$lock.job"
+mkdir -p "$here/tmp" || { say "there is no place for its temporary files. Not started"; exit 1; }
+export IN_ONE_PIECE=$job TMPDIR=$here/tmp
+
+# Beside the command, in the same piece: gives all of it up when the others run short of memory for three seconds, or when whoever
+# wanted it is gone.
+watches() {
+    local short=0 its p
+    exec 9>&-
+    its=$(cut -d: -f3 /proc/self/cgroup)
+    all_of_it() { echo "$2" > "$here/$1"; echo 1 > "/sys/fs/cgroup$its/cgroup.kill" || systemctl --user kill -s KILL "$IN_ONE_PIECE.scope"; }
+    while sleep 1; do
+        room
+        if [ $free -ge "$least" ]; then short=0; elif [ $((++short)) -ge 3 ]; then all_of_it short $free; fi
+        for p in $above; do
+            born "${p%:*}"
+            [ "$born" = "${p#*:}" ] || all_of_it alone "$p"
+        done
+    done
+}
+export -f watches room born
+export least meminfo here above
+"${run[@]}" --unit="$job" -p BindsTo="$job-hand.scope" -p After="$job-hand.scope" -p TimeoutStopSec=5 \
+    -p MemoryMax="${mb}M" -p MemorySwapMax=0 "${whole[@]}" -p RuntimeMaxSec=$((minutes * 60)) \
+    bash -c '(watches </dev/null >/dev/null 2>&1 &); unset -f watches room born; unset least meminfo here above
+             { echo 1 > "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group"; } 2>/dev/null
+             echo 900 > /proc/self/oom_score_adj; exec "$@"' "$1" "$@" 9>&-   # (what it starts elsewhere would keep the others waiting)
+code=$?
+why=$(systemctl --user show -p Result --value "$job.scope" 2>/dev/null)
+if [ -e "$here/short" ]; then
+    say "given up: only $(gb "$(cat "$here/short")") were left for the others. Nothing of it is left; again when there is room."
+    code=75
+elif [ -e "$here/alone" ]; then say "stopped: whoever had started it is gone"; code=75
+elif [ "$why" = oom-kill ]; then say "stopped: it wanted more than its $(gb "$mb")"; code=75
+elif [ "$why" = timeout ]; then say "stopped after $minutes min"; code=75
+fi
+exit $code
+}

@@ -114,6 +114,26 @@ class SetupTest {
         } finally { own.http.shutdown() }
     }
 
+    @Test fun `an app that would look for Puck elsewhere never takes this one's place`() {
+        val built = "https://name.tailnet.ts.net"
+        fun wrong(home: String, away: String, builtHome: String = "192.168.1.10:8000", builtAway: String = built) = Setup.astray(prefs, home, away, builtHome, builtAway)
+        assertEquals("", wrong("192.168.1.10:8000", built))
+        assertEquals("moved at home, and still there from away", "", wrong("192.168.1.99:8000", built))
+        assertEquals("a ready-made one", "it was built without Puck's address", wrong("", ""))
+        assertEquals("it was built for another Puck", wrong("192.168.1.10:8000", "https://10.0.2.2:8443"))
+        // Only ever at home: then by that.
+        assertEquals("", wrong("192.168.1.10:8000", "", builtAway = ""))
+        assertEquals("", wrong("192.168.1.10:8000", built, builtAway = ""))
+        assertEquals("it was built for another Puck", wrong("192.168.1.99:8000", built, builtAway = ""))
+        // What was set on the watch stays, whatever is built in.
+        Setup.set(prefs, "192.168.1.10", built, builtHome = "", builtAway = "")
+        assertEquals("", wrong("", "", builtHome = "", builtAway = ""))
+        assertEquals("", wrong("10.0.0.1:8000", "https://somewhere.example.org", builtHome = "", builtAway = ""))
+        prefs.edit().clear().commit()
+        Setup.set(prefs, "192.168.1.10", null, builtHome = "", builtAway = "")
+        assertEquals("", wrong("", "", builtHome = "", builtAway = ""))
+    }
+
     @Test fun `a ready-made build that hasn't been set up says so`() {
         val p = PuckClient(c, home = "", away = "").also { puck = it }
         p.tap()

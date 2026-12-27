@@ -239,8 +239,9 @@ class Updates(quick.Case):
         self.assertIn("couldn't sum them up", said[1])
 
     async def test_its_version_with_the_watch_apps(self):
+        from puck_server import watchapp
         from puck_server.app import Context
-        ctx = types.SimpleNamespace(watch_apps={"w": bodies.WATCH_APP}, devices={})
+        ctx = types.SimpleNamespace(watch_apps={"w": bodies.WATCH_APP}, devices={}, watches=watchapp.Watches())
         self.assertEqual(Context.describe_firmware(ctx, "w"), f"I'm Puck 9.1.0, and your watch app is version {bodies.WATCH_APP}.")
         ctx.watch_apps["w"] = "1.6.22"
         self.assertEqual(Context.describe_firmware(ctx, "w"), "I'm Puck 9.1.0, and your watch app is version 1.6.22. "

@@ -234,7 +234,7 @@ NEVER = frozenset({"timer_set", "timer_cancel", "timer_change", "timer_extend", 
                    "training_start", "training_end", "training_switch", "training_sample",
                    "record_noise", "calibrate_room", "hearing_start", "hearing_stop", "hearing_report",
                    "hearing_apply", "lookup", "lookup_own", "think", "paper", "repeat", "body",
-                   "instrument", "sensors", "mic_sample", "screen_brightness_range", "mic_gain_range",
+                   "instrument", "sensors", "mic_sample", "screen_brightness_range", "mic_gain_range", "update_now", "update_later",
                    "persona_range", "volume_range",
                    "voiceprint_learn", "voiceprint_only", "voiceprint_ask", "voiceprint_guest",
                    "voiceprint_guest_end", "voiceprint_guest_sample"})
