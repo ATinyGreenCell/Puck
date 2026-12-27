@@ -149,7 +149,7 @@ class RedButtonTest {
         assertEquals("", left())
         goes = { _, _, _ -> awaitCancellation() }
         red.press()
-        waitFor("written down") { left().isNotEmpty() }
+        waitFor("written down, and then sent") { left().isNotEmpty() && freezes().isNotEmpty() }   // (in that order)
         val number = freezes().first().second.getString("press")
         assertEquals(number, left())
         assertEquals("made in this very app: it is under way", "", left(before = System.currentTimeMillis() - 5_000))

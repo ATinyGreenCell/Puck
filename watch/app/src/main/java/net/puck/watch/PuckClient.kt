@@ -485,7 +485,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
      *  middle of a sentence, half of it isn't what they asked for. */
     fun hush(why: String, finish: Boolean = false, byHand: Boolean = false) {
         val doing = _phase.value
-        synchronized(turn) {
+        val ended = synchronized(turn) {
             val last = mic?.takeIf { byHand && doing == Phase.Listening && !capturing }
             if (_note.value == Note.Open) {   // the server keeps what there is of it. (Thinking: they had said it was all.)
                 note(if (doing == Phase.Thinking) Note.None else Note.Left)
@@ -512,15 +512,19 @@ class PuckClient(private val context: Context, private val home: String = BuildC
                 over()
             }
             if (!finish || mic?.done != true) stopMic()   // (what was said to the end still goes along: thatWasAll)
+            talking
         }
         capturingOn = null   // whatever was being recorded, this ended it
         stopWatchingWrist()
         stopPlayback()
-        rest()
+        synchronized(turn) { if (talking === ended) rest() }   // (or a tap has begun something new since)
         if (doing != Phase.Idle && doing != Phase.Error) Log.i(TAG, "quiet ($why) while $doing")
         scope.launch {
             delay(300)   // a packet that was being handled just then
-            if (socket == null && _phase.value != Phase.Connecting) { stopPlayback(); rest() }
+            if (socket == null && _phase.value != Phase.Connecting) stopPlayback()
+            // Looked at and put to rest in one go: a tap that came in between was put to rest as it began. The microphone was
+            // on, Puck heard them, and the screen said nothing (seen once, in a test, 2026-12-26).
+            synchronized(turn) { if (socket == null && _phase.value != Phase.Connecting) rest() }
             releaseIfUnused()
         }
     }
@@ -552,7 +556,8 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         if (closed) letGo() else releaseIfUnused()
     }
 
-    private fun releaseIfUnused() {
+    // (In one go too: what a tap has just asked for isn't what is let go of.)
+    private fun releaseIfUnused() = synchronized(turn) {
         if (socket == null && leaving == null && talking?.isActive != true) releaseNetwork()
     }
 
@@ -743,7 +748,11 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         val up = wifiIsUp()
         start?.wifi(up)
         val (wifiFirst, headStartMs) = Prefer.order(up, paired)
-        return if (wifiFirst) firstOf(headStartMs, ::overWifi, ::overPhone) else firstOf(headStartMs, ::overPhone, ::overWifi)
+        val ways = mutableListOf<suspend () -> Pair<Way, ServerCheck.Voice>>(::overWifi, ::overPhone)
+        if (!wifiFirst) ways.reverse()
+        // Nothing at all is up: the phone may be about to come back.
+        if (paired && !up && phonesLink() == null) ways += ::overPhoneOnceUp
+        return firstOf(headStartMs, *ways.toTypedArray())
     }
 
     /** Is there a Wi-Fi connection now, without having to ask for one? */
@@ -859,15 +868,42 @@ class PuckClient(private val context: Context, private val home: String = BuildC
 
     /** The phone's own connection, over Bluetooth (Wear OS keeps it up): slower, but enough for
      *  voice, and there wherever the phone is. Never the LAN way: it isn't on the LAN. */
-    private suspend fun overPhone(): Pair<Way, ServerCheck.Voice> {
+    private suspend fun overPhone(): Pair<Way, ServerCheck.Voice> = over(phonesLink() ?: throw NoConnection())
+
+    private suspend fun over(link: Network): Pair<Way, ServerCheck.Voice> {
+        val http = clientOn(link)
+        return Way(http, link, wifi = false, away = true) to server.away(http)
+    }
+
+    /** The phone's link (or a watch's own mobile data), if it is up now. */
+    private fun phonesLink(): Network? {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")   // the callback that replaces it is for watching, not for asking once
-        val net = cm.allNetworks.firstOrNull {
-            val has = cm.getNetworkCapabilities(it) ?: return@firstOrNull false
-            !has.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && has.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } ?: throw NoConnection()
-        val http = clientOn(net)
-        return Way(http, net, wifi = false, away = true) to server.away(http)
+        return cm.allNetworks.firstOrNull { n -> cm.getNetworkCapabilities(n)?.let(::isPhones) == true }
+    }
+    private fun isPhones(has: NetworkCapabilities) =
+        !has.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && has.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
+    /** The same, once it is up. It was looked for once, at the tap: that waited eight seconds for the Wi-Fi and then said "No
+     *  Wi-Fi, and no phone nearby.", with the phone back by then. Now it is waited for as long as the Wi-Fi is, and no longer
+     *  once that is there: it has a way of its own.
+     *  (A watch's own mobile data comes up thirty seconds after the Wi-Fi was lost, no sooner. Wear OS sees to that, and
+     *  asking it for mobile data changes nothing: tried on a virtual watch with 7.1, 2026-12-26.) */
+    private suspend fun overPhoneOnceUp(): Pair<Way, ServerCheck.Voice> {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val first = kotlinx.coroutines.CompletableDeferred<Network?>()
+        val watching = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(n: Network, has: NetworkCapabilities) {
+                if (has.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) first.complete(null) else if (isPhones(has)) first.complete(n)
+            }
+        }
+        // (It only watches: nothing is asked of Android with it.)
+        cm.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), watching)
+        try {
+            return over(withTimeoutOrNull(WIFI_WAIT_MS - Prefer.FIRST_MS) { first.await() } ?: throw NoConnection())
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(watching) }
+        }
     }
 
     // ---- the red button's ways ----
@@ -996,7 +1032,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        return withTimeoutOrNull(8000) {
+        return withTimeoutOrNull(WIFI_WAIT_MS) {
             suspendCancellableCoroutine { cont ->
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(n: Network) {
@@ -1153,10 +1189,12 @@ class PuckClient(private val context: Context, private val home: String = BuildC
             // The watch can go back to Bluetooth and sleep its Wi-Fi. Before the screen says a tap is
             // welcome: a quick one's new request for Wi-Fi was the one let go.
             releaseIfUnused()
-            val now = _phase.value
-            if (now == Phase.Connecting || now == Phase.Error) return@launch   // tapped again meanwhile
-            if (midway && (lost || writing) || crossed) fail(if (restarting()) RESTARTING else "Lost the connection.")
-            else _phase.compareAndSet(now, Phase.Idle)
+            synchronized(turn) {   // (a tap comes before this or after it, never in the middle: hush)
+                val now = _phase.value
+                if (now == Phase.Connecting || now == Phase.Error) return@launch   // tapped again meanwhile
+                if (midway && (lost || writing) || crossed) fail(if (restarting()) RESTARTING else "Lost the connection.")
+                else _phase.compareAndSet(now, Phase.Idle)
+            }
         }
     }
 
@@ -1783,6 +1821,7 @@ class PuckClient(private val context: Context, private val home: String = BuildC
         /** Said instead of "Something went wrong." on a watch with no Opus encoder: nothing Puck can mend, or the watch's
          *  owner either, but now they know. */
         const val NO_OPUS = "This watch can't encode Opus, so Puck can't hear you."
+        private const val WIFI_WAIT_MS = 8000L    // for the Wi-Fi to come up; and the phone's link, when neither is
         private const val AWAY_AFTER_MS = 1500L   // the LAN's head start, where it could be home
         private const val FOUND_AFTER_MS = 500L   // the address set up's, over where a look last found Puck
         const val FOUND_HOME = "found_home"   // where a look last found Puck on the Wi-Fi, answering as ours (paired only)

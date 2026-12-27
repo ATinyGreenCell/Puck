@@ -35,6 +35,7 @@ public class World {
     public static final Map<Integer, android.app.Notification> shown = new ConcurrentHashMap<>();   // notifications up, by id
     public static final Map<String, Object> pending = new ConcurrentHashMap<>();   // PendingIntents made, the newest of each key
     public static volatile boolean phone, phoneOnline = true;   // the phone's link is up, and has the internet behind it
+    public static volatile int watching;   // who watches for a network to come up (ConnectivityManager.registerNetworkCallback)
     public static volatile boolean online = true;   // a network up by itself (ConnectivityManager.getActiveNetwork)
     public static final List<Object> audioCallbacks = new CopyOnWriteArrayList<>();   // watching which speaker is there (kept by reset(): a client registers as it is made)
 }

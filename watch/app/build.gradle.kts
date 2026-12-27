@@ -13,8 +13,8 @@ android {
         applicationId = "net.puck.watch"
         minSdk = 30          // Wear OS 3: Galaxy Watch 4 and later, every Pixel Watch
         targetSdk = 37
-        versionCode = 39
-        versionName = "1.12.0"
+        versionCode = 40
+        versionName = "1.12.1"
         // A newer one of the same code, to try the app's own update with, on an emulator (README.md): -PtrialCode=40
         (findProperty("trialCode") as String?)?.let { versionCode = it.toInt(); versionName = "$versionName.$it" }
         buildConfigField("String", "PUCK_SERVER", "\"${project.property("puckServer")}\"")

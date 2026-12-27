@@ -10,6 +10,17 @@
 
 ---
 
+## [1.40.1] — 2026-12-26
+
+When your phone comes back within reach just after you tapped, I now take its connection. The watch app for that, 1.12.1, comes to your watch by itself.
+
+### Fixes
+
+- **"No Wi-Fi, and no phone nearby," though your phone was just coming back.** Puck had looked for it only once, as you tapped,
+  and then waited eight seconds for the Wi-Fi alone. Now it waits for both, and takes the first one that comes.
+- **A tap just as Puck went quiet, and nothing on the screen.** In that very moment Puck put itself to rest over your tap: it
+  listened, and the screen didn't show it. A moment of a few thousandths of a second, but a microphone that is on has to show.
+
 ## [1.40.0] — 2026-12-26
 
 From now on your watch app puts its own updates in, first thing when you wake me. This once it still has to come from your computer: version 1.12.0.

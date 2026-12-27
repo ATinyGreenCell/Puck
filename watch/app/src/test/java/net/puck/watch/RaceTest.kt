@@ -2,8 +2,14 @@ package net.puck.watch
 
 import fakes.FakeContext
 import fakes.World
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import net.puck.watch.PuckClient.Phase
 import okhttp3.WebSocket
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.nio.file.Files
 
@@ -32,4 +38,38 @@ class RaceTest {
         puck.close(); server.http.shutdown(); println("RACES: ${bad.size} of $n"); bad.forEach(::println)
         org.junit.Assert.assertEquals(emptyList<String>(), bad)
     }
+
+    /** The same moment, hit exactly. The clean-up has seen that nothing new has begun, and puts the screen to rest: that clears what is on it
+     *  first, and right there a tap comes in, on a thread of its own as the screen's is. */
+    private fun aTapInTheMiddle(ofWhat: (PuckClient) -> Unit) {
+        World.reset()
+        val server = ClientTest.Server(PORT); val puck = here(FakeContext(Files.createTempDirectory("puck").toFile()))
+        fun waitFor(what: String, ok: () -> Boolean) {
+            val end = System.nanoTime() + 5_000_000_000
+            while (!ok()) { if (System.nanoTime() > end) throw AssertionError("never: $what (phase ${puck.phase.value}, microphones ${World.mics.size})"); Thread.sleep(2) }
+        }
+        try {
+            puck.tap(); waitFor("listening") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() }
+            @Suppress("UNCHECKED_CAST")
+            val said = PuckClient::class.java.getDeclaredField("_said").apply { isAccessible = true }.get(puck) as MutableStateFlow<String>
+            said.value = "a word"
+            val tap = Thread { puck.tap() }
+            var before: Phase? = null
+            CoroutineScope(Dispatchers.Unconfined).launch {   // (on whatever thread clears the word, right there)
+                said.first { it.isEmpty() }   // the quiet itself
+                said.value = "a word that was still on its way"
+                said.first { it.isEmpty() }   // and what puts it to rest once more
+                before = puck.phase.value; tap.start(); tap.join(150)
+            }
+            puck.hush("left"); ofWhat(puck)
+            waitFor("the clean-up") { before != null }
+            assertEquals("the tap came as it was put to rest", Phase.Idle, before)
+            waitFor("the microphone on, and the screen says so") { puck.phase.value == Phase.Listening && World.mics.isNotEmpty() }
+            Thread.sleep(400)   // (and it stays so: the next clean-up has nothing to do with it)
+            assertEquals(Phase.Listening, puck.phase.value); assertEquals(1, World.mics.size); assertEquals("the Wi-Fi it talks over is still held", 1, World.wifiHeld)
+        } finally { puck.close(); Thread.sleep(50); server.http.shutdown(); World.reset() }
+    }
+
+    @Test fun `a tap in the middle of the clean-up a moment after a quiet`() = aTapInTheMiddle { }
+    @Test fun `a tap in the middle of a quiet that comes from elsewhere, as for an update`() = aTapInTheMiddle { it.hush("an update") }
 }
