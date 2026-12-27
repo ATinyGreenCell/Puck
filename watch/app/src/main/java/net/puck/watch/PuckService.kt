@@ -71,9 +71,9 @@ class PrinterCheck : android.content.BroadcastReceiver() {
 /**
  * Puck stays on the watch until it is stopped: an "ongoing activity" (Puck's icon on the watch
  * face, one tap back) held by this foreground service, which does next to nothing while idle (no mic,
- * no Wi-Fi until a tap): only the printer alerts' check (watchPrinters), over whatever network is up,
+ * no Wi-Fi until a tap): the printer alerts' check (watchPrinters), over whatever network is up,
  * every 20 s while a print is on and every 5 minutes otherwise, as the server says (while the watch sleeps, about every
- * quarter of an hour).
+ * quarter of an hour); and the way to Puck for the next tap, as the wrist comes up ([Ready]).
  * Stop: the notification's Stop, or a long press on Puck's screen.
  */
 class PuckService : Service() {
@@ -114,8 +114,12 @@ class PuckService : Service() {
         if (watching?.isActive != true) takeOn(applicationContext)
         if (watching?.isActive != true) watching = scope.launch {
             PrinterAlert.again(applicationContext)
-            watchPrinters(PuckClient(applicationContext, updates = Updates.of(applicationContext)), { PrinterAlert.raise(applicationContext, it) },
-                PrinterWake(applicationContext))
+            val client = PuckClient(applicationContext, updates = Updates.of(applicationContext)).also { asks = it }
+            try {
+                watchPrinters(client, { PrinterAlert.raise(applicationContext, it) }, PrinterWake(applicationContext))
+            } finally {
+                if (asks === client) asks = null
+            }
         }
         UpdateJob.plan(applicationContext)
         return START_STICKY
@@ -155,6 +159,35 @@ class PuckService : Service() {
         private const val ACTION_MIC_ON = "net.puck.watch.MIC_ON"
         private const val ACTION_MIC_OFF = "net.puck.watch.MIC_OFF"
         @Volatile private var running = false
+        /** What asks Puck in the background, while the service runs. */
+        @Volatile private var asks: PuckClient? = null
+
+        /** The way to Puck for the next tap ([Ready]): got ready by the service's client, taken by Puck's screen's. */
+        internal val ready = Ready()
+
+        /**
+         * A tap to talk may come now: the wrist has come up (PuckTile), or Puck is there on the lit screen and nobody talks
+         * (MainActivity). The way for it is got ready, if it is time for another ([Ready.look]). Not on a dark watch, or a locked
+         * one (a tap then asks for the watch to be unlocked first), nor on one that saves its battery: each is up to 10 kB over
+         * the phone. False: nobody is there yet who could do it (the service is only starting, or Puck is off).
+         */
+        internal fun tapMayCome(context: Context): Boolean {
+            val app = context.applicationContext
+            val by = asks ?: return false
+            by.getReady(ready) {
+                val power = app.getSystemService(android.os.PowerManager::class.java)
+                asks === by && power.isInteractive && !savesBattery(app, power) && !MainActivity.engaged() &&
+                    app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != true
+            }
+            return true
+        }
+
+        /** Battery Saver is on: by hand, or by itself at 15 %. On Wear OS 7 that is a mode of the watch's own, which Android's
+         *  isPowerSaveMode knows nothing of; an app may read it from the settings (tried on a virtual watch with 7.1,
+         *  2026-12-27: 0 and 1). Where there is no such setting, or it may not be read, Android's word counts. */
+        private fun savesBattery(context: Context, power: android.os.PowerManager) = power.isPowerSaveMode ||
+            runCatching { android.provider.Settings.Global.getInt(context.contentResolver, "battery_saver_mode", 0) != 0 }.getOrDefault(false)
+
         /** Asked for by askSoon, taken by watchPrinters. (Internal: the tests see what was asked.) */
         internal val soon = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
@@ -276,6 +309,8 @@ class PuckService : Service() {
             on(context, false)
             Updates.of(context).off()
             running = false   // (first: the screen, closing, could start it again to say the microphone is off)
+            asks = null
+            ready.drop()
             context.stopService(Intent(context, PuckService::class.java))
             context.sendBroadcast(Intent(ACTION_FINISH).setPackage(context.packageName))
         }

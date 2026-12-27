@@ -95,6 +95,7 @@ class TimerComplication : SuspendingComplicationDataSourceService() {
  */
 class PuckTile : TileService() {
     override fun onTileRequest(requestParams: RequestBuilders.TileRequest): ListenableFuture<TileBuilders.Tile> {
+        PuckService.tapMayCome(this)   // (asked for afresh as the wrist comes up, and once a minute while the watch is looked at)
         val red = Device.blackoutOn(this)
         val screen = requestParams.deviceConfiguration
         val body = Body.latest(this)

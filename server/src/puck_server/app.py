@@ -87,7 +87,7 @@ HELLO_WITHIN_S = 10.0
 MAX_VOICE_CHANNELS = 64        # open at once, whatever opened them
 MAX_SHARED_CHANNELS = 16       # opened with the token every LAN client is handed (about 400 KB each)...
 MAX_CHANNELS_PER_ADDRESS = 4   # ...and of those, from one address
-MAX_CHANNELS_PER_DEVICE = 4    # a paired body's own: one in use, the rest still closing after reconnects
+MAX_CHANNELS_PER_DEVICE = 8    # a paired body's own: one in use, the rest still closing after reconnects (a tap may open two)
 # A build the puck has downloaded in full this many times without coming back on it (it crashed and
 # the bootloader rolled it back, or it couldn't reach this server and rolled itself back) is not
 # offered again: offering it forever would be a boot loop.
@@ -1315,8 +1315,9 @@ async def ota(request: web.Request) -> web.Response:
     application = body.get("application") if isinstance(body.get("application"), dict) else {}
     board = body.get("board") if isinstance(body.get("board"), dict) else {}
     reported = body.get("puck_net") if isinstance(body.get("puck_net"), dict) else {}
-    # (a watch asking for alerts asks every 20 s while something prints: not a line each time)
-    (log.debug if body.get("alerts") is True else log.info)(
+    # (a watch asking for alerts asks every 20 s while something prints, and one that gets the way ready for a tap asks
+    # as the wrist comes up: not a line each time. The tap that takes it says how often that was: bodies.start_line)
+    (log.debug if body.get("alerts") is True or body.get("ahead") is True else log.info)(
         "config check from %s%s (%.60s, firmware %.60s, ip %.60s, wifi %.60s dBm)",
         device,
         f" away from home, on {_forwarded_for(request)}" if from_away else "",
@@ -2288,6 +2289,25 @@ def _own_is_open(ctx, device: str) -> bool:
     return getattr(_live_sessions(ctx).get(device), "own_key", False)
 
 
+TRIED = re.compile(r"([0-9a-f]{8})\.([0-9]{1,9})")   # X-Puck-Try: this run of the app, and the number of the channel it asks for
+
+
+def _tried(request: web.Request) -> tuple[str, int] | None:
+    it = TRIED.fullmatch(request.headers.get("X-Puck-Try", ""))
+    return (it[1], int(it[2])) if it else None
+
+
+def _given_up(ctx, device: str, tried: tuple[str, int] | None) -> bool:
+    """Whether the watch had given this channel up already, for the one it has open. From app 1.13.0 on a tap opens its
+    channel over the way that was got ready for it, and if that doesn't answer soon, another one over a way of its own
+    (PuckClient.reach). What was sent for the first can still come in after the second: it ended the conversation that had
+    begun by then, as if the watch were back once more (an audit, 2026-12-27). So the app numbers what it asks for, and one
+    that comes in behind a later one is none."""
+    talks = _live_sessions(ctx).get(device)
+    later = getattr(talks, "tried", None) if getattr(talks, "own_key", False) else None   # (a stranger's number says nothing)
+    return tried is not None and later is not None and tried[0] == later[0] and tried[1] < later[1]
+
+
 def _is_hello(text: str) -> bool:
     """Whether a message is a hello (looked at here only until one has come, and only one the size of a hello)."""
     if len(text) > 64 * 1024:
@@ -2383,6 +2403,11 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
     if getattr(ctx, "going_down", False):   # (on its way in as the doors closed: on_shutdown knows nothing of it)
         await ws.close(code=1001, message=b"restarting")
         return ws
+    tried = _tried(request) if own_key and proved else None
+    if _given_up(ctx, device, tried):
+        log.info("%s had given this connection up for the one it has: closed", device)
+        await ws.close(code=4004, message=b"given up")
+        return ws
     _open_channels(ctx).add(ws)
     _channel_info(ctx)[ws] = (address, device, own_key, proved)
     if not proved:
@@ -2399,6 +2424,7 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
         live[device] = session = Session(ws, ctx, device, host=server_host(request, ctx.settings), links=links,
                                          via=_forwarded_for(request) if links is not None else "",
                                          own_key=own_key and proved)
+        session.tried = tried
     except BaseException:   # (or the room it was counted in would stay taken)
         _open_channels(ctx).discard(ws)
         _channel_info(ctx).pop(ws, None)

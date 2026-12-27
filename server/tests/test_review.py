@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -280,6 +281,24 @@ class HowLongAStartTook(unittest.TestCase):
                       "(2 over the phone, 1 over Wi-Fi).", text)
         self.assertIn("until it was through to Puck: 0.3 s (1 over Wi-Fi).", review.render(self.day(("09:00:00", "wifi", 300))))
         self.assertNotIn("until it was through", review.render(self.day()))
+
+    def test_how_many_of_them_had_the_way_got_ready(self):
+        """The watch finds the way as the wrist comes up (app 1.13.0): the report says for how many taps that was worth it, and why not
+        for the others. It said nothing at all on a day when it was worth it for none (a review, 2026-12-27)."""
+        def report(*starts):
+            said = [rec(f"{9 + i:02}:00:00", bodies.start_line({"body": {"start": {"over": "phone", "wifi_up": False, "found_ms": 3, "open_ms": 300, **s}}}))
+                    for i, s in enumerate(starts)]
+            return re.search(r"through to Puck: 0.3 s, 0.3 s at most \((.*)\)\.", review.render(the_day(said)))[1]
+        ready, slow, dead = {"ready_ms": 4100, "ready_times": 7}, {"ready_times": 2, "ready_not": "slow"}, {"ready_times": 9, "ready_not": "failed"}
+        self.assertEqual(report(ready, dict(ready, ready_ms=0)), "2 over the phone; the way was got ready before the tap for 2 of 2")
+        self.assertEqual(report(ready, slow, dead, {"ready_times": 0}, dead),
+                         "5 over the phone; the way was got ready before the tap for 1 of 5; not for the others: its connection was no good (2), "
+                         "it didn't answer in time (1), none begun since the tap before (1)")
+        self.assertEqual(report(dead, {"ready_times": 0}), "2 over the phone; the way was got ready before the tap for 0 of 2; not for the others: "
+                                                           "its connection was no good (1), none begun since the tap before (1)")
+        self.assertEqual(report({}, {}), "2 over the phone", "an older app doesn't say")
+        for why, sentence in bodies.NOT_TAKEN.items():
+            self.assertIn(f"others: {sentence} (2)", report({"ready_times": 1, "ready_not": why}, {"ready_times": 3, "ready_not": why}))
 
 
 class HowItWentOver(unittest.TestCase):

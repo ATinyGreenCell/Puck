@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -230,6 +231,15 @@ class Turn:
 
 
 @dataclass
+class Start:
+    """A tap on the watch, until it was through to Puck (bodies.start_line)."""
+    took: float
+    over: str               # "the phone" or "Wi-Fi"
+    ready: bool = False     # the way was got ready before the tap (app 1.13.0 on)
+    not_ready: str = ""     # ...and why not, if it wasn't. An older app doesn't say
+
+
+@dataclass
 class Day:
     day: date
     turns: list[Turn] = field(default_factory=list)
@@ -246,7 +256,7 @@ class Day:
     refused: list[str] = field(default_factory=list)
     installs: list[str] = field(default_factory=list)
     strangers: list[tuple[datetime, float]] = field(default_factory=list)   # every "a voice I don't know"
-    starts: list[tuple[float, str]] = field(default_factory=list)   # the watch, from the tap to being through, and over what
+    starts: list[Start] = field(default_factory=list)   # the watch, from a tap to being through to Puck
     flagged: list[tuple[Turn, str]] = field(default_factory=list)   # of earlier days, on this one (flagged_before)
     weeks: tuple[list[Turn], list[Turn]] | None = None   # what was said in the last seven days, and in the seven before (the_weeks)
 
@@ -302,7 +312,8 @@ _DISCONNECTED = re.compile(r"puck (\S+) disconnected$")
 _SEARCHED = re.compile(r"searched \S+ for (.*): (\d+) pages in ", re.S)
 _DROPPED_GREETING = re.compile(r"our own greeting leaked in front of what they said; dropped it: (.*)", re.S)
 _INSTALLED = re.compile(r"(\S+) installed the update: now running (\w+)")
-_THROUGH = re.compile(r"the watch was through ([\d.]+) s after the tap: over (Wi-Fi|the phone), Wi-Fi (up|asleep)")   # bodies.start_line
+_THROUGH = re.compile(r"the watch was through ([\d.]+) s after the tap: over (Wi-Fi|the phone), Wi-Fi (up|asleep)"
+                      r"(?:.*(got ready) [\d.]+ s before the tap)?(?:.*(none begun since the tap before)|.*the last not taken: ([^)]+)\))?")   # bodies.start_line
 # The second look at a sentence nothing parsed (meant.py's own line first, then the session's)
 _SOUNDS_LIKE = re.compile(r"(.*) sounds like (.*) \(-?[\d.]+, next (-?[\d.]+)\)", re.S)
 _MEANS = re.compile(r"(.*) means '(\w+)' \(-?[\d.]+, next (-?[\d.]+)\)", re.S)
@@ -437,7 +448,7 @@ def assemble(lines: Iterable[Line], day: date) -> Day:
             elif text.startswith("no words for"):
                 d.noise_ends += 1
             elif (m := _THROUGH.match(text)) and not line.device.startswith("sim:"):
-                d.starts.append((float(m[1]), m[2]))
+                d.starts.append(Start(float(m[1]), m[2], bool(m[4]), "" if m[4] else m[5] or m[6] or ""))
         if turn is None:  # between turns: greetings, timers going off, sessions ending
             if lg == "puck_server.session" and text.startswith("say: ") and connected \
                     and not greeting.get(connected[-1]):
@@ -1032,10 +1043,14 @@ def _starts(d: Day) -> str:
     """How long the watch took to reach Puck after a tap (app 1.10.0 on), and over what."""
     if not d.starts:
         return ""
-    took = [s for s, _ in d.starts]
-    by = [f"{sum(w == over for _, w in d.starts)} over {over}" for over in ("the phone", "Wi-Fi") if any(w == over for _, w in d.starts)]
+    took = [s.took for s in d.starts]
+    by = [f"{sum(s.over == over for s in d.starts)} over {over}" for over in ("the phone", "Wi-Fi") if any(s.over == over for s in d.starts)]
     longest = f", {max(took):.1f} s at most" if len(took) > 1 else ""
-    return f"Typical wait from a tap on the watch until it was through to Puck: {median(took):.1f} s{longest} ({', '.join(by)})."
+    ready, why = sum(s.ready for s in d.starts), Counter(s.not_ready for s in d.starts if s.not_ready)   # (app 1.13.0 on)
+    ahead = f"; the way was got ready before the tap for {ready} of {len(took)}" if ready or why else ""
+    if why:
+        ahead += "; not for the others: " + ", ".join(f"{w} ({n})" for w, n in why.most_common())
+    return f"Typical wait from a tap on the watch until it was through to Puck: {median(took):.1f} s{longest} ({', '.join(by)}{ahead})."
 
 
 def _bugs_listed() -> str:

@@ -264,6 +264,7 @@ class AuditBlindTest {
             assertFalse("taken for the watch face", puck.outlivesScreen)   // MainActivity.onStop, and the look a second after the screen lit
             waitFor("cut off by itself (behind the watch face already, nothing says that a call began)", ms = 2500) { World.mics.isEmpty() }
             assertEquals(PuckClient.Note.Left, puck.note.value)
+            Thread.sleep(200)   // (the last of what was said before that is still on its way)
             val heard = server.frames
             Thread.sleep(300)
             assertEquals("still going into the notebook", heard, server.frames)

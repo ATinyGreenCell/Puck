@@ -27,6 +27,7 @@ class Setup : BroadcastReceiver() {
         @Suppress("DEPRECATION")   // Bundle.get: the one way to see an extra that isn't a string, to refuse it
         val given = listOf("home", "away").filter { extras?.containsKey(it) == true }.associateWith { extras?.get(it) }
         val said = fromExtras(context.getSharedPreferences("puck", Context.MODE_PRIVATE), given)
+        PuckService.ready.drop()   // (what was got ready leads to where Puck was)
         Log.i("PuckSetup", said)
         resultData = said
         resultCode = if (said.startsWith(SET)) 0 else 1
@@ -95,7 +96,7 @@ class Setup : BroadcastReceiver() {
             newAway?.let { edit.putString(AWAY, it) }
             val otherServer = newAway != null && newAway != awayWas
             if (otherServer) edit.putBoolean("paired", false)   // another server: pairing is with that one, from scratch
-            if (otherServer || newHome != null && newHome != homeWas) edit.remove(PuckClient.FOUND_HOME).remove(PuckClient.FOUND_ID)
+            if (otherServer || newHome != null && newHome != homeWas) edit.remove(PuckClient.FOUND_HOME).remove(PuckClient.FOUND_ID).remove(PuckClient.HOME_AS)
             edit.commit()
             val nowHome = newHome ?: homeWas
             val nowAway = newAway ?: awayWas

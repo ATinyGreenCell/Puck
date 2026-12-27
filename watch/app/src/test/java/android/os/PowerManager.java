@@ -5,7 +5,8 @@ public final class PowerManager {
     public static final int PARTIAL_WAKE_LOCK = 1;
     PowerManager() {}
     public WakeLock newWakeLock(int levelAndFlags, String tag) { return new WakeLock(tag); }
-    public boolean isInteractive() { return true; }
+    public boolean isInteractive() { return !World.dark; }
+    public boolean isPowerSaveMode() { return World.saving; }
     public static final class WakeLock {
         private final String tag; private boolean held;
         WakeLock(String tag) { this.tag = tag; }

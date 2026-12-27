@@ -450,6 +450,23 @@ class ToTheWatch(quick.Case):
         self.assertEqual([a["text"] for a in second["alerts"]], ["Alert 5.", "Alert 6."])
         self.assertEqual(second["alerts_every"], 300)
 
+    async def test_one_ahead_of_a_tap_is_a_conversation_s_own_and_no_line_in_the_log(self):
+        """The watch finds the way for a tap that may come, each time the wrist comes up (app 1.13.0, Ready.kt): it gets what
+        the tap's own check would, no alert is used up on it, and the log isn't a list of when they looked at their watch."""
+        alerts.WATCHER.add("prusa", "attention", "The Prusa needs you.")
+        with self.assertLogs("puck", "DEBUG") as said:
+            tap = await self.check()
+        self.assertEqual([r.levelname for r in said.records if "config check" in r.getMessage()], ["INFO"])
+        with self.assertLogs("puck", "DEBUG") as said:
+            ahead = await self.check(ahead=True)
+        self.assertEqual([r.levelname for r in said.records if "config check" in r.getMessage()], ["DEBUG"])
+        self.assertEqual((ahead["websocket"], "alerts" in ahead, set(ahead)), (tap["websocket"], False, set(tap)))
+        self.assertEqual(alerts.WATCHER.pending(self.WATCH)[0].text, "The Prusa needs you.")
+        for odd in ("yes", 1, None, [True]):   # (only a plain true)
+            with self.assertLogs("puck", "DEBUG") as said:
+                await self.check(ahead=odd)
+            self.assertEqual([r.levelname for r in said.records if "config check" in r.getMessage()], ["INFO"], odd)
+
     async def test_a_stranger_s_check_gets_none(self):
         alerts.WATCHER.add("prusa", "attention", "The Prusa needs you.")
         resp = await self.client.post("/xiaozhi/ota/", json={**self.BODY, "alerts": True},

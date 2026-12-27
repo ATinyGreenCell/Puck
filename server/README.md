@@ -2089,7 +2089,8 @@ starts, so a paired one's lasts as long as its pairing.
 A watch app that works its token out itself isn't sent one at all, only a salt (`websocket.salt`, 32 hex digits): its
 token is the hex of HMAC-SHA256(its key, `voice:<its X-Puck-Nonce>\n<Device-Id>\n<salt>`), good for the same one check.
 Off home the watch shows its proof to whatever has the address it was set up with, and a stand-in there that passes it
-on to Puck gets nothing it can use. The app says that it does so in the nonce itself, which begins with `5ea1ed5ea1ed`
+on to Puck gets nothing it can use. (At a tap. What the app gets ready before one, it asks for at home only on a Wi-Fi where
+Puck has answered it before.) The app says that it does so in the nonce itself, which begins with `5ea1ed5ea1ed`
 and is what the proof is made over: nobody on the way can take it out. From the first such check on, that watch is sent
 no token over plain HTTP until it is paired again. An older app put back on it goes on from away only; pair it again.
 
@@ -2155,7 +2156,8 @@ checks in hourly anyway.
   came from away, as soon as it has sent one with a proof. Release files are hashed once per publish, not per request.
 * **A packed request is never unpacked** (2026-12-17): a few kilobytes that became a gigabyte froze Puck for everyone,
   from outside too. Compressed bodies and headers of other sites' pages are refused, and there are limits on open
-  voice channels and the log. A device that connects again ends its old conversation.
+  voice channels and the log. A device that connects again ends its old conversation. (The watch numbers what it asks for, and
+  one it had given up on ends nothing if it comes in late: `X-Puck-Try`, app.py, `_given_up`.)
 * Debug endpoints refuse anything that came through a proxy (`X-Forwarded-For`, `Forwarded`,
   `Tailscale-*`), and at the home port only a paired device gets in that way (an audit, 2026-12-22: with Funnel
   pointed there by mistake, anybody could have). Warnings anyone can cause are logged at most once a minute.

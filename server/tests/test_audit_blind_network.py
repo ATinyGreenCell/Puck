@@ -215,6 +215,113 @@ class NobodyTakesTheWatchsPlace(Network):
             await one.close()
 
 
+class TheOneTheWatchAskedForLast(Network):
+    """From app 1.13.0 on a tap opens its channel over the way that was got ready for it, and if that doesn't answer soon,
+    another one over a way of its own. What was sent for the first can still come in after the second: it was taken for the
+    watch being back, and ended the conversation that had begun, a few seconds into it and without a word. (An audit,
+    2026-12-27.) So the app numbers what it asks for."""
+
+    RUN = "9f3a7c21"
+
+    async def asks(self, tried: str | None, http=None, token: str | None = None):
+        headers = self.bearer(token or self.away.voice_token(WATCH)) | ({} if tried is None else {"X-Puck-Try": tried})
+        if http is not None:
+            return await http.ws_connect(self.url("/xiaozhi/v1/"), headers=headers)
+        return await self.public.ws_connect("/xiaozhi/v1/", headers=headers | {"Host": HOST})
+
+    async def goes_on(self, ws, session) -> None:
+        """Its conversation is the watch's, and nobody has closed it."""
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.receive(), 0.3)
+        self.assertIs(self.live().get(WATCH), session)
+        self.assertFalse(session.ended)
+
+    async def closed(self, ws, code: int) -> None:
+        msg = await asyncio.wait_for(ws.receive(), 3)
+        self.assertEqual((msg.type, msg.data), (WSMsgType.CLOSE, code))
+
+    async def test_one_given_up_that_comes_in_late_ends_nothing(self):
+        talks = await self.asks(f"{self.RUN}.2")
+        await self.hello(talks)
+        session = self.live()[WATCH]
+        late = await self.asks(f"{self.RUN}.1")
+        await self.closed(late, 4004)
+        await self.goes_on(talks, session)
+        self.assertEqual(len(app_mod._open_channels(self.ctx)), 1, "and it takes no room")
+        for ws in (talks, late):
+            await ws.close()
+
+    async def test_nor_before_the_other_has_said_hello(self):
+        talks = await self.asks(f"{self.RUN}.2")
+        self.assertTrue(await self.until(lambda: WATCH in self.live()))
+        session = self.live()[WATCH]
+        late = await self.asks(f"{self.RUN}.1")
+        await self.closed(late, 4004)
+        await self.hello(talks)
+        await self.goes_on(talks, session)
+        for ws in (talks, late):
+            await ws.close()
+
+    async def test_nor_at_home(self):
+        watch = await self.machine("127.0.0.3")
+        first, second = await self.proved_token(watch, body={**WATCH_HELLO, "ahead": True}), await self.proved_token(watch)
+        talks = await self.asks(f"{self.RUN}.2", watch, second)
+        await self.hello(talks)
+        session = self.live()[WATCH]
+        late = await self.asks(f"{self.RUN}.1", watch, first)
+        await self.closed(late, 4004)
+        await self.goes_on(talks, session)
+        for ws in (talks, late):
+            await ws.close()
+
+    async def test_whichever_comes_through_first_while_the_voice_is_being_loaded(self):
+        """Puck has just restarted: both wait for its voice, each looking every 50 ms."""
+        for first, second in ((1, 2), (2, 1)):
+            self.ctx.voice_ready = False
+            asked = [asyncio.create_task(self.asks(f"{self.RUN}.{first}"))]
+            await asyncio.sleep(0.02)
+            asked.append(asyncio.create_task(self.asks(f"{self.RUN}.{second}")))
+            await asyncio.sleep(0.1)
+            self.ctx.voice_ready = True
+            by_number = dict(zip((first, second), await asyncio.gather(*asked)))
+            await self.hello(by_number[2])
+            self.assertTrue(await self.until(lambda: self.live()[WATCH].tried == (self.RUN, 2)))
+            await self.goes_on(by_number[2], self.live()[WATCH])
+            for ws in by_number.values():
+                await ws.close()
+            self.assertTrue(await self.until(lambda: WATCH not in self.live()))
+
+    async def test_the_watch_that_is_back_still_ends_its_older_connection(self):
+        """The next tap; the same request, sent again because its answer never came; the app begun anew, which counts from
+        one again; and an app that numbers nothing, or that a stranger has written."""
+        at, before = None, None
+        for tried in (f"{self.RUN}.7", f"{self.RUN}.8", f"{self.RUN}.8", "00c0ffee.1", None, f"{self.RUN}.1", "00c0ffee.0", "x" * 300, "9F3A7C21.1"):
+            ws = await self.asks(tried)
+            await self.hello(ws)
+            self.assertTrue(await self.until(lambda: self.live().get(WATCH) not in (None, before)), tried)
+            session = self.live()[WATCH]
+            if before is not None:
+                self.assertTrue(await self.until(lambda: before.ended), tried)
+                await self.closed(at, 1000)
+                await at.close()
+            await self.goes_on(ws, session)
+            at, before = ws, session
+        await at.close()
+
+    async def test_a_stranger_with_a_high_number_does_not_keep_the_watch_out(self):
+        """The number crosses the Wi-Fi at home for all to read: only a channel that proved the watch's key has a say."""
+        stranger = await self.machine("127.0.0.66")
+        held = await self.asks(f"{self.RUN}.999999999", stranger, await self.unproven_token(stranger))
+        await self.hello(held)
+        in_its_place = self.live()[WATCH]
+        talks = await self.asks(f"{self.RUN}.1")
+        await self.hello(talks)
+        self.assertTrue(await self.until(lambda: in_its_place.ended))
+        await self.goes_on(talks, self.live()[WATCH])
+        for ws in (held, talks):
+            await ws.close()
+
+
 class OneConversationsToken(Network):
     """At home a watch's token crosses the Wi-Fi in plain HTTP, in the answer to its config check and again as it opens
     its channel. It was the same until the watch was paired again: whoever listened to one conversation was that watch

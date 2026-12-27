@@ -23,7 +23,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
-WATCH_APP = "1.12.1"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
+WATCH_APP = "1.13.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
 SENSORS = ("heart_rate", "steps", "moving", "on_wrist", "activity",
@@ -168,9 +168,17 @@ def from_hello(msg: dict) -> Body:
                 readings=clean_readings(raw.get("readings")), at=time.time())
 
 
+# Why the way that was got ready for a tap wasn't the one it took, in the watch's words for it (Way.kt, Start.notTaken)
+NOT_TAKEN = {"old": "it was over a minute old", "none": "it had found nothing", "new": "Puck hadn't answered on that Wi-Fi yet",
+             "gone": "its network had gone", "wifi": "it wasn't given that Wi-Fi", "failed": "its connection was no good",
+             "slow": "it didn't answer in time"}
+
+
 def start_line(msg: dict) -> str:
     """How long the watch took from the tap to this connection and over which way, as its hello says (app 1.10.0 on), for
-    the log and the nightly report (review._THROUGH). "" for a hello that says nothing of it, or nonsense."""
+    the log and the nightly report (review._THROUGH). From 1.13.0 on also how long before the tap the way had begun to be got
+    ready, or why it wasn't that one, and how many were begun since the tap before it, which is what that costs. "" for a hello that
+    says nothing of it, or nonsense."""
     raw = msg.get("body") if isinstance(msg, dict) else None
     raw = raw.get("start") if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or raw.get("over") not in ("wifi", "phone"):
@@ -181,9 +189,14 @@ def start_line(msg: dict) -> str:
     found, opened, app = ms
     by_the_tap = f", the app itself up {app / 1000:.1f} s before" if isinstance(app, int) and not isinstance(app, bool) \
         and 0 <= app <= 120_000 else ""
+    before, times = (x if isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 120_000 else None
+                     for x in (raw.get("ready_ms"), raw.get("ready_times")))
+    ready = f", got ready {before / 1000:.1f} s before the tap" if before is not None else ""
+    why = NOT_TAKEN.get(raw["ready_not"]) if before is None and isinstance(raw.get("ready_not"), str) else None
+    made = f"; {times or 'none'} begun since the tap before" + (f", the last not taken: {why}" if why and times else "") if times is not None else ""
     return (f"the watch was through {opened / 1000:.1f} s after the tap: "
             f"over {'Wi-Fi' if raw['over'] == 'wifi' else 'the phone'}, Wi-Fi {'up' if raw.get('wifi_up') is True else 'asleep'} "
-            f"({found / 1000:.1f} s to find the way, {(opened - found) / 1000:.1f} s to open it{by_the_tap})")
+            f"({found / 1000:.1f} s to find the way{ready}, {(opened - found) / 1000:.1f} s to open it{by_the_tap}{made})")
 
 
 def _ago(seconds: float) -> str:

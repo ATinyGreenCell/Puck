@@ -698,6 +698,18 @@ class UpdatesTest {
         word("now"); waitFor("goes in") { watch.put.size == 1 }
     }
 
+    @Test fun `a check made before the tap can be older than what was heard since - it takes no offer away`() {
+        val u = updater()
+        fun known() = (Updater::class.java.getDeclaredField("found").apply { isAccessible = true }.get(u) as Found?)?.offer?.version
+        fun ahead(o: Offer?) = u.opened(Found(o, http, alone = false, ahead = true))
+        u.checked(found(offer("1.13.1", 41))); assertEquals("1.13.1", known())
+        ahead(null); assertEquals("1.13.1", known())
+        ahead(offer("1.13.0", 40)); assertEquals("1.13.1", known())
+        ahead(offer("1.13.2", 42)); assertEquals("a newer one counts", "1.13.2", known())
+        u.opened(found(null, alone = false)); assertNull("and what a tap itself has asked, whatever it is", known())
+        ahead(null); assertNull(known())
+    }
+
     // ---- over the restart ----
 
     /** The new app, where the old one was. */
@@ -716,6 +728,8 @@ class UpdatesTest {
         assertTrue(says.getJSONObject("updates").getLong("took_ms") in 2_500..20_000)
         assertFalse("done with", says.getJSONObject("updates").has("has"))
         assertTrue(dir.listFiles()!!.none { it.name.length > 64 })
+        new.opened(Found(null, http, alone = false, ahead = true))
+        assertTrue("a check made before the tap didn't say it", new.application().getJSONObject("updates").has("from"))
         new.checked(found(null))
         assertFalse("told once", new.application().getJSONObject("updates").has("from"))
         new.front(screen); new.at(Place.Seen)

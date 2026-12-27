@@ -99,14 +99,14 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
      * passed it on to the real Puck was sent the watch's token (2026-12-22). The proof is made over the nonce, so nobody on the
      * way can take that wish out; and an older server takes it for a number like any other, and sends a token as ever.
      */
-    suspend fun home(http: OkHttpClient, lan: String = lanUrl(), signedOnly: Boolean = false, here: (String) -> Boolean): Voice {
+    suspend fun home(http: OkHttpClient, lan: String = lanUrl(), signedOnly: Boolean = false, ahead: Boolean = false, here: (String) -> Boolean): Voice {
         // Read once, for all of this question: whether the nonce asks for that, the proof goes along, and a salt is taken. A
         // signed answer, this one's or another's meanwhile, turns it on; and the wish without the proof is refused (403), as
         // one that somebody on the way took out.
         val proves = who.paired
         val nonce = if (proves) SEALED + random(10) else random(16)
         if (lan.removePrefix("http://").isEmpty()) throw IOException("no address for Puck at home")
-        val asking = request(lan).header("X-Puck-Nonce", nonce)
+        val asking = request(lan, ahead = ahead).header("X-Puck-Nonce", nonce)
         if (proves) asking.header("X-Puck-Proof", proof(nonce))
         val answer = ask(http, asking, 6_000)
         if (answer.status != 200) throw IOException("config check ${answer.status}")
@@ -120,8 +120,9 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
 
     /** [alerts]: the background check (PuckService), which asks for what Puck has to say unasked, and when to ask
      *  again. A conversation's own check never does: it would use them up unsaid. [had]: the ones this watch has had already
-     *  (PrinterAlert.had); the server gives one until it is named there. [update]: asked for the app's own update alone. */
-    suspend fun away(http: OkHttpClient, alerts: Boolean = false, had: List<Int> = emptyList(), update: Boolean = false): Voice {
+     *  (PrinterAlert.had); the server gives one until it is named there. [update]: asked for the app's own update alone.
+     *  [ahead]: for a tap that may come ([Ready]): a conversation's own check, only earlier. */
+    suspend fun away(http: OkHttpClient, alerts: Boolean = false, had: List<Int> = emptyList(), update: Boolean = false, ahead: Boolean = false): Voice {
         val awayUrl = awayUrl()
         if (awayUrl.isEmpty()) throw NoAway()
         if (!httpsOrNone(awayUrl)) throw IOException("the key goes over https only")
@@ -129,7 +130,7 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         // connection. On one of its own it began with TCP and TLS all over again: two of the six round trips between a tap
         // and being heard, some 0.15 s each over the phone's link (2026-12-24).
         val over = if (alerts || update) http else http.newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
-        val answer = ask(over, request(awayUrl, had.takeIf { alerts }, update).header("X-Puck-Key", who.key), 10_000)
+        val answer = ask(over, request(awayUrl, had.takeIf { alerts }, update, ahead).header("X-Puck-Key", who.key), 10_000)
         if (answer.status == 403 || answer.status == 429) {
             // This key isn't paired, or isn't any more; but only in the server's own words. Any other
             // refusal on the way (Funnel's own, say) must not undo the pairing: unpaired, the watch
@@ -208,14 +209,15 @@ class ServerCheck(private val lanUrl: () -> String, private val awayUrl: () -> S
         throw Refused(answer.status, why.take(200), said)
     }
 
-    private fun request(base: String, alertsHad: List<Int>? = null, update: Boolean = false): Request.Builder = Request.Builder()
+    private fun request(base: String, alertsHad: List<Int>? = null, update: Boolean = false, ahead: Boolean = false): Request.Builder = Request.Builder()
         .url("$base/xiaozhi/ota/")
         .header("Device-Id", who.deviceId)
         .header("Client-Id", who.clientId)
         .post(JSONObject()
-            .put("application", application())
+            // (What an app says once, after its update, is for a check that hears the answer: Updater.took.)
+            .put("application", application().apply { if (ahead) optJSONObject("updates")?.remove("from") })
             .put("board", JSONObject().put("type", "puck-watch").put("name", "puck-watch"))
-            .apply { alertsHad?.let { put("alerts", true).put("alerts_had", org.json.JSONArray(it)) }; if (update) put("update", true) }
+            .apply { alertsHad?.let { put("alerts", true).put("alerts_had", org.json.JSONArray(it)) }; if (update) put("update", true); if (ahead) put("ahead", true) }
             .toString().toRequestBody("application/json".toMediaType()))
 
     /** The voice channel an answer names: of [scheme], and on the host that was asked ([asked]), or at home on the address
@@ -371,12 +373,22 @@ class Start(private val appMs: Long? = null, private val now: () -> Long = { and
     @Volatile private var wifiUp = false
     @Volatile private var over = ""
     @Volatile private var foundMs = 0L
+    @Volatile private var readyMs = -1L
+    @Volatile private var notTaken = ""
+    @Volatile private var times = -1
 
     fun wifi(up: Boolean) { wifiUp = up }
-    fun found(wifi: Boolean) { over = if (wifi) "wifi" else "phone"; foundMs = now() - tap }
+    fun found(wifi: Boolean) { over = if (wifi) "wifi" else "phone"; foundMs = now() - tap; readyMs = -1 }
+    /** The way had been got ready before the tap ([Ready]): begun at [since]. */
+    fun ready(wifi: Boolean, since: Long) { found(wifi); readyMs = (tap - since).coerceAtLeast(0) }
+    /** So many were begun since the last tap, whether this one took one or not. */
+    fun made(times: Int) { this.times = times }
+    /** Why this one didn't, in a word that the server has a sentence for (bodies.py, NOT_TAKEN). The first one said counts. */
+    fun notTaken(why: String) { if (notTaken.isEmpty()) notTaken = why }
 
     fun json(): JSONObject = JSONObject().put("over", over).put("wifi_up", wifiUp).put("found_ms", foundMs)
-        .put("open_ms", now() - tap).apply { appMs?.let { put("app_ms", it) } }
+        .put("open_ms", now() - tap).apply { appMs?.let { put("app_ms", it) }; if (times >= 0) put("ready_times", times)
+            if (readyMs >= 0) put("ready_ms", readyMs) else if (notTaken.isNotEmpty()) put("ready_not", notTaken) }
 
     companion object {
         /** Of an app that began within this of the tap: begun by it. */

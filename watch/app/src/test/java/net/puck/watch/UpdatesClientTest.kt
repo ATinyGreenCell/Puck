@@ -130,9 +130,9 @@ class UpdatesClientTest {
         World.reset()
     }
 
-    private fun watch(paired: Boolean = true): PuckClient {
+    private fun watch(paired: Boolean = true, ready: Ready? = null): PuckClient {
         c.getSharedPreferences("puck", 0).edit().putString("key", key).putBoolean("paired", paired).commit()
-        return PuckClient(c, home = "127.0.0.1:${home.port}", away = "https://localhost:${away.port}", updates = updates).also {
+        return PuckClient(c, home = "127.0.0.1:${home.port}", away = "https://localhost:${away.port}", updates = updates, ready = ready).also {
             app = it
             updates.front(it)
             val trusting = HandshakeCertificates.Builder().addTrustedCertificate(ca.certificate).build()
@@ -167,6 +167,25 @@ class UpdatesClientTest {
         assertEquals(39, app.getInt("code"))
         assertTrue(app.getJSONObject("updates").getBoolean("can"))
         assertFalse("no word of the background's in it", checks.single().second.has("update") || checks.single().second.has("alerts"))
+    }
+
+    @Test fun `over the way that was got ready before the tap - the update comes along, and what this app says once isn't lost`() {
+        File(c.filesDir, "update").mkdirs()
+        File(c.filesDir, "update/kept.json").writeText("""{"in":{"from":"1.11.1","took_ms":3000,"told":false,"shown":true}}""")
+        updates = Updater(TheWatch(), scope, Updater.Times(look = 50, face = 300))
+        World.wifi = false; World.phone = true
+        val ready = Ready(); val p = watch(ready = ready)
+        fun once(check: Int) = checks[check].second.getJSONObject("application").getJSONObject("updates").optString("from")
+        p.getReady(ready) { true }
+        waitFor("got ready") { checks.size == 1 }; Thread.sleep(100)
+        assertTrue("nothing of it before the tap", fetched.isEmpty() && states().isEmpty() && updates.face.value == null)
+        p.tap()
+        waitFor("ready") { states().lastOrNull() == "ready" }
+        assertEquals("no other check for the tap", 1, checks.size); assertEquals(listOf("away /puck/watch/$sha.apk all"), fetched.toList())
+        assertEquals("the one before the tap leaves it out", "", once(0))
+        runBlocking { p.alerts() }
+        assertEquals("so the next one says it", "1.11.1", once(1))
+        assertFalse(updates.application().getJSONObject("updates").has("from"))
     }
 
     @Test fun `they speak - Puck says to wait, and the conversation goes on as ever`() {

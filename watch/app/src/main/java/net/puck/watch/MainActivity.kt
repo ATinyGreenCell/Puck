@@ -106,7 +106,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        client = PuckClient(applicationContext, updates = updates)
+        client = PuckClient(applicationContext, updates = updates, ready = PuckService.ready)
+        made = client
         updates.front(client)
         // (An alert's own conversation tells the server whether the watch is locked: PuckClient.lockedNow. The app's
         // KeyguardManager: asked from the conversation's own thread, and nothing of this screen held by it.)
@@ -193,6 +194,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 LaunchedEffect(ambient.value) { if (ambient.value) client.device.torch.value = "" }
+                // Puck on the lit screen, and nobody talks: a tap may come, and the way for it is got ready (Ready).
+                val tapMayCome = inFront.value && !ambient.value && (phase == Phase.Idle || phase == Phase.Error)
+                // (Asked every so often: when it is time for another, Ready says. After an answer the conversation stays open for a
+                // while, and a tap goes on in it: once that has ended.)
+                LaunchedEffect(tapMayCome) { while (tapMayCome) { PuckService.tapMayCome(applicationContext); delay(2000) } }
                 PuckScreen(client, ambient.value, inFront.value, ::tap, alertOnly = onlyTheAlert.value) { PuckService.stopEverything(applicationContext) }
             }
         }
@@ -263,6 +269,10 @@ class MainActivity : ComponentActivity() {
         /** The red button's face is up on it: no timer's alert goes over that (TimerReceiver). */
         fun red() = front?.red?.state?.value?.open == true
         @Volatile private var front: PuckClient? = null
+        @Volatile private var made: PuckClient? = null   // (this one's, in front or not)
+
+        /** A conversation is open on Puck's screen, or on its way. */
+        fun engaged() = made?.engaged == true
 
         /** Puck is on the screen, in the middle of a conversation. */
         fun talking() = front?.phase?.value.let { it != null && it != Phase.Idle && it != Phase.Error }
@@ -315,6 +325,7 @@ class MainActivity : ComponentActivity() {
         runCatching { unregisterReceiver(finish) }
         runCatching { unregisterReceiver(lit) }
         updates.gone(client)
+        if (made === client) made = null
         client.close()
         super.onDestroy()
     }

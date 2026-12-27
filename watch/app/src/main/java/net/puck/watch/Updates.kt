@@ -52,8 +52,9 @@ data class Offer(val version: String, val code: Long, val size: Long, val sha256
 }
 
 /** What a check said: the app to fetch over [http] ([offer]; null: nothing newer than this one). [alone]: no conversation
- *  followed, so the server has also said whether it had better wait ([Offer.hold]). */
-class Found(val offer: Offer?, val http: OkHttpClient, val alone: Boolean)
+ *  followed, so the server has also said whether it had better wait ([Offer.hold]). [ahead]: it was asked before the tap
+ *  ([Ready]), and left out what this app says once (ServerCheck.request). */
+class Found(val offer: Offer?, val http: OkHttpClient, val alone: Boolean, val ahead: Boolean = false)
 
 /** Puck's screen, for as long as there is one (PuckClient). */
 interface Front {
@@ -525,14 +526,16 @@ class Updater(private val ground: Ground, private val scope: CoroutineScope, pri
         last?.takeIf { it.alone && ground.up() - foundAt < t.sure } ?: ground.check()?.also(::took)
 
     private fun took(f: Found) {
+        // (Asked before the tap, it can be older than what was heard since: it takes no offer away.)
+        if (f.ahead && (f.offer?.code ?: 0) < (found?.offer?.code ?: 0)) return
         val now = ground.now()
         val k = kept.get()
         val waits = k.optJSONObject("waits")   // (which one, and since when: rescue)
         val another = waits?.optLong("code") != f.offer?.code
-        if (now - k.optLong("asked") !in 0 until ASKED_EVERY || k.optLong("by") != ground.code || another ||
-            k.optJSONObject("in")?.optBoolean("told") == false) kept.change {
+        val told = !f.ahead && k.optJSONObject("in")?.optBoolean("told") == false
+        if (now - k.optLong("asked") !in 0 until ASKED_EVERY || k.optLong("by") != ground.code || another || told) kept.change {
             put("asked", now).put("by", ground.code)
-            optJSONObject("in")?.put("told", true)
+            if (told) optJSONObject("in")?.put("told", true)
             if (f.offer == null) remove("waits")
             else if (another || f.offer.hold.isNotEmpty()) put("waits", JSONObject().put("code", f.offer.code).put("since", now))
         }

@@ -18,10 +18,32 @@ same screen, smaller, instead of words that ran into the ring and a protocol ste
 - **The microphone is on from the tap**, about 30 ms later, with a tick on the wrist; the screen says "Go ahead"
   while the connection is made, and what is said meanwhile goes along (PuckClient.startMic). A tap then ends it,
   a tap while it listens means "that was all". Two short buzzes: it didn't work, and the screen says why.
+- **The way to Puck is got ready before the tap** (since 1.13.0; Ready.kt). From a tap to "Listening" is six round trips, which
+  over the phone's link took 0.4 to 1.4 s, and only the last two need the tap. So the watch finds Puck and connects to it as the
+  wrist comes up, and the tap talks over that connection. It learns of the wrist through Puck's tile, which Wear OS asks for anew
+  0.1 s after the screen is lit, about once a minute at most; so the tile has to be among the watch's tiles (the third of three
+  was asked for as well as the first, on a virtual watch). On Puck's own screen it goes without the tile, for as long as that is
+  lit and nobody talks.
+  - Before the tap it is the config check, and that is all: no microphone, no conversation, no Wi-Fi woken, no alert used up.
+  - It is a head start and no more. If it leads nowhere by then (the network gone, Puck restarted), the way is found as ever: at
+    once if that can be told, else beside it after 0.6 s. What was given up on can still reach Puck later, so the app numbers its
+    voice channels (`X-Puck-Try`), and Puck turns away one that comes in behind a later one.
+  - It is good for a minute. Then its connection is closed, at the latest as the wrist comes up the next time.
+  - Not on a watch that is dark or locked, or with Battery Saver on, nor before it is paired; and once 200 were begun with no tap in
+    between, no more until there is one. Each is under 10 kB over the phone. (On Wear OS 7 Battery Saver is a mode of the watch's
+    own, which Android's `isPowerSaveMode` knows nothing of: it is read from the setting `battery_saver_mode`.)
+  - The question at home crosses the Wi-Fi unencrypted, with this watch's Device-Id. So before a tap it is asked only on a Wi-Fi where
+    Puck has answered this watch before, which the app knows again by the address that the watch has there. Where Puck could be and
+    hasn't yet, nothing is got ready: the first tap goes and sees.
+  - Without the phone the Wi-Fi may only be coming up with the wrist. It is waited for, for ten seconds, until the watch has an
+    address on it.
+  - Puck's log says of every tap whether it had one, how many were begun since the tap before, and why it wasn't taken if it
+    wasn't: "got ready 4.1 s before the tap ... 12 begun since the tap before". The nightly report counts them. ("None begun", time and
+    again: Puck's tile isn't among the watch's tiles, or Battery Saver is on.)
 - **The tile is Puck itself** (Glance.kt, `TileFace`): a still of the app's own cloud at rest, which Portrait.kt
   draws from Cloud's first frame the way CloudView's shader would and hands the tile as a PNG. The tile's renderer
   makes it breathe and blink (a second picture with the eyes shut, shown for a moment every four seconds), so
-  nothing of Puck's runs while it is on the screen. A tap anywhere opens Puck already listening, and the app opens
+  nothing of Puck's runs for that while it is on the screen. A tap anywhere opens Puck already listening, and the app opens
   on that same small Puck and grows it into what Puck is doing (CloudView, `opening`). The next timer is a ring of
   dots lit for the share still to run, with its countdown at the top, both kept going by the renderer by the
   second: one live arc cut into dots by black arcs between them, because the renderer refuses more than a few

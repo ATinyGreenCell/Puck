@@ -10,6 +10,29 @@
 
 ---
 
+## [1.41.0] — 2026-12-27
+
+When you tap me, I'm listening sooner: your watch has already found me by then. The watch app for that, 1.13.0, comes to your watch by itself.
+
+### Changes
+
+- **From your tap until Puck was there took up to a second and a half, most of it spent on finding Puck.** Your watch does that part
+  now as you raise your wrist, so that only the last step is left when you tap. On a virtual watch, with a link as slow as your
+  phone's, Puck was there 0.2 seconds after the tap instead of 0.6 to 0.7. It works on Puck's own screen too, for the next question.
+  (As you raise your wrist it takes Puck's tile among your tiles; it needn't be the first. And on a Wi-Fi where Puck hasn't answered
+  your watch yet, as yours at home right after this update, the first tap is as before.)
+- **What that costs.** As you raise your wrist, about once a minute at most, your watch connects to Puck for a moment. Nobody hears
+  you before you tap. It doesn't do it while it is locked or Battery Saver is on. And after 200 times without a tap, which is a day
+  or so, it stops until you talk to Puck again.
+
+### Fixes
+
+- **A tap in the very moment Puck restarted, and nothing for up to ten seconds.** The watch waited for a Puck that had just said it was
+  going. Now it says at once that Puck is restarting.
+- **"Lost the connection", a few seconds into a conversation.** That could happen if the connection hung for a moment as you tapped, and
+  you stopped me and tapped again: what the first tap had sent reached me late, and I took it for yet another conversation. Now your
+  watch numbers its tries, and I turn away one that comes in behind a later one.
+
 ## [1.40.1] — 2026-12-26
 
 When your phone comes back within reach just after you tapped, I now take its connection. The watch app for that, 1.12.1, comes to your watch by itself.

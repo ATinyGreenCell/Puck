@@ -327,6 +327,7 @@ class ToTheWatch(quick.Case):
         with mock.patch.object(freeze, "running", running):
             self.assertEqual((await self.check(True, alerts=True))["app"]["hold"], "Jacques is running")
             self.assertNotIn("hold", (await self.check(True))["app"], "nobody waits for a robot before a conversation")
+            self.assertNotIn("hold", (await self.check(True, ahead=True))["app"], "nor for one that may never come")
             self.assertEqual((await self.check(True, update=True))["app"]["hold"], "Jacques is running", "asked for the update alone")
         self.assertEqual(asked, 2 * [frozenset({"opentrons"})], "a print doesn't hold it")
         with mock.patch.object(freeze, "running", side_effect=OSError("no machines file")):

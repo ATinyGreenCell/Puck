@@ -3,6 +3,7 @@ one conversation for all of them. Built 2026-12-14, after the watch, asked "how 
 about the container you're in?", answered "I'm Puck, running Puck OS on an ESP32-S3"."""
 import asyncio
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -48,6 +49,36 @@ class WhatTheBodySays(unittest.TestCase):
             self.assertEqual(bodies.start_line(hello), "", hello)
         self.assertIn("the app itself", line(over="wifi", found_ms=1, open_ms=2, app_ms=3))
         self.assertNotIn("the app itself", line(over="wifi", found_ms=1, open_ms=2, app_ms="3"))
+
+    def test_a_hello_says_that_the_way_was_got_ready_before_the_tap(self):
+        """App 1.13.0 on: the way to Puck is found before a tap, and the log says whether it was there, and what that costs."""
+        def line(**more):
+            return bodies.start_line({"type": "hello", "body": {"start": {"over": "phone", "wifi_up": False, "found_ms": 4, "open_ms": 310, **more}}})
+        said = line(ready_ms=4120, ready_times=12)
+        self.assertEqual(said, "the watch was through 0.3 s after the tap: over the phone, Wi-Fi asleep (0.0 s to find the way, "
+                               "got ready 4.1 s before the tap, 0.3 s to open it; 12 begun since the tap before)")
+        self.assertTrue(review._THROUGH.match(said))
+        self.assertIn("0.3 s to open it; 3 begun since the tap before)", line(ready_times=3), "none was there for this one")
+        self.assertIn("0.3 s to open it; none begun since the tap before)", line(ready_times=0, ready_not="old"), "Puck's tile may not be among the watch's")
+        self.assertIn("(0.0 s to find the way, got ready 0.0 s before the tap, 0.3 s to open it)", line(ready_ms=0))
+        for junk in ({}, {"ready_ms": "4120", "ready_times": "3"}, {"ready_ms": True, "ready_times": True}, {"ready_ms": None, "ready_times": []},
+                     {"ready_ms": -1, "ready_times": -3}, {"ready_ms": 10**9, "ready_times": 10**9}, {"ready_times": "0"}, {"ready_times": False}, {"ready_not": "old"}):
+            self.assertNotIn("ready", line(**junk), junk)
+            self.assertNotIn("begun", line(**junk), junk)
+            self.assertTrue(line(**junk), junk)
+
+    def test_why_the_way_that_was_got_ready_was_not_taken(self):
+        """Without it nobody could tell from the log whether it is any good on a wrist: only that it was made."""
+        def line(**more):
+            return bodies.start_line({"type": "hello", "body": {"start": {"over": "phone", "found_ms": 900, "open_ms": 1200, "ready_times": 2, **more}}})
+        self.assertTrue(line(ready_not="gone").endswith("; 2 begun since the tap before, the last not taken: its network had gone)"), line(ready_not="gone"))
+        self.assertFalse(review._THROUGH.match(line(ready_not="gone"))[4], "not one of those that were worth it")
+        self.assertNotIn("not taken", line(ready_not="gone", ready_ms=3000))
+        for junk in ("", "x" * 5000, "gone)\n00:00:00 INFO    puck: heard", 1, None, True, ["gone"], {"gone": 1}):
+            self.assertEqual(line(ready_not=junk), line(), junk)
+        # Every word the watch may say has its sentence here, and none is here that it never says.
+        kotlin = Path(__file__).resolve().parents[2] / "watch/app/src/main/java/net/puck/watch/PuckClient.kt"
+        self.assertEqual(set(re.findall(r'(?:notTaken|throw NotReady|\?: NotReady)\("(\w+)"', kotlin.read_text())), set(bodies.NOT_TAKEN))
 
     def test_the_watch(self):
         b = bodies.from_hello(WATCH_HELLO)
