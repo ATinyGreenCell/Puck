@@ -188,16 +188,35 @@ class InOnePiece(unittest.TestCase):
     def test_an_older_systemd(self):
         """OOMPolicy= for a scope came with 253, and --expand-environment with 254: nothing ran at all (Ubuntu 22.04 has 249)."""
         real = shutil.which("systemctl"), shutil.which("systemd-run")
-        says = 'if [ "$1" = --version ]; then echo "systemd %s (a stand-in)"; exit; fi; exec ' + real[0] + ' "$@"'
+        # (Nor does one before 253 say of a scope that it was the memory: "success".)
+        says = ('if [ "$1" = --version ]; then echo "systemd %s (a stand-in)"; exit; fi; '
+                'case "$*" in *"-p Result"*) echo success; exit ;; esac; exec ' + real[0] + ' "$@"')
         path = self.programs(systemctl=says % "249", systemd_run='for a in "$@"; do case $a in OOMPolicy*|--expand*) '
                              f'echo "Unknown assignment: $a" >&2; exit 1 ;; --) break ;; esac; done; exec {real[1]} "$@"')
         self.assertEqual(self.run_it("cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group", PATH=path), (0, "1\n", ""))
         code, _, err = self.run_it("python3 -c 'x = bytearray(300 << 20); print(len(x))'; echo went on > on", PATH=path)
         self.assertEqual((code, (self.d / "on").exists()), (75, False), err)
+        self.assertIn("it wanted more than its 0.2 GB", err)
+        self.assertEqual(self.run_it("exit 137", PATH=path)[0], 75, "killed, for all it can tell")
         # From before 2019, or none at all: then as if this script weren't there.
         for none in (says % "237", "exit 1"):
             code, out, err = self.run_it("echo ${IN_ONE_PIECE:-alone}; exit 5", PATH=self.programs(systemctl=none))
             self.assertEqual((code, out, err), (5, "alone\n", ""))
+
+    def test_systemd_knows_why_a_moment_later(self):
+        """Asked in the very moment after the kill, it said "success", and whoever had started it got 137 and not a word of memory (at
+        GitHub, 2026-12-26)."""
+        asked = self.d / "asked"
+        path = self.programs(systemctl=f'case "$*" in *"-p ActiveState"*) echo >> {asked}; [ $(wc -l < {asked}) -gt 6 ] || {{ echo active; exit; }} ;; '
+                             f'*"-p Result"*) [ $(cat {asked} | wc -l) -gt 6 ] || {{ echo success; exit; }} ;; esac; '
+                             f'exec {shutil.which("systemctl")} "$@"')
+        code, _, err = self.run_it("python3 -c 'x = bytearray(300 << 20)'; echo went on > on", PATH=path)
+        self.assertEqual((code, (self.d / "on").exists()), (75, False), err)
+        self.assertIn("it wanted more than its 0.2 GB", err)
+        # Killed by somebody, and not for its memory: that stays what it is.
+        asked.unlink()
+        code, _, err = self.run_it("kill -9 $$", PATH=path)
+        self.assertEqual((code, "in-one-piece" in err.replace("/in-one-piece", "")), (137, False), err)
 
     def test_started_by_something_that_says_little_of_itself(self):
         """cron: no word of where one's own systemd is."""

@@ -138,7 +138,14 @@ export least meminfo here above
              { echo 1 > "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group"; } 2>/dev/null
              echo 900 > /proc/self/oom_score_adj; exec "$@"' "$1" "$@" 9>&-   # (what it starts elsewhere would keep the others waiting)
 code=$?
-why=$(systemctl --user show -p Result --value "$job.scope" 2>/dev/null)
+its() { systemctl --user show -p "$1" --value "$job.scope" 2>/dev/null; }
+if [ $code = 137 ] && ! [ -e "$here/short" -o -e "$here/alone" ]; then
+    # Killed outright. systemd knows why, but only once it has seen that nothing of it is left, and that may take it a moment.
+    # (Asked at once, on a busy computer at GitHub, it said that all was well: 137 and not a word of memory, 2026-12-26.)
+    for ((i = 0; i < 50; i++)); do case $(its ActiveState) in active | *ating | *ading) sleep 0.1 ;; *) break ;; esac; done
+fi
+why=$(its Result)
+[ $code = 137 ] && [ "$systemd" -lt 253 ] && [ "$why" != timeout ] && why=oom-kill   # (before that it doesn't look, for a scope)
 if [ -e "$here/short" ]; then
     say "given up: only $(gb "$(cat "$here/short")") were left for the others. Nothing of it is left; again when there is room."
     code=75
