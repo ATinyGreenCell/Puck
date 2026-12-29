@@ -54,6 +54,8 @@ from .kinds import NTH, kind_of, known_kinds
 log = logging.getLogger(__name__)
 
 PRINTERS = ("prusalink", "elegoo")
+CYCLERS = ("simpliamp",)       # thermal cyclers: a run finishes (hours later) and the watch is told, as a print is
+WATCHED = (*PRINTERS, *CYCLERS)   # the kinds the alert watcher looks in on in the background (alerts.look_once)
 SCOPES = ("read", "act", "start")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 ASK_S = 12.0            # one machine's answer, at most: someone is waiting
@@ -801,6 +803,8 @@ class Reading:
     trouble: str = ""        # what is wrong, said even when only one line is ("how are my machines?")
     unsure: bool = False     # an act: sent, or some of it, and nobody can say whether it was done
     card: dict | None = None  # something to show as well (a NanoDrop's reading: self.screen.reading on the watch)
+    acting: bool = False     # an act of Puck's holds the machine just now, so its run state can't be read this look:
+    #                          the watcher keeps what it last saw rather than read a false finish (alerts.look)
     # A printer's state in words every kind shares (alerts.py): printing, paused, attention, error, finished,
     # stopped, busy, idle; and the print's name and how far along it is, when it has one
     state: str = ""

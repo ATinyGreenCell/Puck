@@ -733,5 +733,67 @@ class JustStarted(unittest.TestCase):
         self.assertLess(abs(time.time() - at), 5)
 
 
+PCR = Machine(id="pcr", called="the cycler", kind="simpliamp", address="192.0.2.50")
+
+
+def run(state, job="colony-PCR-3"):
+    """A cycler's reading: state is 'printing' (a run is going) or 'idle'. A run carries its title as the job."""
+    return Reading([f"the cycler is {state}"], state=state, job=job if state == "printing" else "",
+                   printing=state == "printing", busy=state == "printing")
+
+
+def acting():
+    """How the cycler reads while an act of Puck's (a mid-run diagnostics) holds its one connection."""
+    return Reading(["the cycler is busy"], busy=True, acting=True)
+
+
+class CyclerAlerts(unittest.TestCase):
+    """A thermal cycler rides the same watcher as the printers (machines.CYCLERS): a run that finishes buzzes the
+    watch, in the cycler's own words, and a stop you asked for does not."""
+
+    def setUp(self):
+        self.w = alerts.Watcher()
+
+    def look(self, reading):
+        return [(a.kind, a.text) for a in self.w.look({"pcr": (PCR, reading)})]
+
+    def test_a_run_that_finishes_buzzes_the_watch_once(self):
+        self.assertEqual(self.look(run("printing")), [], "the first look: what came before isn't known")
+        self.assertEqual(self.look(run("printing")), [])
+        self.assertEqual(self.look(run("idle")), [("ended", "The cycler finished the run colony-PCR-3.")])
+        self.assertEqual(self.look(run("idle")), [], "said once")
+
+    def test_a_run_started_at_the_machine_is_caught_by_the_next_look(self):
+        # No started(): someone pressed start at its touchscreen. Polling sees it going, then sees it finish.
+        self.look(run("printing"))
+        self.assertEqual([k for k, _ in self.look(run("idle"))], ["ended"])
+
+    def test_a_short_run_puck_started_is_still_told_of(self):
+        self.w.started("pcr", "colony-PCR-3")   # the tab's run hook: on from now, even one that ends before a look
+        self.assertEqual(self.look(run("idle")), [("ended", "The cycler finished the run colony-PCR-3.")])
+
+    def test_a_stop_you_asked_for_is_no_finish(self):
+        self.look(run("printing"))
+        self.w.expect("pcr", "idle")            # what the abort hook does
+        self.assertEqual(self.look(run("idle")), [], "you aborted it on the tab; the watch isn't buzzed 'finished'")
+
+    def test_an_act_mid_run_keeps_the_run_and_the_finish_still_fires_once(self):
+        self.look(run("printing"))
+        self.assertEqual(self.look(acting()), [], "Puck is diagnosing it: the run state isn't read, nothing is told")
+        self.assertEqual(self.look(acting()), [])
+        self.assertEqual(self.look(run("printing")), [], "the run is still going")
+        self.assertEqual([k for k, _ in self.look(run("idle"))], ["ended"], "and when it really ends, once")
+
+    def test_lost_while_running_says_it_was_running(self):
+        self.look(run("printing"))
+        self.assertEqual(self.look(None), [])
+        self.assertEqual(self.look(None),
+                         [("lost", "I can't reach the cycler any more, and it was running colony-PCR-3.")])
+
+    def test_a_preheat_is_idle_to_the_watcher_and_never_buzzes(self):
+        self.assertEqual(self.look(run("idle")), [], "a hold reads as idle: no run, so no finish, ever")
+        self.assertEqual(self.look(run("idle")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

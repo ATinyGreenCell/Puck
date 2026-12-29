@@ -10,7 +10,22 @@
 
 ---
 
-## [1.42.1] — 2026-12-29
+## [1.43.0] — 2026-12-29
+
+A PCR run finishes hours after you start it. Now your watch buzzes the moment it's done, so you can walk away from the cycler the way you already can from a print.
+
+### Changes
+
+- **Your watch tells you when a run is done.** The thermal cycler is now watched in the background the same way the printers are:
+  when a run you started -- here or at its own screen -- finishes, your watch buzzes and says so ("finished the run colony-PCR-3"),
+  over whatever it was doing, and a conversation open on your wrist hears it at once. A run going keeps me looking in every twenty
+  seconds; nothing is watched while you're away from home, and the one switch that silences the printer alerts silences this too.
+- **A stop you asked for isn't dressed up as a finish.** If you abort a run on its tab, your watch isn't buzzed "finished" a moment
+  later. And if I lose the cycler mid-run, you hear "I can't reach it, and it was running colony-PCR-3," not a false all-clear. A
+  preheat holding the block is never mistaken for a run, so a hold ending is never announced.
+- **I still never flash it.** The cycler's own help confirms it will, at a high enough login, flash a board's firmware, write its
+  filesystem, reboot it or run its upgrade. I do none of these, by construction: a test now names each one and checks my allow-list
+  turns it away before a single byte is sent.
 
 I've hardened how I drive your PCR cycler. A preheat is now all-or-nothing, I never leave the heated lid on without saying so, and I won't touch the block in the seconds just after a run starts.
 

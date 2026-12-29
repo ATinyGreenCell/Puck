@@ -294,7 +294,12 @@ the non-heating self-tests are read through it and kept as a maintenance record 
 all-or-nothing (a preheat whose lid took but block didn't is backed off, never left as a silent hot lid); "is a run on?"
 is read from two signals, because `OPeration?` lags a few seconds; diagnostics read at Observer, so they don't hold the
 touchscreen; and the diagnostic reads are an exact set that can't reach the serial, the secret or the Wi-Fi (hardened in
-1.42.1). Authoring `.method` protocol files (so they show on the touchscreen) is still to come.
+1.42.1). When a run finishes it is told to your watch, in the background, the way a printer's end is (`machines/alerts.py`,
+since 1.43.0): the cycler is one of `machines.WATCHED`, its `status()` reports the run as "printing" to the watcher, and a
+tab run/abort posts `started`/`expect` to the watcher through `alerts.on_loop`. The machine's own help confirms it will, at
+Controller/Full, flash a board (`TBC:Board*:DOWNLOAD`), write its filesystem (`FILe:WRITe`), reboot and `UPGRade` itself;
+Puck's allow-list sends none of these (a test names them). Authoring `.method` protocol files (so they show on the
+touchscreen) is still to come.
 
 **How these were first found (which only looked):**
 

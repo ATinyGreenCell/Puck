@@ -787,13 +787,25 @@ class _SimpliAmp:
 
     async def status(self, m: Machine, secret: dict) -> Reading:
         if (job := panel.current(m.id)) is not None:
-            return Reading([f"{m.said} is busy. {job.label}: {job.step or 'it has just begun'}."], busy=True)
+            # An act of Puck's holds the one connection: don't open a second to read the run, and tell the watcher so
+            # (acting), lest a background look read a run as finished when it is only Puck diagnosing it mid-run.
+            return Reading([f"{m.said} is busy. {job.label}: {job.step or 'it has just begun'}."], busy=True, acting=True)
         look = await asyncio.to_thread(LOOKS.of, m, True)
         if look is None:
             return Reading([f"{m.said} didn't get round to answering."], ok=False)
         if look.trouble:
             return Reading([look.trouble], ok=False)
-        return Reading([_how(look, m)], busy=look.running or look.holding)
+        # A run going is "printing" to the alert watcher (its word for a job that is on); a preheat/hold is idle to it,
+        # so nothing is told of a hold ending. When a run we saw going is no longer going, the watcher tells the watch.
+        run = look.progress if look.running else None
+        percent = None
+        if run is not None and (run.elapsed_s or run.remaining_s):
+            total = run.elapsed_s + run.remaining_s
+            if total > 0:
+                percent = max(0, min(100, round(100 * run.elapsed_s / total)))
+        return Reading([_how(look, m)], busy=look.running or look.holding,
+                       state="printing" if run is not None else "idle", job=run.title if run is not None else "",
+                       printing=run is not None, percent=percent)
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         jobs = {"off": ("Switching it off", off), "diagnose": ("Reading diagnostics", _diagnostics),
@@ -915,6 +927,8 @@ def _hold_or_abort(m: Machine, secret: dict, control: str, job: panel.Job) -> Re
                 c.continue_hold()
                 return Reading([f"{m.said} is carrying on from the hold."])
             c.abort(p.title)
+            from . import alerts   # a stop you asked for isn't a finish to buzz your watch about (alerts.py)
+            alerts.on_loop(alerts.WATCHER.expect, m.id, "idle")
             return Reading([f"{m.said}: the run is aborted."], detail={"title": "Aborted", "lines": ["The run is aborted."]})
     except WireError as e:
         return Reading([f"I couldn't do that on {m.called}: {e}."], ok=False, unsure=not isinstance(e, Refused))
@@ -943,8 +957,10 @@ def _run_from_tab(m: Machine, secret: dict, values: dict, job: panel.Job) -> Rea
             return Reading([f"I can't reach {m.called}: {e}."], ok=False)
         return Reading([f"{m.said} didn't start the run: {e}."], ok=False, unsure=not isinstance(e, Refused))
     stages = sum(s.repeat for s in protocol.stages)
+    from . import alerts   # watch it from now, so your watch is told the moment the run finishes (alerts.py)
+    alerts.on_loop(alerts.WATCHER.started, m.id, values["title"])
     return Reading([f"{m.said} started {values['title']}: {stages} cycles across {len(protocol.stages)} stages. "
-                    "I'll keep an eye on it."],
+                    "I'll keep an eye on it and buzz your watch when it's done."],
                    detail={"title": "Running", "value": values["title"],
                            "rows": [["stages", str(len(protocol.stages))], ["cover", f"{protocol.cover_c:g} °C"]]})
 

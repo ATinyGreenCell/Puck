@@ -140,6 +140,18 @@ class Connected(unittest.TestCase):
         with self.assertRaises(AssertionError):
             c.scpi.ask("SYSTem:SERial", "x")
 
+    def test_the_driver_cannot_send_a_firmware_or_filesystem_write(self):
+        """The machine really does expose, at Controller/Full, ways to flash a board, write its filesystem, reboot it
+        and run its firmware upgrade (its built-in help lists them). Puck's gate must refuse every one of them: a flash
+        is never something Puck does from here, and the allow-list is what keeps it so. (Confirmed from help.json,
+        2026-12-29.)"""
+        c = self.open()
+        for head in ("TBC:Board1:DOWNLOAD", "TBC1:TBC:DOWNLOAD", "LLAC:DOWNLOAD", "TBC:Board1:BootCONtrol",
+                     "TBC:Board1:REBoot", "REBoot", "UPGRade", "FILe:WRITe", "FILe:ZipWRITe", "FILe:REMove",
+                     "FILe:READ?", "FILe:ZipREAD?", "SYSTem:SETTing:DUMP?"):
+            with self.subTest(head=head), self.assertRaises(AssertionError):
+                c.scpi.ask(head, "x")
+
     def test_reads_only_take_observer_and_an_act_needs_controller(self):
         self.block.grants = "Observer"             # a secret that only reaches Observer
         c = self.open(want="Observer")
@@ -161,6 +173,8 @@ class FromPuck(quick.Case):
         self.m = _machine(self.block)
         self.enterContext(mock.patch.object(simpliamp, "LOOKS", panel.Looks(lambda m: simpliamp._look(m, {"token": SECRET.decode()}))))
         self.enterContext(mock.patch.object(panel, "secret", lambda mid: {"token": SECRET.decode()}))
+        from puck_server.machines import alerts
+        self.enterContext(mock.patch.object(alerts, "WATCHER", alerts.Watcher()))   # a run/abort hook lands here, not the global
 
     async def status(self):
         return await simpliamp.SIMPLIAMP.status(self.m, {"token": SECRET.decode()})
@@ -205,6 +219,25 @@ class FromPuck(quick.Case):
         self.assertIsNotNone(self.block.run)
         self.assertEqual(self.block.run["title"], "colony_PCR_3")
 
+    async def test_starting_a_run_hooks_it_into_the_alert_watcher(self):
+        from puck_server.machines import alerts
+        self.block.present = True
+        job = panel.Job(self.m.id, "run", "Run")
+        r = simpliamp.PANEL.do(self.m, {"token": SECRET.decode()}, "run",
+                               {"title": "colony PCR 3", "stages": "95x1/30s", "cover": 105}, job)
+        self.assertTrue(r.ok, r.lines)
+        self.assertIn("done", r.lines[0].lower())     # it says it will buzz the watch when the run is done
+        self.assertIsNotNone(alerts.WATCHER.last(self.m.id), "the run is watched, so its finish reaches the watch")
+
+    async def test_aborting_a_run_is_marked_not_a_finish(self):
+        from puck_server.machines import alerts
+        self.block.fake_run("colony-3")
+        job = panel.Job(self.m.id, "abort", "Abort")
+        r = simpliamp.PANEL.do(self.m, {"token": SECRET.decode()}, "abort", {}, job)
+        self.assertTrue(r.ok, r.lines)
+        want, _ = alerts.WATCHER.expected.get(self.m.id, ("", 0.0))
+        self.assertEqual(want, "idle", "a stop you asked for isn't told to the watch as a finish")
+
     async def test_a_run_needs_a_block_in_it(self):
         self.block.present = False
         job = panel.Job(self.m.id, "run", "Run")
@@ -239,6 +272,30 @@ class FromPuck(quick.Case):
         self.assertTrue(r.ok)
         self.assertIn("lid", r.lines[0].lower())
         self.assertTrue(any("lid" in w.lower() for w, _ in simpliamp.PANEL.live(self.m).chips))
+
+    async def test_status_reports_run_state_for_the_alert_watcher(self):
+        r = await self.status()                       # idle
+        self.assertEqual((r.state, r.printing, r.job, r.acting), ("idle", False, "", False))
+        self.block.fake_run("colony-3")               # a run going -> "printing" (the watcher's word) with its title
+        r = await self.status()
+        self.assertEqual(r.state, "printing")
+        self.assertTrue(r.printing)
+        self.assertEqual(r.job, "colony-3")
+        self.assertFalse(r.acting)
+
+    async def test_a_preheat_hold_is_idle_to_the_watcher_not_a_run(self):
+        self.block.block.update(on=True, target=95.0, t=95.0)   # the block held outside a run: a preheat
+        r = await self.status()
+        self.assertTrue(r.busy)                       # "how's it going" still says it is busy (holding)
+        self.assertEqual(r.state, "idle")             # ...but the watcher sees no run to finish
+        self.assertEqual(r.job, "")
+
+    async def test_status_while_an_act_runs_tells_the_watcher_to_wait(self):
+        job = panel.Job(self.m.id, "diagnose", "Diagnostics")
+        self.enterContext(mock.patch.object(panel, "current", lambda mid: job))
+        r = await self.status()
+        self.assertTrue(r.acting)                     # Puck holds the one connection; a look mustn't read a false finish
+        self.assertTrue(r.busy)
 
     async def test_off_refuses_during_the_operation_lag_after_a_run_starts(self):
         self.block.fake_run("colony-3")          # a run is genuinely on

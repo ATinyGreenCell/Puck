@@ -52,7 +52,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import PRINTERS, Machine, Reading, _write_json, machines_file, read, status
+from . import CYCLERS, PRINTERS, WATCHED, Machine, Reading, _write_json, machines_file, read, status
 
 log = logging.getLogger(__name__)
 
@@ -209,6 +209,10 @@ class Watcher:
         new: list[Alert] = []
         self.starting, self.looked = False, time.time()
         for mid, (m, r) in readings.items():
+            if r is not None and r.acting:
+                # An act of Puck's holds it (a cycler being diagnosed while its run goes on): its run state can't be
+                # read without a second connection, so keep what was last seen -- no miss, no false finish.
+                continue
             before = self.seen.get(mid)
             if before is not None and asked is not None and asked < before.started:
                 # It answered before Puck started the print that is on it now. (All of them are judged when the slowest
@@ -220,7 +224,7 @@ class Watcher:
                     before.misses += 1
                     if before.state in ON and before.misses == LOST_AFTER:
                         before.lost = time.time()
-                        was = doing(before)
+                        was = doing(before, m.kind)
                         new += self._begins(mid, "lost", f"I can't reach {m.called} any more, and it was {was}.",
                                             f"{AGO}, I couldn't reach {m.called} any more, and it was {was}.",
                                             before.job)
@@ -484,10 +488,23 @@ _KIND = {"attention": "attention", "error": "error", "paused": "paused", "stoppe
          "idle": "ended"}
 
 
-def doing(seen: _Seen) -> str:
-    """A print that is on, as said after "it was"."""
+@dataclass(frozen=True)
+class _Vocab:
+    noun: str       # a job of its kind, as a thing: "print" / "run"
+    doing: str      # ...and as what the machine is doing with it: "printing" / "running"
+    finishes: bool  # its job ends by finishing (a cycler's run, hours on) rather than merely stopping (a print, which
+    #                 going idle may mean was cancelled: a cycler says "finished", a printer "isn't printing any more")
+
+
+def _say(kind: str | None) -> _Vocab:
+    return _Vocab("run", "running", True) if kind in CYCLERS else _Vocab("print", "printing", False)
+
+
+def doing(seen: _Seen, kind: str | None = None) -> str:
+    """A job that is on, as said after "it was"."""
+    v = _say(kind)
     return {"paused": "paused", "attention": "waiting for you at its screen"}.get(
-        seen.state, f"printing{_of(seen.job)}")
+        seen.state, f"{v.doing}{_of(seen.job)}")
 
 
 def _of(job: str) -> str:
@@ -500,8 +517,9 @@ def _at(seen: _Seen) -> str:
 
 def _said(m: Machine, state: str, now: _Seen, before: _Seen, past: bool = False) -> str:
     """An alert, as news; past: as said later, "AGO, the Prusa needed you: ..." (Alert.said)."""
+    v = _say(m.kind)
     job = now.job or before.job
-    what = job or "its print"
+    what = job or f"its {v.noun}"
     who = f"{AGO}, {m.called}" if past else m.said
     if state == "attention":
         return (f"{who} needed you: it stopped {what}{_at(now)} and was waiting at its screen." if past else
@@ -511,15 +529,32 @@ def _said(m: Machine, state: str, now: _Seen, before: _Seen, past: bool = False)
     if state == "paused":
         return f"{who} paused {what}{_at(now)}."
     if state == "stopped":
-        return f"{who}'s print{', ' + job + ',' if job else ''} was stopped{_at(before)}."
+        return f"{who}'s {v.noun}{', ' + job + ',' if job else ''} was stopped{_at(before)}."
     if state == "finished":
-        return f"{who} finished {what}." if job else f"{who} finished its print."
+        return f"{who} finished {what}." if job else f"{who} finished its {v.noun}."
+    if state == "idle" and v.finishes:   # a cycler's run ends by finishing (the whole point of watching it)
+        return f"{who} finished the {v.noun}{_of(job)}." if job else f"{who} finished its {v.noun}."
     if state == "idle":
         return f"{who} stopped printing{_of(job)}." if past else f"{who} isn't printing{_of(job)} any more."
     return ""
 
 
 WATCHER = Watcher()
+_LOOP: "asyncio.AbstractEventLoop | None" = None   # the loop watch_forever runs on (set there), for a driver to post
+
+
+def on_loop(fn, *args) -> None:
+    """Apply a WATCHER change from anywhere -- a driver acting in its own thread (a run started or aborted on a tab) --
+    on the loop that does the looking, so it never races look_once. Best effort: before Puck's watch loop is up, or as
+    it stops, the change is made in place (a dict write or two: expect, started)."""
+    loop = _LOOP
+    if loop is None:
+        fn(*args)
+        return
+    try:
+        loop.call_soon_threadsafe(fn, *args)
+    except RuntimeError:   # (the loop is closing)
+        fn(*args)
 
 
 def spoken(job: str) -> str:
@@ -533,21 +568,22 @@ def spoken(job: str) -> str:
 # ---- looking, and telling ----
 
 async def look_once(ctx=None) -> list[Alert]:
-    """One look at the printers, the alerts it makes, and those told to the conversations open now."""
+    """One look at the machines watched (printers, and cyclers for a run that finishes), the alerts it makes, and those
+    told to the conversations open now."""
     from . import prints
-    printers = [m for m in read() if m.kind in PRINTERS]
-    if not printers:
-        WATCHER.look({})   # (none enrolled: none watched, nothing printing)
+    watched = [m for m in read() if m.kind in WATCHED]
+    if not watched:
+        WATCHER.look({})   # (none enrolled: none watched, nothing on)
         if ctx is not None:   # (an alert of another kind -- a NanoDrop's lamp -- is still to be said)
             await tell_open(ctx)
         await keep()
         return []
     asked = time.monotonic()
-    readings = await asyncio.gather(*(status(m, quiet=True) for m in printers))
+    readings = await asyncio.gather(*(status(m, quiet=True) for m in watched))
     looked = {}
-    for m, r in zip(printers, readings):
-        if r is not None and r.ok and r.job:
-            if r.busy:   # (not the last one of that name, which it still shows as finished)
+    for m, r in zip(watched, readings):
+        if r is not None and r.ok and r.job and m.kind in PRINTERS:   # (a cycler's job is its run title, not a queued
+            if r.busy:   # (not the last one of that name, which it still shows as finished)   # print to take out)
                 try:
                     await asyncio.to_thread(prints.seen_on_a_printer, r.job)
                 except OSError as e:   # (a full disk, or a queue Puck may not write in, is no reason not to look: no
@@ -637,6 +673,8 @@ async def watch_forever(ctx) -> None:
     its Wi-Fi) no printer is asked either, but what was seen and not yet heard is kept, as over a restart of Puck's own.
     Forgotten, a printer that went on waiting at its screen was never told of again (a review, 2026-12-22)."""
     from .. import homenet
+    global _LOOP
+    _LOOP = asyncio.get_running_loop()   # (a driver posts WATCHER changes here from its own thread: on_loop)
     home, told = None, time.monotonic()   # (told: when it could last be told)
     while True:
         try:
