@@ -39,8 +39,11 @@ class FakeSimpliAmp:
         self.boards = 4                       # diagnostics: 3 zone boards (fw 11) + 1 cover board (fw 6)
         self.faults = 0                       # inject a nonzero fault count to test health
         self.rail_bad = None                  # e.g. "20.1" to make board 2's 24 V rail sag
+        self.ctrl_rail_bad = None             # e.g. "10.5" to sag the controller-level 12 V rail
         self.selftest_fail: set = set()       # names of self-tests that should fail
         self.docs: set = set()                # report documents created (DOCument:NEW)
+        self.refuse: dict = {}                # control leaf (e.g. "COVER") -> error id, to make a write fail for a test
+        self.op_lag = False                   # OPeration? still says idle though a run is on (models the real one's lag)
         self.room = 23.0
         self.block = {"on": False, "target": 25.0, "t": self.room}
         self.cover = {"on": False, "target": 105.0, "t": self.room}
@@ -272,6 +275,8 @@ class FakeSimpliAmp:
         parts = cmd.split()
         leaf = head.split(":")[-1]
         low = leaf.rstrip("?").lower()
+        if not head.endswith("?") and leaf in self.refuse:   # a test asked this write/act to fail
+            return err(self.refuse[leaf], "refused for a test")
         if head in ("HELP?", "HELP"):
             return ok("<quote.reply>\n(help)\n</quote.reply>")
         if low == "bid":
@@ -298,6 +303,8 @@ class FakeSimpliAmp:
         if low in ("runmode",):
             return ok(self.run["mode"] if self.run else "Idle")
         if low == "operation":
+            if self.run and self.op_lag:
+                return ok("idle")                      # the real one lags: OPeration? can still say idle after a start
             return ok("Running" if self.run and not self.run["paused"] else "Paused" if self.run else "idle")
         if low == "runprogress":
             if not self.run:
@@ -361,7 +368,7 @@ class FakeSimpliAmp:
             if self.run and self.run["holding"]:
                 self.run["holding"] = False
                 self.run["step"] += 1                       # leave the hold step
-                return ok()
+                return f"NEXT {tag}"                         # resumed; OK would come only at run end (like RunProtocol)
             return err("NotHolding", "not in a hold")
         if leaf in ("AbortRun", "ARun", "AR", "ABORt"):
             self._finish_run()
@@ -443,7 +450,8 @@ class FakeSimpliAmp:
         return None
 
     def _ctrl_field(self, f):
-        rails = {"Input3VREADing": "3.30", "Input5VREADing": "4.98", "Input12VREADing": "11.98", "Input24VREADing": "23.85"}
+        rails = {"Input3VREADing": "3.30", "Input5VREADing": "4.98",
+                 "Input12VREADing": self.ctrl_rail_bad if self.ctrl_rail_bad else "11.98", "Input24VREADing": "23.85"}
         if f in rails:
             return rails[f]
         if f in ("OverCurrentFaults", "OverVoltageFaults", "CoverOverTemperatureFaults", "BlockOverTemperatureFaults"):

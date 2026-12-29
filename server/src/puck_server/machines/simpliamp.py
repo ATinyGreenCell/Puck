@@ -30,7 +30,7 @@ import logging
 import re
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 
 from . import Machine, Reading, health, panel
@@ -49,33 +49,24 @@ COVER_IDLE = 105.0               # a cover left enabled idles here (Thermo's def
 BLOCK_OFF = 25.0                 # where a deactivated block is told to sit
 LOGIN_S = 15.0                   # a small machine is slow over TLS and a stick: the handshake and login get this long
 ASK_S = 8.0
+NEXT_CEILING_S = 90.0            # the longest a command that keeps replying NEXT ("still working") is ever waited on
 
 # Every command head this driver may ever send. Nothing writes settings, calibration, the serial or the secret, cuts
 # power, or touches another instrument's files. A command with no method here can't be sent by mistake (PUCKIFY.md).
 ALLOWED = frozenset((
-    "CHALlenge?", "AUTHentication", "AUTHentication?", "ACCess", "ACCess?", "QUIT",
-    "SYSTem:PRODuct?", "SYSTem:VERSion?", "TBC:BID?", "TBC:BlockPresence?",
+    "CHALlenge?", "AUTHentication", "ACCess", "QUIT",
+    "TBC:BID?", "TBC:BlockPresence?",
     f"TBC{BLOCK}:TBC:BlockTemperatures?", f"TBC{BLOCK}:TBC:CoverTemperatures?", f"TBC{BLOCK}:TBC:SampleTemperatures?",
     f"TBC{BLOCK}:RUNTitle?", f"TBC{BLOCK}:RunProgress?", f"TBC{BLOCK}:OPeration?", f"TBC{BLOCK}:RUNMode?",
     f"TBC{BLOCK}:ELApsedTime?", f"TBC{BLOCK}:REMainingTime?", f"TBC{BLOCK}:ESTimatedTime?",
     f"TBC{BLOCK}:STAGe?", f"TBC{BLOCK}:STEP?", f"TBC{BLOCK}:CYCLe?", f"TBC{BLOCK}:PROTocol?", f"TBC{BLOCK}:POWer?",
     f"TBC{BLOCK}:BLOCK?", f"TBC{BLOCK}:COVER?",
-    f"TBC{BLOCK}:BLOCK", f"TBC{BLOCK}:COVER", f"TBC{BLOCK}:CoverRAMP",
+    f"TBC{BLOCK}:BLOCK", f"TBC{BLOCK}:COVER",
     f"TBC{BLOCK}:PROTocol", f"TBC{BLOCK}:RunProtocol", f"TBC{BLOCK}:CONTinue", f"TBC{BLOCK}:AbortRun",
     "RUNS:NEW",
     "DOCument:NEW",                                # creates the report the self-tests write into (read back as pass/fail)
     *[f"TBC:{x}" for x in ("TestVoltageMonitor", "TestSensoRs", "TestFaultSensors", "TestNvramKeys", "TestTempSensor")],
 ))
-
-# Read-only diagnostic queries this driver may send: the system, block-controller, board, driver, sensor and zone trees.
-# A query can't change the machine, and every head is built here, never from anyone's words.
-_DIAG_QUERY = re.compile(
-    r"(SYSTem(:SETTing|:WIrelessFIdelity)?|TBC\d*(:TBC)?(:Board\d+)?(:(Driver|Sensor|Zone)\d+)?):[A-Za-z0-9_+-]+\?")
-
-
-def _diag_query(head: str) -> bool:
-    return bool(_DIAG_QUERY.fullmatch(head))
-
 
 # The non-heating self-tests the machine runs per board (block stays put; confirmed live 2026-12-28). The heating and
 # cycling tests (TestCoverPerformance, TBCDiagnosticsTest, ThermalProtocolTest, CYCTest, HCPerformanceTest, SystemTESt)
@@ -97,6 +88,22 @@ _BOARD_FIELDS = ("TYPe", "ApplicationVERsion", "FirmwareVersion", "HardwareVersi
 # The DC rails and the tolerance each should sit within (name -> (nominal, fraction))
 RAILS = {"Input3VREADing": (3.3, 0.06), "Input5VREADing": (5.0, 0.06),
          "Input12VREADing": (12.0, 0.08), "Input24VREADing": (24.0, 0.10)}
+
+# The read-only diagnostic heads this driver may send. The system and network reads are an exact, enumerable set --
+# never the serial, the login secret, or the Wi-Fi settings -- so they are matched by membership, not a broad pattern
+# (an earlier pattern would have permitted SYSTem:WIrelessFIdelity:PASSword? and the like, though nothing sent them).
+# Only the per-board tree is indexed (board/sensor/driver/zone by number), so only it needs a regex -- and that too
+# must end in '?', so no write can slip through. PUCKIFY: a command that reads a credential has no method here.
+_DIAG_EXACT = frozenset(
+    [f"SYSTem:{f}?" for f in _SYSTEM_FIELDS]
+    + [f"SYSTem:SETTing:{f}?" for f in ("HOSTname", "NICKname")]
+    + [f"TBC:{f}?" for f in _TBC_FIELDS]
+    + [f"TBC{BLOCK}:TBC:{f}?" for f in _CONTROLLER_FIELDS])
+_DIAG_BOARD = re.compile(r"TBC:Board\d+(:(Driver|Sensor|Zone)\d+)?:[A-Za-z0-9_+-]+\?")
+
+
+def _diag_query(head: str) -> bool:
+    return head in _DIAG_EXACT or bool(_DIAG_BOARD.fullmatch(head))
 
 
 # ---- its language ----
@@ -163,6 +170,7 @@ class Scpi:
             raise ValueError("a command can't have a line break in it")
         self.wire.send((line + "\r\n").encode())
         until = time.monotonic() + timeout_s
+        ceiling = time.monotonic() + max(timeout_s * 4.0, NEXT_CEILING_S)  # no run of NEXTs can push the wait past this
         while True:
             reply = self._message(max(0.01, until - time.monotonic()))
             word, _, rest = reply.partition(" ")
@@ -173,6 +181,8 @@ class Scpi:
             if word == "NEXT":
                 if ok_on_next:                             # started; its OK/ERRor comes only when the run ends
                     return value.strip()
+                if time.monotonic() > ceiling:             # keeps saying "wait" and never finishes: don't hold forever
+                    raise Timeout("it kept saying to wait and never finished")
                 until = time.monotonic() + timeout_s       # (it is working: wait for the OK/ERRor)
                 continue
             if word == "ERRor":
@@ -262,10 +272,15 @@ class Cycler:
         return _on_target(self.scpi.ask(f"TBC{BLOCK}:COVER?"))
 
     def progress(self) -> Progress:
-        op = self.scpi.ask(f"TBC{BLOCK}:OPeration?").strip().lower()
-        running = op not in ("idle", "-", "", "stopped", "done", "complete", "ended", "aborted")
+        # Whether a run is on is read from two signals, because OPeration? lags a few seconds behind an act. RunProgress?
+        # does not: idle, every field is '-'; running, they carry the run. Either one saying "running" means running, so
+        # the guards that must never act mid-run (off, a second start) aren't fooled by the lag.
+        op = self.scpi.ask(f"TBC{BLOCK}:OPeration?").strip().strip('"').lower()
         p = {k: _clean(v) for k, v in _params(self.scpi.ask(f"TBC{BLOCK}:RunProgress?")).items()}
-        mode = p.get("RunMode", "") or (op if running else "")
+        op_running = op not in ("idle", "-", "", "stopped", "done", "complete", "ended", "aborted")
+        progress_running = any(p.get(k) for k in ("RunMode", "Step", "Stage", "Cycle", "RunTitle"))
+        running = op_running or progress_running
+        mode = p.get("RunMode", "") or (op if op_running else "")
         elapsed = self._maybe(f"TBC{BLOCK}:ELApsedTime?") if running else 0.0
         remaining = self._maybe(f"TBC{BLOCK}:REMainingTime?") if running else 0.0
         return Progress(title=p.get("RunTitle", ""), stage=_int(p.get("Stage")), cycle=_int(p.get("Cycle")),
@@ -280,16 +295,38 @@ class Cycler:
     # acts (Controller)
     def preheat(self, block_c: float, cover_c: float | None = None) -> None:
         """Hold the block at block_c, indefinitely, with the heated cover enabled. The first step of most protocols:
-        a soak at a fixed temperature until it is cleared or a protocol is run."""
+        a soak at a fixed temperature until it is cleared or a protocol is run. All-or-nothing: if either command
+        fails, the block and cover are switched back off (best effort), so the machine is never left half-heated -- a
+        lid on with the block off. If that back-off can't be sent (the link is gone), the original error carries
+        through and the caller says it can't be sure of the state."""
         block_c = _checked("block temperature", block_c, COLDEST, HOTTEST)
         cover_c = COVER_IDLE if cover_c is None else _checked("cover temperature", cover_c, COVER_COLDEST, COVER_HOTTEST)
-        self.scpi.ask(f"TBC{BLOCK}:COVER", "1", f"{cover_c:.1f}")
-        self.scpi.ask(f"TBC{BLOCK}:BLOCK", "1", f"{block_c:.1f}")
+        try:
+            self.scpi.ask(f"TBC{BLOCK}:BLOCK", "1", f"{block_c:.1f}")
+            self.scpi.ask(f"TBC{BLOCK}:COVER", "1", f"{cover_c:.1f}")
+        except WireError:
+            self._back_off()
+            raise
+
+    def _back_off(self) -> None:
+        """Best effort: switch block and cover off, each on its own, errors swallowed -- for backing out a heating act
+        that only part took. The caller re-raises the real error."""
+        for head, val in ((f"TBC{BLOCK}:BLOCK", BLOCK_OFF), (f"TBC{BLOCK}:COVER", COVER_IDLE)):
+            with suppress(WireError):
+                self.scpi.ask(head, "0", f"{val:.1f}")
 
     def clear(self) -> None:
-        """Switch the block and cover off, leaving the instrument idle and safe. Not to be used during a protocol run."""
-        self.scpi.ask(f"TBC{BLOCK}:BLOCK", "0", f"{BLOCK_OFF:.1f}")
-        self.scpi.ask(f"TBC{BLOCK}:COVER", "0", f"{COVER_IDLE:.1f}")
+        """Switch the cover and block off, leaving the instrument idle and safe. Not to be used during a protocol run.
+        Both are always attempted, cover first, so a failure part way leaves the block on (reported as holding) rather
+        than the cover (which would otherwise be a silent hot lid); if either didn't take, that is raised."""
+        errs: list[WireError] = []
+        for head, val in ((f"TBC{BLOCK}:COVER", COVER_IDLE), (f"TBC{BLOCK}:BLOCK", BLOCK_OFF)):
+            try:
+                self.scpi.ask(head, "0", f"{val:.1f}")
+            except WireError as e:
+                errs.append(e)
+        if errs:
+            raise errs[0]
 
     def continue_hold(self) -> None:
         """Complete an indefinite HOLD and let the run carry on. Like RunProtocol, its OK only comes when the run ends."""
@@ -316,41 +353,53 @@ class Cycler:
 
     # diagnostics and maintenance (reads, plus the non-heating self-tests)
 
-    def _q(self, head: str):
-        """A diagnostic read: its value, or 'ERR:<code>' when refused, or None when it times out. One field never stops
-        the rest of a snapshot."""
+    def _q(self, head: str, deadline: float | None = None):
+        """A diagnostic read: its value, or 'ERR:<code>' when refused, or None when it times out or the snapshot's
+        overall deadline has passed. One field never stops the rest of a snapshot, and a machine that goes quiet can't
+        hold the connection open for hundreds of timeouts."""
+        left = ASK_S if deadline is None else deadline - time.monotonic()
+        if left <= 0:
+            return None
         try:
-            return self.scpi.ask(head).strip()
+            return self.scpi.ask(head, timeout_s=min(ASK_S, left)).strip()
         except Refused as e:
             return f"ERR:{e.eid or 'refused'}"
         except (Timeout, WireError):
             return None
 
-    def diagnostics(self) -> dict:
+    def diagnostics(self, budget_s: float = 60.0) -> dict:
         """A full read for maintenance: system info, the block controller, and every board's firmware, serial, lifespan,
-        voltage rails, TEC and fault counts, with each board's sensors, drivers and zone."""
+        voltage rails, TEC and fault counts, with each board's sensors, drivers and zone. Reads stop once budget_s has
+        passed, so a machine that goes quiet mid-snapshot can't hold the connection open indefinitely."""
+        deadline = time.monotonic() + budget_s
+
+        def q(head: str):
+            return self._q(head, deadline)
+
         snap = {"product": self.product,
-                "system": {f: self._q(f"SYSTem:{f}?") for f in _SYSTEM_FIELDS},
-                "network": {f: self._q(f"SYSTem:SETTing:{f}?") for f in ("HOSTname", "NICKname")},
-                "tbc": {f: self._q(f"TBC:{f}?") for f in _TBC_FIELDS},
-                "controller": {f: self._q(f"TBC1:TBC:{f}?") for f in _CONTROLLER_FIELDS},
+                "system": {f: q(f"SYSTem:{f}?") for f in _SYSTEM_FIELDS},
+                "network": {f: q(f"SYSTem:SETTing:{f}?") for f in ("HOSTname", "NICKname")},
+                "tbc": {f: q(f"TBC:{f}?") for f in _TBC_FIELDS},
+                "controller": {f: q(f"TBC1:TBC:{f}?") for f in _CONTROLLER_FIELDS},
                 "boards": {}}
         boards = _int(re.sub(r"ERR.*", "", snap["tbc"].get("BoaRDCount") or "")) or 1
         for b in range(1, min(boards, 8) + 1):
             p = f"TBC:Board{b}:"
-            bd = {f: self._q(f"{p}{f}?") for f in _BOARD_FIELDS}
+            bd = {f: q(f"{p}{f}?") for f in _BOARD_FIELDS}
             ns, nd = min(_int(bd.get("SensorCount")), 16), min(_int(bd.get("DriverCount")), 8)
-            bd["sensors"] = {m: {"reading": self._q(f"{p}Sensor{m}:READing?"), "type": self._q(f"{p}Sensor{m}:TYPe?")}
+            bd["sensors"] = {m: {"reading": q(f"{p}Sensor{m}:READing?"), "type": q(f"{p}Sensor{m}:TYPe?")}
                              for m in range(1, ns + 1)}
-            bd["drivers"] = {k: {"output": self._q(f"{p}Driver{k}:OUTput?"), "type": self._q(f"{p}Driver{k}:TYPe?")}
+            bd["drivers"] = {k: {"output": q(f"{p}Driver{k}:OUTput?"), "type": q(f"{p}Driver{k}:TYPe?")}
                              for k in range(1, nd + 1)}
-            bd["zone1"] = {"setpoint": self._q(f"{p}Zone1:SetPoint?"), "state": self._q(f"{p}Zone1:ControllerState?")}
+            bd["zone1"] = {"setpoint": q(f"{p}Zone1:SetPoint?"), "state": q(f"{p}Zone1:ControllerState?")}
             snap["boards"][b] = bd
         return snap
 
-    def self_test(self, boards: list[int]) -> dict:
-        """Run the non-heating self-tests on each board: the machine's own verdict, pass or fail with its reason. The
-        block stays where it is."""
+    def self_test(self, boards: list[int], budget_s: float = 75.0) -> dict:
+        """Run the non-heating self-tests on each board: the machine's own verdict. A command that returns OK is taken
+        as 'no fault reported' (the machine raises ERRor on a failure it finds); the block stays where it is. Testing
+        stops once budget_s has passed, so the connection is never held open indefinitely."""
+        deadline = time.monotonic() + budget_s
         try:                                                # (the report the tests write into; it may already be there)
             self.scpi.ask("DOCument:NEW", "DetailReport")
         except Refused as e:
@@ -359,6 +408,9 @@ class Cycler:
         out: dict = {}
         for b in boards:
             for test in SAFE_SELF_TESTS:
+                if time.monotonic() > deadline:
+                    out[f"board{b}.{test}"] = "not run: out of time"
+                    continue
                 try:
                     self.scpi.ask(f"TBC:{test}", str(int(b)), timeout_s=30)
                     out[f"board{b}.{test}"] = "pass"
@@ -408,9 +460,9 @@ class Protocol:
                 out.append(f"  STEP {ji} <multiline.step{si}_{ji}>")
                 out.append(f"    RAMP -rate={step.rate_percent:.0f} {step.temp_c:.1f}")
                 if step.seconds == float("inf"):
-                    out.append("    HOLD")
-                elif step.seconds > 0:
-                    out.append(f"    HOLD {step.seconds:.0f}")
+                    out.append("    HOLD")                       # a bare HOLD is an indefinite soak
+                else:                                            # always explicit (HOLD 0 = touch and go) -- never a
+                    out.append(f"    HOLD {step.seconds:.0f}")   # bare step, which would read as soak-forever too
                 out.append("  </multiline.step%d_%d>" % (si, ji))
             out.append(f"</multiline.stage{si}>")
         return "\n".join(out)
@@ -467,8 +519,10 @@ def _checked(what: str, c: float, low: float, high: float) -> float:
 
 
 def _name(text: str) -> str:
-    """A protocol or run name the machine will take: letters, digits, a few marks, no spaces or path separators."""
-    cleaned = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_.-]", "_", str(text).strip()))[:48].strip("_")
+    """A protocol or run name the machine will take: letters, digits, and single _ . or - between them, none at the
+    ends. No spaces or path separators, and never a leading '-' (the machine would read it as a flag) or a bare '..'."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", str(text).strip())
+    cleaned = re.sub(r"[_.-]{2,}", "_", cleaned).strip("_.-")[:48].strip("_.-")
     if not cleaned:
         raise ValueError("a name is needed")
     return cleaned
@@ -497,6 +551,10 @@ def evaluate(snap: dict) -> dict:
     for f in ("OverCurrentFaults", "OverVoltageFaults", "CoverOverTemperatureFaults", "BlockOverTemperatureFaults"):
         if (v := _value(ctrl.get(f))):
             concerns.append(f"{_nice(f)}: {v:g}")
+    for rail, (nom, tol) in RAILS.items():
+        v = _value(ctrl.get(rail))
+        if v is not None and abs(v - nom) > nom * tol:
+            concerns.append(f"{rail.replace('Input', '').replace('READing', '')} rail is {v:g} V (want ~{nom:g})")
     firmwares, serials = {}, {}
     for b, bd in (snap.get("boards") or {}).items():
         for rail, (nom, tol) in RAILS.items():
@@ -541,6 +599,7 @@ class Look:
     block_on: bool = False
     block_target: float = 0.0
     cover_on: bool = False
+    cover_target: float = 0.0
     trouble: str = ""
 
     @property
@@ -552,16 +611,25 @@ class Look:
         """The block is held hot outside a run: a preheat."""
         return self.block_on and not self.running
 
+    @property
+    def lid_only(self) -> bool:
+        """The heated lid is on with the block off and nothing running: a leftover (e.g. a preheat whose block step
+        didn't take) that must never pass unreported. PUCKIFY: the block and the lid are never silently left on."""
+        return self.cover_on and not self.block_on and not self.running
+
 
 @contextmanager
 def _open(m: Machine, secret: dict, want: str = "Observer") -> Iterator[Cycler]:
-    """Connected, logged in to `want`, and sure it is a cycler. A fresh connection per thing, closed after: a Controller
-    connection left hanging blocks the instrument's own software (PUCKIFY.md)."""
+    """Connected, logged in to `want`, and sure it is a cycler. A fresh connection per thing, and it is always ended
+    (QUIT then close) -- even when the act raised -- because a Controller connection left hanging blocks the
+    instrument's own software until it restarts (PUCKIFY.md)."""
     wire = connect(m.address, PORT, timeout_s=LOGIN_S, tls=True)
     try:
         cycler = Cycler(wire, str((secret or {}).get("token", "")), want=want)
-        yield cycler
-        cycler.scpi.quit()
+        try:
+            yield cycler
+        finally:
+            cycler.scpi.quit()
     finally:
         wire.close()
 
@@ -570,11 +638,14 @@ def _look(m: Machine, secret: dict) -> Look:
     try:
         with _open(m, secret) as c:
             block_on, block_target = c.block_held()
-            cover_on, _ = c.cover_held()
+            cover_on, cover_target = c.cover_held()
             return Look(product=c.product, present=c.present(), temps=c.temperatures(), progress=c.progress(),
-                        block_on=block_on, block_target=block_target, cover_on=cover_on)
+                        block_on=block_on, block_target=block_target, cover_on=cover_on, cover_target=cover_target)
     except WireError as e:
         return Look(trouble=f"I can't reach {m.called}: {e}.")
+    except Exception as e:                      # a read must never crash the conversation; show it as trouble
+        log.warning("simpliamp: couldn't read %s: %r", m.id, e)
+        return Look(trouble=f"I couldn't read {m.called}: something went wrong at my end.")
 
 
 def _span(seconds: float) -> str:
@@ -599,6 +670,9 @@ def _how(look: Look, m: Machine) -> str:
         return f"{m.said} is running {p.title or 'a protocol'}: {where}{left}. The block is at {block} degrees."
     if look.holding:
         return (f"{m.said} is holding the block at {block} degrees, set to {look.block_target:g}. Nothing is running.")
+    if look.lid_only:
+        return (f"{m.said}'s heated lid is still on (set to {look.cover_target:g} degrees) with the block off and "
+                "nothing running. Switch it off if that wasn't meant.")
     return f"{m.said} is idle, the block at {block} degrees." + ("" if look.present is not False else " No block is in it.")
 
 
@@ -647,14 +721,17 @@ def preheat(m: Machine, secret: dict, to: float, cover: float, job: panel.Job) -
 
 def _diagnostics(m: Machine, secret: dict, job: panel.Job) -> Reading:
     """Read every sensor, rail, fault, firmware and lifespan, work out whether it looks healthy, and record it for
-    maintenance. Reads only."""
+    maintenance. Reads only, so Observer is enough -- and Observer doesn't take the instrument's own screen the way a
+    higher level does."""
     job.at("Reading every sensor and state", 0.2)
     try:
-        with _open(m, secret, want="Administrator") as c:
+        with _open(m, secret, want="Observer") as c:
             snap = c.diagnostics()
     except WireError as e:
         return Reading([f"I couldn't read {m.called}'s diagnostics: {e}."], ok=False, unsure=not isinstance(e, Refused))
     h = evaluate(snap)
+    if not h["boards"]:
+        return Reading([f"I reached {m.called} but couldn't read its boards, so there's nothing to record."], ok=False)
     try:
         health.record(m.id, "diagnostics", {"snapshot": snap, "health": h})
     except OSError as e:
@@ -673,10 +750,14 @@ def _diagnostics(m: Machine, secret: dict, job: panel.Job) -> Reading:
 
 
 def _self_test(m: Machine, secret: dict, job: panel.Job) -> Reading:
-    """Run the machine's non-heating self-tests (voltage, sensors, fault sensors, NVRAM, temperature) on every board."""
+    """Run the machine's non-heating self-tests (voltage, sensors, fault sensors, NVRAM, temperature) on every board.
+    Refused while a run is on: the tests take the boards for a moment, so they wait until the run is done."""
     job.at("Running the self-tests", 0.2)
     try:
         with _open(m, secret, want="Administrator") as c:
+            if c.progress().running:
+                return Reading([f"A run is going on {m.called}. I'll self-test it once the run is done -- the tests "
+                                "take its boards for a moment."], ok=False)
             boards = _int(re.sub(r"ERR.*", "", c._q("TBC:BoaRDCount?") or "")) or 1
             job.at(f"Testing {boards} board{'s' if boards != 1 else ''}", 0.4)
             results = c.self_test(list(range(1, min(boards, 8) + 1)))
@@ -690,12 +771,12 @@ def _self_test(m: Machine, secret: dict, job: panel.Job) -> Reading:
     failed = {k: v for k, v in results.items() if v != "pass"}
     rows = [[k, v] for k, v in results.items()]
     if failed:
-        return Reading([f"{m.said} self-test: {len(passed)} passed, {len(failed)} did not. "
+        return Reading([f"{m.said} self-test: {len(passed)} reported no fault, {len(failed)} did not. "
                         + "; ".join(f"{k} {v}" for k, v in list(failed.items())[:4]) + "."], ok=False,
-                       detail={"title": "Self-test", "value": f"{len(failed)} failed", "rows": rows})
-    return Reading([f"{m.said} passed all {len(passed)} self-tests across its boards: voltage, sensors, fault sensors, "
-                    "NVRAM and temperature. Nothing was heated."],
-                   detail={"title": "Self-test", "value": "all passed", "rows": rows[:10]})
+                       detail={"title": "Self-test", "value": f"{len(failed)} to look at", "rows": rows})
+    return Reading([f"{m.said} ran all {len(passed)} self-tests across its boards -- voltage, sensors, fault sensors, "
+                    "NVRAM and temperature -- and reported no fault on any. Nothing was heated."],
+                   detail={"title": "Self-test", "value": "no fault reported", "rows": rows[:10]})
 
 
 # ---- the adapter machines/__init__.py talks to ----
@@ -771,6 +852,8 @@ class _Panel(panel.Panel):
                 chips.append((f"{_span(p.remaining_s)} left", ""))
         elif look.holding:
             chips.append((f"holding {look.block_target:g} °C", "warn"))
+        elif look.lid_only:
+            chips.append(("lid still on", "bad"))
         else:
             chips.append(("idle", "off"))
         if t.get("block") is not None:
@@ -853,6 +936,8 @@ def _run_from_tab(m: Machine, secret: dict, values: dict, job: panel.Job) -> Rea
                 return Reading([f"No block is in {m.called}. Put the plate in and close the lid first."], ok=False)
             job.at("Starting the run", 0.7)
             c.run_protocol(protocol, values["title"])
+    except ValueError as e:                     # e.g. a run name that is all punctuation
+        return Reading([f"I couldn't start that run: {e}."], ok=False)
     except WireError as e:
         if not reached:
             return Reading([f"I can't reach {m.called}: {e}."], ok=False)
@@ -872,13 +957,17 @@ def _compile(text: str, cover_c: float) -> Protocol:
     stages: list[Stage] = []
     for chunk in (c.strip() for c in text.split(";") if c.strip()):
         steps: list[Step] = []
-        repeat = 1
+        repeat, counted = 1, False
         for piece in (p.strip() for p in chunk.split(",") if p.strip()):
             m = re.fullmatch(r"(?P<t>-?\d+(?:\.\d+)?)\s*(?:x\s*(?P<c>\d+))?\s*/\s*(?P<d>hold|\d+(?:\.\d+)?\s*[smh]?)",
                              piece, re.I)
             if not m:
                 raise ValueError(f"{piece!r} isn't a step like 95x30/15s or 4x1/hold")
-            repeat = int(m["c"]) if m["c"] else repeat
+            if m["c"]:
+                count = int(m["c"])
+                if counted and count != repeat:
+                    raise ValueError(f"a stage has one cycle count; {repeat} and {count} were both given")
+                repeat, counted = count, True
             steps.append(Step(_checked("step temperature", float(m["t"]), COLDEST, HOTTEST), _seconds(m["d"])))
         if steps:
             stages.append(Stage(tuple(steps), repeat=repeat))

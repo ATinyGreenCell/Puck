@@ -290,8 +290,11 @@ only on 7443 (TLS); login is the HMAC-MD5 challenge, the secret kept with the ot
 act Controller, and the connection is opened for one thing and closed. A run goes on without Puck. `RunProtocol`/`CONTinue`
 reply `NEXT` when a run starts and `OK` only when it ends; `OPeration?` is the idle/running word and lags a few seconds. The
 block reports three zone temperatures. Diagnostics (every board's firmware/serial/lifespan, rails, TEC, faults, sensors) and
-the non-heating self-tests are read through it and kept as a maintenance record (`machines/health.py`). Authoring `.method`
-protocol files (so they show on the touchscreen) is still to come.
+the non-heating self-tests are read through it and kept as a maintenance record (`machines/health.py`). An act is
+all-or-nothing (a preheat whose lid took but block didn't is backed off, never left as a silent hot lid); "is a run on?"
+is read from two signals, because `OPeration?` lags a few seconds; diagnostics read at Observer, so they don't hold the
+touchscreen; and the diagnostic reads are an exact set that can't reach the serial, the secret or the Wi-Fi (hardened in
+1.42.1). Authoring `.method` protocol files (so they show on the touchscreen) is still to come.
 
 **How these were first found (which only looked):**
 

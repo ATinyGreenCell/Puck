@@ -10,6 +10,27 @@
 
 ---
 
+## [1.42.1] — 2026-12-29
+
+I've hardened how I drive your PCR cycler. A preheat is now all-or-nothing, I never leave the heated lid on without saying so, and I won't touch the block in the seconds just after a run starts.
+
+### Changes
+
+- **The heated lid can't be left on quietly any more.** If a preheat only half takes -- the lid warms but the block doesn't, or the
+  link drops between the two commands -- I switch both back off rather than leave the lid climbing toward 105 °C on its own. And
+  whenever the lid is on with the block off and nothing running, I say so, on the cycler's tab and out loud, instead of calling it
+  "idle." If I truly can't tell (the connection went away mid-act), I say that too, rather than guess.
+- **I won't switch the block off in the moment just after a run starts.** The cycler's "what are you doing" answer lags a few seconds
+  behind an action, so I now read a second signal -- how far the run is -- as well. If either says a run is going, I leave the block
+  alone and won't start a second run over the first. Switching it off also tries both the block and the lid now, and tells you if one
+  didn't take, instead of stopping at the first.
+- **Running diagnostics no longer freezes the cycler's own touchscreen.** I read them at the lowest access level that can still see
+  everything, which doesn't lock its screen, and I won't run the self-tests while a run is going -- they borrow the boards for a
+  moment. A self-test now says it "reported no fault" rather than claiming a pass, which is what the machine actually tells me.
+- **Tighter under the hood.** I can only ever read a fixed list of its diagnostic values -- never its serial, its secret or its
+  Wi-Fi settings; a cycler that stops answering can't hold my connection open; and its maintenance log is written so a power cut
+  can't truncate it, with the instrument's serial fully masked.
+
 ## [1.42.0] — 2026-12-29
 
 You have a new machine I can run: your SimpliAmp PCR cycler. Ask how a run is going, preheat it, start a protocol, stop one, and check its health. And a new program for my sticks now reaches every one of them by itself.

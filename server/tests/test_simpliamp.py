@@ -51,21 +51,20 @@ class Connected(unittest.TestCase):
         with self.assertRaisesRegex(WireError, "would not accept the secret"):
             self.open(secret=b"not-it")
 
-    def test_a_challenge_made_only_of_digits_is_asked_for_again(self):
-        reals = [c for c in ("f" * 32, "0123456789abcdef0123456789abcdef")]
-        n = {"i": 0}
+    def test_a_malformed_challenge_is_rejected_and_asked_for_again(self):
+        # the first CHALlenge? yields a non-hex string the driver must reject, then ask again for -- exercising the
+        # retry loop the old test (which fed valid hex, "1"*32) never reached
+        state = {"first": True}
         real = self.block._handle
 
         def handle(text, level, authed):
-            # first CHALlenge? gets an all-digit challenge the driver should reject and ask again
-            if text.split(" ", 1)[-1].startswith("CHAL") and n["i"] == 0:
-                n["i"] = 1
-                self.block._challenge = "1" * 32
-                return f"OK {text.split()[0]} {'1' * 32}", level, authed
+            if text.split(" ", 1)[-1].startswith("CHAL") and state["first"]:
+                state["first"] = False
+                return f"OK {text.split()[0]} {'g' * 32}", level, authed   # not hex -> driver asks again
             return real(text, level, authed)
         with mock.patch.object(self.block, "_handle", handle):
             c = self.open()
-        self.assertEqual(c.product, "SimpliAmp")
+        self.assertEqual(c.product, "SimpliAmp")      # it recovered on the retry and logged in
 
     def test_what_is_not_a_cycler_is_turned_away(self):
         self.block.greeting_product = "QuantStudio7"   # not one of PRODUCTS
@@ -116,6 +115,23 @@ class Connected(unittest.TestCase):
         self.assertTrue(self.block.run["holding"])
         c.abort("soak")
         self.assertIsNone(self.block.run)
+
+    def test_continue_resumes_a_hold_over_the_next_reply(self):
+        c = self.open(want="Controller")
+        c.run_protocol(simpliamp.preheat_protocol(95), "soak")
+        time.sleep(0.05)
+        self.assertTrue(c.progress().running)      # a command ticks the model into the infinite hold
+        self.assertTrue(self.block.run["holding"])
+        c.continue_hold()                          # the fake replies NEXT (resumed); continue_hold returns on NEXT
+        self.assertFalse(self.block.run is not None and self.block.run["holding"])
+
+    def test_a_preheat_that_half_fails_is_rolled_back_off(self):
+        c = self.open(want="Controller")
+        self.block.refuse = {"COVER": "DeviceBusy"}   # block-on lands, cover-on is refused
+        with self.assertRaises(WireError):
+            c.preheat(95, 105)
+        self.assertFalse(self.block.block["on"])       # rolled back: neither is left on
+        self.assertFalse(self.block.cover["on"])
 
     def test_the_driver_never_sends_a_command_outside_its_allow_list(self):
         c = self.open()
@@ -198,10 +214,11 @@ class FromPuck(quick.Case):
         self.assertIn("block", r.lines[0].lower())
 
     async def test_a_dropped_connection_mid_act_is_unsure(self):
-        self.block.drop_on = "block"     # drop as the preheat's BLOCK command is sent, after COVER got through
+        self.block.drop_on = "block"     # drop as the preheat's first (BLOCK) command is sent
         job = panel.Job(self.m.id, "preheat", "Preheat")
         r = simpliamp.PANEL.do(self.m, {"token": SECRET.decode()}, "preheat", {"to": 95, "cover": 105}, job)
         self.assertFalse(r.ok)
+        self.assertTrue(r.unsure)        # a drop mid-act is neither a yes nor a no
 
     async def test_without_a_secret_it_says_so(self):
         self.enterContext(mock.patch.object(simpliamp, "LOOKS", panel.Looks(lambda m: simpliamp._look(m, {}))))
@@ -214,6 +231,31 @@ class FromPuck(quick.Case):
         r = await self.status()
         self.assertFalse(r.ok)
         self.assertIn("reach", r.lines[0].lower())
+
+    async def test_a_lone_hot_lid_is_reported_not_called_idle(self):
+        self.block.block.update(on=False, target=25.0)
+        self.block.cover.update(on=True, target=105.0, t=90.0)   # lid on, block off, nothing running
+        r = await self.status()
+        self.assertTrue(r.ok)
+        self.assertIn("lid", r.lines[0].lower())
+        self.assertTrue(any("lid" in w.lower() for w, _ in simpliamp.PANEL.live(self.m).chips))
+
+    async def test_off_refuses_during_the_operation_lag_after_a_run_starts(self):
+        self.block.fake_run("colony-3")          # a run is genuinely on
+        self.block.op_lag = True                 # but OPeration? still says idle (the documented lag)
+        job = panel.Job(self.m.id, "off", "Off")
+        r = simpliamp.PANEL.do(self.m, {"token": SECRET.decode()}, "off", {}, job)
+        self.assertFalse(r.ok)
+        self.assertIn("run", r.lines[0].lower())
+        self.assertTrue(self.block.block["on"])  # NOT switched off mid-run, though OPeration? lagged to "idle"
+
+    async def test_a_run_title_of_only_symbols_is_refused_gracefully(self):
+        job = panel.Job(self.m.id, "run", "Run")
+        r = simpliamp.PANEL.do(self.m, {"token": SECRET.decode()}, "run",
+                               {"title": "///", "stages": "95x1/30s", "cover": 105}, job)
+        self.assertFalse(r.ok)
+        self.assertFalse(r.unsure)               # a bad name, not a wire problem
+        self.assertIsNone(self.block.run)        # nothing was started
 
 
 class Diagnostics(Connected):
@@ -252,6 +294,16 @@ class Diagnostics(Connected):
         for forbidden in ("TBC:CONFiguration=", "SECRets", "SYSTem:SERial", "SYSTem:PRODuct"):
             with self.assertRaises(AssertionError):
                 c.scpi.ask(forbidden, "x")
+        # the credential / Wi-Fi read surface the pinned allow-list now closes (query forms the old test missed)
+        for blocked in ("SYSTem:WIrelessFIdelity:PASSword?", "SYSTem:SETTing:WIFIPASSword?", "SYSTem:SERial?"):
+            with self.assertRaises(AssertionError):
+                c.scpi.ask(blocked)
+
+    def test_health_flags_a_bad_controller_rail(self):
+        self.block.ctrl_rail_bad = "10.5"       # the controller's 12 V rail sags
+        h = simpliamp.evaluate(self.open(want="Administrator").diagnostics())
+        self.assertFalse(h["ok"])
+        self.assertTrue(any("12V" in c for c in h["concerns"]), h["concerns"])
 
 
 class Maintenance(quick.Case):
@@ -277,7 +329,7 @@ class Maintenance(quick.Case):
     async def test_selftest_act_and_history(self):
         r = await simpliamp.SIMPLIAMP.act(self.m, {"token": SECRET.decode()}, "selftest")
         self.assertTrue(r.ok, r.lines)
-        self.assertIn("passed", r.lines[0].lower())
+        self.assertIn("no fault", r.lines[0].lower())
         self.assertEqual(len(health.history(self.m.id)), 1)
         self.assertEqual(health.last(self.m.id, "selftest")["kind"], "selftest")
 
@@ -286,6 +338,12 @@ class Maintenance(quick.Case):
         live = simpliamp.PANEL.live(self.m)
         self.assertTrue(any(w == "healthy" for w, _ in live.chips))
         self.assertTrue(any(f["title"] == "Maintenance" for f in live.facts))
+
+    async def test_diagnostics_reads_at_observer_level(self):
+        self.block.grants = "Observer"          # diagnostics are pure reads; Observer must be enough
+        r = await simpliamp.SIMPLIAMP.act(self.m, {"token": SECRET.decode()}, "diagnose")
+        self.assertTrue(r.ok, r.lines)
+        self.assertIn("healthy", r.lines[0].lower())
 
 
 class Shorthand(unittest.TestCase):
@@ -302,8 +360,21 @@ class Shorthand(unittest.TestCase):
 
     def test_a_name_is_made_safe(self):
         self.assertEqual(simpliamp._name("colony PCR / 3"), "colony_PCR_3")
+        self.assertEqual(simpliamp._name("-RunMode"), "RunMode")   # a leading '-' (a flag to the machine) is dropped
+        self.assertEqual(simpliamp._name("a..b"), "a_b")           # a bare '..' is collapsed
         with self.assertRaises(ValueError):
             simpliamp._name("///")
+
+    def test_a_finite_step_always_emits_an_explicit_hold(self):
+        body = Protocol("P", (Stage((Step(95, 0),)),)).body()
+        self.assertIn("HOLD 0", body)                 # a 0-second step is an explicit touch-and-go
+        self.assertNotIn("    HOLD\n", body)          # never a bare HOLD for a finite step (that would soak forever)
+        inf_body = Protocol("P", (Stage((Step(95, float("inf")),)),)).body()
+        self.assertIn("    HOLD\n", inf_body)         # only an infinite soak is a bare HOLD
+
+    def test_conflicting_cycle_counts_in_one_stage_are_refused(self):
+        with self.assertRaises(ValueError):
+            simpliamp._compile("95x30/15s, 60x10/30s", 105)   # two different counts in one stage
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from .. import config
 
 MOST = 500                    # snapshots kept per machine
 _LONG_DIGITS = re.compile(r"\d{10,}")
+_MASK = "[serial]"            # what a long serial-like run becomes: nothing of it is kept
 
 
 def _file(mid: str) -> Path:
@@ -25,9 +26,13 @@ def _file(mid: str) -> Path:
 
 
 def _redact(value):
-    """Mask any run of 10+ digits (an instrument serial) wherever it sits, through nested dicts/lists."""
+    """Mask any run of 10+ digits (an instrument serial) wherever it sits, through nested dicts/lists. The whole run is
+    replaced -- no digits kept -- because the serial is part of the key that lets Puck in. Shorter runs (a board's part
+    serial) are left: they are what maintenance is about, and they are not a credential. The serial is only known to
+    appear as one contiguous run (in the hostname and OS build string); one split across fields, or stored as a number
+    rather than text, would not be caught."""
     if isinstance(value, str):
-        return _LONG_DIGITS.sub(lambda m: m.group()[:2] + "…" + m.group()[-2:], value)
+        return _LONG_DIGITS.sub(_MASK, value)
     if isinstance(value, dict):
         return {k: _redact(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -36,16 +41,19 @@ def _redact(value):
 
 
 def record(mid: str, kind: str, data: dict, note: str = "") -> dict:
-    """Append one snapshot (kind: 'diagnostics' | 'selftest' | 'note') and keep only the most recent MOST."""
+    """Append one snapshot (kind: 'diagnostics' | 'selftest' | 'note') and keep only the most recent MOST. The trim
+    rewrites through a temporary file and an atomic rename, so a crash mid-write can't truncate the history."""
     p = _file(mid)
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    rec = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "note": note[:300], "data": _redact(data)}
+    rec = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "note": _redact(note[:300]), "data": _redact(data)}
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
         if len(lines) > MOST:
-            p.write_text("\n".join(lines[-MOST:]) + "\n", encoding="utf-8")
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text("\n".join(lines[-MOST:]) + "\n", encoding="utf-8")
+            tmp.replace(p)
     except OSError:
         pass
     return rec
