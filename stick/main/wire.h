@@ -13,4 +13,6 @@ bool wire_say(char out[CABLE_SAID]);                       // for Puck: the insi
 bool wire_find(const char *to, char at[16], char why[CABLE_WHY], bool *gone);
 bool wire_bind(int fd);
 
+void wire_remember(void);        // what the cable leads to, for the next start. It writes in the flash, and all else waits for
+                                 // that: from a task that has nothing timed going on on the USB (link.c's worker)
 void wire_names(void);           // before Puck is looked for by name: that is asked on the Wi-Fi, whatever is on the cable

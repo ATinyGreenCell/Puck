@@ -17,7 +17,7 @@ Of the firmware, these know nothing about any particular machine, and need no ch
 | `main/wire.c`, `main/cable.c` | the Ethernet socket: what its cable leads to, and an address for a machine that has none |
 | `main/net.c` | TCP connections to the machine there, as Puck asks, each with its "last word" if Puck goes |
 | `main/update.c` | a new program over Wi-Fi, on trial, with the one before it kept to fall back to |
-| `main/config.c` | its name, its key, the Wi-Fi, which USB devices it serves, and whether it uses its Ethernet |
+| `main/config.c` | its name, its key, the Wi-Fi, what Puck's machine is called, which USB devices it serves, and whether it uses its Ethernet |
 | `main/wifi.c`, `main/restart.c`, `main/main.c` | the radio, why it last restarted, the tasks |
 
 And on Puck's side: `machines/sticks.py` (the hub, and the transports `StickUsb` and `StickWire`),
@@ -30,13 +30,14 @@ example for USB, `machines/skeleton.py` for TCP.
 
 So a new machine that speaks raw USB bulk transfers, or TCP, already needs only:
 
-1. a board: `tools/puck-stick setup NAME` writes its name, its key and the Wi-Fi over the cable, and
+1. a board: `tools/puck-stick new NAME` writes its program, its name, its key and the Wi-Fi over the cable, and
    `tools/puck-stick allow NAME VID:PID`, or `tools/puck-stick ethernet NAME on`, tells it what to serve (both can be
-   changed later, over Wi-Fi);
+   changed later, over Wi-Fi). Another type of board with an ESP32-P4 is one small file more, `boards/TYPE` (README.md);
 2. a driver module in `machines/`, with its name in `kinds.DRIVERS`;
 3. `tools/puck machines add ID --kind KIND --called NAME --address stick:NAME`.
 
-Updates already go to any number of sticks by name, each on trial, each with its own fallback.
+Updates go to all of them at once (`tools/puck-stick update --all`): Puck keeps a program for each type of board and gives
+each stick its own by itself, on trial, with its own fallback, whenever that stick is there and nobody needs its machine.
 
 ## What is still NanoDrop-shaped, and how it should be written instead
 

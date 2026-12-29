@@ -18,7 +18,7 @@ from functools import lru_cache
 
 log = logging.getLogger(__name__)
 
-DRIVERS = ("instruments", "nanodrop", "computers")   # the modules here that drive machines
+DRIVERS = ("instruments", "nanodrop", "simpliamp", "computers")   # the modules here that drive machines
 
 # "The second sample" (the group (?P<nth>...) in a form: machines._sample).
 NTH = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth")

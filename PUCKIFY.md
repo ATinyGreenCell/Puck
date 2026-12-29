@@ -118,7 +118,7 @@ What every driver owes its machine:
 - **What it switches on, it switches off**, in a `finally`: whether it went well, failed, or was stopped. And `last`, in
   `wire.connect` ("lost", in a USB open), is what the *stick* sends if Puck itself goes away in the middle.
 - **Unless it has to go on without Puck.** A PCR is not stopped because a Wi-Fi hiccuped. Then `last` stays empty, the act
-  only starts it, and how it goes is asked anew each time.
+  only starts it, and how it goes is asked anew each time. [More on that below](#a-run-of-hours).
 - **What nobody can know is said as that** (`Reading.unsure`). A connection that dropped after "start" was sent is neither
   a yes nor a no, and nothing is sent twice on a guess. But one it never got, or one it refused, is a plain no: refused,
   lost and never reached are three different things to somebody who stands beside it.
@@ -131,6 +131,25 @@ What every driver owes its machine:
 - **What is wrong is said so that somebody can do something about it**: "the arm is up", not "error 7".
 - **Not in the log:** a sample's name, a serial number, a password.
 - **Numbers keep their doubt.** If the machine can't tell, or it is out of its range, the reading says so.
+
+### A run of hours
+
+A cycler's, say. The power can go at any moment of it: the stick's, Puck's, the router's, the machine's own.
+
+- **The run lives in the machine.** Puck hands it over whole, protocol and all, and starts it with one word. Nothing that
+  Puck would have to send in the middle of it is part of it.
+- **What was handed over is read back** before it is started. Half a protocol runs, too.
+- **Each start has a name of its own**, and before it is said again, after no answer came, the machine is asked what it is
+  running. The order may have got there, and only its answer been lost: a second start would spoil the plate.
+- **After any gap nothing is taken for granted.** Puck keeps on its disk what it started, when, and how long that takes; how
+  it stands now is the machine's to say, and one that had no power itself may say something else than Puck expects.
+- **`status()` says `busy=True` for as long as a run is on**, also when the driver has lost sight of one that isn't over by
+  the clock. That is what keeps a new program for the stick waiting until the plate is out.
+- **Its connection is closed when nothing runs and nobody looks.** An open one keeps the stick busy for ever.
+- An order that has to arrive whole goes in one message (a stick passes on up to 12 KB in one): cut in two, the first half
+  could arrive alone.
+
+### If it moves
 
 **If anything on it moves by itself, it belongs on the red button too** (Freeze, Resume, Kill: `machines/freeze.py`). What
 Puck itself is in the middle of there is stopped with every freeze already, by `job.go_on()`. A machine that works off a job
@@ -240,40 +259,61 @@ With somebody beside it, in this order, and no further when one of them isn't as
 
 ## The SimpliAmp's sheet
 
-What is known on 2026-12-23 without having asked one. **T**: Thermo says so. **P**: from PyLabRobot, whose driver was
+What is known on 2026-12-28 without having asked one. **T**: Thermo says so. **P**: from PyLabRobot, whose driver was
 written on a ProFlex and an ATC, relatives of the SimpliAmp; that a SimpliAmp speaks the same is likely, and not known.
+**Q**: from qslib, for Thermo's QuantStudio qPCR machines. They speak the same language, word for word where both are known.
 
 | | |
 |---|---|
 | Machine | Applied Biosystems SimpliAmp Thermal Cycler, 96 × 0.2 mL, three heat zones, 0 to 100 °C (T) |
 | Way in | An Ethernet socket, or Thermo's USB Wi-Fi module (T). Text commands over TCP: port 7000 plain, 7443 with TLS 1.0 (P) |
-| Known from | Thermo's Fleet Control and InstrumentConnect guides (T); PyLabRobot, MIT (P) |
+| Known from | Thermo's Fleet Control and InstrumentConnect guides (T); PyLabRobot, MIT (P); qslib, EUPL (Q: read for what the machines say, and nothing copied) |
+| How it speaks | Lines that end in a line feed. It greets: `READy -session=… -product=… -version=… -build=…` (Q). A question may have a number in front, and its answer has the same one: `7 TBC:BID?`, `OK 7 …` (Q); without one it repeats the question (P). `ERRor 7 [InsufficientAccess] …` is a no, `NEXT 7` a "wait for it", `MESSage …` comes unasked (Q) |
 | To be set on its screen | Settings > Instrument settings > Network connection > Wired/wireless, which also shows its address; and Settings > Instrument settings > Multi-instrument: **Visible**, or it doesn't let itself be controlled (T) |
-| Getting in | A challenge, answered with an HMAC of a secret that is the maker's own (P). The secret isn't written down here nor in Puck's code: whoever enrols one gives it (`secret`), and it is kept with the other machines' keys |
-| Is it the right one | `TBC:BID?` says which block it has. The numbers of the ProFlex's and the ATC's are known, the SimpliAmp's isn't |
+| Getting in | There are levels: Guest, Observer, which may look at everything, and Controller (Q); `ACC?` says which one a connection has. A QuantStudio can be set to let anybody look (Q). Else a challenge, answered with an HMAC of a secret that is the maker's own (P). The secret isn't written down here nor in Puck's code: whoever enrols one gives it (`secret`), and it is kept with the other machines' keys |
+| Is it the right one | The greeting's `-product`. `TBC:BID?` says which block it has: the numbers of the ProFlex's and the ATC's are known, the SimpliAmp's isn't |
 | Reads | what runs, how far it is, time gone and time left, the temperatures of block, sample and lid, the last error, whether a block is in it (P) |
 | Acts | make a run, write its protocol, start it, stop it, go on from a pause, hold a block or lid temperature, its buzzer (P) |
 | **Never left on** | the block and the lid, when they were switched on by themselves, outside a run |
 | **Never sent** | anything that isn't in the two lines above; nothing that writes its settings, calibration or files, except the protocol of the run being started |
 | **Wears out** | the Peltier elements, by cycling: no act heats or cools it to try something |
-| **If Puck goes away** | a run goes on (it even does after a power cut, by itself (T)). `last` stays empty, and Puck asks how it is when it is back |
+| **If Puck goes away** | a run goes on: [a run of hours](#a-run-of-hours). `last` stays empty, and Puck asks how it is when it is back |
+| **Never held** | the level Controller, for longer than one act takes. On a QuantStudio a connection that hangs, as after a power cut at the other end, is there until the machine is restarted, and while it is a Controller, Thermo's own software starts no runs (Q). To look, Observer is enough |
+| **If its own power goes** | "Auto restart (after power outages)" is all that its specification says (T). Whether the run goes on where it was isn't known yet: tried with an empty run and water, and until then Puck says that it doesn't know |
 | **Made to stand** | not known yet: whether anything on it moves by motor, its lid for one, and whether a run can be paused from outside. Its relatives go on from a pause (P) |
 | By hand | the plate and the lid: a run is started only after "Is the plate in, and the lid closed?" |
 | A right answer | a run of known length, beside a clock, and its log; the block with a thermometer in a well |
 | Out loud | "how's the PCR?", "how long left on the cycler?", "is it holding?" first. Stopping a run can't be taken back, so it is on the tab, asked twice. Starting a protocol last, from the tab, by its name |
 
-**Not known yet, and the first steps, which only look:**
+**It is driven now** (`machines/simpliamp.py`, since 1.42.0): the facts above were confirmed on a real SimpliAmp. It answers
+only on 7443 (TLS); login is the HMAC-MD5 challenge, the secret kept with the other machines' keys; reads take Observer, an
+act Controller, and the connection is opened for one thing and closed. A run goes on without Puck. `RunProtocol`/`CONTinue`
+reply `NEXT` when a run starts and `OK` only when it ends; `OPeration?` is the idle/running word and lags a few seconds. The
+block reports three zone temperatures. Diagnostics (every board's firmware/serial/lifespan, rails, TEC, faults, sensors) and
+the non-heating self-tests are read through it and kept as a maintenance record (`machines/health.py`). Authoring `.method`
+protocol files (so they show on the touchscreen) is still to come.
 
-1. Its cable into a stick: `tools/puck-stick ethernet bench on`, then switch the cycler off and on, then
-   `tools/puck-stick net`. Or into the router, and read its address off its screen.
-2. `tools/puck machines knock stick:bench 7000 7443` (or its address). Does 7000 answer, or only 7443? If it is only that,
+**How these were first found (which only looked):**
+
+1. Its cable into the stick that is there for it, `pcr` (`tools/puck-stick new pcr --ethernet on`), then switch the cycler
+   off and on, with nothing running, then `tools/puck-stick net`. Or into the router, and read its address off its screen.
+2. `tools/puck machines knock stick:pcr 7000 7443` (or its address). Does 7000 answer, or only 7443? If it is only that,
    the encrypted connection above comes first.
-3. The greeting, and what it makes of `--ask "TBC:BID?"` before anybody has logged in. The login is worked out from the
-   greeting, so from there on it is the driver's own first lines: the login, which block, what runs. If that is all as on
-   a ProFlex, the rest most likely is too.
+3. What it says to somebody who hasn't logged in, eight questions at a time. If it lets anybody look, no secret is needed
+   for that at all:
+
+       tools/puck machines knock stick:pcr 7000 --ask "1 ACC?" --ask "2 TBC:BID?" --ask "TBC:BID?" --ask "3 TBC1:RUNTitle?" \
+           --ask "4 TBC1:RUNProgress?" --ask "5 TBC1:TBC:BlockTemperatures?" --ask "6 HELP?"
+
+   If it doesn't, the login is next, and that is worked out from a challenge, so it takes the driver's own first lines.
 4. The answers of those go into a pretend cycler, and the driver is written against that.
+5. With nothing running: the stick's plug pulled while Puck is connected to it, and in again. Does the cycler take a new
+   connection at once, or only when it has given up on the old one?
 
 Sources: Thermo's
 [Fleet Control quick reference](https://documents.thermofisher.com/TFS-Assets/LSG/manuals/100077923_ThermalCyclerFleetSftwre_QR.pdf),
-[InstrumentConnect](https://assets.thermofisher.com/TFS-Assets/LSG/manuals/remote_connectivity_with_InstrumentConnect_PI.pdf);
-[PyLabRobot](https://github.com/PyLabRobot/pylabrobot)'s `thermo_fisher_thermocycler.py`.
+[InstrumentConnect](https://assets.thermofisher.com/TFS-Assets/LSG/manuals/remote_connectivity_with_InstrumentConnect_PI.pdf),
+[Connectivity](https://documents.thermofisher.com/TFS-Assets/LSG/manuals/MAN0018431_Connectivity_QR.pdf), and the
+[specification](https://www.htds.fr/wp-content/uploads/2023/03/simpliamp-thermal-cycler-spec-sheet.pdf);
+[PyLabRobot](https://github.com/PyLabRobot/pylabrobot)'s `thermo_fisher_thermocycler.py`;
+[qslib](https://github.com/cgevans/qslib)'s documentation and `qslib-core/src/parser.rs`.

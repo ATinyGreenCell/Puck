@@ -28,7 +28,9 @@ esp_err_t nvs_commit(nvs_handle_t h) { return ESP_OK; }
 
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *n)
 {
-    static const char *const SET[][2] = {{"host", "127.0.0.1"}, {"ssid", "home"}, {"psk", "not a secret"}};
+    // (STICK_PUCK: where it was told that Puck is)
+    const char *const SET[][2] = {{"host", getenv("STICK_PUCK") ? getenv("STICK_PUCK") : "127.0.0.1"}, {"ssid", "home"},
+                                  {"psk", "not a secret"}};
     char text[256];
     const char *v = changed(key, text, "r") ? text : !strcmp(key, "name") ? getenv("STICK_NAME")
                     : !strcmp(key, "allow") ? getenv("STICK_ALLOW") : !strcmp(key, "ethernet") ? getenv("STICK_ETHERNET") : NULL;

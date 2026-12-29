@@ -2,6 +2,7 @@
 the tests, approved only on the watch's screen with its key's signature, shipped with the old files kept, undone in one
 step, put back by the guard when Puck can't start with one, and taken into the repository by the pull tool."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -18,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from puck_server import commands, fixes
-from puck_server.fixes import _night, guard
+from puck_server.fixes import _night, guard, live
 
 import quick
 
@@ -552,19 +553,25 @@ class OnTheWatch(Folder, quick.Case):
         return [o for _, k, o in s.ws.sent if k == "json" and o.get("type") == kind]
 
     async def decide(self, s, fix_id, decision, key=KEY, nonce=None):
+        from puck_server import session
         await s._fixes_to_watch()
         shown = self.sent(s, "fixes")
         nonce = nonce if nonce is not None else (shown[-1]["nonce"] if shown else "")
         proof = hmac.new(bytes.fromhex(key), f"fix:{nonce}\n{WATCH}\n{fix_id}\n{decision}".encode(),
                          hashlib.sha256).hexdigest()
         await s._fix_from_watch({"type": "fix", "id": fix_id, "decision": decision, "nonce": nonce, "proof": proof})
+        if session._PUTTING_IN:
+            await asyncio.wait(session._PUTTING_IN, timeout=30)
         return self.sent(s, "fix")[-1]
 
     async def test_signed_with_the_watchs_key_its_approve_ships_the_fix(self):
+        """(Without a restart where it can be: test_fixes_live. This is no Puck that could be tried in a copy.)"""
         fix = self.drafted()
         s = self.session()
-        answer = await self.decide(s, fix.id, "approve")
-        self.assertEqual(answer["state"], "shipping")
+        with mock.patch.object(live, "_tried", side_effect=OSError(28, "no room for a copy")), self.assertLogs("puck_server.fixes.live"):
+            answer = await self.decide(s, fix.id, "approve")
+        self.assertEqual((answer["state"], answer["said"]),
+                         ("shipping", "That fix is in my files, but I have to restart to use it. I'm back in about 30 seconds."))
         self.assertEqual((self.live(), self.restarts), (b"WORDS = ['timer', 'where']\n", [1]))
 
     async def test_a_device_id_alone_a_wrong_key_or_a_used_nonce_ships_nothing(self):
@@ -616,7 +623,7 @@ class OnTheWatch(Folder, quick.Case):
         lines = [l async for l in s._fixes(commands.Command("fix_approve"))]
         self.assertIn("never by voice", lines[0])
         lines = [l async for l in s._fixes(commands.Command("fix_list"))]
-        self.assertIn("Where are you running", lines[0])
+        self.assertIn("Where are you running", " ".join(lines))
         fixes.ship(fix.id, self.root)
         with next_run():
             fixes.confirm_started()
@@ -625,8 +632,9 @@ class OnTheWatch(Folder, quick.Case):
         lines = [l async for l in s._fixes(commands.Command("fix_undo"))]
         self.assertIn("Say yes", lines[0])
         self.assertEqual((self.live(), self.restarts), (b"WORDS = ['timer', 'where']\n", []))
-        lines = [l async for l in s._fixes(s._meant[0])]   # (the yes)
-        self.assertIn("Taking that fix out", lines[0])
+        with mock.patch.object(live, "_tried", side_effect=OSError(28, "no room for a copy")), self.assertLogs("puck_server.fixes.live"):
+            lines = [l async for l in s._fixes(s._meant[0])]   # (the yes)
+        self.assertEqual(lines, ["Taking that fix out again. I have to restart for it: I'm back in about 30 seconds."])
         self.assertEqual((self.live(), self.restarts), (b"WORDS = ['timer']\n", [1]))
 
     async def test_a_drafted_skill_is_turned_on_only_from_your_own_device(self):

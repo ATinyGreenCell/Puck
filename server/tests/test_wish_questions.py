@@ -239,7 +239,7 @@ class InAConversation(FastTalk):
 
     async def test_a_fix_comes_before_it(self):
         asked()
-        fix = types.SimpleNamespace(id="x", heard="Torch away.", does="turn the light off", checks={"said": "all my tests pass with it"})
+        fix = types.SimpleNamespace(id="x", heard="Torch away.", like="", does="turn the light off", checks={"said": "all my tests pass with it"})
         with mock.patch.object(fixes, "ready", lambda *a: [fix]), mock.patch.object(fixes, "mark_told"), \
                 mock.patch.object(session.Session, "_fixes_to_watch", mock.AsyncMock()):
             said = await self.say("What's waiting for me?")

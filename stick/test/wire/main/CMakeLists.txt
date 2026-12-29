@@ -12,5 +12,7 @@ idf_component_register(
     PRIV_REQUIRES esp_timer esp_event esp_netif lwip mbedtls freertos log esp_system)
 # ESP-IDF has no Ethernet for this computer, and so leaves the board's chip out of its headers
 target_compile_options(${COMPONENT_LIB} PRIVATE "SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/fake/board_chip.h")
+target_compile_definitions(${COMPONENT_LIB} PRIVATE REST_S=8 AGAIN_S=4 AFTER_S=1 AHEAD_S=6
+    CONFIG_STICK_PHY_ADDRESS=1 CONFIG_STICK_PHY_RESET=51)
 # (so little of mbedTLS is used that the linker is past this by the time it is needed)
 target_link_options(${COMPONENT_LIB} INTERFACE "SHELL:-u esp_mbedtls_mem_calloc")

@@ -58,6 +58,8 @@ typedef struct {
 bool usb_dev_lamp(usb_lamp_t *now);        // false: there has been nothing to say of one yet
 void usb_dev_nobody_uses_it(void);         // Puck went away: its lamp and its arm are seen to now
 void usb_dev_hold(void);                   // the stick is about to restart: whatever is lit goes out first
+void usb_dev_wait(void);                   // and here it does so by itself, so whatever is going on there goes first: until nobody
+                                           // has used it for a minute. From then on nothing is begun on it any more
 
 // For Puck's log: how a device left, and what was done with a lamp. The oldest one not told yet, false for none; it is
 // kept until usb_dev_noted().

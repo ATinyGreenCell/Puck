@@ -38,6 +38,7 @@ from . import (abilities, audio_archive, bodies, commands, cultures, dictation, 
                papers, power, protocols, recipes, roomnoise, routines, todo, trace, training, voiceprint, wakecheck,
                weather, wishes)
 from . import fixes as fixes_mod
+from .fixes import live as fixes_live
 from . import lookup as lookup_mod
 from . import machines as machines_mod
 from . import meant as meant_mod
@@ -265,13 +266,19 @@ UPDATES_MOST_TOKENS = 160
 SUMMARY_SENTENCES, EXPLAINED_SENTENCES = 2, 3
 _RELEASE_SUMMARIES: dict[str, list[str]] = {}   # each release in a sentence or two, made once while Puck runs
 _SHOWN_IN: set[str] = set()   # fixes said on a watch's screen to be in, this run (session._fixes_in_to_watch)
+_GOING_IN: set[str] = set()   # those you have said yes to, until they are in (Session._put_fix_in)
+_PUTTING_IN: set[asyncio.Task] = set()   # (held: a connection that goes takes its own tasks along, and never these)
 # After "Did you mean the flashlight?", a yes carries that out (meant.py). The session itself closes
 # after 20 s of silence, so this only has to outlast one answer.
 MEANT_OFFER_S = 30.0
 MOST_FIXES_SHOWN = 5      # fixes sent to the watch's screen at once
 MENTION_AFTER_S = 1.2     # after the first reply, before saying what is waiting (if nothing else has started)
-FIX_SHIPPING = "Putting the fix in: back in a few seconds."
-RESTART_SAID_S = 10.0     # ...and this long before Puck restarts, with a word on the other fixes behind it (fixes.said_beside)
+NEWS_BEGUN_S = 2.0        # what it mentions counts as told once it has gone on for this long (Session._heard_of)
+NEWS_WAITS_S = 15.0       # ...and what comes of a yes to a fix is said within this long, or in another conversation
+FIX_GOING_IN = "Putting it in."   # (on the screen: two or three seconds later it is in, and said to be)
+FIX_RESTART = "That fix is in my files, but I have to restart to use it. I'm back {back_in}."
+FIX_HERE = "Approve or decline {it} on this watch's screen."
+FIX_THERE = "Approve or decline {it} on your watch's screen: open Puck there."
 FIX_VIEW_S = 180.0        # the session held open while a fix's face is up on the watch
 AGAIN_AFTER_S = 2.0       # at most one list sent again this often, for answers to an out-of-date one
 FIX_DECLINED = "Set aside: I won't draft that one again."
@@ -848,6 +855,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self._alerted_at = float("-inf")   # ...and when the last one was (_to_an_alert)
         self._quiet_turn = False # the reply just done was done without a word (Quietly): no mention after it
         self._fix_nonce: str | None = None   # for the watch's signature on its yes or no (_fix_proof_ok): each once
+        self._fixes_shown: list[fixes_mod.Fix] = []   # ...and what is on its screen
         self._said_refused = False   # a refused yes or no, logged once a connection
         self._fix_view_until = 0.0   # the watch shows a fix's face: the session stays open meanwhile (FIX_VIEW_S)
         self._sent_again_at = 0.0    # the last list sent again for an out-of-date answer (AGAIN_AFTER_S)
@@ -1484,11 +1492,12 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         except Exception:  # noqa: BLE001 -- the fixes in trouble are no reason for the connection to be
             log.exception("couldn't read the fixes waiting")
             return
+        waiting = [f for f in waiting if f.id not in _GOING_IN]
         if open_it and waiting:
             self._fix_view_until = time.monotonic() + FIX_VIEW_S
-        self._fix_nonce = secrets.token_hex(16)
+        self._fix_nonce, self._fixes_shown = secrets.token_hex(16), waiting[:MOST_FIXES_SHOWN]
         await self.send_json({"type": "fixes", "nonce": self._fix_nonce, **({"open": True} if open_it and waiting else {}),
-                              "fixes": [f.for_watch() for f in waiting[:MOST_FIXES_SHOWN]]})
+                              "fixes": [f.for_watch() for f in self._fixes_shown]})
         log.info("%d fixes waiting, sent to the watch%s", len(waiting), " to open" if open_it and waiting else "")
 
     async def _fixes_in_to_watch(self) -> None:
@@ -1541,52 +1550,99 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                                   "said": "That list was out of date: here it is again."})
             await self._fixes_to_watch()
             return
+        elif decision == "approve":
+            await self._others_are_seen()
+            if fix_id not in _GOING_IN:
+                log.info("fix %s approved on the watch", fix_id)
+                _GOING_IN.add(fix_id)
+                task = asyncio.create_task(self._put_fix_in(fix_id))
+                _PUTTING_IN.add(task)
+                task.add_done_callback(_PUTTING_IN.discard)
+            return
         else:
-            beside = ""
+            await self._others_are_seen()
             try:
-                if decision == "approve":   # (counted before it is in: they don't fit after)
-                    beside = fixes_mod.said_beside(sum(f.id != fix_id for f in await asyncio.to_thread(fixes_mod.ready)))
-                why = await asyncio.to_thread(fixes_mod.ship if decision == "approve" else
-                                              (lambda i: fixes_mod.decline(i, "declined on the watch")), fix_id)
+                why = await asyncio.to_thread(fixes_mod.decline, fix_id, "declined on the watch")
             except Exception:  # noqa: BLE001 -- said, and Puck goes on as it was
-                log.exception("couldn't %s fix %s", decision, fix_id)
+                log.exception("couldn't decline fix %s", fix_id)
                 why = "Something went wrong with that fix, so I left my code as it was."
-            if not why and decision == "approve":
-                # (first: whatever happens to this connection now, Puck restarts with it)
-                fixes_mod.restart_soon(RESTART_SAID_S if beside else fixes_mod.RESTART_AFTER_S)
-                log.info("fix %s approved on the watch: restarting to take it in", fix_id)
-                try:
-                    await self.send_json({"type": "fix", "id": fix_id, "state": "shipping", "said": FIX_SHIPPING})
-                except Exception:  # noqa: BLE001 -- the watch's channel may be going: the restart isn't
-                    pass
-                if not self.busy:
-                    self.start(self._speak_up([line for line in (FIX_SHIPPING, beside) if line]))
-                return
             if not why:
                 await self.send_json({"type": "fix", "id": fix_id, "state": "declined", "said": FIX_DECLINED})
                 await self._fixes_to_watch()
                 return
         await self.send_json({"type": "fix", "id": fix_id, "state": "refused", "said": why})
-        if not self.busy and why and decision == "approve" and self._may_decide_fixes():
-            self.start(self._speak_up([why]))
         await self._fixes_to_watch()
+
+    async def _others_are_seen(self) -> None:
+        """Whoever decides one has the others of that list before them: they are no news any more."""
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(fixes_mod.mark_told, self._fixes_shown)
+
+    async def _put_fix_in(self, fix_id: str) -> None:
+        """A yes, carried out (fixes/live.py), whatever becomes of this connection meanwhile: in two or three seconds the fix is
+        in and said to be, and Puck was there all the time. The others stay on the screen, and can be decided at once. Each yes
+        had cost ten seconds of talk and twenty-seven without Puck (2026-12-28). Now and then one still takes a restart."""
+        async def show(state: str, said: str) -> bool:
+            with contextlib.suppress(Exception):   # (the connection may have gone: the fix goes in all the same)
+                await self.send_json({"type": "fix", "id": fix_id, "state": state, "said": said})
+                await self._fixes_to_watch()
+                return not self.closed
+            return False
+        try:
+            await show("shipping", FIX_GOING_IN)
+            try:
+                came = await asyncio.to_thread(fixes_live.put_in, fix_id)
+            except Exception:  # noqa: BLE001 -- said, and Puck goes on as it was
+                log.exception("couldn't put fix %s in", fix_id)
+                came = fixes_live.Came("Something went wrong with that fix, so I left my code as it was.")
+        finally:
+            _GOING_IN.discard(fix_id)
+        if came.restart:   # (first: whatever happens to this connection now, Puck restarts with it)
+            fixes_mod.restart_soon()
+            log.info("fix %s takes a restart", fix_id)
+            said = FIX_RESTART.format(back_in=fixes_mod.back_in())
+            await show("shipping", said)
+            if not self.busy and not self.closed:
+                self.start(self._speak_up([said]))
+            return
+        fix = await asyncio.to_thread(fixes_mod.get, fix_id)
+        said = came.why or (fixes_mod.said_in(fix, now=True) if fix is not None else "Done.")
+        if await show("refused" if came.why else "in", said) and not came.why:
+            _SHOWN_IN.add(fix_id)   # (else it is shown when they are back)
+        if await self._say_when_free([said]) and fix is not None and not came.why:
+            await asyncio.to_thread(fixes_mod.mark_done_told, [fix])   # (else it is news in the next conversation)
+
+    async def _say_when_free(self, lines: list[str]) -> bool:
+        """Said by itself, as soon as nothing else is going on. Whether it was said to its end, with them there."""
+        until, said = time.monotonic() + NEWS_WAITS_S, []
+        while self._no_time_for_news():
+            if self.closed or time.monotonic() >= until:
+                return False
+            await asyncio.sleep(0.1)
+
+        async def tell() -> None:
+            await self._speak_up(lines)
+            said.append(True)
+        self.start(tell())   # (nothing awaited since the check: this one starts)
+        if self.task is not None:
+            await asyncio.wait({self.task})
+        return bool(said) and not self.closed
 
     async def _fixes(self, cmd: commands.Command) -> AsyncIterator[str]:
         if cmd.kind == "fix_list":
             waiting, later, drafts, wish = await asyncio.to_thread(
                 lambda: (fixes_mod.ready(), fixes_mod.not_ready(), fixes_mod.waiting_skills(), wishes.asks_about()))
+            waiting = [f for f in waiting if f.id not in _GOING_IN]
+            if cmd.text == "updates" and not waiting and not later and not drafts:   # ("Show me the updates.")
+                async for line in self.run_command(commands.Command("about_firmware", text="updates")):
+                    yield line
+                return
             if not waiting and not later and not drafts and wish is None:
                 yield "Nothing is waiting for you: no fixes to my code, and no skills drafted from your wishes."
                 return
-            for f in waiting[:3]:
-                yield (f"A fix to my own code: to understand \u201c{fixes_mod._short(f.heard)}\u201d as: {f.does}. "
-                       f"{f.checks.get('said', '').capitalize()}.")
-            if len(waiting) > 3:
-                yield f"And {len(waiting) - 3} more fixes."
+            for line in fixes_mod.said_list(waiting, FIX_HERE if self._may_decide_fixes() else FIX_THERE):
+                yield line
             if waiting:
-                yield ("It's on this watch's screen: tap Approve or Decline." if self._may_decide_fixes() and len(waiting) == 1
-                       else "They're on this watch's screen: tap Approve or Decline." if self._may_decide_fixes() else
-                       "Fixes to my code are approved on your watch's screen: open Puck there.")
                 await self._fixes_to_watch(open_it=True)
             if later:
                 yield fixes_mod.said_not_ready(later, beside=bool(waiting))
@@ -1611,15 +1667,18 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                     return
                 self._meant = (commands.Command("fix_undo", text="yes", label=last.id), time.monotonic(),
                                "undo the last fix")
-                yield (f"Take out the fix for \u201c{fixes_mod._short(last.heard)}\u201d again? I'll restart for it. "
-                       "Say yes.")
+                yield f"Take out the fix for \u201c{fixes_mod._short(last.heard)}\u201d again? Say yes."
                 return
-            why = await asyncio.to_thread(fixes_mod.undo, cmd.label)   # (the one that was named)
-            if why:
-                yield why
-                return
-            fixes_mod.restart_soon()
-            yield "Taking that fix out again. I'll be back in a few seconds."
+            came = await asyncio.to_thread(fixes_live.take_out, cmd.label)   # (the one that was named)
+            if came.why:
+                yield came.why
+            elif came.restart:
+                fixes_mod.restart_soon()
+                yield f"Taking that fix out again. I have to restart for it: I'm back {fixes_mod.back_in()}."
+            else:
+                yield "Done: that fix is out again."
+                if (gone := await asyncio.to_thread(fixes_mod.get, cmd.label)) is not None:
+                    await asyncio.to_thread(fixes_mod.mark_done_told, [gone])
         elif cmd.kind == "fix_approve":
             waiting, later = await asyncio.to_thread(lambda: (fixes_mod.ready(), fixes_mod.not_ready()))
             if not waiting:
@@ -1951,33 +2010,55 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             return
         if waiting or drafts:
             wished = [w for w in wished if not w.question]
-        lines = [x for x in (self._still_whispering(), fixes_mod.said_done(done), fixes_mod.said_stopped(stopped),
-                             fixes_mod.said_waiting(waiting), on_bugs, fixes_mod.said_skills(drafts), *wishes.said_untold(wished)) if x]
+        # (each with what is written down once they have heard of it)
+        news = [(line, told) for line, told in (
+            (self._still_whispering(), lambda: None),
+            (fixes_mod.said_done(done), lambda: fixes_mod.mark_done_told(done)),
+            (fixes_mod.said_stopped(stopped), lambda: fixes_mod.mark_stopped_told(stopped)),
+            (fixes_mod.said_waiting(waiting), lambda: fixes_mod.mark_told(waiting)),
+            (on_bugs, lambda: bugs.mark_told(looked_at)),
+            (fixes_mod.said_skills(drafts), lambda: fixes_mod.mark_skills_told(drafts)),
+            *((line, functools.partial(wishes.mark_told, [w])) for w, line in zip(wished, wishes.said_untold(wished)))) if line]
+        lines = [line for line, _ in news]
         if not lines:
             return
         if self._last_words > since or self._no_time_for_news():
             self._mentioned = False
             return
 
-        async def tell() -> None:   # told once it is said to the end: talked over, it had counted, and never came again
+        async def tell() -> None:   # told once they have heard of it: talked over at once, it had counted, and never came again
             if (asks := next((w for w in wished if w.question), None)) is not None:
                 self._ask_about(asks)
                 self._quick_follow_up = False   # (the microphone stays on for the answer)
-            await self._speak_up(lines)
+            before, heard = self.conversation.spoke_at, 0
+            try:
+                await self._speak_up(lines)
+                heard = len(lines)
+            except asyncio.CancelledError:
+                heard = min(self._heard_of(lines, before), len(lines) - (asks is not None))   # (a question, only to its end)
+                raise
+            finally:
+                if heard and not self.closed:   # (else it has gone, who knows since when: they may have had none of it)
+                    asyncio.get_running_loop().run_in_executor(None, lambda: [told() for _, told in news[:heard]])
             self._ask_about(asks)   # (from now)
-            if not self.closed:
-                await asyncio.to_thread(lambda: (fixes_mod.mark_done_told(done), fixes_mod.mark_stopped_told(stopped),
-                                                 fixes_mod.mark_told(waiting), fixes_mod.mark_skills_told(drafts),
-                                                 bugs.mark_told(looked_at), wishes.mark_told(wished)))
         self.start(tell())   # (nothing awaited since the check: this one starts)
         if waiting:
             await self._fixes_to_watch(open_it=True)
+
+    def _heard_of(self, lines: list[str], before: float) -> int:
+        """How many of these, which Puck was saying by itself when it was cut short, they have heard of: those before the one it was
+        at, and that one too once it had gone on for a moment. Each counted only when it was said to its end, and the last one,
+        about a wish, was said three times in a minute and a half (2026-12-28). before: when Puck had last spoken before them."""
+        if self.conversation.spoke_at == before:
+            return 0
+        at = next((n for n, line in enumerate(lines) if self.conversation.last_said in line), 0)
+        return at + (not lines[at].startswith(self.conversation.last_said) or time.monotonic() - self.conversation.spoke_at >= NEWS_BEGUN_S)
 
     def _no_time_for_news(self, alerts_too: bool = False) -> bool:
         """Is anything going on that the news would get in the way of: something said or being done, a question of
         Puck's that waits for its answer, an alert (but not that there was one, with alerts_too)? A "yes" to the news started the print Puck had just asked about, and
         "Yes, turn it on." went on the to-do list (an audit, 2026-12-22)."""
-        if self.closed or self.busy or self._dictation is not None or self.endpointer.in_speech or self._capturing() \
+        if self.closed or self.busy or fixes_mod.ending() or self._dictation is not None or self.endpointer.in_speech or self._capturing() \
                 or self._for_an_alert and not alerts_too or self._locked or self._alarm_session or self._just_asked() or self._question_open():
             return True
         now, offer = time.monotonic(), self._meant   # (and what else a yes may be to, OPEN_QUESTIONS has the rest)

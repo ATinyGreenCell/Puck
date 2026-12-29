@@ -41,6 +41,14 @@ bool wifi_up(void) { return true; }
 bool wifi_wait(int timeout_ms) { return true; }
 void wifi_start(const stick_config_t *c) {}
 void wifi_name(char out[]) { out[0] = '\0'; }
+bool wifi_find(const char *name, char ip[16])        // STICK_FOUND: who answers there, and where: "tiinyhost=127.0.0.1"
+{
+    const char *who = getenv("STICK_FOUND");
+    size_t n = strlen(name);
+    if (!who || strncmp(who, name, n) || who[n] != '=') return false;
+    snprintf(ip, 16, "%s", who + n + 1);
+    return true;
+}
 
 void app_main(void)
 {

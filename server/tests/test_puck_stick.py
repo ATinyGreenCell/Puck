@@ -16,7 +16,7 @@ from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "puck-stick"
 KEY, PASSWORD = "5a" * 32, 'pass "w,ord\\n #1'
-BOARD, NEW, THIRD = (f"60:55:f9:00:00:0{n}" for n in (1, 2, 3))
+BOARD, NEW, THIRD, FOURTH, FIFTH = (f"60:55:f9:00:00:0{n}" for n in range(1, 6))
 
 STANDINS = {
     "esptool": r"""#!/bin/bash
@@ -45,7 +45,9 @@ esac
     "idf.py": r"""#!/bin/bash
 echo "idf.py $*" >> "$CALLS"
 [ "$BREAKS" != "$(basename "$(dirname "$2")")" ] || { echo "main.c:1: error: no"; exit 2; }
-mkdir -p "$2"; echo "the program in $2" > "$2/puck_stick.bin"
+mkdir -p "$2"; asked="$*" board=p4-nano
+case "$asked" in *boards/*) board=${asked#*boards/}; board=${board%%[; ]*};; esac
+{ printf '%-287s\n' "the program in $2"; printf 'PkBd%-28s' "${LIES:-$board}" | tr ' ' '\0'; } > "$2/puck_stick.bin"
 """,
 }
 
@@ -53,9 +55,38 @@ mkdir -p "$2"; echo "the program in $2" > "$2/puck_stick.bin"
 PUCK = r"""#!/bin/bash
 echo "puck $*" >> "$CALLS"
 case "$2" in
-    sticks) cat "$SEEN/sticks.json";;
-    stick-update) echo "$3 gets: $(cat)" >> "$CALLS"; [ "$FAILS" != "$3" ] || exit "$HOW";;
+    sticks) [ ! -e "$SEEN/later.json" ] || ! grep -q write-flash "$CALLS" || mv "$SEEN/later.json" "$SEEN/sticks.json"
+            cat "$SEEN/sticks.json";;
+    stick-update) echo "$3 gets: $(head -1 | sed 's/ *$//')" >> "$CALLS"; [ "$FAILS" != "$3" ] || exit "$HOW";;
+    sticks-update) python3 -c 'import json, sys
+s = sys.stdin.buffer
+print(*("all gets: " + s.read(n).decode().splitlines()[0].strip() for n in json.loads(s.readline())["programs"]), sep="\n")
+assert not s.read()' >> "$CALLS" || exit 9
+                   exit "${HOW:-0}";;
 esac
+"""
+
+
+# (pyserial, as far as the tool uses it: a board that says what is wrong once it is started again)
+SERIAL = """import time
+
+
+class Serial:
+    def __init__(self, port, baudrate, timeout, exclusive):
+        self.rts, self.said = True, False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *how):
+        pass
+
+    def read(self, most):
+        if self.rts or self.said:
+            time.sleep(0.05)
+            return b""
+        self.said = True
+        return b"\\x1b[0;33mW (4711) wifi: not on the network (201)\\x1b[0m\\n"
 """
 
 
@@ -69,8 +100,9 @@ class PuckStick(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.at = Path(folder.name)
-        for d in ("puck/tools", "puck/stick", "puck/server/.venv/bin", "bin", "seen", "run", "config/sticks", "cache"):
+        for d in ("puck/tools", "puck/stick", "puck/server/.venv/bin", "bin", "lib", "seen", "run", "config/sticks", "cache"):
             (self.at / d).mkdir(parents=True)
+        (self.at / "lib" / "serial.py").write_text(SERIAL)
         shutil.copy(TOOL, self.at / "puck" / "tools")
         piece = self.at / "puck/tools/in-one-piece"
         piece.write_text('#!/bin/bash\n[ "$1 $2" = "-m 4000" ] || exit 2\n[ -z "$WAITS" ] || echo "in-one-piece: waits for memory" >&2\n'
@@ -83,8 +115,9 @@ class PuckStick(unittest.TestCase):
             self._program(self.at / "bin" / name, text)
         self._program(self.at / "puck/server/.venv/bin/python",
                       f'#!/bin/bash\necho "server-python $*" >> "$CALLS"\numask 077\n'
-                      '[ -z "$TAKEN" ] || [ "$5" = --replace ] || exit 3\n[ -z "$AWAY" ] || exit 255\n'
-                      f'k="$PUCK_CONFIG/sticks/$4.key"; [ -e "$k" ] || echo {"6b" * 32} > "$k"\n')
+                      '[ -z "$TAKEN" ] || [[ "$*" = *--replace* ]] || exit 3\n[ -z "$AWAY" ] || exit 255\n'
+                      'k="$PUCK_CONFIG/sticks/$4.key"; [[ "$*" != *--anew* ]] || rm -f "$k"\n'
+                      f'[ -e "$k" ] || echo {"6b" * 32} > "$k"\n')
         self._program(self.at / "puck/tools/puck", PUCK)
         (self.at / "config" / "box").write_text("BOX=someone@192.0.2.7\nBOX_SSH_PORT=22\n")
         self.key("bench", KEY)
@@ -115,7 +148,8 @@ class PuckStick(unittest.TestCase):
         return {"HOME": str(self.at), "PATH": f"{self.at}/bin:/usr/bin:/bin", "CALLS": str(self.calls),
                 "SEEN": str(self.at / "seen"), "PUCK_CONFIG": str(self.at / "config"), "STICK_PORT": "/dev/ttyNONE",
                 "XDG_RUNTIME_DIR": str(self.at / "run"), "XDG_CACHE_HOME": str(self.at / "cache"),
-                "SSID": "Home, sweet \"home\"", "PSK": PASSWORD, "PYTHONDONTWRITEBYTECODE": "1", **env}
+                "SSID": "Home, sweet \"home\"", "PSK": PASSWORD, "PYTHONDONTWRITEBYTECODE": "1", "STICK_COMES_S": "1",
+                "PYTHONPATH": str(self.at / "lib"), **env}
 
     def settings(self):
         with open(self.at / "seen" / "settings.csv", newline="", encoding="utf-8") as f:
@@ -127,8 +161,222 @@ class PuckStick(unittest.TestCase):
         self.assertEqual(self.settings(), {
             "stick": ("", ""), "name": ("string", "bench"), "key": ("hex2bin", KEY), "host": ("string", "192.0.2.7"),
             "port": ("u16", "8000"), "ssid": ("string", 'Home, sweet "home"'), "allow": ("string", "2457:1002"),
-            "psk": ("string", PASSWORD)})
+            "ethernet": ("string", "off"), "psk": ("string", PASSWORD)})
         self.assertIn("write-flash 0x9000", self.calls.read_text())
+        self.assertEqual(self.run_it("setup", "bench", "--wifi-here", "--ethernet", "192.168.0.1/24").returncode, 0)
+        self.assertEqual(self.settings()["ethernet"], ("string", "192.168.0.1/24"))
+
+    def test_a_new_board_becomes_a_stick_in_one_go(self):
+        """Its program and its settings were put on one after the other, and it started in between with only the one."""
+        self.there()
+        self.there("later", shelf=stick(boot="0badcafe"))
+        done = self.run_it("new", "shelf", "--wifi-here", "--ethernet", "on", "--yes", MAC=NEW, CHIP="v1.3")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = [c.split()[0] + " " + next(w for w in c.split() if w in ("chip-id", "build", "add", "generate", "sticks", "write-flash"))
+                 for c in self.calls.read_text().splitlines() if not c.startswith("nmcli")]
+        self.assertEqual(calls, ["esptool chip-id", "puck sticks", "idf.py build", "server-python add", "puck sticks",
+                                 "python generate", "esptool chip-id", "esptool write-flash", "puck sticks"])
+        self.assertRegex(self.calls.read_text(), r"write-flash --erase-all @flash_args 0x9000 \S+/nvs\.bin\n")
+        self.assertIn("sdkconfig.rev1", self.calls.read_text())
+        self.assertEqual((self.settings()["name"], self.settings()["ethernet"], self.settings()["key"]),
+                         (("string", "shelf"), ("string", "on"), ("hex2bin", "6b" * 32)))
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench", NEW: "shelf"})
+        self.assertIn("Puck has the shelf stick on the line", done.stdout)
+        self.assertEqual([p.name for p in self.boards.parent.iterdir() if p.suffix not in (".key", ".json")], [])
+
+    def test_a_new_one_asks_first_and_one_that_doesn_t_build_leaves_the_board_as_it_was(self):
+        done = self.run_it("new", "shelf", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, "doesn't say which sticks it has" in done.stderr), (1, True), done.stderr)
+        self.there()
+        done = self.run_it("new", "shelf", "--wifi-here", MAC=NEW)
+        self.assertEqual((done.returncode, "Whatever is on that board goes" in done.stderr), (1, True), done.stderr)
+        done = self.run_it("new", "shelf", "--wifi-here")              # (the bench stick's own board)
+        self.assertEqual((done.returncode, "That board is the bench stick" in done.stderr), (1, True), done.stderr)
+        done = self.run_it("new", "shelf", "--wifi-here", "--yes", MAC=NEW, BREAKS="rev3")
+        self.assertEqual((done.returncode, "didn't build" in done.stderr), (1, True), done.stderr)
+        for never in ("write-flash", "server-python"):
+            self.assertNotIn(never, self.calls.read_text())
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench"})
+
+    def test_the_same_again_is_the_same_stick(self):
+        """Puck knows the name from the first try, whose cable came out: the second would have taken it for another's."""
+        self.there()
+        done = self.run_it("new", "shelf", "--wifi-here", "--yes", MAC=NEW, REFUSES="1")
+        self.assertEqual((done.returncode, "the same again" in done.stderr), (1, True), done.stderr)
+        self.there(shelf=None)
+        self.there("later", shelf=stick(boot="0badcafe"))
+        self.calls.write_text("")
+        done = self.run_it("new", "shelf", "--wifi-here", MAC=NEW)     # (and it was said yes to already)
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "shelf")), done.stderr)
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench", NEW: "shelf"})
+
+    def test_several_of_a_kind_each_have_a_name_of_their_own(self):
+        """A second one by the name of the first put that one out."""
+        self.boards.write_text(json.dumps({BOARD: "pcr"}))
+        for mac, asked, others, name in ((NEW, "pcr", {}, "pcr-2"), (NEW, "pcr", {"pcr-2": None}, "pcr-2"),      # (the same board again)
+                                         (THIRD, "pcr", {}, "pcr-3"), (THIRD, "pcr-2", {}, "pcr-3"),
+                                         (FOURTH, "pcr", {"pcr-4": None}, "pcr-5"),       # (one set up on another computer)
+                                         (THIRD, "pcr", {}, "pcr-3"),                    # (its own, though pcr-2 is free by now)
+                                         (BOARD, "pcr", {"pcr": None}, "pcr"), (FIFTH, "shelf", {}, "shelf")):
+            with self.subTest(mac=mac, asked=asked):
+                self.there(**others)
+                self.there("later", **{name: stick(boot="0badcafe")})
+                self.calls.write_text("")
+                before = self.boards.read_text()
+                done = self.run_it("new", asked, "--wifi-here", "--yes", MAC=mac)
+                self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", name)), done.stderr)
+                self.assertEqual(f"so this one is {name}" in done.stdout, name != asked, done.stdout)
+                # (a key of its own the first time, whatever is left here of one that had the name before)
+                first = json.loads(before).get(mac) != name
+                self.assertIn(f"softstick add {name}{' --anew' * first}\n", self.calls.read_text())
+        self.assertEqual(json.loads(self.boards.read_text()),
+                         {BOARD: "pcr", NEW: "pcr-2", THIRD: "pcr-3", FOURTH: "pcr-5", FIFTH: "shelf"})
+        for name, others, given in (("ot-2", ("ot-2",), "ot-2-2"), ("od-600", ("od-600", "od-600-2"), "od-600-3"),
+                                    ("nd-2", ("nd", "nd-2"), "nd-3")):         # (only the last is the second of something)
+            self.boards.write_text(json.dumps({BOARD: "bench"}))
+            self.there(**dict.fromkeys(others))
+            self.there("later", **{given: stick(boot="0badcafe")})
+            self.calls.write_text("")
+            done = self.run_it("new", name, "--wifi-here", "--yes", MAC=NEW)
+            self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", given)), done.stderr)
+        self.boards.write_text(json.dumps({BOARD: "p" * 30}))
+        self.calls.write_text("")
+        done = self.run_it("new", "p" * 30, "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, "too long for a stick's name" in done.stderr), (1, True), done.stderr)
+        self.assertNotIn("server-python", self.calls.read_text())
+
+    def test_a_board_that_takes_the_place_of_another(self):
+        self.there(bench=None)
+        done = self.run_it("new", "bench", "--instead", "--wifi-here", MAC=NEW)
+        self.assertEqual((done.returncode, "Whatever is on that board goes" in done.stderr), (1, True), done.stderr)
+        self.there("later", bench=stick(boot="0badcafe"))
+        done = self.run_it("new", "bench", "--instead", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "bench")), done.stderr)
+        self.assertEqual(json.loads(self.boards.read_text()), {NEW: "bench"})
+        # (with a key of its own: by the one it had, the first could come back under that name)
+        self.assertIn("softstick add bench --anew --replace\n", self.calls.read_text())
+        self.assertEqual(self.settings()["key"], ("hex2bin", "6b" * 32))
+
+    def test_a_board_whose_name_went_to_another_is_still_of_its_type(self):
+        self.a_type("p4-other")
+        self.boards.write_text(json.dumps({THIRD: "cellar p4-other"}))
+        self.there(cellar=None)
+        self.there("later", cellar=stick(boot="0badcafe"))
+        self.assertEqual(self.run_it("new", "cellar", "--instead", "--wifi-here", "--yes", MAC=NEW).returncode, 0)
+        self.assertEqual(json.loads(self.boards.read_text()), {THIRD: " p4-other", NEW: "cellar"})
+        self.there()
+        self.there("later", spare=stick(boot="0badcafe"))
+        self.calls.write_text("")
+        done = self.run_it("new", "spare", "--wifi-here", "--yes", MAC=THIRD)
+        self.assertEqual((done.returncode, "taken for a p4-other" in done.stdout), (0, True), done.stderr)
+        self.assertEqual(json.loads(self.boards.read_text()), {THIRD: "spare p4-other", NEW: "cellar"})
+
+    def test_nobody_else_s_name_is_taken_without_being_told_to(self):
+        """The review of 2026-12-28: Puck's machine answered and Puck was just starting again, and with --yes a new board took
+        the name and the key of one that was set up on another computer."""
+        self.there(pcr=None)
+        seen = self.at / "seen" / "sticks.json"
+        seen.write_text(json.dumps({**json.loads(seen.read_text()), "running": False}))
+        done = self.run_it("new", "pcr", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "pcr-2")), done.stderr)
+        # ...or it got that name in the minutes that the build took
+        self.boards.write_text(json.dumps({BOARD: "bench"}))
+        self.there()
+        self.calls.write_text("")
+        done = self.run_it("new", "pcr", "--wifi-here", "--yes", MAC=NEW, TAKEN="1")
+        self.assertEqual((done.returncode, "the same again, and this one gets a name of its own" in done.stderr), (1, True), done.stderr)
+        self.assertNotIn("--replace", self.calls.read_text())
+        self.assertNotIn("write-flash", self.calls.read_text())
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench"})
+        # ...or this board had it before, and it is another's by now. And the same again isn't the same refusal again
+        self.boards.write_text(json.dumps({BOARD: "bench", NEW: "pcr p4-other"}))
+        self.a_type("p4-other")
+        done = self.run_it("new", "pcr", "--wifi-here", "--yes", MAC=NEW, TAKEN="1")
+        self.assertEqual((done.returncode, "the same again" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench", NEW: " p4-other"})
+        self.there(pcr=None)
+        self.there("later", **{"pcr-2": stick(boot="0badcafe")})
+        self.calls.write_text("")
+        done = self.run_it("new", "pcr", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "pcr-2")), done.stderr)
+
+    def test_the_name_that_was_asked_for_is_given_once_it_is_free(self):
+        self.boards.write_text(json.dumps({NEW: "pcr-2"}))
+        self.there(**{"pcr-2": None})
+        self.there("later", pcr=stick(boot="0badcafe"))
+        done = self.run_it("new", "pcr", "--wifi-here", MAC=NEW)
+        self.assertEqual((done.returncode, "That board is the pcr-2 stick: make it pcr instead?" in done.stderr), (1, True), done.stderr)
+        done = self.run_it("new", "pcr", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "pcr")), done.stderr)
+        self.assertEqual(json.loads(self.boards.read_text()), {NEW: "pcr"})
+
+    def test_a_line_to_puck_that_goes_as_the_key_gets_there_leaves_no_stick_behind(self):
+        """The same again called it shelf-2, and a shelf that nobody was stayed on the net."""
+        self.there()
+        done = self.run_it("new", "shelf", "--wifi-here", "--yes", MAC=NEW, AWAY="1")
+        self.assertEqual((done.returncode, "wasn't given its key" in done.stderr), (1, True), done.stderr)
+        self.there(shelf=None)                                        # (Puck has it, though)
+        self.there("later", shelf=stick(boot="0badcafe"))
+        done = self.run_it("new", "shelf", "--wifi-here", MAC=NEW, TAKEN="")
+        self.assertEqual((done.returncode, self.settings()["name"]), (0, ("string", "shelf")), done.stderr)
+
+    def test_two_at_once_are_two_sticks(self):
+        """Two new boards, and a terminal for each."""
+        self._program(self.at / "bin/idf.py", STANDINS["idf.py"].replace('mkdir -p "$2"', 'sleep 1; mkdir -p "$2"'))
+        self.there()
+        both = []
+        for mac in (NEW, THIRD):
+            both.append(subprocess.Popen([*self.command, "new", "pcr", "--wifi-here", "--yes"], env=self.env(MAC=mac), text=True,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        said = [p.communicate(timeout=60)[0] for p in both]
+        self.assertEqual(sorted(json.loads(self.boards.read_text()).values()), ["bench", "pcr", "pcr-2"], said)
+        self.assertEqual(sum("another board is being set up: waiting for that" in s for s in said), 1, said)
+
+    def test_another_type_of_board_has_its_own_program(self):
+        self.a_type("p4-other")
+        done = self.run_it("new", "cellar", "--board", "p4-third", "--wifi-here", "--yes", MAC=NEW)
+        self.assertEqual((done.returncode, "p4-nano, p4-other" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+        self.there("later", cellar=stick(boot="0badcafe"))
+        self.there()
+        done = self.run_it("new", "cellar", "--board", "p4-other", "--wifi-here", "--yes", MAC=NEW, CHIP="v1.3")
+        self.assertEqual((done.returncode, "taken for a p4-other" in done.stdout), (0, True), done.stderr)
+        other = self.at / "cache/puck-stick/p4-other-rev1/build"
+        self.assertIn(f"idf.py -B {other} ", self.calls.read_text())
+        self.assertIn("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;boards/p4-other;sdkconfig.rev1 build", self.calls.read_text())
+        self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench", NEW: "cellar p4-other"})
+        for args in (("flash",), ("setup", "cellar", "--wifi-here"), ("flash",)):       # (and nobody has to say so again)
+            self.calls.write_text("")
+            self.there("later", cellar=stick(boot="0badcafe"))
+            self.there()
+            done = self.run_it(*args, MAC=NEW, CHIP="v1.3")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            if args == ("flash",):
+                self.assertIn(f"idf.py -B {other} ", self.calls.read_text())
+            self.assertEqual(json.loads(self.boards.read_text()), {BOARD: "bench", NEW: "cellar p4-other"})
+        self.calls.write_text("")
+        done = self.run_it("flash", MAC=NEW, LIES="p4-nano")           # (its file doesn't say so: the first type's sticks would get it)
+        self.assertEqual((done.returncode, 'CONFIG_STICK_BOARD="p4-other" belongs in' in done.stderr), (1, True), done.stderr)
+        self.assertNotIn("write-flash", self.calls.read_text())
+        done = self.run_it("build", "--board", "p4-other")
+        self.assertEqual((done.returncode, done.stdout.splitlines()[-1]),
+                         (0, str(self.at / "cache/puck-stick/p4-other-rev3/build")), done.stderr)
+
+    def test_one_that_doesn_t_reach_puck_says_why_on_its_cable(self):
+        """The password was wrong, say, and nobody knew until they looked."""
+        for args, there in ((("new", "shelf", "--wifi-here", "--yes"), {}), (("setup", "shelf", "--wifi-here", "--yes"), {"shelf": None}),
+                            (("setup", "shelf", "--wifi-here", "--yes"), {"shelf": stick(boot="1234abcd")})):
+            with self.subTest(args=args, there=there):                 # (the last: only as it was before this start)
+                self.there(**there)
+                done = self.run_it(*args, MAC=NEW)
+                self.assertEqual((done.returncode, "didn't reach Puck in 1 s" in done.stderr), (1, True), done.stderr)
+                self.assertIn("\nW (4711) wifi: not on the network (201)\n", done.stdout)
+                self.assertEqual(json.loads(self.boards.read_text())[NEW], "shelf")     # (it is that one all the same)
+        self.calls.write_text("")
+        self.there(bench=stick(boot="1234abcd"))
+        self.there("later", bench=stick(boot="5678abcd"))              # (and the one that is flashed is waited for as well)
+        done = self.run_it("flash")
+        self.assertEqual((done.returncode, "Puck has the bench stick on the line" in done.stdout), (0, True), done.stderr)
 
     def test_a_build_that_waits_says_so_and_what_it_says_itself_is_in_a_file(self):
         """It said nothing for half an hour, and then that it didn't build."""
@@ -201,6 +449,7 @@ class PuckStick(unittest.TestCase):
     def test_what_cannot_be_is_refused_before_anything_is_touched(self):
         self.key("open", KEY, 0o644)
         for args, env in ((("Bench",), {}), (("bench", "--allow", "2457"), {}), (("bench", "--box", "host:port"), {}),
+                          (("bench", "--ethernet", "yes"), {}),
                           (("bench", "--box", "host:70000"), {}), (("bench",), {"PSK": "short"}),
                           (("bench",), {"PSK": ""}), (("bench",), {"SSID": "x" * 33}), (("open",), {}),
                           (("bench",), {"XDG_RUNTIME_DIR": "/nowhere"})):
@@ -264,24 +513,47 @@ class PuckStick(unittest.TestCase):
 
     # Over Wi-Fi
 
-    def there(self, **sticks):
-        (self.at / "seen" / "sticks.json").write_text(json.dumps({"running": True, "sticks": sticks}))
+    def there(self, when="sticks", /, seen=None, **sticks):
+        """What Puck says of its sticks; "later": once something has been written to a board. seen: what one was."""
+        (self.at / "seen" / f"{when}.json").write_text(json.dumps({"running": True, "sticks": sticks, "seen": seen or {}}))
+
+    def a_type(self, name):
+        (self.at / "puck/stick/boards").mkdir(exist_ok=True)
+        (self.at / "puck/stick/boards" / name).write_text("")
 
     def sent(self):
         return [c.split(" gets: the program in ") for c in self.calls.read_text().splitlines() if " gets: " in c]
 
-    def test_each_stick_gets_the_program_for_its_chip_one_after_another(self):
-        self.there(bench=stick(302), shelf=stick(103), attic=stick(301), old={"about": None}, off=None)
+    def test_the_whole_net_gets_one_for_each_type_of_board_and_chip(self):
+        """In one go, those that are switched off included: nobody is to look for a board (2026-12-28)."""
+        self.a_type("p4-other")
+        self.there(bench=stick(302), shelf=stick(103), attic=stick(301), cellar=stick(302, board="p4-other"),
+                   old={"about": None}, off=None, never=None, seen={"off": {"rev": 103, "board": "p4-other"},
+                                                                   "bench": {"rev": 103, "board": "p4-third"}})
         done = self.run_it("update", "--all")
         self.assertEqual(done.returncode, 0, done.stderr)
-        rev3, rev1 = (str(self.at / "cache/puck-stick" / r / "build") for r in ("rev3", "rev1"))
-        self.assertEqual(self.sent(), [["bench", rev3], ["shelf", rev1], ["attic", rev3]])
-        self.assertIn("off: not connected, so left as it is", done.stdout)
-        self.assertIn("old: not one that is updated over Wi-Fi, so left as it is", done.stdout)
+        rev3, rev1, other3, other1 = (str(self.at / "cache/puck-stick" / r / "build")
+                                      for r in ("rev3", "rev1", "p4-other-rev3", "p4-other-rev1"))
+        self.assertEqual(self.sent(), [["all", rev3], ["all", rev1], ["all", other3], ["all", other1]])
+        self.assertIn("never: never seen yet\nold: not one that is updated over Wi-Fi\n", done.stdout)
         calls = self.calls.read_text()
-        self.assertEqual(calls.count("idf.py"), 2)
-        self.assertLess(calls.rindex("idf.py"), calls.index("stick-update"))       # (both, before anything is sent)
+        self.assertEqual((calls.count("idf.py"), calls.count("machines sticks-update"), calls.count("stick-update ")), (4, 1, 0))
+        self.assertLess(calls.rindex("idf.py"), calls.index("sticks-update"))      # (all of them, before any is sent)
         self.assertNotIn("esptool", calls)
+        for how, said in (("2", "every stick runs what it ran"), ("3", "not every stick keeps it"), ("1", "lost sight of Puck")):
+            done = self.run_it("update", "--all", HOW=how)
+            self.assertEqual((done.returncode, said in done.stderr), (1, True), done.stderr)
+
+    def test_each_named_stick_gets_the_program_for_its_board_and_chip_one_after_another(self):
+        self.a_type("p4-other")
+        self.there(bench=stick(302), shelf=stick(103), attic=stick(301), cellar=stick(302, board="p4-other"))
+        done = self.run_it("update", "bench", "shelf", "attic", "cellar")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rev3, rev1, other = (str(self.at / "cache/puck-stick" / r / "build") for r in ("rev3", "rev1", "p4-other-rev3"))
+        self.assertEqual(self.sent(), [["bench", rev3], ["shelf", rev1], ["attic", rev3], ["cellar", other]])
+        calls = self.calls.read_text()
+        self.assertEqual(calls.count("idf.py"), 3)
+        self.assertLess(calls.rindex("idf.py"), calls.index("stick-update"))       # (all, before anything is sent)
         self.calls.write_text("")
         self.assertEqual(self.run_it("update", "attic").returncode, 0)
         self.assertEqual(self.sent(), [["attic", rev3]])
@@ -293,13 +565,14 @@ class PuckStick(unittest.TestCase):
                                 "runs now)") for n in ("1", "255", "143"))):       # (Puck stopped; the ssh to it did)
             with self.subTest(how):
                 self.calls.write_text("")
-                done = self.run_it("update", "--all", FAILS="b", HOW=how)
+                done = self.run_it("update", "a", "b", "c", "d", FAILS="b", HOW=how)
                 self.assertEqual([n for n, _ in self.sent()], ["a", "b"])
                 self.assertEqual((done.returncode, done.stderr), (1, f"puck-stick: {said}, so it wasn't sent to c, d\n"))
 
     def test_nothing_is_sent_when_something_is_wrong_from_the_start(self):
         self.there(bench=stick(302), shelf=stick(103), old={"about": None}, off=None)
         for args, env, why in ((("bench", "nobody"), {}, "no stick called nobody"), (("bench", "off"), {}, "isn't connected"),
+                               (("--all", "--image", str(self.boards)), {}, "goes to sticks by their names"),
                                (("bench", "old"), {}, "needs the cable once"), ((), {}, "which sticks?"),
                                (("bench", "--all"), {}, "which sticks?"), (("--all",), {"BREAKS": "rev1"}, "didn't build"),
                                (("bench", "--image", "/nowhere"), {}, "there is no /nowhere")):
@@ -312,7 +585,13 @@ class PuckStick(unittest.TestCase):
             (self.at / "seen" / "sticks.json").write_text(said)
             done = self.run_it("update", "--all")
             self.assertEqual((done.returncode, why in done.stderr), (1, True), done.stderr)
+        for there, why in (({"never": None}, "has ever been there"),
+                           ({"bench": stick(302), "odd": stick(302, board="p4-third")}, "'p4-third' isn't a type of board")):
+            self.there(**there)                            # (a type this folder has no file of: none of them gets one)
+            done = self.run_it("update", "--all")
+            self.assertEqual((done.returncode, why in done.stderr), (1, True), done.stderr)
         self.assertEqual(self.sent(), [])
+        self.assertNotIn("idf.py -B " + str(self.at / "cache/puck-stick/p4-third"), self.calls.read_text())
 
     def test_a_program_of_ones_own_for_one_stick(self):
         self.there(bench=stick(302), shelf=stick(103))
@@ -348,7 +627,7 @@ class PuckStick(unittest.TestCase):
                 (self.at / "cache" / "puck-stick" / where / "build").mkdir(parents=True)
                 done = self.run_it("flash", CHIP=chip)
                 self.assertEqual(done.returncode, 0, done.stderr)
-                asked, built, again, flashed = self.calls.read_text().splitlines()
+                asked, built, again, flashed = [c for c in self.calls.read_text().splitlines() if not c.startswith("puck ")]
                 self.assertIn("chip-id", asked)
                 self.assertEqual(asked, again)
                 self.assertIn(f"-DSDKCONFIG_DEFAULTS={defaults} build", built)

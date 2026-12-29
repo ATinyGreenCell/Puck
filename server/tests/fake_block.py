@@ -1,13 +1,50 @@
 """The pretend heating block that machines/skeleton.py drives, as a TCP server in a thread of its own: it warms and cools,
-says no to what is out of its range, and can be made to be somebody else, to say nothing, or to go away."""
+says no to what is out of its range, and can be made to be somebody else, to say nothing, or to go away. With `tls` it
+speaks only encrypted, as old as that asks for."""
 
+import datetime
+import functools
 import socket
+import ssl
+import tempfile
 import threading
 import time
+import warnings
+
+
+@functools.cache
+def _own_certificate() -> bytes:
+    """A key and a certificate that nobody vouches for and that has run out, as weak as they were when such machines were made."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(65537, 1024)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "a pretend machine")])
+    day = datetime.datetime(2014, 1, 1)
+    made = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(7) \
+        .not_valid_before(day).not_valid_after(day + datetime.timedelta(365)).sign(key, hashes.SHA256())
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()) \
+        + made.public_bytes(serialization.Encoding.PEM)
+
+
+@functools.cache
+def speaks(newest: str = "TLSv1", ciphers: str = "ALL:@SECLEVEL=0") -> ssl.SSLContext:
+    """For FakeBlock(tls=): a machine that can do no better than that."""
+    how = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        how.minimum_version, how.maximum_version = ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion[newest]
+    how.set_ciphers(ciphers)
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(_own_certificate())
+        f.flush()
+        how.load_cert_chain(f.name)
+    return how
 
 
 class FakeBlock:
-    def __init__(self, room: float = 21.0, rate: float = 400.0) -> None:
+    def __init__(self, room: float = 21.0, rate: float = 400.0, tls: ssl.SSLContext | None = None) -> None:
+        self.tls = tls
         self.t, self.set, self.at, self.room, self.rate = room, None, time.monotonic(), room, rate
         self.says, self.greets, self.mute = "PRETEND BLOCK 2.1", b"", False
         self.asked, self.now, self.most_at_once, self.connections = [], 0, 0, []
@@ -39,7 +76,16 @@ class FakeBlock:
             except OSError:
                 return
             self.connections.append(conn)
-            threading.Thread(target=self._talk, args=(conn,), daemon=True).start()
+            threading.Thread(target=self._begin, args=(conn,), daemon=True).start()
+
+    def _begin(self, conn: socket.socket) -> None:
+        if self.tls:
+            try:
+                conn = self.tls.wrap_socket(conn, server_side=True)
+            except OSError:                # (it doesn't speak that. ssl's errors are OSErrors)
+                return
+            self.connections.append(conn)
+        self._talk(conn)
 
     def _talk(self, conn: socket.socket) -> None:
         with self.lock:

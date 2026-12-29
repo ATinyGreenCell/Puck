@@ -51,6 +51,7 @@ typedef enum {
     OP_OPEN, OP_WRITE, OP_READ, OP_RUN, OP_CLEAR, OP_RESET, OP_CLOSE, OP_REFUSE, OP_LINK_LOST,
     OP_BEGIN, OP_PART, OP_INSTALL, OP_KEEP, OP_BACK,     // "update": this stick's own program (update.h)
     OP_ALLOW, OP_ETHERNET,                               // and what it serves (config.h)
+    OP_CALLED,                                           // and what Puck's machine is called
 } op_t;
 
 // What Puck wants done with a device if this connection ends while it is open: "lost", in its "open"
@@ -99,6 +100,7 @@ static struct {
     char *heard;
     uint32_t last_live;          // when Puck was last there, in seconds from the start
     char boot[9];                // another one each time the stick starts: what it counts begins at nothing then
+    char called[64];             // Puck's machine, on the network at home. "": Puck hasn't said yet
 } L;
 
 // ---- what both ends sign with ----
@@ -285,8 +287,29 @@ static void say_about(uint32_t session)
     int n;
     char *json = link_begin(session, &n);
     if (!json) return;
-    n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"about\",%s,\"allow\":\"%s\",\"ethernet\":\"%s\",\"boot\":\"%s\"}", about,
-                  allowed, L.cfg->ethernet, L.boot);
+    // (L.called: only the worker changes it, and not before Puck has heard this)
+    n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"about\",%s,\"allow\":\"%s\",\"ethernet\":\"%s\",\"called\":\"%s\","
+                  "\"boot\":\"%s\"}", about, allowed, L.cfg->ethernet, L.called, L.boot);
+    link_finish(n);
+}
+
+static bool called(const char *name)
+{
+    if (!config_called(name)) return false;
+    xSemaphoreTake(L.tx, portMAX_DELAY);
+    snprintf(L.called, sizeof(L.called), "%s", name);
+    xSemaphoreGive(L.tx);
+    return true;
+}
+
+static void reply_update(const req_t *r, const char *error, const char *why)     // why: NULL when it was done
+{
+    int n;
+    char *json = link_begin(r->session, &n);
+    if (!json) return;
+    n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"update\",\"id\":%d,", r->id);
+    n += why ? snprintf(json + n, FRAME_MAX - n, "\"ok\":false,\"error\":\"%s\",\"why\":\"%s\"}", error, why)
+             : snprintf(json + n, FRAME_MAX - n, "\"ok\":true}");
     link_finish(n);
 }
 
@@ -308,18 +331,11 @@ static void update(const req_t *r, bool in_use)
         case OP_BACK: why = update_back(); break;
         case OP_ALLOW: why = config_allow((const char *)r->data) ? NULL : "that isn't a list of devices it can keep"; break;
         case OP_ETHERNET: why = config_ethernet((const char *)r->data) ? NULL : "its Ethernet can't be that"; break;
+        case OP_CALLED: why = called((const char *)r->data) ? NULL : "that isn't a name it can keep"; break;
         default: break;
         }
     }
-    int n;
-    char *json = link_begin(r->session, &n);
-    if (json) {
-        n += snprintf(json + n, FRAME_MAX - n, "\"type\":\"update\",\"id\":%d,", r->id);
-        n += why ? snprintf(json + n, FRAME_MAX - n, "\"ok\":false,\"error\":\"%s\",\"why\":\"%s\"}",
-                            busy ? "busy" : "refused", why)
-                 : snprintf(json + n, FRAME_MAX - n, "\"ok\":true}");
-        link_finish(n);
-    }
+    reply_update(r, busy ? "busy" : "refused", why);
     if (restarts && !why) {
         vTaskDelay(pdMS_TO_TICKS(500));                    // (for Puck to hear it)
         restart(NULL);
@@ -405,6 +421,7 @@ static void worker(void *arg)
             free(r.lost);
             free(r.run);
         }
+        wire_remember();
         if (L.live) tell_devices(L.session, told, sizeof(told));
         if (L.live) tell_notes(L.session);
         if (L.live) tell_lamp(L.session);
@@ -460,10 +477,13 @@ static bool run_from(const cJSON *steps, run_t *to)
     return true;
 }
 
-static void hand_over(const req_t *r)          // to the worker
+// To the worker. What it has no room for is turned down, and at once: whoever reads this answers Puck's pings too
+static void hand_over(const req_t *r)
 {
-    if (xQueueSend(L.asked, r, pdMS_TO_TICKS(1000)) == pdTRUE) return;
-    ESP_LOGW(TAG, "too much asked at once");
+    static const char FULL[] = "too much is being asked of it at once";
+    if (xQueueSend(L.asked, r, 0) == pdTRUE) return;
+    if (r->update) reply_update(r, ERRORS[USB_REFUSED], FULL);
+    else reply(r, USB_REFUSED, FULL, 0, NULL, 0);
     free(r->data);
     free(r->lost);
     free(r->run);
@@ -473,7 +493,7 @@ static void update_asked(const cJSON *o)
 {
     static const struct { const char *name; op_t op; } OPS[] = {
         {"begin", OP_BEGIN}, {"part", OP_PART}, {"install", OP_INSTALL}, {"keep", OP_KEEP}, {"back", OP_BACK},
-        {"allow", OP_ALLOW}, {"ethernet", OP_ETHERNET},
+        {"allow", OP_ALLOW}, {"ethernet", OP_ETHERNET}, {"called", OP_CALLED},
     };
     req_t r = {.op = OP_REFUSE, .update = true, .session = L.session, .id = number(o, "id", 0),
                .why = "no such op"};
@@ -493,7 +513,7 @@ static void update_asked(const cJSON *o)
         r.size = size;
         r.at = at;
     }
-    if ((r.op == OP_ALLOW || r.op == OP_ETHERNET)
+    if ((r.op == OP_ALLOW || r.op == OP_ETHERNET || r.op == OP_CALLED)
             && !(r.data = (uint8_t *)strdup(string(o, r.op == OP_ALLOW ? "devices" : "to")))) {
         r.op = OP_REFUSE;
         r.why = "a request it couldn't read";
@@ -728,9 +748,27 @@ static void session(void)
 
 static struct ifreq wifi;        // by name, once it is there
 
+// at: where Puck wasn't, just now; and where it is looked for next. The router can give its machine another address, after
+// a power cut say, but its name stays. (Whoever answers to that still has to prove to be Puck.)
+static void look_elsewhere(char at[64])
+{
+    char name[64], ip[16];
+    xSemaphoreTake(L.tx, portMAX_DELAY);
+    snprintf(name, sizeof(name), "%s", L.called);
+    xSemaphoreGive(L.tx);
+    if (strcmp(at, L.cfg->host)) {
+        snprintf(at, 64, "%s", L.cfg->host);
+    } else if (name[0] && wifi_find(name, ip) && strcmp(ip, at)) {
+        ESP_LOGW(TAG, "%s is at %s now", name, ip);
+        snprintf(at, 64, "%s", ip);
+    }
+}
+
 static void reader(void *arg)
 {
     int wait = 1;
+    char at[64];
+    snprintf(at, sizeof(at), "%s", L.cfg->host);
     for (;;) {
         if (!wifi_wait(60000)) continue;
         wifi_name(wifi.ifr_name);
@@ -738,8 +776,8 @@ static void reader(void *arg)
         L.broken = false;
         int64_t since = 0;                                 // when it had proved it is Puck
         esp_transport_get_payload_transport_handle(L.ws);  // (which forgets a frame the last connection ended in)
-        if (esp_transport_connect(L.ws, L.cfg->host, L.cfg->port, CONNECT_MS) != 0) {
-            ESP_LOGW(TAG, "can't reach Puck at %s:%u%s", L.cfg->host, L.cfg->port,
+        if (esp_transport_connect(L.ws, at, L.cfg->port, CONNECT_MS) != 0) {
+            ESP_LOGW(TAG, "can't reach Puck at %s:%u%s", at, L.cfg->port,
                      esp_transport_ws_get_upgrade_request_status(L.ws) == 429 ? " (too many tries)" : "");
         } else {
             // Each message goes out as two small writes, header and text: without this the second waits for the
@@ -754,6 +792,7 @@ static void reader(void *arg)
         xSemaphoreTake(L.tx, portMAX_DELAY);
         esp_transport_close(L.ws);
         xSemaphoreGive(L.tx);
+        if (!since) look_elsewhere(at);                    // (where it was found, it is looked for first from then on)
         // (One that ended at once doesn't count: two sticks by one name would go on putting each other out.)
         if (since && esp_timer_get_time() - since > 10 * 1000000LL) wait = 1;
         vTaskDelay(pdMS_TO_TICKS(wait * 1000));
@@ -779,6 +818,7 @@ void link_start(const stick_config_t *c)
     uint8_t boot[4];
     ESP_ERROR_CHECK(psa_generate_random(boot, sizeof(boot)) == PSA_SUCCESS ? ESP_OK : ESP_FAIL);
     hex(boot, sizeof(boot), L.boot);
+    snprintf(L.called, sizeof(L.called), "%s", c->called);
     L.asked = xQueueCreate(8, sizeof(req_t));
     L.frame = malloc(TAG_LEN + 1 + FRAME_MAX);
     L.heard = malloc(FRAME_MAX);

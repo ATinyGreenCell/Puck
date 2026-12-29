@@ -57,15 +57,9 @@ void app_main(void)
              config.ssid);
     wifi_start(&config);
     link_start(&config);
-    bool wired = false;
+    wire_start(&config);
     for (uint32_t second = 1;; second++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        // Its Ethernet is no use without Puck, and comes after it: should it ever get in the way of the Wi-Fi, each start
-        // still has a moment in which Puck can switch it off
-        if (!wired && second >= 5 && !link_alone_s()) {
-            wire_start(&config);
-            wired = true;
-        }
         usb_dev_watch();
         update_watch();
         if (link_alone_s() > ALONE_S) {

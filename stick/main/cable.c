@@ -79,10 +79,61 @@ uint32_t cable_serves_at(uint32_t wifi, int bits)
 
 // ---- what happens on it ----
 
-void cable_begin(cable_t *c, bool fixed, const uint8_t mac[6], int64_t ms)
+void cable_begin(cable_t *c, bool fixed, const cable_known_t *led, const uint8_t mac[6], int64_t ms)
 {
-    *c = (cable_t) {.fixed = fixed, .role = fixed ? CABLE_FIXED : CABLE_GUEST, .link_at = ms, .asking = ms};
+    // (Where it led to a network, that may be starting again as well: the power has gone, say, and a router takes longer)
+    *c = (cable_t) {.fixed = fixed, .role = fixed ? CABLE_FIXED : CABLE_GUEST, .link_at = ms, .asking = ms,
+                    .gave = led->to == CABLE_NETWORK};
     memcpy(c->mac, mac, sizeof(c->mac));
+    if (led->to == CABLE_ALONE) memcpy(c->machine, led->machine, sizeof(c->machine));
+}
+
+// Nobody there but the machine it knows
+static bool alone(const cable_t *c)
+{
+    return c->peers == 1 && !memcmp(c->peer[0].mac, c->machine, 6);
+}
+
+void cable_puck(cable_t *c, int64_t ms)
+{
+    // (Puck comes back with its router, which can be the one that this cable leads to: it gives out addresses only now)
+    if (!c->puck && !alone(c)) c->asking = ms;
+    c->puck = true;
+}
+
+bool cable_leads(const cable_t *c, cable_known_t *to)
+{
+    *to = (cable_known_t) {.to = CABLE_UNKNOWN};
+    if (c->fixed) return false;                            // (it has nothing to do with addresses there)
+    if (c->network || c->gives) {
+        to->to = CABLE_NETWORK;
+    } else if (c->role == CABLE_SERVES && c->peers == 1 && beside(c->ip, c->bits, c->peer[0].ip)) {
+        to->to = CABLE_ALONE;
+        memcpy(to->machine, c->peer[0].mac, sizeof(to->machine));
+    }
+    return to->to != CABLE_UNKNOWN;
+}
+
+static const char ONE[] = "machine ", MANY[] = "network";
+
+void cable_kept(const cable_known_t *led, char out[CABLE_KEPT])
+{
+    const uint8_t *m = led->machine;
+    if (led->to == CABLE_ALONE) snprintf(out, CABLE_KEPT, "%s%02x%02x%02x%02x%02x%02x", ONE, m[0], m[1], m[2], m[3], m[4], m[5]);
+    else snprintf(out, CABLE_KEPT, "%s", led->to == CABLE_NETWORK ? MANY : "");
+}
+
+void cable_known(const char *kept, cable_known_t *led)
+{
+    char again[CABLE_KEPT];
+    *led = (cable_known_t) {.to = !strcmp(kept, MANY) ? CABLE_NETWORK : !strncmp(kept, ONE, strlen(ONE)) ? CABLE_ALONE : CABLE_UNKNOWN};
+    if (led->to != CABLE_ALONE) return;
+    for (int i = 0; i < 12 && kept[strlen(ONE) + i]; i++) {
+        char k = kept[strlen(ONE) + i];
+        led->machine[i / 2] = led->machine[i / 2] << 4 | ((k >= 'a' ? k - 'a' + 10 : k - '0') & 15);
+    }
+    cable_kept(led, again);
+    if (strcmp(again, kept)) *led = (cable_known_t) {.to = CABLE_UNKNOWN};         // (it isn't one, then)
 }
 
 void cable_link(cable_t *c, bool up, int mbps, int64_t ms)
@@ -127,9 +178,11 @@ static uint32_t taken_from(const uint8_t *udp, size_t n)
     return 0;
 }
 
+static const uint8_t NOBODY[6];
+
 bool cable_heard(cable_t *c, const uint8_t *f, size_t n)
 {
-    static const uint8_t SWITCHES[6] = {0x01, 0x80, 0xC2}, CISCO_S[6] = {0x01, 0x00, 0x0C, 0xCC, 0xCC, 0xCD}, NOBODY[6];
+    static const uint8_t SWITCHES[6] = {0x01, 0x80, 0xC2}, CISCO_S[6] = {0x01, 0x00, 0x0C, 0xCC, 0xCC, 0xCD};
     if (n < 14) return true;
     if (!memcmp(f, SWITCHES, 6) || !memcmp(f, CISCO_S, 6)) c->network = true;            // (what switches tell each other)
     const uint8_t *from = f + 6;
@@ -147,8 +200,12 @@ bool cable_heard(cable_t *c, const uint8_t *f, size_t n)
         if (f[0] & 1) ip = number(f + 26);                 // to everybody: from there, and not from beyond a router
     }
     if (p && ip && ip >> 28 < 14) p->ip = ip;
-    // (It gives an address to one, and never to a second; and has no say in it where another does that)
-    return c->role != CABLE_SERVES || (p == &c->peer[0] && !c->network && !c->gives);
+    if (c->role != CABLE_SERVES) return true;
+    // (It gives an address to one, and never to a second, though the link was down in between: the cable can have been put in
+    // elsewhere; and has no say in it where another does that)
+    if (p && !memcmp(c->machine, NOBODY, 6)) memcpy(c->machine, from, 6);
+    if (memcmp(c->machine, from, 6)) c->other = true;
+    return !c->other && !c->network && !c->gives;
 }
 
 void cable_has(cable_t *c, uint32_t ip, int bits, int64_t ms)
@@ -174,19 +231,23 @@ cable_role_t cable_next(const cable_t *c, int64_t ms)
     if (c->fixed) return CABLE_FIXED;
     bool others = c->network || c->gives;
     if (c->role == CABLE_SERVES)
-        return others || (!c->link && ms - c->link_at >= (c->moving ? MOVING_MS : LEFT_MS)) ? CABLE_GUEST : CABLE_SERVES;
+        return others || c->other || (!c->link && ms - c->link_at >= (c->moving ? MOVING_MS : LEFT_MS)) ? CABLE_GUEST : CABLE_SERVES;
     bool in_vain = c->link && !c->ip && ms - c->asking >= (c->gave ? ASK_AGAIN_MS : ASK_MS);
-    return in_vain && !others ? CABLE_SERVES : CABLE_GUEST;
+    return in_vain && !others && (c->puck || alone(c)) ? CABLE_SERVES : CABLE_GUEST;
 }
 
 void cable_is(cable_t *c, cable_role_t role, uint32_t ip, int bits, int64_t ms)
 {
+    bool begins = role == CABLE_SERVES && c->role != CABLE_SERVES;         // (and not only at another address)
     c->role = role;
     c->ip = ip;
     c->bits = bits;
     c->asking = ms;
     c->moving = c->link;
-    if (role == CABLE_SERVES) c->gave = false;
+    c->other = false;
+    if (!begins) return;
+    c->gave = false;
+    memcpy(c->machine, c->peers ? c->peer[0].mac : NOBODY, 6);             // (nobody has spoken yet: whoever does first)
 }
 
 // ---- for Puck ----

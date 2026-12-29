@@ -10,6 +10,9 @@ from puck_server import commands
 
 LEARNED = [
     # (said, kind) -- one line a fix: written by Puck, approved by you
+    ('set blackout mode', 'screen_mode', 'blackout mode'),   # fix 20261228-2046-1
+    ('any news', 'whats_new', "what's new"),   # fix 20261228-2041-1
+    ('current time', 'time', 'what time is it'),   # fix 20261227-0459-1
     ('how fast is my heart beating', 'body', "what's my heart rate"),   # fix 20261226-0830-1
     ('light up the flashlight', 'flashlight', 'flashlight on'),   # fix 20261226-0443-1
     ('faster please', 'voice_speed', 'talk faster'),   # fix 20261225-0446-1

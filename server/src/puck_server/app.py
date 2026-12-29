@@ -33,7 +33,7 @@ from . import dash, fixes, machines, red_button, skills, watchapp
 from .machines import freeze, stop_words
 from .machines import panel as machine_panel
 from .machines import sticks as stick_hub
-from .machines import stickware, wire
+from .machines import sticknet, stickware, wire
 from .away import Away, Links
 from .brain import CONVERSATION_TTL_S, Brain, Conversation, text_of
 from .config import DATA_DIR, Settings, own_token
@@ -108,6 +108,8 @@ CALLS_FIRST_S = 1.2  # ...and how long they wait for whoever tried meanwhile: th
 #                      freeze to tell asks again every 0.6 s. One of the models holds everything else up for two seconds
 FREEZE_FIRST_S = 2.0  # ...and for a freeze or a kill, that one or one Puck went down in the middle of, to be done
 VOICE_LOADER = "voice-loader"   # the thread that loads them
+_BEGAN = time.monotonic()       # when this run did
+WIRE_LOOK_S = 2.0   # so soon a line to a machine that says nothing ends when they are frozen (nothing is sent from that moment)
 
 TTS_CACHE_SIZE = 128
 MAX_DEVICES = 16          # devices.json entries: a LAN client can't grow it without bound
@@ -1693,6 +1695,10 @@ async def forget_local(request: web.Request) -> web.Response:
 async def sticks_local(request: web.Request) -> web.Response:
     """POST /puck/local/sticks: the Puck sticks connected now, and what each runs. This machine only."""
     _require_local_debug(request)
+    try:
+        sticknet.of(stick_hub.HUB).look()      # (one may have been taken off the net just now: machines stick-remove)
+    except OSError as e:
+        log.warning("what the sticks are to run can't be looked at now: %s", e)
     return web.json_response({"sticks": stick_hub.status()})
 
 
@@ -1740,7 +1746,7 @@ async def machine_try(request: web.Request) -> web.Response:
 async def machine_knock(request: web.Request) -> web.Response:
     """POST /puck/local/knock?address=stick:bench&port=7000&port=...: which of these ports of a machine answer, and what
     each says before it is asked anything (machines/wire.py). With &ask=...&ask=..., one port, and what it says to each of
-    these lines. Here, because only this process has the sticks."""
+    these lines; with &tls=1, encrypted. Here, because only this process has the sticks."""
     _require_own_user(request)
     try:
         ports, ask = [int(p) for p in request.query.getall("port", [])], request.query.getall("ask", [])
@@ -1748,16 +1754,75 @@ async def machine_knock(request: web.Request) -> web.Response:
             raise ValueError("which ports? One to 32 of them")
         if ask and (len(ports) > 1 or len(ask) > 8 or any(not 0 < len(line) <= 200 for line in ask)):
             raise ValueError("to be asked something: one port, and up to 8 lines")
-        if ask and (machines.frozen() or machines.standing_down()):   # (nobody but whoever types it knows what a line does there)
-            raise wire.WireError(f"{'Your machines are frozen' if machines.frozen() else 'Puck is standing down'}: "
-                                 "it says nothing to any of them")
-        found = await asyncio.to_thread(wire.knock, request.query.get("address", ""), ports, ask=ask)
+        if ask:                            # (nobody but whoever types it knows what a line does there)
+            _may_speak_to_machines()
+        found = await asyncio.to_thread(wire.knock, request.query.get("address", ""), ports, ask=ask,
+                                        tls=request.query.get("tls") == "1")
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e}\n") from None
     except wire.WireError as e:
         raise web.HTTPConflict(text=f"{e}\n") from None
-    return web.json_response({"ports": [{"port": k.port, "answers": k.answers, "words": k.words, "said": k.said}
+    return web.json_response({"ports": [{"port": k.port, "answers": k.answers, "words": k.words, "said": k.said, "how": k.how}
                                         for k in found]})
+
+
+def _may_speak_to_machines() -> None:
+    """For what somebody has them told by hand. WireError: not now."""
+    if machines.frozen() or machines.standing_down():
+        raise wire.WireError(f"{'Your machines are frozen' if machines.frozen() else 'Puck is standing down'}: "
+                             "it says nothing to any of them")
+
+
+async def machine_wire(request: web.Request) -> web.StreamResponse:
+    """GET /puck/local/wire?address=stick:bench&port=7000, a WebSocket: a connection to that machine, passed on byte for
+    byte, for a program of your own that gets to know it (tools/puck machines tunnel). What is said in text is Puck's own:
+    where it leads, and why it ended. Nothing goes through once the machines are frozen, and it ends then."""
+    _require_own_user(request)
+    ws = web.WebSocketResponse(max_msg_size=1 << 20, heartbeat=20)
+    await ws.prepare(request)
+    line, why = None, "it was closed"
+
+    async def theirs() -> None:
+        while True:
+            try:
+                some = await asyncio.to_thread(line.recv, 16_384, WIRE_LOOK_S)
+            except wire.Timeout:
+                _may_speak_to_machines()
+                continue
+            if not some:
+                raise wire.Gone("the machine hung up")
+            await ws.send_bytes(some)
+
+    async def ours() -> None:
+        async for msg in ws:
+            if msg.type is WSMsgType.BINARY:
+                _may_speak_to_machines()
+                await asyncio.to_thread(line.send, msg.data)
+    try:
+        at = wire.address(request.query.get("address", ""), int(request.query.get("port") or 0))
+        _may_speak_to_machines()
+        line = await asyncio.to_thread(wire.connect, str(at))
+        await ws.send_str(f"through to {line.peer}, port {at.port}")
+        both = [asyncio.create_task(theirs()), asyncio.create_task(ours())]
+        try:
+            await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in both:
+                task.cancel()
+            ended = await asyncio.gather(*both, return_exceptions=True)
+        for one in ended:
+            if isinstance(one, Exception):
+                raise one
+    except (ValueError, wire.WireError, ConnectionError) as e:
+        why = str(e)
+    finally:
+        if line is not None:
+            await asyncio.to_thread(line.close)
+    if not ws.closed:
+        with contextlib.suppress(ConnectionError):
+            await ws.send_str(why)
+        await ws.close()
+    return ws
 
 
 async def freeze_from_device(request: web.Request) -> web.Response:
@@ -2495,6 +2560,7 @@ async def _load_voice_until_ready(ctx: Context) -> None:
                   ctx.voice_error, VOICE_RETRY_S)
         await asyncio.sleep(VOICE_RETRY_S)
     log.info("speech models loaded: voice connections are accepted")
+    fixes.START_S = time.monotonic() - _BEGAN   # (and so the next one will take, which Puck says before it restarts)
     await ctx.pin_lines()
 
 
@@ -2580,9 +2646,9 @@ async def _confirm_fix_later() -> None:
 
 
 async def _fixes_again() -> None:
-    """Fixes that Puck's code has changed under -- this is the first start with another version, or with the first of two
-    fixes in -- go through its tests again and are offered once they pass (fixes/_night.again). In a process of its own,
-    which waits until nobody is talking, and ends with Puck."""
+    """Fixes that Puck's code has changed under -- this is the first start with another version -- go through its tests
+    again and are offered once they pass (fixes/_night.again). In a process of its own, which waits until nobody is talking,
+    and ends with Puck."""
     if not await asyncio.to_thread(fixes.to_check_again):
         return
     child = await asyncio.create_subprocess_exec(sys.executable, "-m", "puck_server.fixes._night", "--again")
@@ -2623,6 +2689,7 @@ def build_app(ctx: Context, warm_up: bool = True) -> web.Application:
     app.router.add_post("/puck/local/sticks/ethernet", stick_ethernet)
     app.router.add_post("/puck/local/try", machine_try)
     app.router.add_post("/puck/local/knock", machine_knock)
+    app.router.add_get("/puck/local/wire", machine_wire)
     app.router.add_post("/puck/freeze", freeze_from_device)
     app.router.add_post("/puck/ask", ask_by_text)
     app.router.add_post("/puck/debug/reset-offer", reset_offer)

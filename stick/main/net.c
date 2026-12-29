@@ -32,6 +32,7 @@ static const char *TAG = "net";
 #define PART_MS 1000             // for the machine to end its side too. (Cut off with something of its unread, it can lose
                                  // the last of what it was sent)
 #define IN_USE_MS 60000
+#define FULL_MS 7000             // for what is asked to be taken: longer than one message to Puck may take (link.c, SEND_MS)
 #define BYE_MS (END_MS + PART_MS + 500)                    // all of that, and a little
 
 typedef enum { NET_OPEN, NET_SEND, NET_RECV, NET_CLOSE, NET_REFUSE, NET_LOST, NET_BYE } op_t;
@@ -430,8 +431,11 @@ void net_asked(uint32_t session, const cJSON *o)
         a.why = "a request it couldn't read";
     }
     if (ok) snprintf(a.to, sizeof(a.to), "%s", to);
-    if (xQueueSend(asked, &a, pdMS_TO_TICKS(1000)) == pdTRUE) return;
+    // (The task takes the next one when it is through with telling Puck something. When that takes longer than this, the
+    // connection to Puck is no good any more, and all of these end with it: none is lost that Puck goes on counting on)
+    if (xQueueSend(asked, &a, pdMS_TO_TICKS(FULL_MS)) == pdTRUE) return;
     ESP_LOGW(TAG, "too much asked at once");
+    answer(session, a.id, "refused", "too much was asked of the stick at once");
     free(a.data);
 }
 

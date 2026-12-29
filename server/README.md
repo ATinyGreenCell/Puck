@@ -1376,8 +1376,10 @@ watch learns of that when it next asks, within half an hour or so.
 * **An instrument that is on no network** goes into a Puck stick (`stick/README.md`): a small board that joins the Wi-Fi,
   connects to Puck, and passes on what Puck and the instrument say to each other, over its USB or its Ethernet cable. Its
   machine's address is `stick:NAME`. A laptop can stand in for one (`python -m puck_server.machines.softstick`). There can
-  be any number of them -- together they are the Puck net: "how's the Puck net?" -- and their program is updated over the
-  Wi-Fi: `tools/puck-stick net`, `update`, `back`, `allow` and `ethernet`.
+  be any number of them, of more than one type of board: together they are the Puck net ("how's the Puck net?"). A new
+  program is handed to Puck once, over the Wi-Fi, with `tools/puck-stick update --all`: Puck gives each stick the one for
+  its board by itself (`machines/sticknet.py`), one after another, when nobody needs its machine, and one that is off when
+  it is back. `tools/puck-stick new` makes a stick of a new board; `net`, `back`, `allow` and `ethernet` are for one by name.
 * **A kind of instrument Puck doesn't know yet:** `PUCKIFY.md`, at the top of the repository, goes from one on the bench
   to one that Puck drives. It is one Python file, which gives it its voice commands, its tab and its API.
 * **Enrolling a computer**, from a computer that can reach it: `tools/puck-enroll-computer NAME USER@HOST --here` (or
@@ -2278,6 +2280,7 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
   Example: `curl -X POST -H "X-Puck-Debug: 1" "http://127.0.0.1:8000/puck/debug/snapshot?count=1"`
 - Local, and Puck's own user only: the same, with `Authorization: Bearer` and what is in `data/own_token`, which only that
   user can read and nobody is told (the server makes it as it starts). Its commands use them: `/puck/local/forget`
-  (`forget.py`), `/puck/local/sticks/program`, `/back`, `/allow` and `/ethernet` (`tools/puck machines stick-...`; the
-  list of the sticks, `/puck/local/sticks`, does without the token), and `/puck/local/try` and `/puck/local/knock`
+  (`forget.py`), `/puck/local/sticks/program` (`?stick=NAME`, or `*` for all of them), `/back`, `/allow` and `/ethernet`
+  (`tools/puck machines sticks-update` and `stick-...`; the list of the sticks, `/puck/local/sticks`, does without the
+  token), and `/puck/local/try` and `/puck/local/knock`
   (`tools/puck machines try` and `knock`: the running Puck does them, as it alone sees its sticks)

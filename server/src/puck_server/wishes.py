@@ -54,7 +54,9 @@ LONGEST_WISH = 300
 MOST_WISHES = 100
 TRIES = 3                # nights a wish whose draft failed is tried again
 WAITS_S = bugs.WAITS_S   # for the answer to what Puck needs to know about one
-LONGEST_UNASKED = 90     # characters of why one can't be a skill, said without being asked
+LONGEST_ANSWER = 200     # characters of a question or a reason the model gives, written under a wish
+LONGEST_ALOUD = 130      # ...of a reason, when they ask
+LONGEST_UNASKED = 90     # ...and said without being asked
 TOLD_FOR = bugs.TOLD_FOR   # what a night found out about one is news for this long
 _ITEM = re.compile(r"^(?P<lead>\s*[-*] \[)(?P<done>[ xX])\] (?P<text>.*?)(?:\s+\((?P<meta>wished [^)]*)\))?\s*$")
 _NOTE = re.compile(r"^\s{2,}[-*] (?P<what>Drafted|Asked|Answered|Cannot|Tried|Declined|Granted) (?P<day>\d{4}-\d\d-\d\d): "
@@ -492,6 +494,28 @@ def _waiting(name: str) -> bool:
         return False
 
 
+_ENDS = re.compile(r"[.!?][\"'\u201d\u2019)]*(?=\s+[\"'\u201c(]?[A-Z0-9]|\s*$)")   # (not "e.g. a stain")
+_CLAUSE = re.compile(r"\s[\u2013\u2014-]+\s|[;:,]\s")
+
+
+def whole(text: str, most: int) -> str:
+    """No more than `most` characters of it, up to where a sentence ends, or at least a part of one. (Cut at 200 whatever stood
+    there, a reason was read out to its "With nothing to read," on 2026-12-28.)"""
+    text = " ".join(text.split())
+    if len(text) <= most:
+        return text
+    if ends := [m.end() for m in _ENDS.finditer(text) if m.end() <= most]:
+        return text[:ends[-1]]
+    marks = [m.start() for m in _CLAUSE.finditer(text) if most // 3 < m.start() < most] or [text.rfind(" ", 0, most)]
+    return text[:marks[-1] if marks[-1] > 0 else most - 1].rstrip(" ,;:\u2013\u2014-") + "."
+
+
+def _why_not(n: Note) -> str:
+    """Why it can't be a skill, as it is said. One written down before `whole` was there ends anywhere."""
+    cut_off = LONGEST_ANSWER - 5 <= len(n.rest) <= LONGEST_ANSWER and not _ENDS.search(n.rest[-3:])
+    return whole(whole(n.rest + " and", len(n.rest)) if cut_off else n.rest, LONGEST_ALOUD).rstrip(".")
+
+
 def _state(w: Wish) -> str:
     n = w.last()
     if w.done:
@@ -505,7 +529,7 @@ def _state(w: Wish) -> str:
     if n.what == "Answered":
         return "You've answered my question, so I'll try again tonight"
     if n.what == "Cannot":
-        return f"I can't make that a skill: {n.rest}"
+        return f"I can't make that a skill: {_why_not(n)}"
     if n.what == "Declined":
         return "you declined my draft"
     if n.what == "Tried":
@@ -587,7 +611,7 @@ def mark_told(told: list[Wish]) -> None:
 def said_untold(new: list[Wish]) -> list[str]:
     out = []
     for w in new:
-        why = w.last().rest.rstrip(".")   # (the model's, which can take a quarter of a minute to say: nobody has asked)
+        why = _why_not(w.last())   # (the model's, which can take a quarter of a minute to say: nobody has asked)
         out.append(said_question(w) if w.question else f"I can't make a skill of your wish, {w.text}" + (
             f": {why}." if len(why) <= LONGEST_UNASKED else ". Ask me what's on the wish list to hear why."))
     return out

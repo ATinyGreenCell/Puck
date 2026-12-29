@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import gzip
 import json
 import logging
@@ -813,12 +814,17 @@ def _adapter(kind: str):
     return known_kinds()[kind].adapter
 
 
+# Puck looks for its own sake, and nobody is about to use that machine: its stick isn't left alone for that (sticks.Conn.used)
+LOOKING = contextvars.ContextVar("looking", default=False)
+
+
 async def status(m: Machine, quiet: bool = False) -> Reading:
-    """How a machine is, in sentences: never raises, never waits more than ASK_S. quiet: not written down (the
-    printer alerts look every 20 s), not even when it can't be reached -- a printer switched off for the night was a
-    warning a minute in Puck's log (the review, 2026-12-21); one that stops answering mid-print is an alert."""
+    """How a machine is, in sentences: never raises, never waits more than ASK_S. quiet: Puck's own look, for nobody. It isn't
+    written down (the printer alerts look every 20 s), not even when it can't be reached -- a printer switched off for the
+    night was a warning a minute in Puck's log (the review, 2026-12-21); one that stops answering mid-print is an alert."""
     adapter = _adapter(m.kind)
     started = time.monotonic()
+    LOOKING.set(quiet)
     try:
         reading = await asyncio.wait_for(adapter.status(m, secret(m.id)), ASK_S)
     except asyncio.TimeoutError:

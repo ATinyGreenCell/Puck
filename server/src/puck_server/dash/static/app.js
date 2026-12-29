@@ -1023,7 +1023,7 @@ function settingsView(main) {
     const waiting = s.tunables.some((t) => t.waiting && t.takes === 'restart');
     fill(tuned, h('h2', { text: 'Tuning' }), s.tunables.map(tunableView),
       h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('div', { class: `grow small ${waiting ? 'amber' : 'dim'}`, text: `${waiting ? 'Some changes wait for a restart. ' : ''}${s.restart.how}` }),
-        s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), 'Restarting: back in a few seconds.')) setTimeout(() => load(Date.now() + 60000), 9000); }) : null));
+        s.restart.possible ? sure('Restart Puck', 'Sure? A conversation going on ends', async (b) => { if (await doing(b, () => post('/api/v1/restart'), (out) => `Restarting: back in about ${out.back_in_s} seconds.`)) setTimeout(() => load(Date.now() + 60000), 9000); }) : null));
     if (s.personality) {
       const trait = (key, label, about) => {
         const [out, r] = slider(label, s.personality[key], { min: '0', max: '100' }, async (v) => (await post('/api/v1/settings/personality', { [key]: v }))[key],

@@ -35,6 +35,7 @@ static const char *TAG = "usb";
 #define LIT_HOUR_US 60000000     // ...and it is lit for a minute in an hour at the most, whatever Puck asks
 #define MAGNET_MS 60000          // the arm's magnet isn't held on for longer
 #define LOOK_MS 10000            // with nobody asking anything of it, it is asked this often whether its lamp is lit
+#define USED_MS 60000            // so long after the last thing asked of it, whatever is plugged in isn't in use any more
 #endif
 #define LAMP_TRIES 3             // resets for a lamp that stays lit. From then on it is only told off, at every look
 #define AWAY_US 60000000         // one that left with it lit counts as lit for this long after, at the most
@@ -494,6 +495,7 @@ usb_result_t usb_dev_reset(void)
 {
     usb_result_t r = begin(0);
     if (r != USB_DONE) return r;
+    s.asked_at = ms();
     if (!shut_port()) return end(because(USB_GONE, "it left the USB just now"));
     end(USB_DONE);
     power_back();
@@ -649,10 +651,27 @@ void usb_dev_nobody_uses_it(void)
     look_after_lamp();
 }
 
+static bool hold(void)
+{
+    if (!s.lock) return true;    // (it starts again before it has looked at its USB at all: update_boot)
+    return xSemaphoreTake(s.lock, pdMS_TO_TICKS(LIT_MAX_US / 1000 + 1000)) == pdTRUE;     // (a run ends before it, and none is begun after)
+}
+
 void usb_dev_hold(void)
 {
-    if (!s.lock) return;         // (it starts again before it has looked at its USB at all: update_boot)
-    xSemaphoreTake(s.lock, pdMS_TO_TICKS(LIT_MAX_US / 1000 + 1000));     // (a run ends before it, and none is begun after)
+    hold();
+}
+
+void usb_dev_wait(void)
+{
+    // In use whether it is there right now or not: one that is being reset is off the bus for a second, and a NanoDrop left in
+    // the middle of a flash and was back a second later, still lit. What goes on now may be the first thing in a while: that is
+    // known by the lock. And once that is over, it was in use just now.
+    for (;; vTaskDelay(pdMS_TO_TICKS(1000))) {
+        if (ms() - s.asked_at < USED_MS || !hold()) continue;
+        if (ms() - s.asked_at >= USED_MS) return;
+        xSemaphoreGive(s.lock);
+    }
 }
 
 // ---- coming and going ----

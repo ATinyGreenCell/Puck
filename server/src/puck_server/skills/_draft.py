@@ -91,7 +91,6 @@ INTROSPECTION = frozenset({"gi_frame", "gi_code", "gi_yieldfrom", "cr_frame", "c
 _DUNDER = re.compile(r"__\w+__")
 NEEDS_ALLOWED = frozenset({"brain", "watch", "puck", "home"})
 _KEYS = frozenset({"name", "said", "examples", "patterns", "needs", "does", "listed", "run"})
-LONGEST_ANSWER = 200      # characters of a question or a reason the model gives, written under a wish
 
 
 @lru_cache(maxsize=None)
@@ -202,7 +201,8 @@ Answer with exactly one of these, and nothing else:
 2. NEEDS: one short question, when you need something only the person knows first (how an instrument connects,
    a name, a number they use).
 3. CANNOT: why, when it can't be a skill like these (it needs the internet, files, a device, or other programs, or it
-   is about how Puck itself hears, speaks or looks)."""
+   is about how Puck itself hears, speaks or looks). One short sentence, which is read out to the person: at most
+   fifteen words, none of them about code."""
 
 
 def asked(wish: str, others: list[Skill], taken: set[str]) -> str:
@@ -541,7 +541,7 @@ def read_answer(answer: str) -> tuple[str, str]:
     m = _SAID.search(answer)
     if m is not None:
         what = "".join(ch if ch.isprintable() else " " for ch in m["what"])
-        return m["kind"].lower(), " ".join(what.split())[:LONGEST_ANSWER]
+        return m["kind"].lower(), wishes.whole(what, wishes.LONGEST_ANSWER)
     return "", ""
 
 

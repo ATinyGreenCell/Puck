@@ -16,6 +16,9 @@ typedef struct {
     uint32_t row;                // update.c's: how many times in a row this start has gone wrong
     uint32_t hung;               // HUNG, when it was restart_as_hung()
     char why[96];
+    char ran[17];                // the build of the program that had this memory last, or was started to. (Since 1.5.0. What is
+                                 // new goes at the end: the program before this one reads the rest of it, and this one what
+                                 // that one left)
 } restart_memory_t;
 #define HUNG 0x68756e67u
 volatile restart_memory_t *restart_memory(void);

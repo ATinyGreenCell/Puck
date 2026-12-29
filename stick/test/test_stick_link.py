@@ -280,6 +280,30 @@ class WithPuck(Linked):
         got = await conn.request("write", 3, **good, ep=2, data=base64.b64encode(b"ok").decode())
         self.assertEqual((got["ok"], got["n"]), (True, 2))
 
+    async def test_what_there_is_no_room_for_is_turned_down_at_once(self):
+        """The review of 2026-12-28: it was dropped, and Puck waited for an answer until its own time was up; and each held up
+        whoever reads what Puck says for a second, and with that the answers to its pings."""
+        await self.linked()
+        conn = self.hub.conns["bench"]
+        self.assertTrue((await conn.request("open", 3, **self.DEV))["ok"])
+        for op, kw, why in (("write", {**self.DEV, "ep": 2, "data": "CQ=="}, None), ("format", {"kind": "update"}, "no such op")):
+            with self.subTest(op):
+                long = asyncio.create_task(conn.request("read", 14, **{**self.DEV, "timeout_ms": 5000}, ep=0x87, size=64))
+                await asyncio.sleep(0.2)
+                began, took = time.monotonic(), {}
+
+                async def ask():
+                    got = await conn.request(op, 14, **kw)
+                    self.assertEqual(got["type"], kw.get("kind", "usb"))
+                    took.setdefault((got.get("error"), got.get("why")), []).append(time.monotonic() - began)
+                await asyncio.gather(*(ask() for _ in range(48)))
+                self.assertEqual((await long)["error"], "timeout")
+                full = took[("refused", "too much is being asked of it at once")]
+                self.assertEqual(sorted((len(v), k[1]) for k, v in took.items()), [(8, why), (40, "too much is being asked of it at once")])
+                self.assertLess(max(full), 1.0)
+        self.assertIs(self.hub.conns.get("bench"), conn)               # (and it goes on, over the same connection)
+        self.assertEqual((await conn.request("write", 3, **self.DEV, ep=2, data="CQ=="))["ok"], True)
+
     async def test_puck_gone_and_back_is_found_again(self):
         await self.linked()
         await self.runner.cleanup()

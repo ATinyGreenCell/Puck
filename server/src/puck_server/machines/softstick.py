@@ -28,6 +28,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -343,8 +344,8 @@ def _box_url() -> str:
     return f"ws://{m[1]}:8000/puck/stick/v1"
 
 
-def _key(name: str) -> bytes:
-    path = KEYS / f"{name}.key"
+def _key(name: str, path: Path | None = None) -> bytes:
+    path = path or KEYS / f"{name}.key"
     try:
         if path.stat().st_mode & 0o077:
             raise SystemExit(f"{path} can be read by others: chmod 600 it")
@@ -356,24 +357,38 @@ def _key(name: str) -> bytes:
     return bytes.fromhex(text)
 
 
-def add(name: str, replace: bool = False) -> int:
-    """0: the key is here and on the box. Otherwise nothing changed; 3: the box has a stick by that name already."""
-    path = KEYS / f"{name}.key"
-    had = path.exists()
-    key = _key(name).hex() if had else secrets.token_hex(32)
+TAKEN = 3    # (as machines/__main__.py says no)
+
+
+def add(name: str, replace: bool = False, anew: bool = False) -> int:
+    """0: the key is here and on the box. TAKEN: the box has a stick by that name with another key, and nothing changed.
+    Anything else: the box couldn't be reached, or not to the end, so it may have the key; the same again sends the same one.
+    anew: another key than the one here, which is another board's."""
+    path, coming = KEYS / f"{name}.key", KEYS / f"{name}.key.new"
+    fresh = anew or coming.exists() or not path.exists()
+    if fresh and not coming.exists():        # (here before it is there: a line cut just then left the box with a key nobody had)
+        KEYS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=KEYS, prefix=f".{name}-")               # (0600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secrets.token_hex(32) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, coming)
+    key = _key(name, coming if fresh else path).hex()
     tool = Path(__file__).resolve().parents[4] / "tools" / "puck"
     done = subprocess.run([str(tool), "machines", "stick-key", name, *(["--replace"] if replace else [])],
-                          input=key + "\n", text=True)
-    if done.returncode or had:
-        print(f"the box didn't take the key: nothing {'changed' if had else 'was kept'} here" if done.returncode else
-              f"stick {name}: its key here ({path}) is on the box", file=sys.stderr if done.returncode else sys.stdout)
-        return done.returncode
-    KEYS.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(key + "\n")
-    print(f"stick {name}: key kept in {path} and on the box")
-    return 0
+                          input=key + "\n", text=True).returncode
+    if not done:
+        if fresh:
+            os.replace(coming, path)
+        print(f"stick {name}: its key is here ({path}) and on the box")
+    elif done == TAKEN:
+        if fresh:
+            coming.unlink()
+        print("the box has another key by that name: nothing changed", file=sys.stderr)
+    else:
+        print("the box didn't say that it has the key: the same again", file=sys.stderr)
+    return done
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -382,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("add")
     a.add_argument("name")
     a.add_argument("--replace", action="store_true")
+    a.add_argument("--anew", action="store_true", help="another key than the one here: this is another board")
     r = sub.add_parser("run")
     r.add_argument("name")
     r.add_argument("--allow", action="append", default=[], help="VID:PID of a device to serve (repeatable)")
@@ -392,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.name!r} isn't a stick name: lower-case letters, digits, - and _", file=sys.stderr)
         return 2
     if args.what == "add":
-        return add(args.name, args.replace)
+        return add(args.name, args.replace, args.anew)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s puck-stick %(levelname)s: %(message)s",
                         datefmt="%H:%M:%S")
     try:

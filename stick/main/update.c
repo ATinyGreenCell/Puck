@@ -33,6 +33,16 @@ static const char *TAG = "update";
 #define HEAD (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))   // then comes the program's description
 #define BUILD 8                  // bytes of its ELF file's SHA-256: enough to tell one build from another
 
+// The type of board it is for, right behind ESP-IDF's own description: Puck reads it there as well (stickware.py)
+typedef struct {
+    uint32_t magic;
+    char board[28];
+} board_desc_t;
+#define BOARD_MAGIC 0x64426b50u  // "PkBd"
+#define FIRST_BOARD "p4-nano"    // of one that doesn't say: it is from before there was another
+_Static_assert(sizeof(CONFIG_STICK_BOARD) <= sizeof(((board_desc_t *)0)->board), "a board's type has 27 characters at most");
+const __attribute__((section(".rodata_custom_desc"))) board_desc_t custom_app_desc = {BOARD_MAGIC, CONFIG_STICK_BOARD};
+
 static struct {
     const esp_partition_t *slot; // where it goes. NULL: none is on its way
     esp_ota_handle_t to;
@@ -45,6 +55,9 @@ static int64_t since, give_up;   // when it started, and when it goes if Puck ha
 static char not_kept[2 * BUILD + 1];      // the program that made way for this one, if it is still in the other slot
 static char crash[120];          // where the last one to run was when it crashed
 static char why[96];             // or why it restarted by itself
+static char ran[2 * BUILD + 1];  // which program that was, where the power stayed on in between. (It needn't be not_kept, long
+                                 // after that one made way: Puck held against a new program what the old one did later)
+static bool another;             // not this one, then: what it did isn't this one's to answer for
 static const char *started;
 
 static void build_of(const esp_app_desc_t *d, char out[2 * BUILD + 1])
@@ -68,6 +81,14 @@ static void look_at_crash(void)
     esp_core_dump_image_erase();
 }
 
+// Whose this memory is from now on
+static void note_ran(const esp_app_desc_t *d)
+{
+    char build[sizeof(ran)];
+    build_of(d, build);
+    for (size_t n = 0; n < sizeof(build); n++) restart_memory()->ran[n] = build[n];
+}
+
 // Written before a restart of ours, and read by the program that starts after it
 void restart_note(const char *text, bool hung)
 {
@@ -89,6 +110,14 @@ static void look_at_note(void)
     // a restart all the same.)
     if (strcmp(started, "restart") && strcmp(started, "hang")) why[0] = '\0';
     else if (why[0]) started = hung ? "hang" : "restart";
+    bool stayed = ours && (!strcmp(started, "restart") || !strcmp(started, "hang") || !strcmp(started, "crash"));
+    _Static_assert(sizeof(m->ran) == sizeof(ran), "a build is as long there as here");
+    for (size_t n = 0; stayed && n < sizeof(ran) - 1; n++) ran[n] = m->ran[n];
+    if (strspn(ran, "0123456789abcdef") != sizeof(ran) - 1) ran[0] = '\0';      // (one from before 1.5.0 leaves nothing there)
+    note_ran(esp_app_get_description());
+    char own[sizeof(ran)];
+    build_of(esp_app_get_description(), own);
+    another = ran[0] && strcmp(ran, own);
 }
 
 static const char *how_it_started(void)
@@ -111,7 +140,7 @@ static const char *how_it_started(void)
 static int in_a_row(void)
 {
     uint32_t row = restart_memory()->row;
-    bool again = !strcmp(started, "crash") || !strcmp(started, "hang");
+    bool again = !another && (!strcmp(started, "crash") || !strcmp(started, "hang"));
     row = !again ? ROW : (row & ~0xffu) == ROW && (row & 0xff) < 0xff ? row + 1 : ROW + 1;
     restart_memory()->row = row;
     return row & 0xff;
@@ -164,9 +193,10 @@ void update_about(char *out, size_t room)
     char build[2 * BUILD + 1];
     esp_chip_info(&chip);
     build_of(d, build);
-    snprintf(out, room, "\"fw\":\"%s\",\"build\":\"%s\",\"chip\":\"%s\",\"rev\":%u,\"room\":%" PRIu32 ",\"trial\":%s,"
-             "\"started\":\"%s\",\"why\":\"%s\",\"not_kept\":\"%s\",\"crash\":\"%s\"", d->version, build, CONFIG_IDF_TARGET,
-             chip.revision, other ? other->size : 0, trial ? "true" : "false", started, why, not_kept, crash);
+    snprintf(out, room, "\"fw\":\"%s\",\"build\":\"%s\",\"chip\":\"%s\",\"rev\":%u,\"board\":\"%s\",\"room\":%" PRIu32
+             ",\"trial\":%s,\"started\":\"%s\",\"why\":\"%s\",\"ran\":\"%s\",\"not_kept\":\"%s\",\"crash\":\"%s\"",
+             d->version, build, CONFIG_IDF_TARGET, chip.revision, CONFIG_STICK_BOARD, other ? other->size : 0,
+             trial ? "true" : "false", started, why, ran, not_kept, crash);
 }
 
 void update_drop(void)
@@ -213,18 +243,22 @@ const char *update_begin(size_t size, const uint8_t sha256[32])
     return NULL;
 }
 
-// By its first part: is it this program, for this chip?
+// By its first part: is it this program, for this chip and this board?
 static const char *fits(const uint8_t *b, size_t n)
 {
     esp_image_header_t h;
     esp_app_desc_t d;
-    if (n < HEAD + sizeof(d)) return "a first part too short to say what it is";
+    board_desc_t to;
+    if (n < HEAD + sizeof(d) + sizeof(to)) return "a first part too short to say what it is";
     memcpy(&h, b, sizeof(h));
     memcpy(&d, b + HEAD, sizeof(d));
+    memcpy(&to, b + HEAD + sizeof(d), sizeof(to));
     if (h.magic != ESP_IMAGE_HEADER_MAGIC || d.magic_word != ESP_APP_DESC_MAGIC_WORD
             || strncmp(d.project_name, esp_app_get_description()->project_name, sizeof(d.project_name)))
         return "that isn't a stick's program";
     if (esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, &h, &d) != ESP_OK) return "that program is for another chip";
+    if (strncmp(to.magic == BOARD_MAGIC ? to.board : FIRST_BOARD, CONFIG_STICK_BOARD, sizeof(to.board)))
+        return "that program is for another type of board";
     return NULL;
 }
 
@@ -254,6 +288,10 @@ const char *update_install(void)
     esp_err_t e = esp_ota_end(U.to);
     if (e == ESP_OK) e = esp_ota_set_boot_partition(slot);
     if (e != ESP_OK) return failed("it doesn't check out", e);
+    // It may go wrong before it can say that it was here. (The first one to do that on a real board, at its first instruction,
+    // was taken for a power cut and sent again and again; and the program before it took the blame: its Ethernet stayed off.)
+    esp_app_desc_t d;
+    if (esp_ota_get_partition_description(slot, &d) == ESP_OK) note_ran(&d);
     ESP_LOGI(TAG, "the new program is in %s: restarting into it", slot->label);
     return NULL;
 }

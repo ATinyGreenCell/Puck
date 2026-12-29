@@ -5,8 +5,9 @@ nightly review's drafted test cases -- and the whole test suite checks it in a c
 writes no code: it names one of commands.py's patterns and a new wording for it, as a regular expression, and Puck
 writes the one line that adds it (learned_line), so what the model says is only ever a string. Nothing of
 Puck changes until you approve a fix on your watch's screen (never by voice: a misheard yes must not ship code). Then
-Puck keeps the files it replaces, puts the checked ones in their place, and restarts. If it doesn't start with them,
-guard.py, which systemd runs before every start, puts the old ones back; "undo the last fix" does that in one step.
+Puck keeps the files it replaces, puts the checked ones in their place, and the running Puck takes the new line from them
+(live.py); where it can't, it restarts. If it doesn't start with them, guard.py, which systemd runs before every start,
+puts the old ones back; "undo the last fix" does that in one step.
 A shipped fix is taken into the repository where Puck is developed by tools/puck fixes pull, and until it is, a deploy
 from there refuses: it would undo the fix without anyone noticing.
 
@@ -27,6 +28,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -45,7 +47,8 @@ log = logging.getLogger(__name__)
 MAY_EDIT = ("src/puck_server/commands.py",)
 LEARNED_TEST = "tests/test_learned.py"   # the loop's own test: one line for each sentence a fix taught Puck
 CONFIRM_AFTER_S = 30.0                   # up this long with a fix in, and the fix is kept (else guard.py undoes it)
-RESTART_AFTER_S = 5.0                    # time to say "back in a few seconds" before Puck restarts to take a fix in
+RESTART_AFTER_S = 6.0                    # time to say that it restarts, and for how long, before Puck does
+BEFORE_START_S = 5.0                     # ...and from then until its code runs again: its goodbyes, systemd's three seconds, Python
 MOST_STARTS = 2                          # starts with a fix in that may fail before guard.py puts the old files back
 ID = re.compile(r"\d{8}-\d{4}-[a-z0-9]{1,8}")
 PATTERN = re.compile(r"_[A-Z][A-Z0-9_]{0,60}")
@@ -308,12 +311,12 @@ def waiting() -> list[Fix]:
 
 
 def ready(root: Path | None = None) -> list[Fix]:
-    """Those of them that a yes puts in: what is offered. The others Puck's code has changed under since they were checked --
-    a deploy, or another fix that went in first -- and they go through its tests again before they are (_night.again). Two
-    were said to be waiting and to pass every test, and a yes to each was turned down (2026-12-25)."""
+    """Those of them that a yes puts in: what is offered. The others Puck's code has changed under since they were checked,
+    by a deploy, and they go through its tests again before they are (_night.again). Two were said to be waiting and to pass
+    every test, and a yes to each was turned down (2026-12-25)."""
     root, out = root or SERVER_ROOT, waiting()
     code = code_hash(root) if out else ""
-    return [f for f in out if f.code == code and not _changed_since(f, root, "before")]
+    return [f for f in out if fits(f, root, code)]
 
 
 def not_ready(root: Path | None = None) -> list[Fix]:
@@ -329,8 +332,44 @@ def for_heard(heard: str, meant: str) -> Fix | None:
     return next((f for f in all_fixes() if _key(f.heard) == key and f.meant == meant and f.state != "stale"), None)
 
 
+def _without_fixes(path: str, data: bytes) -> bytes:
+    """One of the two files a fix writes, without the lines that fixes have added to it."""
+    mark = (CASE_MARK if path == LEARNED_TEST else LEARNED_MARK).encode()
+    return b"".join(line for line in data.splitlines(keepends=True)
+                    if mark not in line or ID.fullmatch(line.rpartition(mark)[2].rstrip(b"\n").decode("ascii", "replace")) is None)
+
+
+def fits(fix: Fix, root: Path | None = None, code: str = "") -> bool:
+    """Does a yes put it in? Puck's code must be as it was when the fix was checked -- but for the lines of other fixes, gone
+    in or come out since: this one's goes in beside them (beside). Each yes had sent the others off, to pass all the tests
+    again with that one line in: they were gone from the watch for four minutes (2026-12-28). code: code_hash(root), if known."""
+    root = root or SERVER_ROOT
+    if fix.code != (code or code_hash(root)):
+        return False
+    if not _changed_since(fix, root, "before"):
+        return True
+    try:
+        return bool(fix.pattern and fix.alternative) and {f["path"] for f in fix.files} == {*MAY_EDIT, LEARNED_TEST} and all(
+            _without_fixes(f["path"], _live(root, f["path"]) or b"") == _without_fixes(f["path"], _kept(fix, "before", f["path"]) or b"")
+            for f in fix.files)
+    except (OSError, ValueError):   # (its own copies are damaged: ship says so)
+        return False
+
+
+def beside(fix: Fix, root: Path | None = None) -> dict[str, bytes]:
+    """The two files as they are now, with this fix's line in each: the very lines it was checked with, written again."""
+    code, cases = ((_live(root or SERVER_ROOT, p) or b"").decode("utf-8") for p in (*MAY_EDIT, LEARNED_TEST))
+    return {MAY_EDIT[0]: with_learned(code, fix.pattern, fix.alternative, fix.id, fix.like).encode("utf-8"),
+            LEARNED_TEST: with_case(cases, fix.heard, fix.meant, fix.id, fix.like).encode("utf-8")}
+
+
+def its_files(fix: Fix) -> dict[str, bytes | None]:
+    """...and the very ones it was checked with."""
+    return {f["path"]: _kept(fix, "after", f["path"]) for f in fix.files}
+
+
 def outdated(fix: Fix, root: Path | None = None) -> str:
-    """What of Puck's code changed since this fix was checked, or '': it goes in only onto what it was checked with."""
+    """What of Puck's code changed since this fix's files were made, or '': they go in whole, only over what they were made from."""
     root = root or SERVER_ROOT
     return _changed_since(fix, root, "before") or ("the rest of Puck's code" if fix.code != code_hash(root) else "")
 
@@ -342,7 +381,7 @@ def to_check_again(root: Path | None = None) -> list[Fix]:
     if active() is not None:
         return []   # (one is on its way in, or out: the code isn't yet what it will be)
     out = {(_key(f.heard), f.meant): f for f in all_fixes() if f.alternative and (
-        for_heard(f.heard, f.meant) is None and f.why != NO_NEED if f.state == "stale" else f.state == "drafted" and outdated(f, root))}
+        for_heard(f.heard, f.meant) is None and f.why != NO_NEED if f.state == "stale" else f.state == "drafted" and not fits(f, root))}
     return sorted(out.values(), key=lambda f: f.state != "stale")
 
 
@@ -428,20 +467,25 @@ def learned_line(pattern: str, alternative: str, fix_id: str, like: str = "") ->
             f"   {LEARNED_MARK}{fix_id}\n")
 
 
+def made_by(source: str, name: str) -> list[ast.stmt]:
+    """The statements of commands.py that make a pattern what it is, or the list of what means the same (SAME_AS): the first,
+    and then a line for each fix."""
+    body = ast.parse(source).body
+    if name == SAME_AS:
+        out = [node for node in body if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == SAME_AS
+               or isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == f"{SAME_AS}.append"]
+    else:
+        out = [node for node in body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)]
+    if not out:
+        raise ValueError("commands.py has no list of what means the same" if name == SAME_AS else f"{name} isn't a pattern commands.py compiles")
+    return out
+
+
 def with_learned(source: str, pattern: str, alternative: str, fix_id: str, like: str = "") -> str:
     """commands.py with the fix's line, after the pattern's last assignment (an earlier fix's line, if any)."""
-    if pattern == SAME_AS:
-        ends = [node.end_lineno or node.lineno for node in ast.parse(source).body
-                if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == SAME_AS
-                or isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == f"{SAME_AS}.append"]
-        if not ends:
-            raise ValueError("commands.py has no list of what means the same")
-        last = max(ends)
-    elif pattern not in pattern_names(source):
+    if pattern != SAME_AS and pattern not in pattern_names(source):
         raise ValueError(f"{pattern} isn't a pattern commands.py compiles")
-    else:
-        last = max(node.end_lineno or node.lineno for node in ast.parse(source).body if isinstance(node, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == pattern for t in node.targets))
+    last = max(node.end_lineno or node.lineno for node in made_by(source, pattern))
     lines = source.splitlines(keepends=True)
     return "".join(lines[:last]) + learned_line(pattern, alternative, fix_id, like) + "".join(lines[last:])
 
@@ -559,8 +603,8 @@ def _changed_since(fix: Fix, root: Path, which: str) -> str:
 
 @one_at_a_time
 def ship(fix_id: str, root: Path | None = None) -> str:
-    """Put an approved fix in: '' when its files are in and Puck should restart (restart_soon), else why not, in
-    words Puck can say."""
+    """Put an approved fix's files in: '' when they are, and Puck has to take them in (live.put_in; else restart_soon), or why
+    not, in words Puck can say."""
     from .. import machines
     root = root or SERVER_ROOT   # (looked up now: a default bound at import would escape a test's stand-in)
     fix = get(fix_id)
@@ -586,7 +630,6 @@ def ship(fix_id: str, root: Path | None = None) -> str:
         fix.state, fix.why = "failed", f"its files can't be read back: {e}"
         save(fix)
         return "That fix's files are damaged, so I've set it aside."
-    beside = [f for f in ready(root) if f.id != fix.id]
     # (said first: if Puck stops in the middle, guard.py puts the rest in before the next start, and the old files
     # back if Puck can't start with them)
     _write(active_file(), _active(fix, "ship", new))
@@ -617,14 +660,17 @@ def ship(fix_id: str, root: Path | None = None) -> str:
         except Exception:  # noqa: BLE001
             log.exception("fix %s: couldn't record that it failed", fix.id)
         return "I couldn't write that fix's files, so I've left my code as it was."
-    try:   # (those offered beside it don't fit any more: it is news when they are back, tested with this one in)
-        for other in beside:
-            other.told = False
-            save(other)
-    except Exception:  # noqa: BLE001 -- they are back on the watch all the same, only not said to be
-        log.exception("couldn't note the fixes that wait beside %s", fix.id)
-    log.info("fix %s: in (%s); restarting to take it in", fix.id, ", ".join(new))
+    log.info("fix %s: its files are in (%s)", fix.id, ", ".join(new))
     return ""
+
+
+@one_at_a_time
+def put_beside(fix_id: str, files: dict[str, bytes], root: Path | None = None) -> None:
+    """These (beside) are the files that a yes to it puts in now, tested as they are, and what is there now is the way back."""
+    root = root or SERVER_ROOT
+    if (fix := get(fix_id)) is not None and fix.state == "drafted" and fits(fix, root):   # (else ship says what became of it)
+        keep_files(fix, {p: _live(root, p) for p in files}, files)
+        save(fix)
 
 
 def _boot() -> str:
@@ -676,36 +722,48 @@ def _kept_anew(fix: Fix, root: Path) -> bool:
     return True
 
 
-@one_at_a_time
-def undo(fix_id: str | None = None, root: Path | None = None) -> str:
-    """Take a shipped fix out again (the last one, unless one is named): '' when the old files are back and Puck should
-    restart, else why not."""
-    root = root or SERVER_ROOT
-    fix = get(fix_id) if fix_id else last_shipped()
+def _way_back(fix: Fix | None, root: Path) -> tuple[str, dict[str, bytes | None]]:
+    """(why a shipped fix can't come out again, or ''; and its files as they are without it)"""
     if fix is None:
-        return "There's no fix of mine to undo."
+        return "There's no fix of mine to undo.", {}
     if fix.state != "shipped":
-        return f"That fix is {fix.state}, so there's nothing to undo."
+        return f"That fix is {fix.state}, so there's nothing to undo.", {}
     if active() is not None:
-        return STILL_AT_ONE
+        return STILL_AT_ONE, {}
     if (changed := _changed_since(fix, root, "after")):
         if last_shipped().id != fix.id:
             return (f"{Path(changed).name} has changed since that fix went in, so undoing it would undo more. "
-                    "Undo the later fixes first.")
+                    "Undo the later fixes first."), {}
         if not _kept_anew(fix, root):
             return (f"{Path(changed).name} has changed since that fix went in, and what it added isn't there any more "
-                    "as I wrote it, so I can't take it out myself.")
+                    "as I wrote it, so I can't take it out myself."), {}
     try:
-        old = {f["path"]: _kept(fix, "before", f["path"]) for f in fix.files}
+        return "", {f["path"]: _kept(fix, "before", f["path"]) for f in fix.files}
     except (OSError, ValueError) as e:
         log.error("fix %s can't be undone: %s", fix.id, e)
-        return "The copy I kept of the old files is damaged, so I can't undo that fix myself."
+        return "The copy I kept of the old files is damaged, so I can't undo that fix myself.", {}
+
+
+@one_at_a_time
+def way_back(fix_id: str | None = None, root: Path | None = None) -> tuple[str, dict[str, bytes | None]]:
+    """The same of the last one, or of the one that is named: what undo would say, and leave."""
+    return _way_back(get(fix_id) if fix_id else last_shipped(), root or SERVER_ROOT)
+
+
+@one_at_a_time
+def undo(fix_id: str | None = None, root: Path | None = None) -> str:
+    """Take a shipped fix's files out again (the last one's, unless one is named): '' when the old ones are back and Puck has
+    to let go of it (live.take_out; else restart_soon), or why not."""
+    root, fix = root or SERVER_ROOT, get(fix_id) if fix_id else last_shipped()
+    why, old = _way_back(fix, root)
+    if why:
+        return why
     _write(active_file(), _active(fix, "undo", {f["path"]: _kept(fix, "after", f["path"]) for f in fix.files}))
     fix.state = "undoing"
     save(fix)
     for path, data in old.items():
         _put(root, path, data)
-    log.info("fix %s: taken out again; restarting", fix.id)
+    log.info("fix %s: its files are out again", fix.id)
     return ""
 
 
@@ -764,16 +822,35 @@ def confirm_started(root: Path | None = None) -> Fix | None:
         log.error("fix %s: Puck started without all of its files %s, so it isn't confirmed: guard.py finishes it at "
                   "the next start", fix.id, way)
         return None
-    if fix is not None and act["action"] == "ship" and fix.state == "shipping":
+    return _stays(fix, act["action"], "Puck started")
+
+
+def _stays(fix: Fix | None, action: str, how: str) -> Fix | None:
+    """What was begun with it is done: nothing is left for guard.py to look after."""
+    if fix is not None and action == "ship" and fix.state == "shipping":
         fix.state, fix.shipped = "shipped", _now()
         save(fix)
-        log.info("fix %s: Puck started with it, so it stays", fix.id)
-    elif fix is not None and act["action"] == "undo" and fix.state == "undoing":
+        log.info("fix %s: %s with it, so it stays", fix.id, how)
+    elif fix is not None and action == "undo" and fix.state == "undoing":
         fix.state, fix.undone = "undone", _now()
         save(fix)
-        log.info("fix %s: undone, and Puck started without it", fix.id)
+        log.info("fix %s: undone, and %s without it", fix.id, how)
     active_file().unlink(missing_ok=True)
     return fix
+
+
+@one_at_a_time
+def taken_in(fix_id: str, root: Path | None = None) -> bool:
+    """The running Puck has it in, or has let go of it, just as if it had started with the files as they are now (live.py):
+    it stays so, unless they are no longer what it left there."""
+    act, fix = active(), get(fix_id)
+    if act is None or fix is None or act["id"] != fix.id or not _done_here(fix, act["action"], root):
+        return False
+    _stays(fix, act["action"], "Puck goes on")
+    return True
+
+
+_ending = False
 
 
 def restart_soon(after_s: float = RESTART_AFTER_S) -> None:
@@ -781,7 +858,27 @@ def restart_soon(after_s: float = RESTART_AFTER_S) -> None:
     so what it is saying is heard."""
     import asyncio
     import signal
+    global _ending
+    _ending = True
     asyncio.get_running_loop().call_later(after_s, os.kill, os.getpid(), signal.SIGTERM)
+
+
+def ending() -> bool:
+    """Is Puck about to restart? No time to begin with anything then."""
+    return _ending
+
+
+START_S: float | None = None   # what this run took from its beginning until it could be talked to (app.py)
+
+
+def back_s() -> int:
+    """How long Puck is gone when it restarts: what this start of it took, and what goes before that, in fives."""
+    return 5 * math.ceil((START_S + BEFORE_START_S) / 5) if START_S is not None and 0 < START_S < 55 else 30
+
+
+def back_in() -> str:
+    """...as it is said. It was "a few seconds", and took twenty-seven (2026-12-28)."""
+    return f"in about {back_s()} seconds"
 
 
 # ---- said ----
@@ -834,6 +931,21 @@ def said_waiting(fixes: list[Fix]) -> str:
     return f"I drafted {len(fixes)} fixes to my own code{how}. They're waiting for you on your watch's screen."
 
 
+def said_list(fixes: list[Fix], where: str) -> list[str]:
+    """To whoever asks what is waiting: what Puck would understand with them, all in one breath; what else there is to know of
+    each stands on the watch. Three took 39 s to read out, each with the same words around it, and were stopped half way
+    (2026-12-28). where: how to decide them, from here."""
+    if not fixes:
+        return []
+    it, n = ("it", 1) if len(fixes) == 1 else ("them", len(fixes))
+    each = [f"\u201c{_short(f.heard, 40)}\u201d as " + (f"\u201c{_short(f.like, 40)}\u201d" if f.like else f"asking me to {re.split(r'[,:;]', f.does)[0]}")
+            for f in fixes[:3]]
+    if n > 3:
+        each.append(f"{n - 3} more")
+    return [f"{'A fix' if n == 1 else f'{n} fixes'} to my own code {'is' if n == 1 else 'are'} waiting for you, tested.",
+            f"With {it}, I'd understand {', '.join(each[:-1])}{' and ' if n > 1 else ''}{each[-1]}.", where.format(it=it)]
+
+
 def said_not_ready(fixes: list[Fix], beside: bool = False) -> str:
     """Of those Puck's code has changed under, to whoever asks what is waiting. beside: said after those that are ready."""
     if not fixes:
@@ -843,14 +955,6 @@ def said_not_ready(fixes: list[Fix], beside: bool = False) -> str:
         (f"{len(fixes)} {'more ' if beside else ''}fixes", "they have", "they're", "them")
     return (f"I drafted {what}, but my code has changed since, so {they} to pass my tests again before {are} yours to decide. "
             f"You'll find {them} on your watch's screen then.")
-
-
-def said_beside(n: int) -> str:
-    """On a yes to one of several: they go from the watch, as each was tested without this one."""
-    if n < 1:
-        return ""
-    return ("The other one comes back to your watch once it has passed my tests with this one in." if n == 1 else
-            f"The other {n} come back to your watch once they have passed my tests with this one in.")
 
 
 # ---- into the repository ----
@@ -1036,8 +1140,9 @@ def in_now(root: Path | None = None) -> list[Fix]:
     return out
 
 
-def said_in(fix: Fix) -> str:
-    return f"The fix is in: I understand \u201c{_short(fix.heard)}\u201d now."
+def said_in(fix: Fix, now: bool = False) -> str:
+    """now: to whoever has just said yes to it, a few seconds ago."""
+    return f"{'Done' if now else 'The fix is in'}: I understand \u201c{_short(fix.heard)}\u201d now."
 
 
 @one_at_a_time
@@ -1062,20 +1167,34 @@ def said_done(fixes: list[Fix]) -> str:
 
 # ---- said to Puck ----
 
+# "What else is waiting for me?", after the first of three was in: the model said "That's everything" (2026-12-28).
+_ELSE = r"(?: (?:else|more|other|new|still|left))*"
 _WAITING = re.compile(   # (never "what did you fix?", which is what's new; nor "what did you write?", the model's)
-    r"what(?:'s| is| are)(?: there)? (?:waiting|pending)(?: for (?:me|you|my (?:yes|ok|okay|approval)))?"
+    rf"what{_ELSE}(?:'s| is| are)(?: there)?{_ELSE} (?:waiting|pending|to approve|to decide)(?: for (?:me|you|my (?:yes|ok|okay|approval)))?"
     r"|(?:what|anything) (?:did|have) you (?:draft|drafted)(?: anything)?"
     r"(?: (?:overnight|last night|tonight|while i was away))?"
     r"|did you draft anything(?: (?:overnight|last night|tonight))?"
-    r"|(?:is there )?any(?:thing)? (?:new )?(?:waiting|to approve)(?: for me)?(?: from (?:overnight|last night))?"
-    r"|(?:any|what) (?:new )?(?:fixes|drafts|drafted skills)(?: (?:are |is )?(?:waiting|pending|there))?"
-    # A loosely worded ask whether anything was waiting for approval went to the model, which said nothing was while a
-    # fix was (2026-12-21): whatever the grammar, waiting, and theirs to approve.
-    r"|(?:tell me |let me know )?(?:if |whether )?(?:is |are )?(?:there )?(?:is |are )?(?:anything|something|any(?: new)? "
+    rf"|(?:is there )?any(?:thing)?{_ELSE} (?:waiting|to approve)(?: for me)?(?: from (?:overnight|last night))?"
+    rf"|(?:(?:are|is) there )?(?:any|what|which|how many){_ELSE} (?:fixes|drafts|drafted skills)(?: do (?:you|i) have)?(?: (?:are |is )?(?:waiting|pending|there|left))?"
+    # "Tell me if there are anything waiting my approval" went to the model, which said "Nothing is waiting for your
+    # approval" while a fix was (2026-12-21 10:00): whatever the grammar, waiting, and theirs to approve.
+    r"|(?:tell me |let me know )?(?:if |whether )?(?:is |are )?(?:there )?(?:is |are )?(?:(?:anything|something)(?: else)?|any(?: new)? "
     r"(?:fixes|drafts))(?: that)?(?: is| are)? (?:waiting|pending)(?: on| for)?(?: me| you| my (?:yes|ok|okay|approval|"
     r"go ahead|sign off))?"
-    r"|(?:does |do )?(?:anything|something|what) (?:needs?|waits? for|is waiting for) my (?:yes|ok|okay|approval|go ahead)"
-    r"|(?:do i have|have i got|is there) (?:anything|something) (?:for me )?to (?:approve|look at|decide)")
+    r"|(?:does |do )?(?:anything|something|what)(?: else)? (?:needs?|waits? for|is waiting for) my (?:yes|ok|okay|approval|go ahead)"
+    r"|(?:do i have|have i got|is there) (?:anything|something)(?: else)? (?:for me )?(?:left )?to (?:approve|look at|decide)")
+# "Show me the updates.", right after Puck had said that three were waiting on the watch's screen: the model said to ask
+# "what's waiting for me?" (2026-12-28). Said of updates, it may be the watch app's, when no fix is waiting (Session._fixes).
+_THOSE = r"(?:all )?(?:(?:the|my|your|these|those|any) )?(?:(?:new|next|other|latest|waiting|pending|drafted|\d+|two|three) )*"
+_SHOW = (rf"(?:(?:show|list|read|open|pull up|bring up|go through) (?:me )?(?:out )?|let me (?:see|hear|have|look at) |what are |"
+         rf"i(?: want|'d like| would like) to see ){_THOSE}")
+_SHOWN = re.compile(r"\b(?:show|tell|let|read) me\b", re.I)   # (politeness by the time the patterns see it: skills.plain)
+_ARE_WAITING = r"(?: (?:that are |which are )?(?:waiting|pending))?"
+_FIXES = rf"(?:fix(?:es)?|drafts)(?: (?:to|of|in) your(?: own)? code)?{_ARE_WAITING}"
+_THE_FIXES = re.compile(rf"{_SHOW}{_FIXES}")
+_JUST_FIXES = re.compile(rf"{_THOSE}{_FIXES}")   # (not "about the fixes": those can be a paper's)
+_THE_UPDATES = re.compile(rf"{_SHOW}updates?{_ARE_WAITING}|what updates (?:are there|are waiting|do you have)")
+_JUST_UPDATES = re.compile(rf"{_THOSE}updates?{_ARE_WAITING}")
 _UNDO = re.compile(r"(?:undo|revert|roll back|take out|back out) (?:the |your |that |this |my )?"
                    r"(?:last |latest |new |newest )?fix(?: (?:you (?:made|shipped|put in)|again))?")
 _APPROVE = re.compile(r"(?:approve|accept|ship|merge|apply|okay|ok) (?:the |your |that |this )(?:new |last )?fix(?:es)?")
@@ -1092,8 +1211,11 @@ def parse(text: str):
     said = plain(commands.strip_wake(text) or "")
     if not said or len(said) > 120:
         return None
-    if _WAITING.fullmatch(said):
+    shown = _SHOWN.search(text) is not None
+    if _WAITING.fullmatch(said) or _THE_FIXES.fullmatch(said) or shown and _JUST_FIXES.fullmatch(said):
         return commands.Command("fix_list")
+    if _THE_UPDATES.fullmatch(said) or shown and _JUST_UPDATES.fullmatch(said):
+        return commands.Command("fix_list", text="updates")
     if _UNDO.fullmatch(said):
         return commands.Command("fix_undo")
     if _APPROVE.fullmatch(said):

@@ -5019,6 +5019,9 @@ _SAME_AS.append(('what (?:can|do) (?:you (?:help me with|help with|help|do|handl
 _SAME_AS.append(("faster(?: please| than that)?|quicker|talk faster|speak faster|talk quicker|speak quicker|pick up the pace|pick up the speed|hurry up|hurry it up|don't drag on|stop dragging|you're dragging|you are dragging|ramp up the speed|speed up", 'talk faster'))   # learned: fix 20261225-0446-1
 _SAME_AS.append(('(?:turn|switch|flip) (?:on|up) the flashlight|(?:turn|switch|flip) the flashlight (?:on|up)|light (?:up )?the flashlight|get the flashlight going|give me a light|light up|flashlight on', 'flashlight on'))   # learned: fix 20261226-0443-1
 _SAME_AS.append(('(?:how fast is|what is|what s|give me) my(?: heart| pulse)(?: rate| beating| beat| reading)?(?: am i at)?(?: right now)?|how many beats per minute am i at', "what's my heart rate"))   # learned: fix 20261226-0830-1
+_SAME_AS.append(('current time|the current time|the time|what time is it|what time is it now|what s the time|give me the time|time check|what time do we have', 'what time is it'))   # learned: fix 20261227-0459-1
+_SAME_AS.append(("(?:tell me )?(?:any news|what(?:'s| is) (?:the )?news|what(?:'s| is) new(?: in the (?:lab|world|room))?)", "what's new"))   # learned: fix 20261228-2041-1
+_SAME_AS.append(('(?:set|turn on|turn|hit|switch to|enable|go into|go to)? ?blackout(?: mode| the room)?|put (?:us|it|everything|the room) in blackout|make it dark in here', 'blackout mode'))   # learned: fix 20261228-2046-1
 
 
 def words_of(text: str) -> str:

@@ -3,11 +3,13 @@ gives one, or one beside which it has the address it was told. The file is compi
 played here, on a clock of its own: it needs a C compiler, and no ESP-IDF.
 
 What these hold above all: a stick never gives out addresses where somebody else is or may be, however the cable, the
-switches and the router behave, and as soon as it learns that it is on a network it stops."""
+switches and the router behave, and as soon as it learns that it is on a network it stops. And as long as Puck isn't there
+to be told that something is wrong, only the machine it knows from before is given one."""
 
 import ctypes
 import json
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,12 @@ void broken(cable_t *c, const char *why) { c->why = why; }
 GUEST, SERVES, FIXED = range(3)
 OFF, ON, ADDRESS, NONSENSE = range(4)
 STICK, MACHINE, ROUTER, LAPTOP = (bytes([2, 0, 0, 0, 0, n]) for n in (1, 2, 3, 4))
+UNKNOWN, ALONE, NETWORK = "", f"machine {MACHINE.hex()}", "network"    # what it led to, as it is kept
 ALL, SWITCHES = b"\xff" * 6, bytes.fromhex("0180c2000000")
+
+
+class Known(ctypes.Structure):
+    _fields_ = [("to", ctypes.c_int), ("machine", ctypes.c_uint8 * 6)]
 
 
 def lib():
@@ -43,7 +50,9 @@ def lib():
     c = ctypes.CDLL(str(made))
     p, ms, ip, text = ctypes.c_void_p, ctypes.c_int64, ctypes.c_uint32, ctypes.c_char_p
     for name, back, *takes in (
-            ("made", p), ("broken", None, p, text), ("cable_begin", None, p, ctypes.c_bool, text, ms),
+            ("made", p), ("broken", None, p, text), ("cable_begin", None, p, ctypes.c_bool, ctypes.POINTER(Known), text, ms),
+            ("cable_leads", ctypes.c_bool, p, ctypes.POINTER(Known)), ("cable_puck", None, p, ms),
+            ("cable_kept", None, ctypes.POINTER(Known), text), ("cable_known", None, text, ctypes.POINTER(Known)),
             ("cable_link", None, p, ctypes.c_bool, ctypes.c_int, ms), ("cable_heard", ctypes.c_bool, p, text, ctypes.c_size_t),
             ("cable_has", None, p, ip, ctypes.c_int, ms), ("cable_leased", None, p, text, ip, text),
             ("cable_next", ctypes.c_int, p, ms), ("cable_is", None, p, ctypes.c_int, ip, ctypes.c_int, ms),
@@ -71,6 +80,18 @@ def number(ip):
     return a << 24 | b << 16 | c << 8 | d
 
 
+def kept(known):
+    out = ctypes.create_string_buffer(24)
+    C.cable_kept(ctypes.byref(known), out)
+    return out.value.decode()
+
+
+def known(text):
+    out = Known(7, (9,) * 6)
+    C.cable_known(text.encode(), ctypes.byref(out))
+    return out
+
+
 def arp(mac, ip, to=ALL):
     return to + mac + b"\x08\x06\x00\x01\x08\x00\x06\x04\x00\x01" + mac + number(ip).to_bytes(4) + bytes(6) + bytes(4) + bytes(18)
 
@@ -92,19 +113,27 @@ def takes(mac, server, options=b"\x35\x01\x03"):
 
 class Cable:
     """A stick's Ethernet as main/wire.c runs it: it looks four times a second, and to be something else there it drops the
-    link for a moment. `there` says things of its own accord: functions, called at every look."""
+    link for a moment. `there` says things of its own accord: functions, called at every look. led: what it led to before
+    this start. puck: it has been there since."""
 
-    def __init__(self, own="", ms=5000):
+    def __init__(self, own="", ms=5000, led=UNKNOWN, puck=True):
         self.c, self.ms, self.there, self.link, self.role = C.made(), ms, [], False, GUEST
         self.was, self.let_in, self.taken = [], [], []             # every role it had; whose frames got in; who was served
         self.now = set()                                           # and who was, since the cable was last put in
         self.router = None                                         # {"after": SECONDS} once there is one that gives it an address
         self.up_at, self.slow = 0, 2                               # ...and the seconds its link needs to come up again
-        C.cable_begin(self.c, bool(own), STICK, ms)
+        self.knows, self.puck = bytes(known(led).machine), False
+        C.cable_begin(self.c, bool(own), ctypes.byref(known(led)), STICK, ms)
+        if puck:
+            self.puck_comes()
         if own:
             ip, bits = own.split("/")
             C.cable_is(self.c, FIXED, number(ip), int(bits), ms)
             self.role = FIXED
+
+    def puck_comes(self):
+        self.puck = True
+        C.cable_puck(self.c, self.ms)
 
     def plug(self):
         C.cable_link(self.c, True, 100, self.ms)
@@ -125,6 +154,8 @@ class Cable:
             self.taken.append(frame[6:12])
             self.now.add(frame[6:12])
             assert len(self.now) == 1, "two machines were given an address on one cable"
+            assert self.puck or frame[6:12] == self.knows, "one that it doesn't know was given an address with nobody there"
+            self.knows = frame[6:12]
             C.cable_leased(self.c, frame[6:12], number("192.168.77.2"), b"cycler")
         return inside
 
@@ -148,6 +179,7 @@ class Cable:
         C.cable_is(self.c, role, at, 24 if at else 0, self.ms)
         self.role = role
         self.was.append(role)
+        self.now.clear()                                           # (it has been finding out anew who is there)
         if self.link:
             C.cable_link(self.c, False, 0, self.ms)
             for _ in range(self.slow * 4):
@@ -161,6 +193,13 @@ class Cable:
         out = ctypes.create_string_buffer(640)
         C.cable_say(self.c, self.ms, out)
         return json.loads("{" + out.value.decode() + "}")
+
+    @property
+    def leads(self):
+        out = Known()
+        sure = C.cable_leads(self.c, ctypes.byref(out))
+        assert sure == bool(kept(out))
+        return kept(out)
 
     def find(self, to=""):
         ip, why, gone = ctypes.c_uint32(), ctypes.create_string_buffer(128), ctypes.c_bool()
@@ -317,19 +356,40 @@ class AMachineAlone(unittest.TestCase):
         self.assertEqual((c.said["link"], c.said["mbps"]), (False, 0))
 
     def test_another_in_its_place(self):
+        """...is given an address too, once it has found out anew that this one is alone there."""
         c = Cable()
         c.there.append(now_and_then(3, asks(MACHINE)))
         c.plug()
         c.run(30)
-        for away in (2, 8, 60):
-            with self.subTest(away=away):
-                c.unplug()
-                self.assertEqual((c.said["peers"], c.find()), ([], ("gone", "nothing is plugged into its Ethernet socket")))
-                c.run(away)
-                c.there[:] = [now_and_then(3, asks(LAPTOP if away % 4 else MACHINE))]
-                c.plug()
-                c.run(30)
-                self.assertEqual((c.role, c.find()), (SERVES, "192.168.77.2"))
+        there = MACHINE
+        for away in (2, 4.75, 8, 9.75, 60):
+            for to in (LAPTOP, MACHINE):
+                with self.subTest(away=away, to=to):
+                    c.unplug()
+                    self.assertEqual((c.said["peers"], c.find()), ([], ("gone", "nothing is plugged into its Ethernet socket")))
+                    c.run(away)
+                    c.there[:], before = [now_and_then(3, asks(to))], len(c.taken)
+                    c.plug()
+                    c.run(10)
+                    self.assertEqual(len(c.taken), before)
+                    c.run(20)
+                    self.assertEqual((c.role, c.find(), c.taken[-1]), (SERVES, "192.168.77.2", to))
+                    self.assertNotEqual(there, to)
+                    there = to
+
+    def test_and_the_same_one_again_is_served_at_once(self):
+        """Somebody pulled the wrong cable, or switched the machine off and on: it isn't made to wait for that."""
+        c = Cable()
+        c.there.append(now_and_then(3, asks(MACHINE)))
+        c.plug()
+        c.run(30)
+        for away in (1, 4, 8):
+            c.unplug()
+            c.run(away)
+            before = len(c.taken)
+            c.plug()
+            c.run(3)
+            self.assertEqual((c.was, c.find(), len(c.taken)), ([SERVES], "192.168.77.2", before + 1))
 
     def test_where_the_wi_fi_has_those_addresses_it_takes_others(self):
         for wifi, bits, want in (("192.168.8.40", 24, "192.168.77.1"), ("192.168.77.9", 24, "10.77.77.1"), ("0.0.0.0", 0, "192.168.77.1"),
@@ -337,6 +397,161 @@ class AMachineAlone(unittest.TestCase):
                                  ("192.168.77.200", 25, "10.77.77.1")):
             with self.subTest(wifi=wifi):
                 self.assertEqual(dotted(C.cable_serves_at(number(wifi), bits)), want)
+
+
+    def test_one_that_introduces_itself_as_a_switch_would_is_no_switch(self):
+        """Windows says what it is to whatever is at the other end of its cable (LLDP), a machine set up for a guarded network
+        knocks (802.1X), and any chip may ask for a pause. None of that comes from a network."""
+        for name, to, kind in (("LLDP", "0180c200000e", "88cc"), ("802.1X", "0180c2000003", "888e"), ("a pause", "0180c2000001", "8808")):
+            with self.subTest(name):
+                c = Cable()
+                c.there += [now_and_then(2, bytes.fromhex(to) + MACHINE + bytes.fromhex(kind) + bytes(46)), now_and_then(3, asks(MACHINE))]
+                c.plug()
+                c.run(60)
+                self.assertEqual((c.role, c.find()), (SERVES, "192.168.77.2"))
+
+
+class AfterAPowerCut(unittest.TestCase):
+    """What a cable led to is kept for the next start (main/config.c), and what comes of that."""
+
+    def test_the_machine_it_knows_has_its_address_before_puck_is_there(self):
+        c = Cable(led=ALONE, puck=False)
+        c.there.append(now_and_then(3, asks(MACHINE)))
+        c.plug()
+        c.run(20)
+        self.assertEqual((c.role, c.find(), c.taken[0]), (SERVES, "192.168.77.2", MACHINE))
+        c.unplug()                                                 # (nor does it take Puck for that to go on)
+        c.run(30)
+        c.plug()
+        c.run(20)
+        self.assertEqual((c.was, c.find()), ([SERVES, GUEST, SERVES], "192.168.77.2"))
+        c.unplug()
+        c.run(3)
+        c.there[:] = [now_and_then(3, asks(LAPTOP))]
+        c.plug()
+        c.run(3600)
+        self.assertEqual((c.role, set(c.taken)), (GUEST, {MACHINE}))
+
+    def test_nor_does_that_one_wait_any_longer_when_puck_comes_just_then(self):
+        c = Cable(led=ALONE, puck=False)
+        c.there.append(now_and_then(3, asks(MACHINE)))
+        c.plug()
+        c.run(11)
+        c.puck_comes()
+        c.run(9)
+        self.assertEqual((c.role, c.taken[:1]), (SERVES, [MACHINE]))
+
+    def test_and_nobody_else_has(self):
+        """The review of 2026-12-28. The stick had been carried from its machine to a socket of a network, with the power off.
+        The network's switch was up at once and its router was not: a PC there was given an address by the stick."""
+        for led, frames in ((ALONE, [asks(LAPTOP)]), (UNKNOWN, [asks(MACHINE)]), (UNKNOWN, [asks(LAPTOP)]), (ALONE, []),
+                            (ALONE, [arp(LAPTOP, "192.168.1.30")]), ("machine", [asks(MACHINE)])):
+            with self.subTest(led=led, frames=len(frames)):
+                c = Cable(led=led, puck=False)
+                c.there += [now_and_then(3, f) for f in frames]
+                c.plug()
+                c.run(3600)
+                self.assertEqual((c.was, c.taken, c.leads), ([], [], UNKNOWN))
+                c.puck_comes()                                     # (it comes with the network's router, which needs a moment more)
+                c.router = {"after": 3608}
+                c.run(120)
+                self.assertEqual((c.was, c.said["role"]), ([], "guest"))
+                # ...or there is none, and it is a machine alone after all
+                c = Cable(led=led, puck=False)
+                c.there += [now_and_then(3, f) for f in frames]
+                c.plug()
+                c.run(100)
+                c.puck_comes()
+                c.run(11)
+                self.assertEqual(c.was, [])
+                c.run(10)
+                self.assertEqual((c.role, set(c.taken)), (SERVES, {f[6:12] for f in frames if f[34:38] == b"\0\x44\0\x43"}))
+
+    def test_the_cable_is_put_in_elsewhere(self):
+        """The same review. Out for less than ten seconds, it was taken for the same cable: whoever was the first to ask for an
+        address on the other one got it from the stick."""
+        for away in (1, 3, 4.75, 5, 7, 9.75, 12):
+            for first in (asks(LAPTOP), arp(LAPTOP, "192.168.8.77"), udp(ROUTER, "192.168.8.1", 67), SWITCHES + ROUTER + bytes(50)):
+                with self.subTest(away=away, first=first[:14].hex()):
+                    c = Cable()
+                    c.there.append(now_and_then(3, asks(MACHINE)))
+                    c.plug()
+                    c.run(30)
+                    c.unplug()
+                    c.run(away)
+                    c.there[:] = [lambda cable, first=first: cable.hears(first), now_and_then(1, asks(LAPTOP))]
+                    c.router = {"after": 8}
+                    c.plug()
+                    c.run(600)
+                    self.assertEqual((set(c.taken), c.role, c.said["role"]), ({MACHINE}, GUEST, "guest"))
+
+    def test_and_so_it_is_when_the_stick_moves_meanwhile(self):
+        """It goes by its other address once the Wi-Fi has taken the first: that is no reason to know nobody any more."""
+        c = Cable()
+        c.there.append(now_and_then(3, asks(MACHINE)))
+        c.plug()
+        c.run(30)
+        c.unplug()
+        c.run(1)
+        C.cable_is(c.c, SERVES, number("10.77.77.1"), 24, c.ms)
+        c.there[:] = [now_and_then(1, asks(LAPTOP))]
+        c.run(1)
+        c.plug()
+        c.run(10)
+        self.assertEqual((set(c.taken), c.role), ({MACHINE}, GUEST))
+
+    def test_what_is_kept_is_read_as_it_was(self):
+        for text in (UNKNOWN, ALONE, NETWORK, "machine 0a1b2c3d4e5f", "machine ffeeddccbbaa"):
+            self.assertEqual(kept(known(text)), text)
+        self.assertEqual(bytes(known("machine 0a1b2c3d4e5f").machine).hex(), "0a1b2c3d4e5f")
+        random.seed(4)
+        wrong = ["machine", "machine ", "machine 0a1b2c3d4e5", "machine 0a1b2c3d4e5f0", "machine 0A1B2C3D4E5F", "machine 0a1b2c3d4e5g",
+                 "network ", "Network", "machine  a1b2c3d4e5f", "machine 0a:1b:2c:3d:4e", "x" * 200]
+        wrong += ["machine " + "".join(chr(random.randrange(1, 128)) for _ in range(12)) for _ in range(5000)]
+        for text in wrong:
+            if not re.fullmatch("machine [0-9a-f]{12}", text):
+                got = known(text)
+                self.assertEqual((got.to, bytes(got.machine), kept(got)), (0, bytes(6), ""), text)
+
+    def test_a_network_s_router_is_given_its_time(self):
+        """It starts again too, and takes minutes. Twelve seconds of nothing were enough for the stick to give out addresses
+        itself, to whoever there was the first to ask."""
+        for led, waits in ((NETWORK, True), (UNKNOWN, False), (ALONE, False)):
+            with self.subTest(led=led):
+                c = Cable(led=led)
+                c.there.append(now_and_then(3, asks(MACHINE)))
+                c.plug()
+                c.run(100)
+                self.assertEqual((c.role, c.taken == []), (GUEST if waits else SERVES, waits))
+                c.run(40)                                          # (and one that is gone for good is not waited for for ever)
+                self.assertEqual((c.role, c.find()), (SERVES, "192.168.77.2"))
+
+    def test_what_is_kept_is_what_is_sure(self):
+        c = Cable()
+        c.plug()
+        c.run(30)
+        self.assertEqual((c.role, c.leads), (SERVES, UNKNOWN))     # (nobody has said anything yet)
+        c.hears(arp(MACHINE, "192.168.0.10"))
+        self.assertEqual(c.leads, UNKNOWN)                         # (nor has it taken the address it was given)
+        c.hears(asks(MACHINE))
+        self.assertEqual(c.leads, ALONE)
+        c.hears(arp(LAPTOP, "192.168.8.77"))
+        self.assertEqual(c.leads, NETWORK)
+        c.unplug()
+        c.run(20)
+        c.plug()
+        c.run(1)
+        self.assertEqual((c.role, c.leads), (GUEST, UNKNOWN))      # (another cable, for all it knows)
+        c.router = {"after": 2}
+        c.run(5)
+        self.assertEqual((c.said["role"], c.leads), ("guest", NETWORK))
+
+    def test_a_stick_with_an_address_of_its_own_gives_none_out_and_keeps_nothing(self):
+        c = Cable("192.168.0.1/24", led=ALONE)
+        c.plug()
+        for frame in (arp(MACHINE, "192.168.0.10"), arp(LAPTOP, "192.168.0.11"), udp(ROUTER, "192.168.0.254", 67)):
+            c.hears(frame)
+            self.assertEqual((c.run(200).role, c.leads), (FIXED, UNKNOWN))
 
 
 class ANetwork(unittest.TestCase):
@@ -496,14 +711,17 @@ class ANetwork(unittest.TestCase):
                 self.assertEqual(c.role, SERVES)
 
     def test_whatever_happens(self):
-        """Anything in any order, ten thousand times: only ever one is served for as long as the cable stays in (hears() looks),
-        and what it says holds together."""
+        """Anything in any order, twenty thousand times: only ever one is served before it has found out anew who is there, and
+        only the one it knows as long as Puck isn't (hears() looks), and what it says holds together."""
         random.seed(1)
-        served = 0
-        for _ in range(150):
-            c = Cable(ms=random.randrange(5000))
+        served = alone = 0                                         # (how many were given one; and when it would have, without Puck)
+        for n in range(300):
+            c = Cable(ms=random.randrange(5000), led=random.choice((UNKNOWN, ALONE, ALONE, NETWORK)), puck=n % 2)
             for _ in range(70):
                 what = random.randrange(9)
+                alone += not c.puck and c.role == SERVES
+                if not c.puck and random.random() < 0.02:
+                    c.puck_comes()
                 if what == 0:
                     c.unplug()
                 elif what == 1 and not c.link:
@@ -523,7 +741,8 @@ class ANetwork(unittest.TestCase):
                 if c.role == SERVES:
                     self.assertEqual(said["ip"], "192.168.77.1/24")
             served += len(c.taken)
-        self.assertGreater(served, 50)
+        self.assertGreater(served, 60)
+        self.assertGreater(alone, 5)
 
 
 class AtAnAddressOfItsOwn(unittest.TestCase):

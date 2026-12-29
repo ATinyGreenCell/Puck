@@ -24,6 +24,11 @@
     tools/puck machines knock ADDRESS PORT --ask LINE [--ask LINE ...]
                                                   one port, and what it answers to each of these lines: for the question
                                                   that says what it is, before anybody has a driver for it
+                                                  (--tls, with either: for a port that speaks only encrypted)
+    tools/puck machines tunnel ADDRESS PORT       a connection to a machine for a program of your own: what comes on stdin
+                                                  goes to it, byte for byte, and what it says to stdout. How to have a port
+                                                  here lead there: socat TCP-LISTEN:7000,bind=localhost,fork EXEC:"tools/puck
+                                                  machines tunnel stick:bench 7000"
     tools/puck machines remove ID                 forget it, and its secrets
     tools/puck machines pubkey                    Puck's own SSH key for your computers (made the first time)
     tools/puck machines stick-key NAME [--replace]
@@ -32,6 +37,10 @@
     tools/puck machines sticks [--json]           the Puck net: the sticks Puck knows, what each runs, and what is on it
     tools/puck machines stick-update NAME         a stick's own program, over Wi-Fi: the new one from stdin
                                                   (tools/puck-stick update builds it and sends it here)
+    tools/puck machines sticks-update             the same for all of them (tools/puck-stick update --all): one program for
+                                                  each type of board and chip, from stdin, behind a line that says how long
+                                                  each is: {"programs": [BYTES, ...]}. Each stick is given its own by
+                                                  itself, now or when it is there again
     tools/puck machines stick-back NAME           the stick runs the program it had before this one
     tools/puck machines stick-allow NAME VID:PID [VID:PID ...]
                                                   the USB devices the stick serves from now on, for another machine
@@ -48,12 +57,14 @@ readable by Puck's user only.
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +76,7 @@ from . import (ID, Machine, Reading, Unreadable, keys_file, machines_file, read,
 from .kinds import Kind, known_kinds
 
 NOT_BEGUN, NO = 2, 3     # how a stick's command ends, besides 0: nothing was asked of the stick, or Puck's own answer is no
+ANSWERS_S = 2.0          # a tunnel, once there is no more to send: until the machine has been quiet for so long
 
 
 def _netrc(text: str) -> dict:
@@ -179,7 +191,7 @@ def _knock(args) -> int:
     from ..config import own_token
     lines = args.ask or []
     asks = urllib.parse.urlencode([("address", args.address), *(("port", p) for p in args.ports),
-                                   *(("ask", line) for line in lines)])
+                                   *(("ask", line) for line in lines), *([("tls", "1")] if args.tls else [])])
     try:
         with _ask_server(f"/puck/local/knock?{asks}", token=own_token()) as resp:
             found = json.loads(resp.read())["ports"]
@@ -188,10 +200,52 @@ def _knock(args) -> int:
         print(f"Puck, on its own machine, couldn't try: {why}", file=sys.stderr)
         return NOT_BEGUN
     for k in found:
-        print(f"  {k['port']:5}  {'answers: ' if k['answers'] else ''}{k['words']}")
+        how = f" ({k['how']})" if k.get("how") else ""
+        print(f"  {k['port']:5}  {f'answers{how}: ' if k['answers'] else ''}{k['words']}")
         for line, said in zip(lines, k.get("said") or []):
             print(f"         {line!r}: {said}")
     return 0 if any(k["answers"] for k in found) else 1
+
+
+def _tunnel(args) -> int:
+    from aiohttp import ClientError
+    try:
+        return asyncio.run(_passed_on(f"/puck/local/wire?{urllib.parse.urlencode({'address': args.address, 'port': args.port})}"))
+    except (OSError, ClientError) as e:
+        print(f"Puck, on its own machine, didn't open it: {e}", file=sys.stderr)
+        return NOT_BEGUN
+
+
+async def _passed_on(path: str) -> int:
+    """stdin to the machine, and what it says to stdout, until either ends. (When it is stdin, the machine may still be
+    answering: for as long as something comes.)"""
+    import aiohttp
+    from ..config import own_token
+    loop, last, through = asyncio.get_running_loop(), time.monotonic(), False
+
+    async def heard_out() -> None:
+        while time.monotonic() - last < ANSWERS_S:
+            await asyncio.sleep(0.1)
+        await ws.close()
+
+    def read() -> None:
+        with contextlib.suppress(RuntimeError, ConnectionError, OSError, ValueError):      # (it is over, at the other end)
+            while data := sys.stdin.buffer.read1(16_384):
+                asyncio.run_coroutine_threadsafe(ws.send_bytes(data), loop).result()
+            asyncio.run_coroutine_threadsafe(heard_out(), loop)
+    async with aiohttp.ClientSession(headers={"X-Puck-Debug": "1", "Authorization": f"Bearer {own_token()}"}) as http, \
+            http.ws_connect(f"http://127.0.0.1:{_port()}{path}", max_msg_size=0) as ws:
+        async for msg in ws:
+            last = time.monotonic()
+            if msg.type is aiohttp.WSMsgType.BINARY:
+                sys.stdout.buffer.write(msg.data)
+                sys.stdout.buffer.flush()
+            elif msg.type is aiohttp.WSMsgType.TEXT:
+                print(msg.data, file=sys.stderr, flush=True)
+                if not through and msg.data.startswith("through to "):
+                    through = True
+                    threading.Thread(target=read, daemon=True).start()
+    return 0 if through else 1
 
 
 def _sticks(args) -> int:
@@ -200,6 +254,8 @@ def _sticks(args) -> int:
     to_change(sticks.keys_file())
     if args.what == "sticks":
         return _list_sticks(args.json)
+    if args.what == "sticks-update":
+        return _net_update()
     if args.what in ("stick-update", "stick-back", "stick-allow", "stick-ethernet"):
         return _stick_job(args)
     try:
@@ -208,6 +264,8 @@ def _sticks(args) -> int:
                 print(f"no stick {args.name!r}", file=sys.stderr)
                 return 1
             set_stick_key(args.name, None)
+            with contextlib.suppress(OSError, ValueError):       # (the Puck that runs forgets what it knew of it, too)
+                _ask_server("/puck/local/sticks").close()
             print(f"Forgot the stick {args.name}: it can't connect any more.")
             return 0
         key = sys.stdin.readline().strip().lower()
@@ -223,50 +281,72 @@ def _sticks(args) -> int:
     return 0
 
 
+def _port() -> int:
+    return int(os.environ.get("PUCK_PORT") or 8000)
+
+
 def _ask_server(path: str, data: bytes = b"", token: str = ""):
     """The answer of the Puck running on this machine: only it has the sticks' connections."""
     return urllib.request.urlopen(urllib.request.Request(
-        f"http://127.0.0.1:{int(os.environ.get('PUCK_PORT') or 8000)}{path}", data=data,
+        f"http://127.0.0.1:{_port()}{path}", data=data,
         headers={"X-Puck-Debug": "1", "Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"}),
         timeout=900)
 
 
 def _list_sticks(as_json: bool) -> int:
-    from .sticks import stick_keys
+    from . import sticknet
+    from .sticks import FIRST_BOARD, stick_keys
     names = sorted(stick_keys())
+    try:
+        net = sticknet.read()
+    except OSError as e:
+        print(f"What the Puck net is to run can't be read just now: {e}", file=sys.stderr)
+        return NOT_BEGUN
     try:
         with _ask_server("/puck/local/sticks") as resp:
             now = {s["stick"]: s for s in json.loads(resp.read())["sticks"]}
     except (OSError, ValueError, KeyError):   # (not running, or one from before it could say)
         now = None
     if as_json:
-        print(json.dumps({"running": now is not None, "sticks": {n: (now or {}).get(n) for n in names}}))
+        print(json.dumps({"running": now is not None, "sticks": {n: (now or {}).get(n) for n in names},
+                          "seen": {n: net["seen"][n] for n in names if n in net["seen"]}}))
         return 0
     if not names:
         print("No stick is on the Puck net yet: tools/puck-stick setup NAME, or softstick.py add NAME")
     for n in names:
-        s = (now or {}).get(n)
-        print(f"  {n:12} " + (_stick_said(s) if s else "not connected" if now is not None else ""))
+        s, was = (now or {}).get(n), net["seen"].get(n)
+        how = _stick_said(s) if s else "not connected" if now is not None else "?"
+        if was and not s:
+            how += f"; it was last there {_long(int(time.time() - was['at']) // 60)} ago, running {_stick_runs(was)}"
+        coming = sticknet.said(net, n, s and s.get("about") and {"board": FIRST_BOARD, **s["about"]}, now or ())
+        print(f"  {n:12} {how}" + (f"; {coming}" if coming else ""))
     if names and now is None:
         print("Puck isn't running here, so nobody knows which are connected.")
     return 0
 
 
+def _long(minutes: int) -> str:
+    return f"{minutes} min" if minutes < 120 else f"{minutes // 60} h" if minutes < 2880 else f"{minutes // 1440} days"
+
+
+def _stick_runs(a: dict) -> str:
+    from .stickware import FIRST_BOARD, rev
+    return f"{a['fw']} ({a['build']}) on a {a.get('board', FIRST_BOARD)}, {a['chip']} {rev(a['rev'])}"
+
+
 def _stick_said(s: dict) -> str:
     from .sticks import wire_said
-    from .stickware import rev
-    a, minutes = s.get("about"), int(time.time() - s["since"]) // 60
-    what = f"{a['fw']} ({a['build']}) on an {a['chip']} {rev(a['rev'])}" + (", on trial" if a["trial"] else "") \
+    a = s.get("about")
+    what = _stick_runs(a) + (", on trial" if a["trial"] else "") \
         + (f" (it went back to this from {a['not_kept']})" if a["not_kept"] else "") if a else s["fw"] or "?"
     there = ", ".join([f"{d['dev']} {d['product']}".strip() for d in s["devices"]]
                       + [f"{d['dev']} {d['product']}".strip() + ", which it doesn't serve (tools/puck-stick allow "
                          f"{s['stick']} {d['dev']})" for d in s.get("others") or []]) or "nothing plugged in"
-    since = f"{minutes} min" if minutes < 120 else f"{minutes // 60} h" if minutes < 2880 else f"{minutes // 1440} days"
-    return f"{what}, connected for {since}: {there}" + (f"; {wire_said(s['wire'])}" if s.get("wire") else "")
+    return f"{what}, connected for {_long(int(time.time() - s['since']) // 60)}: {there}" \
+        + (f"; {wire_said(s['wire'])}" if s.get("wire") else "")
 
 
 def _stick_job(args) -> int:
-    from ..config import own_token
     from .stickware import MAX_IMAGE, read_image
     data, path, more = b"", args.what.removeprefix("stick-"), {"stick": args.name}
     if args.what == "stick-allow":
@@ -280,15 +360,39 @@ def _stick_job(args) -> int:
         except ValueError as e:
             print(e, file=sys.stderr)
             return NOT_BEGUN
+    return _told_as_it_goes(path, more, data, f"{args.name}: ")
+
+
+def _net_update() -> int:
+    """All of a set are here and looked at before Puck is sent the first, and Puck goes by none of them before it has all."""
+    from .sticknet import ALL
+    from .stickware import MAX_IMAGE, read_image
+    images = []
+    try:
+        for size in json.loads(sys.stdin.buffer.readline(10_000))["programs"]:
+            if type(size) is not int or not 0 < size <= MAX_IMAGE:
+                raise ValueError(f"a stick's program can't be {size!r} bytes long")
+            images.append(read_image(sys.stdin.buffer.read(size)))
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
+        print(f"those aren't programs for the net: {e}", file=sys.stderr)
+        return NOT_BEGUN
+    for image in images:
+        if done := _told_as_it_goes("program", {"stick": ALL}, image.data):
+            return NOT_BEGUN if done == NO else done
+    return _told_as_it_goes("program", {"stick": ALL}, json.dumps({"builds": [i.build for i in images]}).encode())
+
+
+def _told_as_it_goes(path: str, more: dict, data: bytes, who: str = "") -> int:
+    from ..config import own_token
     begun = False
     try:
         with _ask_server(f"/puck/local/sticks/{path}?{urllib.parse.urlencode(more)}", data, own_token()) as resp:
             begun = True
             for line in resp:
                 got = json.loads(line)
-                print(f"{args.name}: {got['say']}", flush=True)
+                print(f"{who}{got['say']}", flush=True)
                 if "ok" in got:
-                    return 0 if got["ok"] else NO
+                    return 0 if got["ok"] else NO if got.get("begun", True) else NOT_BEGUN
     except (OSError, ValueError) as e:
         why = e.read(300).decode("utf-8", "replace").strip() if isinstance(e, urllib.error.HTTPError) else e
         if not begun:
@@ -396,6 +500,10 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("address")
     n.add_argument("ports", nargs="+", type=int)
     n.add_argument("--ask", action="append", metavar="LINE", help="one port: what it answers to this line (again for more)")
+    n.add_argument("--tls", action="store_true", help="encrypted")
+    t = sub.add_parser("tunnel", help="a connection to a machine, byte for byte, for a program of your own")
+    t.add_argument("address")
+    t.add_argument("port", type=int)
     sub.add_parser("pubkey")
     k = sub.add_parser("stick-key")
     k.add_argument("name")
@@ -403,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("stick-remove").add_argument("name")
     sub.add_parser("sticks").add_argument("--json", action="store_true")
     sub.add_parser("stick-update").add_argument("name")
+    sub.add_parser("sticks-update")
     sub.add_parser("stick-back").add_argument("name")
     other = sub.add_parser("stick-allow")
     other.add_argument("name")
@@ -449,6 +558,8 @@ def _run(args) -> int:
         return _try(args.id)
     if args.what == "knock":
         return _knock(args)
+    if args.what == "tunnel":
+        return _tunnel(args)
     if args.what == "refuses-shell":
         return _refuses_shell(args.id)
     if args.what == "remove":

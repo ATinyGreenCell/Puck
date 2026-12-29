@@ -14,7 +14,7 @@ target_include_directories(${COMPONENT_LIB} PRIVATE ${idf}/components/app_update
     ${idf}/components/bootloader_support/include ${idf}/components/esp_app_format/include
     ${idf}/components/esp_bootloader_format/include ${idf}/components/nvs_flash/include)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE TRIAL_S=8 TRIAL_HARD_S=11 "WELL_S=host_well_s()"
-    LIT_HOUR_US=2000000 MAGNET_MS=6000 LOOK_MS=3000)
+    LIT_HOUR_US=2000000 MAGNET_MS=6000 LOOK_MS=3000 USED_MS=5000 CONFIG_STICK_BOARD="p4-nano")
 target_compile_options(${COMPONENT_LIB} PRIVATE "SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/host_ota.h")
 target_compile_options(${COMPONENT_LIB} PRIVATE -g -fsanitize=undefined -fno-sanitize-recover=undefined)
 target_link_options(${COMPONENT_LIB} INTERFACE -fsanitize=undefined)

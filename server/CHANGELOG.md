@@ -10,6 +10,47 @@
 
 ---
 
+## [1.42.0] — 2026-12-29
+
+You have a new machine I can run: your SimpliAmp PCR cycler. Ask how a run is going, preheat it, start a protocol, stop one, and check its health. And a new program for my sticks now reaches every one of them by itself.
+
+### Changes
+
+- **Your SimpliAmp thermal cycler is one of my machines now.** It stands on a Puck stick plugged into its Ethernet. Ask me how the
+  cycler is and I'll tell you what it's running, how far along, how much time is left and how warm the block is. From its tab you can
+  preheat the block and hold it (the "soak forever" first step), start a protocol, continue a hold, or stop a run; out loud you can
+  check on it, preheat it, or switch its heating off. A run, once started, is the machine's own: it goes on through a dropped Wi-Fi or
+  a restart of mine, and I read how it stands afresh rather than trusting what I last saw. I only ever send it a fixed set of commands,
+  nothing that writes its settings, calibration or power, and I never hold control of it longer than the one thing I'm doing.
+- **I can speak to a machine that only talks encrypted.** Some instruments answer only over an encrypted connection; I now do that
+  (down to the old protocols a bench instrument may use), through a stick or straight from my box.
+- **A full diagnostic and the built-in self-tests, kept as a maintenance record.** Ask me to run diagnostics on the cycler and I read
+  every board's firmware, serial and lifespan, its voltage rails, thermoelectric current, fault counts, every sensor and driver, and
+  tell you whether it looks healthy. "Self-test the cycler" runs its own voltage, sensor, fault, memory and temperature checks on
+  each board, without heating anything. Each is written to a maintenance history, so wear and drift can be seen over time.
+- **Every stick had to be updated while you waited, and one that was switched off was left out.** `tools/puck-stick update --all` is
+  all there is to do now. I keep the newest program for every type of board you have, and each stick gets its own from me as soon as
+  it's there and nobody needs its machine. They go one at a time, and if one hands it back, the others don't get it. `tools/puck-stick
+  net` says what each runs and what's still coming to it.
+- **A new stick took a command for each step, and a repeated name pushed the other one out.** `tools/puck-stick new NAME` does it all
+  in one go, and a second stick of the same name becomes "NAME-2".
+- **A stick could only be one type of board.** Any other board with an ESP32-P4 is one small file more now, and no board takes a
+  program built for another.
+
+### Fixes
+
+- **After a power cut your router may give my computer another address, and no stick would find me again** until each was plugged into
+  a computer. Now they look for me by name as well.
+- **When the power went mid-update, it was up to you to start it again.** The stick came back with the program it had, and now I send
+  the new one again by myself. A stick that briefly lost power during its trial is no longer counted as having rejected the program.
+- **With the power back for everything at once, a machine on a stick's Ethernet could ask for its address before the stick could give
+  one**, and then be out of reach until switched off and on. The stick remembers what was on its cable and is ready at once.
+- **A stick could keep a program it had lost its Ethernet machine under** — I only checked its USB. Now it must find both again, or the
+  program before comes back. An Ethernet socket that had crashed its stick twice stayed off until turned on by hand; now it's tried
+  again after an hour.
+- **Approving one of my own fixes on your watch took me most of a minute, and I restarted for it.** A yes now takes effect in a few
+  seconds without a restart, and the other fixes stay on your watch to decide at once.
+
 ## [1.41.0] — 2026-12-27
 
 When you tap me, I'm listening sooner: your watch has already found me by then. The watch app for that, 1.13.0, comes to your watch by itself.

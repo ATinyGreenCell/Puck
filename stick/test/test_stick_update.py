@@ -7,31 +7,35 @@ Run with test_stick_link.py, and skipped when that is."""
 
 import asyncio
 import base64
+import contextlib
 import hashlib
+import json
 import os
 import random
 import signal
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_stick_link import ANY, Linked
+from test_stick_link import ANY, ND, FakeND, Linked
 
 from fake_block import FakeBlock
-from puck_server.machines import sticks, stickware
-from puck_server.machines.usb import Timeout
+from puck_server.machines import sticknet, sticks, stickware
+from puck_server.machines.usb import Timeout, UsbError
 from puck_server.machines.wire import Lines, connect
 
 
-def program(version, faults="", size=60_000, project=b"puck_stick", chip=0x12, revisions=(300, 399)):
-    """As ESP-IDF builds one, around nothing that could run; its faults are for host_ota.c."""
-    rng = random.Random(version + faults)
+def program(version, faults="", size=60_000, project=b"puck_stick", chip=0x12, revisions=(300, 399), board="p4-nano"):
+    """As ESP-IDF builds one, around nothing that could run; its faults are for host_ota.c. board "": it doesn't say."""
+    rng = random.Random(version + faults + board)
+    to = struct.pack("<I28s", 0x64426B50, board.encode()) if board else bytes(32)
     head = struct.pack("<BBBBIB3sHBHH4sB", 0xE9, 1, 2, 0x4F, 0, 0xEE, b"", chip, 0, *revisions, b"", 1) + bytes(8)
     about = struct.pack("<II8s32s32s16s16s32s32s", 0xABCD5432, 0, b"", version.encode(), project, b"", b"", b"",
                         rng.randbytes(32)).ljust(256, b"\0")
-    data = head + about + faults.encode() + b"\0" + stickware.UPDATES + rng.randbytes(size)
+    data = head + about + to + faults.encode() + b"\0" + stickware.UPDATES + rng.randbytes(size)
     return data + hashlib.sha256(data).digest()
 
 
@@ -43,7 +47,7 @@ class Updates(Linked):
         self.flash = Path(folder.name)
         self.env = {"STICK_FLASH": folder.name, "STICK_ALLOW": ANY["dev"]}
         for where, what, value in ((sticks, "KEEP_AFTER_S", 2.5), (sticks, "LOOK_FOR_S", 1.5), (stickware, "LOOK_S", 0.05),
-                                   (stickware, "BACK_S", 20.0), (stickware, "TRIAL_S", 30.0)):
+                                   (stickware, "BACK_S", 20.0), (stickware, "TRIAL_S", 30.0), (sticks, "MY_NAME", "")):
             p = mock.patch.object(where, what, value)
             p.start()
             self.addCleanup(p.stop)
@@ -74,7 +78,8 @@ class Updates(Linked):
 
     def pull(self):
         self.cut = True
-        self.stick.kill()
+        with contextlib.suppress(ProcessLookupError):                   # (it was just starting again by itself)
+            self.stick.kill()
 
     async def until(self, true, seconds=20.0):
         async with asyncio.timeout(seconds):
@@ -101,9 +106,11 @@ class Updates(Linked):
     async def makes_way(self, faults, why):
         """One with these faults is sent, isn't kept, and doesn't stand in the way of the next."""
         await self.on()
+        bad = stickware.read_image(program("1.2.0", faults))
         with self.assertRaisesRegex(stickware.NoUpdate, f"wasn't kept: {why}.*It runs 1.1.0 again"):
-            await self.update(stickware.read_image(program("1.2.0", faults)))
+            await self.update(bad)
         await self.runs(self.old)
+        self.assertEqual((self.about()["not_kept"], self.about()["ran"]), (bad.build, bad.build))
         good = stickware.read_image(program("1.2.1"))
         self.assertIn("it works, and stays: 1.2.1", await self.update(good))
         await self.runs(good)
@@ -124,6 +131,62 @@ class Updates(Linked):
         await self.until(lambda: len(self.ends) == 4)
         await self.runs(new)
 
+    async def test_one_that_does_not_say_which_board_it_is_for_is_for_the_first(self):
+        """There was one type of board when it was built."""
+        await self.on()
+        self.assertEqual(self.about()["board"], "p4-nano")
+        old = stickware.read_image(program("1.4.0", board=""))
+        self.assertIn("it works, and stays", await self.update(old))
+        await self.runs(old)
+
+    async def test_puck_has_another_address(self):
+        """The router gave its machine another one after a power cut, and each stick would have needed its cable."""
+        await self.on()
+        with mock.patch.object(sticks, "MY_NAME", "tiinyhost"):
+            self.pull()
+            await self.until(lambda: (self.flash / "nvs-called").exists())
+        self.assertEqual((self.flash / "nvs-called").read_text(), "tiinyhost")
+        self.env |= {"STICK_PUCK": "127.0.0.77", "STICK_FOUND": "tiinyhost=127.0.0.1"}
+        for n in range(2):                                          # (the second: Puck starts again, and is where it was found)
+            self.said.clear()
+            if n:
+                await self.runner.cleanup()
+                self.hub = sticks.Hub()
+                await self.serve()
+            else:
+                self.pull()
+            await self.until(lambda: self.said and self.about())
+            await self.runs(self.old)
+            self.assertEqual([line for line in self.said if "can't reach Puck at 127.0.0.77" in line or "is at" in line][2 * (not n):], [])
+        self.env["STICK_FOUND"] = "tiinyhost=127.0.0.78"            # (whoever says that this is them has to be Puck, too)
+        self.said.clear()
+        self.pull()
+        await self.until(lambda: sum("can't reach Puck at 127.0.0.78" in line for line in self.said) == 2)
+        self.env["STICK_PUCK"] = "127.0.0.1"
+        self.pull()
+        await self.until(lambda: self.said and self.about())
+
+    async def test_another_goes_by_pucks_name_while_puck_is_away(self):
+        """A computer that took that name, say. Puck is looked for where it always was as well, in turn."""
+        await self.on()
+        (self.flash / "nvs-called").write_text("tiinyhost")
+        self.env["STICK_FOUND"] = "tiinyhost=127.0.0.78"
+        await self.runner.cleanup()
+        self.pull()
+        self.said.clear()
+        await self.until(lambda: any("can't reach Puck at 127.0.0.78" in line for line in self.said))
+        starts, self.hub = len(self.ends), sticks.Hub()
+        await self.serve()
+        await self.until(lambda: self.about())
+        self.assertEqual(len(self.ends), starts)
+
+    async def test_a_name_that_is_none_is_not_kept(self):
+        await self.on()
+        for name in ("", "Tiiny", "tiiny.local", "-tiiny", "x" * 64, 'ti"iny'):
+            got = await self.hub.conns["bench"].request("called", 5, kind="update", to=name)
+            self.assertEqual((got["ok"], got.get("why")), (False, "that isn't a name it can keep"), name)
+        self.assertFalse((self.flash / "nvs-called").exists())
+
     async def test_one_that_is_kept_is_let_be(self):
         """The watchdog that would have ended its trial (TRIAL_HARD_S) is off."""
         await self.on()
@@ -135,6 +198,17 @@ class Updates(Linked):
 
     async def test_one_that_crashes_makes_way(self):
         await self.makes_way("crashes", r"it crashed \(a\?b\?c\? at 0x4000abcd from 0x40001234")
+
+    async def test_one_that_dies_before_its_first_line_makes_way(self):
+        """The first real board, 2026-12-28: a program died at its first instruction, before it could note that it was there.
+        Puck took it for a power cut and sent it again and again. And the one before it counted that among its own crashes:
+        after two of them it left the Ethernet off for an hour."""
+        await self.makes_way("dies", "it hung")
+        with self.assertRaises(stickware.NotKept):
+            await self.update(stickware.read_image(program("1.2.2", "dies")))
+        with self.assertRaises(stickware.NotKept):
+            await self.update(stickware.read_image(program("1.2.3", "crashes")))
+        self.assertEqual((self.flash / "rtc").read_bytes()[0], 0)               # (none of them its own)
 
     async def test_one_that_crashes_a_little_later_makes_way(self):
         await self.makes_way("falls", "it crashed")
@@ -150,19 +224,47 @@ class Updates(Linked):
 
     async def test_the_power_may_go_at_any_moment(self):
         await self.on()
-        rng, now = random.Random(5), self.old
+        rng = random.Random(5)
         for n in range(8):
             new = stickware.read_image(program(f"2.0.{n}", size=300_000))
             sending = asyncio.create_task(self.update(new))
             await asyncio.sleep(rng.choice((0.05, 0.1, 0.2, 0.3, 0.5, 1.5)))
             self.pull()
-            try:
-                await sending
-                now = new
-            except stickware.NoUpdate as e:
-                self.assertRegex(str(e), "lost its power while it was on trial")
-            await self.runs(now)
+            await sending                                           # (what doesn't get there, or not to its end, goes once more)
+            await self.runs(new)
         self.assertNotIn(9, self.ends)
+        self.assertIn("its power was off while the new program was on trial", self.told)
+
+    async def test_it_comes_to_its_program_by_itself_whatever_goes_off_meanwhile(self):
+        """One for the whole net (machines/sticknet.py), and then the power of the stick or of Puck's machine goes, at any
+        moment of it and more than once. Nobody sees to that stick (2026-12-28)."""
+        for what, value in (("SETTLE_S", 0.0), ("QUIET_S", 0.0), ("LOOK_S", 0.05), ("AGAIN_S", 0.3)):
+            self.enterContext(mock.patch.object(sticknet, what, value))
+        self.addAsyncCleanup(lambda: self.hub.let_go())
+        await self.on()
+        rng, went = random.Random(11), []
+        for n in range(6):
+            new = stickware.read_image(program(f"2.0.{n}", size=300_000))
+            await sticknet.take(new.data, self.told.append, self.hub)
+            put = asyncio.create_task(sticknet.take(json.dumps({"builds": [new.build]}).encode(), self.told.append, self.hub))
+            for _ in range(rng.choice((1, 2, 3))):
+                await asyncio.sleep(rng.choice((0.05, 0.1, 0.2, 0.4, 0.8, 1.5, 2.5)))
+                went.append(rng.choice(("the stick", "Puck")))
+                if went[-1] == "the stick":
+                    self.pull()
+                    continue
+                put.cancel()
+                await asyncio.gather(put, return_exceptions=True)
+                await self.hub.let_go()
+                await self.runner.cleanup()
+                self.hub = sticks.Hub()
+                await self.serve()
+            await self.until(lambda new=new: self.about() and self.about()["build"] == new.build and not self.about()["trial"], 60)
+            await self.runs(new)
+            await asyncio.gather(put, return_exceptions=True)
+        self.assertEqual({*went}, {"the stick", "Puck"})
+        self.assertNotIn(9, self.ends)
+        self.assertEqual([p.name for p in (sticknet._folder()).iterdir()], [f"{new.build}.bin"])
 
     async def test_a_connection_that_drops_is_no_more_than_a_delay(self):
         await self.on()
@@ -200,6 +302,8 @@ class Updates(Linked):
                 ("no program", "isn't a stick's program", send(b"MZ" + bytes(5000))),
                 ("another chip's", "for another chip", send(program("9", chip=9))),
                 ("an older chip's", "for another chip", send(program("9", revisions=(100, 199)))),
+                ("another board's", "for another type of board", send(program("9", board="p4-nan"))),
+                ("another one's", "for another type of board", send(program("9", board="p4-nano-but-of-27-letters"))),
                 ("one with a byte wrong", "isn't what was sent", send(bytes(torn), sha=hashlib.sha256(good).digest())),
                 ("one built wrong", "doesn't check out", send(bytes(torn))),
                 ("half of one", "isn't all here", send(good[:16_384], size=len(good))),
@@ -378,6 +482,26 @@ class Updates(Linked):
             self.assertEqual(await self.ethernet(to), f"its Ethernet is {to} now")
         await self.runs(new)
 
+    async def test_what_its_cable_led_to_is_there_after_the_next_start(self):
+        """(main/config.c. What it does with that is in test_stick_cable.py and test_stick_wire.py.)"""
+        machine = "machine 001122aabb09"
+        for n, (leads, kept) in enumerate((("1", machine), ("2", "network"), (None, "network"))):
+            self.env = {k: v for k, v in self.env.items() if k != "STICK_LEADS"} | ({"STICK_LEADS": leads} if leads else {})
+            if not n:
+                await self.on()
+            else:
+                self.pull()
+            await self.until(lambda n=n: sum("its cable led to" in line for line in self.said) == n + 1)
+            await self.until(lambda kept=kept: (self.flash / "nvs-led").exists() and (self.flash / "nvs-led").read_text() == kept)
+        def led():
+            return [line.split('"')[1] for line in self.said if "its cable led to" in line]
+        self.assertEqual(led(), ["", machine, "network"])
+        for n, odd in enumerate(("something else", "machine", "something else that is longer than there is room for")):
+            (self.flash / "nvs-led").write_text(odd)                # (one from a program that knows more than this one, or less)
+            self.pull()
+            await self.until(lambda n=n: len(led()) == 4 + n)
+            self.assertEqual(led()[-1], "")
+
     async def test_and_is_told_nothing_it_can_t_be(self):
         """What stickware.py wouldn't send, asked of the stick itself."""
         await self.on()
@@ -507,6 +631,40 @@ class Updates(Linked):
                 await self.until(lambda: self.hub.conns.get("bench") not in (None, before) and self.about())
                 self.assertEqual((self.about()["started"], self.about()["why"]), (started, why))
 
+    async def test_it_says_which_program_ran_before_it(self):
+        """After a power cut the old one crashed, or gave up on a Puck that was away, and that was held against the new one,
+        which it had made way for hours before: no stick was given that any more (the review of 2026-12-28)."""
+        def says():
+            return self.about()["not_kept"], self.about()["started"], self.about()["ran"]
+
+        async def ends(how, left=None):
+            before = self.hub.conns["bench"]
+            (self.flash / "ended").write_text(how)
+            if left is not None:
+                with open(self.flash / "rtc", "r+b") as f:
+                    f.seek(104)
+                    f.write(left)
+            self.stick.kill()
+            await self.until(lambda: self.hub.conns.get("bench") not in (None, before) and self.about())
+        await self.on()
+        self.assertEqual(says(), ("", "power", ""))
+        bad = stickware.read_image(program("1.2.0", "crashes"))
+        with self.assertRaises(stickware.NotKept):
+            await self.update(bad)
+        self.assertEqual(says(), (bad.build, "crash", bad.build))
+        for how in ("restart", "crash", "hang"):
+            await ends(how)
+            self.assertEqual(says(), (bad.build, how, self.old.build))
+        for how in ("power", "low power"):
+            await ends(how)
+            self.assertEqual((says()[0], says()[2]), (bad.build, ""))
+        for left in (bytes(17), 17 * b"\xff", b"0123456789abcde\0\0", b"0123456789ABCDEF\0", b'0123"56789abcdef\0'):
+            await ends("crash", left)                               # (one from before it could tell, or whatever is there)
+            self.assertEqual(says(), (bad.build, "crash", ""))
+        good = stickware.read_image(program("1.2.1"))
+        await self.update(good)
+        self.assertEqual(says(), ("", "restart", good.build))       # (the one before it says so, in case that one can't)
+
     async def test_the_power_going_in_between_starts_the_count_again(self):
         await self.on()
         await self.update(stickware.read_image(program("1.2.0", "sours")))
@@ -542,6 +700,95 @@ class Updates(Linked):
             await self.update(stickware.read_image(program("1.2.0")))
         self.assertEqual(self.ends, [])
         await self.runs(self.old)
+
+
+class ItsEthernetGoesWrong(Updates):
+    """What is around its Ethernet chip can't be taken apart: the stick starts again (main/wire.c: again), and that must not
+    be in the middle of something on its USB. How long that is left alone first is shorter here than on the board, five
+    seconds instead of sixty (host/main/CMakeLists.txt). The review of 2026-12-28 found three ways round it."""
+
+    QUIET_S = 5.0
+
+    async def with_it(self, device=None):
+        self.env |= {"STICK_ALLOW": f"{ND['dev']},{ANY['dev']}"}
+        await self.serve()
+        await self.start(device)
+        self.power = asyncio.create_task(self.again())
+        await self.until(lambda: self.about() and self.devices() == [self.usb.it])
+        self.dev = {"dev": self.usb.it["dev"], "serial": ""}
+
+    async def again(self):
+        while True:
+            self.ends.append((await self.stick.wait(), time.monotonic()))
+            await self.listening
+            await asyncio.sleep(0.5)
+            await self.launch()
+
+    def goes_wrong(self):
+        (self.flash / "sick").write_text("")
+
+    async def starts_again(self, after):
+        """...and not before it had been left alone for that long."""
+        await self.until(lambda: self.ends, self.QUIET_S + 6)
+        self.assertGreater(self.ends[0][1] - after, self.QUIET_S - 1.1)
+        await self.until(lambda: self.about() and self.about()["why"] == "its Ethernet doesn't work" and self.devices() == [self.usb.it])
+        self.assertEqual((len(self.ends), self.about()["started"]), (1, "hang"))
+
+    async def test_it_starts_again_once_nothing_is_asked_of_the_usb(self):
+        await self.with_it()
+        await self.runs(self.old)
+        self.goes_wrong()
+        await self.starts_again(time.monotonic())
+
+    async def test_the_first_thing_in_a_while(self):
+        """...that is still going on: it was only looked at when the last one ended, and this was cut off after a second."""
+        await self.with_it()
+        await asyncio.sleep(self.QUIET_S + 0.5)
+        conn = self.hub.conns["bench"]
+        long = asyncio.create_task(conn.request("read", 14, **self.dev, ep=0x87, size=64, timeout_ms=9000))
+        await asyncio.sleep(0.5)
+        self.goes_wrong()
+        self.assertEqual((await long)["error"], "timeout")
+        self.assertEqual(self.ends, [])
+        await self.starts_again(time.monotonic())
+
+    async def test_what_is_being_reset_is_in_use(self):
+        """It is off the USB for a moment then, and nothing that isn't there counted as in use."""
+        await self.with_it()
+        link = await self.open()
+        self.goes_wrong()
+        until = time.monotonic() + self.QUIET_S + 3
+        while time.monotonic() < until:
+            await asyncio.to_thread(link.reset)
+            await asyncio.sleep(0.3)
+        self.assertEqual(self.ends, [])
+        await asyncio.to_thread(link.close)
+        await self.starts_again(time.monotonic() - 1)
+
+    async def test_a_nanodrop_that_drops_off_with_its_lamp_lit(self):
+        """As it did four times on 2026-12-23, to be back a second later, still lit. The stick starts again only once that is
+        over: until it had, nobody was there to put the lamp out."""
+        fake = FakeND(clock=time.monotonic)
+        await self.with_it(fake)
+        await self.until(lambda: b"\x0f\x00" in fake.told)
+        link = await self.open()
+        flash = [("write", 2, b"\x03\xff"), ("wait", 0.024), ("write", 2, b"\x03\x00")]
+        await asyncio.to_thread(link.run, flash)
+        self.goes_wrong()
+        await asyncio.sleep(1.5)
+        before = len(fake.burns)
+        fake.drops_on = {b"\x03\xff": 1}
+        run = asyncio.create_task(asyncio.to_thread(link.run, flash))
+        await self.until(lambda: self.usb.shut, 3)
+        self.usb.unplug()
+        await asyncio.sleep(1.0)
+        self.usb.plug()
+        with self.assertRaises(UsbError):
+            await run
+        await self.until(lambda: not fake.lamp, 3)
+        self.assertLess(sum(off - on for on, off, _ in fake.burns[before:]), 2.0)
+        self.assertEqual(self.ends, [])
+        await self.starts_again(time.monotonic() - 1)
 
 
 if __name__ == "__main__":

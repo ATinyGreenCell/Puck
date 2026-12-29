@@ -24,10 +24,10 @@ from aiohttp import web
 
 import quick
 import test_skeleton
-from fake_block import FakeBlock
+from fake_block import FakeBlock, speaks
 from puck_server import app as puck_app
 from puck_server import config, machines
-from puck_server.machines import nanodrop, panel, skeleton, softstick, sticks, stickware, wire
+from puck_server.machines import nanodrop, panel, skeleton, softstick, sticknet, sticks, stickware, wire
 from puck_server.machines.__main__ import main
 from puck_server.machines.stickware import NoUpdate
 from puck_server.machines.usb import UsbError
@@ -36,13 +36,15 @@ ND = {"dev": "2457:1002", "serial": "", "product": "NanoDrop Device"}
 OTHER = {"dev": "067b:2303", "serial": "", "product": "USB-Serial"}
 
 
-def program(version, size=30_000, project=b"puck_stick", chip=0x12, revisions=(300, 399), says=stickware.UPDATES):
-    """As ESP-IDF builds one, around nothing that could run."""
-    rng = random.Random(version)
+def program(version, size=30_000, project=b"puck_stick", chip=0x12, revisions=(300, 399), says=stickware.UPDATES,
+            board="p4-nano"):
+    """As ESP-IDF builds one, around nothing that could run. board "": from before a program said which it is for."""
+    rng = random.Random(f"{version} {revisions} {board}")
+    to = struct.pack("<I28s", 0x64426B50, board.encode()) if board else bytes(32)
     head = struct.pack("<BBBBIB3sHBHH4sB", 0xE9, 1, 2, 0x4F, 0, 0xEE, b"", chip, 0, *revisions, b"", 1) + bytes(8)
     about = struct.pack("<II8s32s32s16s16s32s32s", 0xABCD5432, 0, b"", version.encode(), project, b"", b"", b"",
                         rng.randbytes(32)).ljust(256, b"\0")
-    data = head + about + says + rng.randbytes(size)
+    data = head + about + to + says + rng.randbytes(size)
     return data + hashlib.sha256(data).digest()
 
 
@@ -54,13 +56,22 @@ class Stick:
         self.url, self.key, self.name = url, key, name
         self.runs = self.before = stickware.read_image(program("1.1.0"))
         self.devices, self.allow, self.rev, self.ethernet, self.wire = [ND], "2457:1002", 302, "off", None
-        self.trial, self.started, self.not_kept, self.crash, self.why = False, "power", "", "", ""
+        self.more = {}                                      # said of itself, besides the rest
+        self.trial, self.not_kept, self.says_ran = False, "", True     # (one from before 1.5.0 doesn't say what ran before)
+        self.starts_for("power")
         self.lasts = None                                   # once a new program has been kept: seconds, each time
         self.installed = False
         self.becomes, self.asked, self.busy, self.cut_at = {}, [], 0, []
         self.says_about, self.fw, self.starts = True, "puck-stick 1.1.0 esp32p4", 0
         self.notes = []
         self.not_yet = ()                                   # the starts after which it hasn't seen what is plugged in
+
+    def starts_for(self, started, why="", crash=False, ran=None):
+        """Why it starts again, as it says then. ran: which program that was, if not the one it runs."""
+        ran = ran or self.runs
+        self.started, self.why, self.boot = started, why, os.urandom(4).hex()
+        self.ran = "" if started in ("power", "low power") else ran.build          # (its memory doesn't last without power)
+        self.crash = f"main at 0x4000abcd from 0x40001234, cause 7, build {ran.build}" if crash or started == "crash" else ""
 
     async def live(self):
         while True:
@@ -79,11 +90,12 @@ class Stick:
     async def connection(self):
         """Until it ends: "cut" when it is only that, and not the stick starting again."""
         fate = self.becomes.get(self.runs.version, "") if self.trial else ""
+        if isinstance(fate, list):                          # (another one each time)
+            fate = fate.pop(0) if fate else ""
         if fate == "never":
             return fate
         if fate in ("crash", "hang", "power", "low power", "restart"):
-            self.started, self.crash = fate, "main at 0x4000abcd" if fate == "crash" else ""
-            self.why = {"hang": "the USB is stuck", "restart": "it didn't get through to Puck for long enough"}.get(fate, "")
+            self.starts_for(fate, {"hang": "the USB is stuck", "restart": "it didn't get through to Puck for long enough"}.get(fate, ""))
             return None
         async with aiohttp.ClientSession() as http, http.ws_connect(self.url) as ws:
             nonce, cnonce = json.loads((await ws.receive(5)).data)["nonce"], os.urandom(32).hex()
@@ -95,9 +107,10 @@ class Stick:
             if self.says_about:
                 await self.say(ws, {"type": "about", "fw": self.runs.version, "build": self.runs.build, "chip": "esp32p4",
                                     "rev": self.rev, "room": 3 << 20, "trial": self.trial, "started": self.started,
-                                    "why": self.why, "not_kept": self.not_kept, "crash": self.crash,
-                                    "allow": self.allow, "ethernet": self.ethernet})
-            if self.wire:
+                                    "why": self.why, "not_kept": self.not_kept, "crash": self.crash, "boot": self.boot,
+                                    "allow": self.allow, "ethernet": self.ethernet,
+                                    **({"ran": self.ran} if self.says_ran else {}), **self.more})
+            if self.wire and fate != "no wire":
                 await self.say(ws, {"type": "wire", **self.wire})
             for text in self.notes:
                 await self.say(ws, {"type": "note", "text": text})
@@ -105,7 +118,7 @@ class Stick:
                 asyncio.get_running_loop().call_later(self.lasts, lambda: asyncio.ensure_future(ws.close()))
             if fate == "soon":
                 await asyncio.sleep(0.05)
-                self.started, self.crash = "crash", "main at 0x4000abcd"
+                self.starts_for("crash")
                 return None
             async for msg in ws:
                 if msg.type != aiohttp.WSMsgType.TEXT:
@@ -130,9 +143,11 @@ class Stick:
     async def do(self, o):
         op, data = o["op"], base64.b64decode(o.get("data", ""))
         self.asked.append(op)
-        if op in ("install", "back", "allow", "ethernet") and self.busy:
-            self.busy -= 1
-            return "busy"
+        if op in ("install", "back", "allow", "ethernet"):
+            if self.busy:
+                self.busy -= 1
+                return "busy"
+            ran = self.runs
         if op == "begin":
             self.coming, self.sum, self.size = b"", data, o["size"]
         elif op == "part":
@@ -143,7 +158,7 @@ class Stick:
             if len(self.coming) != self.size or hashlib.sha256(self.coming).digest() != self.sum:
                 return "what came isn't what was sent"
             self.before, self.runs = self.runs, stickware.read_image(self.coming)
-            self.installed, self.started, self.not_kept, self.crash, self.why = True, "restart", "", "", ""
+            self.installed, self.not_kept = True, ""
         elif op == "keep":
             self.trial = False
         elif op == "back":
@@ -154,6 +169,8 @@ class Stick:
             self.allow = o["devices"]
         elif op == "ethernet":
             self.ethernet = o["to"]
+        if op in ("install", "back", "allow", "ethernet"):
+            self.starts_for("restart", ran=ran)
         return None
 
 
@@ -252,6 +269,72 @@ class Updates(Sticks):
                 self.assertIn("starting again", self.told)
                 self.assertEqual(self.stick.runs, self.old)
 
+    async def test_and_so_has_the_machine_on_its_ethernet(self):
+        """A program that lost that alone was kept, and the machine there was out of reach until somebody saw it."""
+        self.stick.wire = {"link": True, "mbps": 100, "role": "serves", "ip": "192.168.77.1/24",
+                           "peers": [{"ip": "192.168.77.2", "name": "cycler"}]}
+        await self.hub.conns["bench"].ws.close()
+        await self.until(lambda: "bench" in self.hub.conns and self.hub.conns["bench"].wire)
+        self.stick.becomes = {"1.2.0": "no wire"}
+        with self.assertRaisesRegex(NoUpdate, r"didn't see what was plugged into the stick \(its Ethernet\)"):
+            await self.update()
+        self.assertEqual(self.stick.runs, self.old)
+        self.assertIn("it works", await self.update(stickware.read_image(program("1.3.0"))))
+        self.stick.wire["peers"] = []                               # (a cable with nobody at its end is nothing to look for)
+        await self.hub.conns["bench"].ws.close()
+        await self.until(lambda: "bench" in self.hub.conns and self.hub.conns["bench"].wire)
+        self.stick.becomes = {"1.4.0": "no wire"}
+        self.assertIn("it works", await self.update(stickware.read_image(program("1.4.0"))))
+
+    async def test_a_run_on_the_machine_there_is_not_cut_off(self):
+        """The stick knows whether somebody is talking to it, and not that it has been cycling for an hour by itself."""
+        cycler = machines.Machine(id="cycler", called="the cycler", kind="nanodrop", address="stick:bench/192.168.77.2:7000")
+        other = machines.Machine(id="other", called="another", kind="nanodrop", address="stick:bench2")
+        busy = {"cycler": 3, "other": 10**6}
+
+        async def how(m, quiet=False):
+            self.assertTrue(quiet)
+            busy[m.id] -= 1
+            return machines.Reading([], busy=busy[m.id] >= 0)
+        with mock.patch.object(machines, "read", lambda: [other, cycler]), mock.patch.object(machines, "status", how):
+            self.assertIn("it works", await self.update())
+            self.assertEqual(self.told.count("the cycler is in use: it restarts when that is over"), 1)
+            self.assertEqual((self.stick.asked.count("install"), busy["other"]), (1, 10**6))
+            busy["cycler"] = 10**6
+            for job in (self.update(stickware.read_image(program("1.3.0"))), stickware.back("bench", self.told.append, self.hub),
+                        stickware.ethernet("bench", "on", self.told.append, self.hub)):
+                with self.assertRaisesRegex(NoUpdate, "the cycler is in use, and was all this time"):
+                    await job
+        self.assertEqual((self.stick.runs, self.stick.ethernet), (self.new, "off"))
+
+    async def test_nothing_is_started_again_while_anything_is_frozen(self):
+        """Whoever asks for it: Puck does nothing then beside a machine that somebody may have a hand in."""
+        await self.update()
+        for job in (lambda: self.update(stickware.read_image(program("1.3.0"))), lambda: stickware.back("bench", self.told.append, self.hub),
+                    lambda: stickware.allow("bench", ["1234:5678"], self.told.append, self.hub),
+                    lambda: stickware.ethernet("bench", "on", self.told.append, self.hub)):
+            self.told.clear()
+            self.stick.asked.clear()
+            frozen = [True]
+            with mock.patch.object(machines, "frozen", lambda *a, frozen=frozen: frozen[0]):
+                asked = asyncio.create_task(job())
+                await self.until(lambda: "something is frozen: it restarts when that is over" in self.told)
+                await asyncio.sleep(0.1)
+                self.assertFalse({"install", "back", "allow", "ethernet"} & {*self.stick.asked})
+                frozen[0] = False
+                await asked
+
+    async def test_the_time_of_day_may_jump(self):
+        """The box has no clock of its own, and gets the time from the network after a power cut."""
+        self.stick.says_about = False
+        await self.hub.conns["bench"].ws.close()
+        await self.until(lambda: "bench" in self.hub.conns and self.hub.conns["bench"].about is None)
+        conn = self.hub.conns["bench"]
+        conn.since -= 86400
+        with self.assertRaisesRegex(NoUpdate, "from before updates"):
+            await self.update()
+        self.assertGreater(time.monotonic() - conn.came, stickware.ABOUT_S)    # (it had as long to say what it runs)
+
     async def test_so_has_what_is_plugged_in_while_it_waits_for_the_other_to_be_free(self):
         self.stick.busy = 1
 
@@ -271,9 +354,9 @@ class Updates(Sticks):
         self.assertIn("keep", self.stick.asked)
 
     async def test_one_that_does_not_make_way_for_the_old_one_and_why(self):
-        for fate, why in (("crash", r"it crashed \(main at 0x4000abcd\)"), ("soon", r"it crashed \(main at 0x4000abcd\)"),
-                          ("hang", r"it hung \(the USB is stuck\)"), ("power", "lost its power"),
-                          ("low power", "power dipped"), ("restart", "didn't get through to Puck for long enough"),
+        for fate, why in (("crash", r"it crashed \(main at 0x4000abcd from"), ("soon", r"it crashed \(main at 0x4000abcd from"),
+                          ("hang", r"it hung \(the USB is stuck\)"), ("low power", "power dipped"),
+                          ("restart", "didn't get through to Puck for long enough"),
                           ("blind", r"didn't see what was plugged into the stick \(2457:1002\)")):
             with self.subTest(fate):
                 self.stick.becomes = {"1.2.0": fate}
@@ -282,6 +365,20 @@ class Updates(Sticks):
                 self.assertEqual((self.stick.runs, self.stick.trial), (self.old, False))
         self.stick.becomes = {}
         self.assertIn("it works", await self.update())              # (and none of that is held against the next)
+
+    async def test_one_whose_power_went_on_trial_is_sent_again(self):
+        """It said nothing of the program, and the update had failed all the same."""
+        self.stick.becomes = {"1.2.0": ["power", "power"]}
+        self.assertIn("it works, and stays", await self.update())
+        self.assertEqual((self.told.count("its power was off while the new program was on trial"), self.told.count("starting again"),
+                          self.stick.asked.count("install"), self.stick.runs), (2, 2, 3, self.new))
+        self.stick.becomes = {"1.3.0": ["power"] * 9}               # (but not for ever: it may be what the program does to it)
+        with self.assertRaisesRegex(NoUpdate, "3 times, or its power went each time"):
+            await self.update(stickware.read_image(program("1.3.0")))
+        self.stick.becomes = {"1.4.0": ["power", "crash"]}
+        with self.assertRaisesRegex(NoUpdate, "wasn't kept: it crashed"):
+            await self.update(stickware.read_image(program("1.4.0")))
+        self.assertEqual((self.stick.runs, self.stick.trial), (self.new, False))
 
     async def test_what_was_not_plugged_in_before_is_not_missed(self):
         self.stick.devices = []
@@ -298,9 +395,9 @@ class Updates(Sticks):
     async def test_it_waits_for_the_machine_to_be_free(self):
         self.stick.busy = 3
         await self.update()
-        self.assertEqual(self.told.count("the machine on it is in use: it restarts when that is done"), 1)
+        self.assertEqual(self.told.count("the machine on it is in use: it restarts when that is over"), 1)
         self.stick.busy = 1000
-        with self.assertRaisesRegex(NoUpdate, "in use all this time"):
+        with self.assertRaisesRegex(NoUpdate, "in use, and was all this time"):
             await self.update(stickware.read_image(program("1.3.0")))
         self.assertEqual(self.stick.runs, self.new)
 
@@ -379,10 +476,20 @@ class Updates(Sticks):
         await says("needs the cable once", "elder")
         await self.another("laptop", says_about=False, fw="softstick 1")
         await says("a program on a computer", "laptop")
-        await says(r"for an esp32p4 v1.0 to v1.99, and this is an esp32p4 v3.2", image=stickware.read_image(
+        await says("for a p4-nano, esp32p4 v1.0 to v1.99, and this is a p4-nano, esp32p4 v3.2", image=stickware.read_image(
             program("1.2.0", revisions=(100, 199))))
-        await says("for an chip 0x9", image=stickware.read_image(program("1.2.0", chip=9)))
+        await says("for a p4-nano, chip 0x9", image=stickware.read_image(program("1.2.0", chip=9)))
+        await says("for a p4-other, .* and this is a p4-nano", image=stickware.read_image(program("1.2.0", board="p4-other")))
+        await self.another("cellar", more={"board": "p4-other"})
+        await says("for a p4-nano, .* and this is a p4-other", "cellar")
+        await says("for a p4-nano, .* and this is a p4-other", "cellar", stickware.read_image(program("1.2.0", board="")))
         self.assertEqual(self.stick.asked, [])
+
+    async def test_one_that_could_not_be_sent_back_has_no_mark_of_it(self):
+        """It crashed a month later, and "it was sent back by hand" was what was said of that."""
+        with self.assertRaisesRegex(NoUpdate, "no program before this one"):
+            await stickware.back("bench", self.told.append, self.hub)
+        self.assertEqual(self.hub.sent_back, {})
 
     async def test_one_at_a_time_for_each_stick_and_any_number_of_sticks(self):
         shelf = await self.another("shelf", devices=[], rev=301)
@@ -496,7 +603,7 @@ class Updates(Sticks):
         self.assertEqual(self.stick.asked, ["ethernet"] * 2)
         self.stick.busy = 1                                 # (a machine in use is waited for, as before any restart)
         self.assertEqual(await stickware.ethernet("bench", "off", self.told.append, self.hub), "its Ethernet is off now")
-        self.assertIn("the machine on it is in use: it restarts when that is done", self.told)
+        self.assertIn("the machine on it is in use: it restarts when that is over", self.told)
         self.assertEqual(self.stick.allow, "2457:1002")
 
     async def test_a_program_from_before_its_ethernet_could_be_used_is_updated_first(self):
@@ -559,12 +666,40 @@ class Updates(Sticks):
         good = {"build": "0123456789abcdef", "fw": "1.0", "chip": "esp32p4", "rev": 302}
         self.assertEqual(sticks._about(good), {"fw": "1.0", "build": "0123456789abcdef", "chip": "esp32p4", "rev": 302,
                                                "room": 0, "trial": False, "started": "", "why": "", "not_kept": "",
-                                               "crash": "", "allow": "", "ethernet": "", "boot": ""})
+                                               "crash": "", "allow": "", "ethernet": "", "boot": "", "board": "p4-nano",
+                                               "called": None, "ran": None})
+        self.assertEqual([sticks._about({**good, "ran": r})["ran"] for r in ("", "0123456789abcdef" * 2, 7)],
+                         ["", "0123456789abcdef", None])
+        self.assertEqual([sticks._about({**good, "called": c})["called"] for c in ("", "tiiny", 7)], ["", "tiiny", None])
         said = sticks._about({**good, "fw": "x\n" * 90, "rev": "302", "room": -1, "trial": "yes", "crash": ["\x1b"]})
         self.assertEqual((said["fw"], said["rev"], said["room"], said["trial"]), ("x?" * 16, 0, 0, False))
         self.assertNotIn("\x1b", said["crash"])
         for build in (None, "", "0123456789abcde", "0123456789ABCDEF", 5):
             self.assertIsNone(sticks._about({**good, "build": build}))
+
+
+class WhoseStartItWas(unittest.TestCase):
+    """The stick runs the program it had before again: did the new one's trial end by the new one's own doing?"""
+    NEW, OLD = "a" * 16, "b" * 16
+
+    def test_each(self):
+        alone, slow = "half an hour without Puck", "it didn't get through to Puck for long enough"
+        for started, why, ran, crash, blamed in (
+                ("power", "", "", "", False), ("power", "", None, "", False),
+                ("crash", "", self.NEW, "", True), ("crash", "", self.OLD, "", False),
+                ("hang", "the USB is stuck", self.NEW, "", True), ("hang", "the USB is stuck", self.OLD, "", False),
+                ("restart", slow, self.NEW, "", True), ("restart", alone, self.OLD, "", False),
+                ("restart", alone, self.NEW, "", True),    # (it found no Puck, and that may well be its fault)
+                ("restart", "ten minutes off the network", self.OLD, "", False),
+                ("low power", "", "", "", None),           # (and that may be the new one's doing: it draws more)
+                # one from before 1.5.0, which doesn't say what ran: a crash names its program
+                ("crash", "", None, f"main at 0x4000abcd from 0x40001234, cause 7, build {self.NEW}", True),
+                ("crash", "", None, f"main at 0x4000abcd from 0x40001234, cause 7, build {self.OLD}", False),
+                ("crash", "", None, "main at 0x4000abcd from 0x40001234, cause 7", None),
+                ("restart", alone, None, "", False), ("restart", slow, None, "", None), ("hang", "", None, "", None)):
+            with self.subTest(started=started, why=why, ran=ran, crash=crash):
+                self.assertIs(stickware.blamed({"started": started, "why": why, "ran": ran, "crash": crash,
+                                                "not_kept": self.NEW}), blamed)
 
 
 class FromTheOutside(Sticks):
@@ -590,6 +725,7 @@ class FromTheOutside(Sticks):
         app.router.add_post("/puck/local/sticks/ethernet", puck_app.stick_ethernet)
         app.router.add_post("/puck/local/try", puck_app.machine_try)
         app.router.add_post("/puck/local/knock", puck_app.machine_knock)
+        app.router.add_get("/puck/local/wire", puck_app.machine_wire)
         self.local = web.AppRunner(app, shutdown_timeout=0.2)
         await self.local.setup()
         site = web.TCPSite(self.local, "127.0.0.1", 0)
@@ -600,14 +736,15 @@ class FromTheOutside(Sticks):
         await self.local.cleanup()
         await super().asyncTearDown()
 
-    async def command(self, *args, stdin=b""):
-        out, err = io.StringIO(), io.StringIO()
+    async def command(self, *args, stdin=b"", raw=False):
+        """raw: what it writes, as bytes."""
+        out, err = io.TextIOWrapper(io.BytesIO()) if raw else io.StringIO(), io.StringIO()
 
         def run():
             with mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(stdin))), mock.patch("sys.stdout", out), \
                     mock.patch("sys.stderr", err), mock.patch.dict(os.environ, {"PUCK_PORT": str(self.port)}):
                 return main(list(args))
-        return await asyncio.to_thread(run), out.getvalue(), err.getvalue()
+        return await asyncio.to_thread(run), out.buffer.getvalue() if raw else out.getvalue(), err.getvalue()
 
     async def test_an_update_from_the_command_line(self):
         code, out, err = await self.command("stick-update", "bench", stdin=self.new.data)
@@ -626,6 +763,49 @@ class FromTheOutside(Sticks):
         code, out, _ = await self.command("stick-ethernet", "bench", "192.168.0.1/24")
         self.assertEqual((code, self.stick.ethernet), (0, "192.168.0.1/24"))
         self.assertEqual((await self.command("stick-ethernet", "bench", "please"))[0], 3)
+
+    async def test_a_program_for_all_of_them_from_the_command_line(self):
+        for what in ("SETTLE_S", "QUIET_S"):
+            self.enterContext(mock.patch.object(sticknet, what, 0.0))
+        self.enterContext(mock.patch.object(sticknet, "LOOK_S", 0.02))
+        self.addAsyncCleanup(self.hub.let_go)
+        shelf = await self.another("shelf", rev=103)
+        early = stickware.read_image(program("1.2.0", revisions=(100, 199)))
+
+        def sent(*images, sizes=None):
+            return json.dumps({"programs": sizes or [len(i.data) for i in images]}).encode() + b"\n" \
+                + b"".join(i.data for i in images)
+        for stdin, why in ((b"", ""), (b"[]\n", ""), (b'{"programs": 5}\n', ""), (sent(self.new, sizes=["9"]), "'9' bytes long"),
+                           (sent(self.new, sizes=[4 << 20]), "can't be 4194304 bytes long"),
+                           (sent(self.new, early)[:-1000], "that program isn't whole"), (sent(self.old)[:-1000], "isn't whole")):
+            code, out, err = await self.command("sticks-update", stdin=stdin)
+            self.assertEqual((code, out, "aren't programs for the net" in err, why in err), (2, "", True, True), err)
+        code, out, err = await self.command("sticks-update", stdin=json.dumps({"programs": []}).encode() + b"\n")
+        self.assertEqual((code, out), (2, "no program at all\n"), err)              # (no stick was asked for anything)
+        self.assertEqual((self.stick.asked, shelf.asked, sticknet.programs(sticknet.read())), ([], [], []))
+        code, out, err = await self.command("sticks-update", stdin=sent(self.new, early))
+        self.assertEqual((code, err), (0, ""), out)
+        said = out.splitlines()
+        self.assertEqual(said[:2], [f"1.2.0 ({self.new.build}) is here, for a p4-nano, esp32p4 v3.0 to v3.99",
+                                    f"1.2.0 ({early.build}) is here, for a p4-nano, esp32p4 v1.0 to v1.99"])
+        self.assertIn(f"shelf: it works, and stays: 1.2.0 ({early.build})", said)
+        self.assertEqual(said[-1], "bench: it runs 1.2.0; shelf: it runs 1.2.0")
+        self.assertEqual((self.stick.runs, shelf.runs), (self.new, early))
+        # one that is off, in the list, and for whoever builds the next (tools/puck-stick)
+        task = self.lives.pop()
+        task.cancel()
+        await self.until(lambda: "shelf" not in self.hub.conns)
+        self.stick.becomes = {"1.3.0": "crash"}
+        code, out, err = await self.command("sticks-update", stdin=sent(
+            *(stickware.read_image(program("1.3.0", revisions=r)) for r in ((300, 399), (100, 199)))))
+        self.assertEqual((code, "bench: it didn't keep 1.3.0: it crashed" in out), (3, True), out + err)
+        bench, there = (await self.command("sticks"))[1].splitlines()
+        self.assertIn("connected for 0 min: 2457:1002 NanoDrop Device; it didn't keep 1.3.0: it crashed", bench)
+        self.assertIn(f"not connected; it was last there 0 min ago, running 1.2.0 ({early.build}) on a p4-nano, esp32p4 v1.3; "
+                      "it gets 1.3.0 by itself, as soon as it is there again", there)
+        said = json.loads((await self.command("sticks", "--json"))[1])
+        self.assertEqual((said["sticks"]["shelf"], said["seen"]["shelf"]["rev"], said["seen"]["shelf"]["board"]),
+                         (None, 103, "p4-nano"))
 
     async def test_which_ports_of_a_machine_answer(self):
         """The first thing to do with one nobody has a driver for."""
@@ -667,6 +847,64 @@ class FromTheOutside(Sticks):
             self.assertEqual((await self.command("knock", "127.0.0.1", str(block.port)))[0], 0)    # (it is told nothing)
             machines.stand_down(False)
         self.assertEqual(block.asked, ["ID?", "TEMP?"])
+
+    async def test_one_that_speaks_only_encrypted(self):
+        block = FakeBlock(tls=speaks())
+        self.addCleanup(block.close)
+        code, out, err = await self.command("knock", block.address, str(block.port), "--tls", "--ask", "ID?")
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out, r"(?s)answers \(TLSv1, [A-Z0-9-]+\): it waits to be spoken to.*'ID\?': PRETEND BLOCK 2\.1")
+
+    async def test_a_line_to_a_machine_for_a_program_of_ones_own(self):
+        block = FakeBlock()
+        self.addCleanup(block.close)
+        with mock.patch.dict(os.environ, {"PUCK_MACHINES": str(self.folder / "machines.json")}), \
+                mock.patch("puck_server.machines.__main__.ANSWERS_S", 0.3):
+            code, out, err = await self.command("tunnel", "127.0.0.1", str(block.port), stdin=b"ID?\r\nTE" + b"MP?\r\n", raw=True)
+            self.assertEqual((code, out), (0, b"PRETEND BLOCK 2.1\r\n21.0\r\n"), err)
+            self.assertIn(f"through to 127.0.0.1, port {block.port}", err)
+            block._talk = lambda conn: (conn.sendall(bytes(range(256)) * 400), conn.close())   # (it hangs up, and all is there)
+            code, out, err = await self.command("tunnel", "127.0.0.1", str(block.port), raw=True)
+            self.assertEqual((code, out, err.splitlines()[-1]), (0, bytes(range(256)) * 400, "the machine hung up"))
+            with socket.create_server(("127.0.0.1", 0)) as was:
+                shut = was.getsockname()[1]
+            for args, why in ((("no/where", "80"), "isn't a machine's address"), (("127.0.0.1", "0"), "at which port"),
+                              (("127.0.0.1", str(shut)), "nothing in it answers"), (("stick:bench", "80"), "Ethernet socket is off")):
+                with self.subTest(args=args):
+                    code, out, err = await self.command("tunnel", *args, stdin=b"ID?\r\n", raw=True)
+                    self.assertEqual((code, out, why in err), (1, b"", True), err)
+        with mock.patch.dict(os.environ, {"PUCK_PORT": str(shut)}):
+            port, self.port = self.port, shut
+            code, _, err = await self.command("tunnel", "127.0.0.1", "80", raw=True)
+            self.port = port
+        self.assertEqual((code, "didn't open it" in err), (2, True), err)
+
+    async def test_nothing_goes_through_it_once_they_are_frozen(self):
+        block, url = FakeBlock(), f"ws://127.0.0.1:{self.port}/puck/local/wire?address=127.0.0.1"
+        self.addCleanup(block.close)
+        self.addCleanup(machines.stand_down, False)
+        with mock.patch.dict(os.environ, {"PUCK_MACHINES": str(self.folder / "machines.json")}), \
+                mock.patch.object(puck_app, "WIRE_LOOK_S", 0.2):
+            async with aiohttp.ClientSession() as http:
+                for headers in ({}, {"X-Puck-Debug": "1"}, {**self.right, "Authorization": "Bearer guess"},
+                                {**self.right, "Authorization": f"Bearer {config._device_token()}"}):
+                    with self.assertRaises(aiohttp.WSServerHandshakeError) as no:
+                        await http.ws_connect(f"{url}&port={block.port}", headers=headers)
+                    self.assertEqual(no.exception.status, 403)
+                for sends in (True, False):                # (and when nobody says anything, it ends all the same)
+                    async with http.ws_connect(f"{url}&port={block.port}", headers=self.right) as ws:
+                        self.assertIn("through to", await ws.receive_str(timeout=3))
+                        await ws.send_bytes(b"ID?\r\n")
+                        self.assertEqual(await ws.receive_bytes(timeout=3), b"PRETEND BLOCK 2.1\r\n")
+                        machines.stand_down(True)
+                        if sends:
+                            await ws.send_bytes(b"SET 60\r\n")
+                        self.assertIn("standing down", await ws.receive_str(timeout=3))
+                        self.assertTrue((await ws.receive(timeout=3)).type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED))
+                    async with http.ws_connect(f"{url}&port={block.port}", headers=self.right) as ws:
+                        self.assertIn("standing down", await ws.receive_str(timeout=3))
+                    machines.stand_down(False)
+        self.assertEqual((block.asked, len(block.connections)), (["ID?", "ID?"], 2))
 
     async def test_how_one_is_is_asked_of_the_puck_that_is_busy_with_it(self):
         """`machines try`, `list --check`: a process of its own, which knew nothing of what the running one was doing there.
@@ -747,7 +985,8 @@ class FromTheOutside(Sticks):
         code, out, _ = await self.command("sticks")
         attic, bench, shelf = out.splitlines()
         self.assertEqual((code, attic.split()), (0, ["attic", "not", "connected"]))
-        self.assertIn(f"1.1.0 ({self.old.build}) on an esp32p4 v3.2, connected for 0 min: 2457:1002 NanoDrop Device", bench)
+        self.assertIn(f"1.1.0 ({self.old.build}) on a p4-nano, esp32p4 v3.2, connected for 0 min: 2457:1002 NanoDrop Device",
+                      bench)
         self.assertIn("067b:2303 USB-Serial, which it doesn't serve (tools/puck-stick allow shelf 067b:2303)", shelf)
         self.assertNotIn("Ethernet", bench + shelf)                 # (nothing is said of one that is off)
         self.hub.conns["shelf"].wire = sticks._wire({"link": False})
@@ -759,7 +998,13 @@ class FromTheOutside(Sticks):
                       (await self.command("sticks"))[1].splitlines()[1])
         said = json.loads((await self.command("sticks", "--json"))[1])
         self.assertEqual((said["running"], said["sticks"]["attic"], said["sticks"]["bench"]["about"]["rev"]), (True, None, 302))
+        self.assertEqual((await self.command("stick-remove", "attic"))[0], 0)
+        self.assertIn("shelf", sticknet.of(self.hub).net["seen"])
+        self.assertEqual((await self.command("stick-remove", "shelf"))[0], 0)      # (the Puck that runs forgets it at once)
+        self.assertNotIn("shelf", sticknet.of(self.hub).net["seen"])
         await self.local.cleanup()
+        self.assertEqual((await self.command("stick-remove", "bench"))[0], 0)      # (and it is no matter if none does)
+        sticks.set_stick_key("bench", "0" * 64)
         code, out, _ = await self.command("sticks")
         self.assertIn("Puck isn't running here", out)
         self.assertFalse(json.loads((await self.command("sticks", "--json"))[1])["running"])
@@ -823,30 +1068,83 @@ class BeforeAnyStickHasConnected(quick.Case):
 class TheKeyOfOne(unittest.TestCase):
     """softstick.py add: the same key here and with Puck, and never one without the other."""
 
-    def add(self, *args, answers=0):
-        self.given = []
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.at, self.box, self.sent, self.says = Path(folder.name) / "sticks", {}, [], None
+        for what, value in (("KEYS", self.at), ("subprocess", mock.Mock(run=self.puck))):
+            p = mock.patch.object(softstick, what, value)
+            p.start()
+            self.addCleanup(p.stop)
 
-        def run(command, input, text):
-            self.given.append((command[1:], input))
-            return mock.Mock(returncode=answers)
-        with mock.patch.object(softstick.subprocess, "run", run), mock.patch.object(softstick, "KEYS", self.keys), \
-                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
-            return softstick.main(["add", *args])
+    def puck(self, args, input, text):
+        """tools/puck machines stick-key. says: "before" or "after" it took the key, the line goes."""
+        name, key = args[3], input.strip()
+        self.sent.append(key)
+        self.assertNotIn(key, " ".join(args))
+        here = [p for p in self.at.iterdir() if p.read_text().strip() == key]
+        self.assertEqual([p.stat().st_mode & 0o777 for p in here], [0o600])        # (it is here already, for nobody else)
+        if self.says == "before":
+            return mock.Mock(returncode=255)
+        if self.box.get(name, key) != key and "--replace" not in args:
+            return mock.Mock(returncode=3)
+        self.box[name] = key
+        return mock.Mock(returncode=255 if self.says == "after" else 0)
 
-    def test_it_is_made_once_and_given_again(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.keys = Path(folder) / "sticks"
-            for refused in (3, 255):                                # (that name is taken; the box is off)
-                self.assertEqual(self.add("shelf", answers=refused), refused)
-                self.assertFalse(self.keys.exists())
-            self.assertEqual(self.add("shelf"), 0)
-            kept = (self.keys / "shelf.key").read_text()
-            self.assertEqual(self.given, [(["machines", "stick-key", "shelf"], kept)])
-            self.assertEqual((self.keys / "shelf.key").stat().st_mode & 0o777, 0o600)
-            self.assertEqual(self.add("shelf", "--replace"), 0)     # Puck forgot it, or has another's
-            self.assertEqual(self.given, [(["machines", "stick-key", "shelf", "--replace"], kept)])
-            self.assertEqual(self.add("shelf", answers=3), 3)
-            self.assertEqual((self.keys / "shelf.key").read_text(), kept)
+    def add(self, *how, says=None):
+        self.says = says
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as wrong:
+            done = softstick.main(["add", "pcr", *how])
+        self.assertNotRegex(wrong.getvalue(), "[0-9a-f]{64}")
+        return done
+
+    def here(self):
+        return {p.name: p.read_text().strip() for p in self.at.iterdir()}
+
+    def test_one_that_has_none_gets_one(self):
+        self.assertEqual(self.add(), 0)
+        self.assertRegex(self.box["pcr"], "^[0-9a-f]{64}$")
+        self.assertEqual(self.here(), {"pcr.key": self.box["pcr"]})
+        self.assertEqual(self.add(), 0)                                            # (and has it from then on)
+        self.assertEqual(self.sent, [self.box["pcr"]] * 2)
+
+    def test_a_line_that_goes_in_the_middle_leaves_no_key_that_nobody_has(self):
+        for says in ("before", "after"):
+            for how in ((), ("--anew",)):
+                with self.subTest(says, how=how):
+                    self.box.clear()
+                    self.sent.clear()
+                    if how:
+                        self.add("--replace")
+                        self.box.clear()                                           # (Puck forgot it; here it still is)
+                    old = self.here().get("pcr.key") if how else None
+                    if not how:
+                        for p in self.at.glob("*"):
+                            p.unlink()
+                    self.assertEqual(self.add(*how, says=says), 255)
+                    self.assertEqual(self.here(), {"pcr.key.new": self.sent[-1], **({"pcr.key": old} if old else {})})
+                    self.assertNotEqual(self.sent[-1], old)
+                    self.assertEqual(self.add(), 0)                                # (the same again: the tool knows this board now)
+                    self.assertEqual(self.sent[-1], self.sent[-2])
+                    self.assertEqual(self.here(), {"pcr.key": self.box["pcr"]})
+
+    def test_a_name_that_is_another_s_changes_nothing(self):
+        self.box["pcr"] = "77" * 32
+        self.assertEqual(self.add(), 3)
+        self.assertEqual((self.here(), self.box), ({}, {"pcr": "77" * 32}))
+        self.assertEqual(self.add("--replace"), 0)
+        self.assertEqual(self.here(), {"pcr.key": self.box["pcr"]})
+        mine, self.box["pcr"] = self.box["pcr"], "77" * 32
+        for how in ((), ("--anew",)):
+            self.assertEqual(self.add(*how), 3)
+            self.assertEqual((self.here(), self.box), ({"pcr.key": mine}, {"pcr": "77" * 32}))
+
+    def test_one_that_takes_the_place_of_another_has_another_key(self):
+        self.add()
+        first = self.box["pcr"]
+        self.assertEqual(self.add("--anew", "--replace"), 0)
+        self.assertNotEqual(self.box["pcr"], first)
+        self.assertEqual(self.here(), {"pcr.key": self.box["pcr"]})
 
 
 if __name__ == "__main__":

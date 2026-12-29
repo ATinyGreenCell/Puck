@@ -35,10 +35,17 @@ static bool allow_from(stick_config_t *c, const char *list)
     return ok;
 }
 
+// As a machine is called on a network at home
+static bool is_name(const char *s)
+{
+    size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    return n && n < sizeof(((stick_config_t *)0)->called) && !s[n] && s[0] != '-';
+}
+
 bool config_load(stick_config_t *c)
 {
     memset(c, 0, sizeof(*c));
-    char list[ALLOW_ROOM] = "";
+    char list[ALLOW_ROOM] = "", led[CABLE_KEPT] = "";
     bool ok = false;
     nvs_handle_t h;
     if (nvs_open("stick", NVS_READONLY, &h) == ESP_OK) {
@@ -47,8 +54,10 @@ bool config_load(stick_config_t *c)
              ssid = text(h, "ssid", c->ssid, sizeof(c->ssid)),
              key = nvs_get_blob(h, "key", c->key, &n) == ESP_OK && n == sizeof(c->key);
         text(h, "psk", c->psk, sizeof(c->psk));
+        text(h, "called", c->called, sizeof(c->called));
         text(h, "allow", list, sizeof(list));
         text(h, "ethernet", c->ethernet, sizeof(c->ethernet));
+        text(h, "led", led, sizeof(led));
         if (nvs_get_u16(h, "port", &c->port) != ESP_OK) c->port = 8000;
         nvs_close(h);
         ok = name && host && ssid && key;
@@ -60,6 +69,8 @@ bool config_load(stick_config_t *c)
     uint32_t ip;
     int bits;
     if (cable_setting(c->ethernet, &ip, &bits) == CABLE_NONSENSE) strcpy(c->ethernet, "off");
+    if (!is_name(c->called)) c->called[0] = '\0';
+    cable_known(led, &c->led);
     return ok;
 }
 
@@ -93,5 +104,21 @@ bool config_ethernet(const char *to)
     int bits;
     bool ok = cable_setting(to, &ip, &bits) != CABLE_NONSENSE && keep("ethernet", to);
     if (ok) ESP_LOGI(TAG, "from the next start its Ethernet is %s", to);
+    return ok;
+}
+
+bool config_called(const char *name)
+{
+    bool ok = is_name(name) && keep("called", name);
+    if (ok) ESP_LOGI(TAG, "Puck's machine is called %s: that is how it is found, should its address change", name);
+    return ok;
+}
+
+bool config_led(const cable_known_t *to)
+{
+    char led[CABLE_KEPT];
+    cable_kept(to, led);
+    bool ok = keep("led", led);
+    ESP_LOGI(TAG, "its Ethernet leads to a %s: %s for the next start", led, ok ? "kept" : "it couldn't be kept");
     return ok;
 }

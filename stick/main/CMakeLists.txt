@@ -6,3 +6,4 @@ idf_component_register(
                  esp_hal_wdt espcoredump esp_eth lwip)
 
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_restart_noos")      # restart.c
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u custom_app_desc")                # update.c: nothing here reads it

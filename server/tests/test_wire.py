@@ -7,20 +7,24 @@ What these hold:
 - bytes come out as they went in, however many and however they are split;
 - a connection through a stick ends with the stick's own, and is never taken up again behind the driver's back; what was to
   be sent to the machine then is;
-- a stick only reaches what it was told to, and a stick that can't says why and what to do."""
+- a stick only reaches what it was told to, and a stick that can't says why and what to do;
+- all of it holds for a machine that speaks only encrypted, however old that is, and nothing goes to it in the clear."""
 
 import asyncio
+import contextlib
+import itertools
 import os
 import socket
 import threading
+import time
 import unittest
 from unittest import mock
 
 from aiohttp import web
 
-from fake_block import FakeBlock
+from fake_block import FakeBlock, speaks
 from puck_server.machines import softstick, sticks, stickware, wire
-from puck_server.machines.wire import Address, Gone, Lines, Timeout, WireError, address, connect, knock
+from puck_server.machines.wire import Address, Gone, Lines, Timeout, Tls, WireError, address
 import quick
 from test_nanodrop import Folder
 
@@ -48,8 +52,21 @@ class Addresses(unittest.TestCase):
             address("192.0.2.5")
 
 
+def connect(at, *args, **kw):
+    """With tls for a machine that speaks it (Encrypted)."""
+    return wire.connect(at, *args, **{**HOW, **kw})
+
+
+def knock(at, *args, **kw):
+    return wire.knock(at, *args, **{**HOW, **kw})
+
+
+HOW: dict = {}
+
+
 class Reaching:
     """What holds however the machine is reached: `at` is its address, and `connect()` runs in a thread."""
+    tls = None
 
     async def do(self, what, *args):
         return await asyncio.to_thread(what, *args)
@@ -138,7 +155,8 @@ class Reaching:
             was.close()
             found = await self.do(knock, self.at, [self.block.port, quiet.getsockname()[1], shut], 0.2)
         self.assertEqual([(k.answers, k.words) for k in found[:2]],
-                         [(True, "220 hello \xff\\r\\n"), (True, "it waits to be spoken to")])
+                         [(True, "220 hello \xff\\r\\n"), (True, "no answer in time" if self.tls else "it waits to be spoken to")])
+        self.assertEqual(found[0].how.partition(",")[0], self.tls and "TLSv1" or "")
         self.assertEqual((found[2].answers, "nothing in it answers" in found[2].words), (False, True))
         self.assertEqual(self.block.asked, [])
 
@@ -149,6 +167,11 @@ class Reaching:
         self.assertEqual((k.answers, k.words, k.said),
                          (True, "HELLO\\r\\n", ("PRETEND BLOCK 2.1\\r\\n", "ERR out of range\\r\\n", "21.0\\r\\n")))
         self.assertEqual(self.block.asked, ["ID?", "SET 500", "TEMP?"])
+        # a list of all that it understands, whole, and no more of one that never ends
+        for n, whole in ((20_000, 20_000), (100_000, 65_536)):
+            self.block.says = "x" * (n - 2)
+            (k,) = await self.do(knock, self.at, [self.block.port], 0.2, 3.0, ("ID?",))
+            self.assertEqual((len(k.said[0].replace("\\r\\n", "..")), k.words), (whole, "HELLO\\r\\n"))
         self.block.mute = True
         (k,) = await self.do(knock, self.at, [self.block.port], 0.2, 3.0, ("ID?",))
         self.assertEqual(k.said, ("no answer",))
@@ -158,6 +181,20 @@ class Reaching:
         self.assertEqual((k.answers, len(k.said), "no answer" in k.said), (True, 1, False), k)
         with self.assertRaises(ValueError):
             await self.do(knock, self.at, [self.block.port], 0.2, 3.0, ("ID?\r\nCAL",))
+
+    async def test_one_that_talks_and_never_stops(self):
+        """A machine that tells its temperature ten times a second was listened to for five minutes, a question."""
+        def talk(conn):
+            with conn, contextlib.suppress(OSError):
+                for n in itertools.count():
+                    conn.sendall(b"T %d\r\n" % n)
+                    time.sleep(0.02)
+        self.block._talk = talk
+        began = time.monotonic()
+        with mock.patch.object(wire, "TALK_S", 0.4):
+            (k,) = await self.do(knock, self.at, [self.block.port], 0.2, 3.0, ("ID?", "TEMP?"))
+        self.assertLess(time.monotonic() - began, 5.0)
+        self.assertEqual((k.answers, len(k.said), {w.startswith("T ") or "\\nT " in w for w in (k.words, *k.said)}), (True, 2, {True}), k)
 
     def echo(self, answer=b""):
         """The machine gives back whatever it is sent, or this whatever it is sent."""
@@ -172,9 +209,18 @@ class Reaching:
         self.block._talk = talk
 
 
+class Encrypted:
+    """The same, with a machine that speaks no other way."""
+    tls = speaks()
+
+    async def asyncSetUp(self):
+        self.enterContext(mock.patch.dict(HOW, {"tls": True}))
+        await super().asyncSetUp()
+
+
 class FromHere(Reaching, quick.Case):
     async def asyncSetUp(self):
-        self.block = FakeBlock()
+        self.block = FakeBlock(tls=self.tls)
         self.addCleanup(self.block.close)
         self.at = self.block.address
 
@@ -188,9 +234,102 @@ class FromHere(Reaching, quick.Case):
             await self.do(connect, "192.0.2.5:80")
 
 
+class FromHereEncrypted(Encrypted, FromHere):
+    async def test_as_old_as_it_may_be(self):
+        """And one that is as new as Puck itself."""
+        for how in (speaks(), speaks("TLSv1", "AES256-SHA:@SECLEVEL=0"), speaks("TLSv1_2"), speaks("TLSv1_3")):
+            with self.subTest(how=how.maximum_version.name):
+                self.block.tls = how
+
+                def use():
+                    w = connect(self.at)
+                    said = Lines(w).ask("ID?", 5.0), w.how.partition(",")[0].replace(".", "_")
+                    w.close()
+                    return said
+                self.assertEqual(await self.do(use), ("PRETEND BLOCK 2.1", how.maximum_version.name))
+
+    async def test_one_that_does_not_speak_it(self):
+        """Nor one that hangs up at that, or says nothing: each says what it is, and none keeps its connection."""
+        def talk(conn):
+            with conn, contextlib.suppress(OSError):
+                conn.recv(4096)
+                if answer is None:
+                    conn.recv(4096)
+                else:
+                    conn.sendall(answer)
+            closed.append(answer)
+        closed, self.block.tls, self.block._talk = [], None, talk
+        for answer, kind, why in ((b"ERR what?\r\n" * 3, WireError, "doesn't speak encrypted there"), (b"", Gone, "hung up instead"),
+                                  (None, Timeout, "no answer in time")):
+            with self.subTest(why), self.assertRaisesRegex(kind, why):
+                await self.do(connect, self.at, 0, 0.5)
+        async with asyncio.timeout(3):
+            while len(closed) < 3:
+                await asyncio.sleep(0.01)
+        (k,) = await self.do(knock, self.at, [self.block.port], 0.2, 0.5, ("ID?",))
+        self.assertEqual((k.answers, k.said), (True, ()))
+
+    async def test_nothing_is_sent_after_a_message_that_went_only_half(self):
+        """The machine would take the next one for the rest of it."""
+        def use():
+            w = connect(self.at)
+            sent, send = [], w.inner.send
+            w.inner.send = lambda data, timeout_s: sent.append(data) or (_ for _ in ()).throw(Timeout("no answer in time"))
+            with self.assertRaises(Timeout):
+                w.send(b"SET 50\r\n", 0.1)
+            w.inner.send = lambda data, timeout_s: sent.append(data) or send(data, timeout_s)
+            with self.assertRaises(Gone):
+                w.send(b"SET 60\r\n", 0.1)
+            w.close()
+            return len(sent)
+        self.assertEqual(await self.do(use), 1)
+
+    async def test_what_makes_no_sense_ends_it(self):
+        def use():
+            w = connect(self.at)
+            w.inner.sock.sendall(b"no such record" * 9)    # (what a machine makes of that is its goodbye, at most)
+            with self.assertRaises((Gone, AssertionError)):
+                self.assertNotEqual(w.recv(100, 3.0), b"")
+            w.close()
+        await self.do(use)
+        self.assertEqual(self.block.asked, [])
+
+    async def test_nothing_goes_out_in_the_clear(self):
+        def use():
+            w = connect(self.at)
+            sent, send = [], w.inner.send
+            w.inner.send = lambda data, timeout_s: sent.append(data) or send(data, timeout_s)
+            Lines(w).ask("SET 50", 5.0)
+            w.close()
+            return b"".join(sent)
+        sent = await self.do(use)
+        self.assertGreater(len(sent), 20)
+        self.assertNotIn(b"SET", sent)
+        with self.assertRaisesRegex(ValueError, "can't encrypt"):              # (what a stick would send for Puck)
+            await self.do(lambda: connect("stick:bench/127.0.0.1:80", last=b"OFF"))
+
+    async def test_one_sends_while_another_receives(self):
+        self.echo()
+
+        def use():
+            w, back = connect(self.at), []
+
+            def hear():
+                while sum(map(len, back)) < 200_000:
+                    back.append(w.recv(65_536, 5.0))
+            ear = threading.Thread(target=hear)
+            ear.start()
+            for n in range(200):
+                w.send(bytes([n]) * 1000, 5.0)
+            ear.join()
+            w.close()
+            return b"".join(back)
+        self.assertEqual(await self.do(use), b"".join(bytes([n]) * 1000 for n in range(200)))
+
+
 class ThroughAStick(Folder, Reaching, quick.Case):
     async def asyncSetUp(self):
-        self.block = FakeBlock()
+        self.block = FakeBlock(tls=self.tls)
         self.addCleanup(self.block.close)
         self.at = f"stick:bench/127.0.0.1:{self.block.port}"
         self.hub = sticks.Hub()
@@ -286,6 +425,51 @@ class ThroughAStick(Folder, Reaching, quick.Case):
         for w in (quiet, other):
             await self.do(w.close)
 
+    def slow_to_answer(self, op, seconds):
+        """The next answer to such a request is on its way for so long. (A Wi-Fi that stalls, and then goes on.)"""
+        do = self.reached.do
+
+        def late(req):
+            got = do(req)
+            if req["op"] == op and self.reached.__dict__.pop("do", None):
+                time.sleep(seconds)
+            return got
+        self.reached.do = late
+
+    async def test_one_that_was_opened_too_late_is_closed_again(self):
+        """Puck had given up on it, and the machine went on having a visitor: some take one at a time, and that was it."""
+        self.slow_to_answer("open", 5.0)
+        with self.assertRaisesRegex(Timeout, "didn't answer in time"):
+            await self.do(connect, self.at, 0, 0.5)
+        self.assertEqual(self.block.now, 1)
+        async with asyncio.timeout(10):
+            while self.reached.open or self.block.now:
+                await asyncio.sleep(0.05)
+        w = await self.do(connect, self.at)
+        self.assertEqual(await self.do(lambda: Lines(w).ask("SET?")), "OFF")
+        await self.do(w.close)
+
+    async def test_what_comes_too_late_is_not_the_answer_to_the_next_question(self):
+        """What a machine had said by then was lost, and Puck went on with that connection, a line out of step."""
+        for op, did in (("recv", ["ID?"]), ("send", ["ID?"])):
+            with self.subTest(op):
+                self.block.asked.clear()
+                w = await self.do(connect, self.at)
+                self.slow_to_answer(op, 6.0)
+                with self.assertRaisesRegex(Gone, "didn't answer in time: its connection to the machine was given up"):
+                    await self.do(lambda w=w: Lines(w).ask("ID?", 1.0) if op == "recv" else w.send(b"ID?\r\n", 1.0))
+                for use in (w.recv, lambda w=w: w.send(b"SET 60\r\n")):
+                    with self.assertRaisesRegex(Gone, "that connection has ended"):
+                        await self.do(use)
+                await self.do(w.close)
+                async with asyncio.timeout(10):
+                    while self.reached.open or self.block.now:
+                        await asyncio.sleep(0.05)
+                self.assertEqual(self.block.asked, did)
+                w = await self.do(connect, self.at)                 # (and what it is asked anew, it answers)
+                self.assertEqual(await self.do(lambda w=w: Lines(w).ask("SET?")), "OFF")
+                await self.do(w.close)
+
     async def test_a_last_word_that_is_too_long_is_refused_and_not_cut(self):
         with self.assertRaises(WireError):
             await self.do(lambda: connect(self.at, last=b"x" * 257))
@@ -320,6 +504,14 @@ class ThroughAStick(Folder, Reaching, quick.Case):
     async def test_never_on_the_event_loop_s_own_thread(self):
         with self.assertRaises(RuntimeError):
             connect(self.at)
+
+
+class ThroughAStickEncrypted(Encrypted, ThroughAStick):
+    """What of it has to do with the machine: the stick's own part knows nothing of it."""
+
+
+for _name in [n for n in dir(ThroughAStick) if n.startswith("test_") and n not in dir(Reaching)]:
+    setattr(ThroughAStickEncrypted, _name, None)
 
 
 class WhatAStickSays(unittest.TestCase):

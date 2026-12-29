@@ -150,9 +150,10 @@ void host_boot(void)
     size_t n;
     uint8_t *b = image(running, &n);
     memcpy(&desc, b + HEAD, sizeof(desc));
-    snprintf(faults, sizeof(faults), "%s", (char *)b + HEAD + sizeof(desc));
+    snprintf(faults, sizeof(faults), "%s", (char *)b + HEAD + sizeof(desc) + 32);     // (behind the board it is for)
     free(b);
     printf("BOOT ota_%d %s\n", running, desc.version);
+    if (host_is("dies")) end_as("hang", 4);              // (nobody is there yet to tell of a crash: the watchdog ends it)
 }
 
 bool host_is(const char *fault) { return strstr(faults, fault) != NULL; }

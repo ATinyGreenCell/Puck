@@ -1,8 +1,7 @@
 """A fix to Puck's own code is offered only while a yes puts it in. On 2026-12-25 at 13:32 Puck said that two were waiting on
 the watch and passed all its tests. Four versions of its code had gone in since the night they were checked, so a yes to
-each was turned down. And without any of those, only one of the two could have gone in: the first changes the very file the
-second was checked against. So one that Puck's code has changed under isn't offered, and is checked again soon after Puck
-has started with that code, not in the next night."""
+each was turned down. So one that Puck's code has changed under isn't offered, and is checked again soon after Puck has
+started with that code, not in the next night. (Several of one night go in one beside the other: test_fixes_live.)"""
 
 import asyncio
 import os
@@ -59,8 +58,8 @@ class Offered(test_fixes.Folder, quick.Case):
                 self.assertNotIn(wrong, said, kind)
         self.assertEqual([(f.id, f.told) for f in fixes.waiting()], [(fix.id, False)], "still news, once it can go in")
 
-    async def test_nor_is_the_second_of_two_once_the_first_is_in(self):
-        first, second = self.drafted(), self.drafted("Where is it that you run?")
+    async def test_nor_is_the_second_of_two_once_the_first_is_in_when_its_line_cant_go_beside_that_ones(self):
+        first, second = self.drafted(), self.drafted("Where is it that you run?")   # (no fix's line: another list of words)
         s = self.session()
         self.assertEqual(await self.on_the_watch(s), [first.id, second.id])
         self.assertEqual(fixes.ship(first.id), "")
@@ -69,34 +68,13 @@ class Offered(test_fixes.Folder, quick.Case):
             fixes.confirm_started()
         self.assertEqual((fixes.get(first.id).state, await self.on_the_watch(s)), ("shipped", []))
 
-    async def test_a_yes_to_one_of_two_says_what_becomes_of_the_other(self):
-        """It went from the watch without a word."""
-        for beside, words in ((0, []), (1, ["The other one comes back to your watch once it has passed my tests with this one in."]),
-                              (2, ["The other 2 come back to your watch once they have passed my tests with this one in."])):
-            (self.root / "src/puck_server/commands.py").write_text("WORDS = ['timer']\n")
-            (self.root / "tests/test_learned.py").write_text("LEARNED = []\n")
-            with self.subTest(beside), mock.patch.dict(os.environ, {"PUCK_FIXES": f"{self.tmp.name}/beside-{beside}"}):
-                fix, *others = [self.drafted(f"Where is it that you run, {n}?") for n in range(1 + beside)]
-                fixes.mark_told([fix, *others])
-                s, said, restarts = self.session(), [], []
-                s._speak_up = lambda lines: said.extend(lines) or asyncio.sleep(0)
-                await self.on_the_watch(s)
-                with mock.patch.object(fixes, "restart_soon", restarts.append), \
-                        mock.patch.object(type(s), "_fix_proof_ok", lambda *a: True):
-                    await s._fix_from_watch({"type": "fix", "id": fix.id, "decision": "approve"})
-                await asyncio.sleep(1)
-                self.assertEqual(said, ["Putting the fix in: back in a few seconds.", *words])
-                self.assertEqual(restarts, [10.0 if beside else fixes.RESTART_AFTER_S], "time enough to say it")
-                self.assertEqual({f.told for f in fixes.waiting()}, {False} if beside else set(), "news, once they are back")
-                self.assertEqual({f.id for f in fixes.waiting()}, {f.id for f in others})
-
     async def test_those_that_still_fit_are_said_beside_it(self):
         old = self.drafted()
         (self.root / OTHER).write_text("X = 2\n")
         new, s = self.drafted("Where is it that you run?"), self.session()
         said = await self.said(s, "fix_list")
         self.assertIn("Where is it that you run", said)
-        self.assertIn("tap Approve or Decline", said)
+        self.assertIn("Approve or decline it on this watch's screen.", said)
         self.assertIn("I drafted another fix, but my code has changed since", said)
         self.assertEqual({f.id: f.told for f in fixes.waiting()}, {old.id: False, new.id: True})
 
@@ -160,9 +138,15 @@ class CheckedAgain(selfchange.Nights):
         self.assertEqual((self.ready(), len(fixes.waiting())), ([self.LIGHT, self.POWER], 2), "in the place of the old ones")
         self.assertEqual(went_in(fixes.ready()[0]), "")
 
-    def test_so_both_of_two_can_go_in(self):
-        """The first one in put the second out of date, always: a yes to it was turned down until the next night."""
+    def test_the_second_of_two_waits_for_nothing_once_the_first_is_in(self):
+        """The first one in put the second out of date, always: it was off the watch for four minutes, until it had passed all
+        the tests once more (2026-12-28), and before that until the next night."""
         self.assertEqual(went_in(self.light), "")
+        self.assertEqual((self.ready(), self.again(), fixes.to_check_again()), ([self.POWER], [], []))
+
+    def test_but_after_a_deploy_it_is_checked_with_the_first_ones_line_in(self):
+        self.assertEqual(went_in(self.light), "")
+        self.a_deploy()
         with mock.patch.object(_night, "parsed_there", self.really):
             self.assertEqual((self.ready(), self.again()), ([], [self.POWER]))
         self.assertEqual([f.heard for f in fixes.untold()], [self.POWER])

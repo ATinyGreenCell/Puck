@@ -7,7 +7,7 @@
   is as well: most machines that can be driven ask nobody who they are.
 
 Either may end in :PORT. A driver is written once against `Wire`, as one for a machine on USB is against usb.Transport,
-and runs on either. What goes wrong is one of the same three: Gone (it isn't there, or it hung up), Timeout (nothing came
+and runs on either; and on one that is encrypted (TLS), if that is all the machine speaks. What goes wrong is one of the same three: Gone (it isn't there, or it hung up), Timeout (nothing came
 in time), and WireError, which both of those are too. Everything here blocks: a driver runs in a worker thread
 (asyncio.to_thread), never on the event loop. One thread may send while another receives, for a machine that talks unasked.
 """
@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 import select
 import socket
+import ssl
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -26,10 +28,12 @@ from .sticks import STICK_ID, StickWire
 from .usb import Gone, Timeout
 from .usb import UsbError as WireError
 
-__all__ = ["Address", "Gone", "Knock", "Lines", "LocalWire", "Timeout", "Wire", "WireError", "address", "connect", "knock"]
+__all__ = ["Address", "Gone", "Knock", "Lines", "LocalWire", "Timeout", "Tls", "Wire", "WireError", "address", "connect", "knock"]
 
 HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 HELLO_MOST = 512       # of what a machine says before it is asked anything (knock)
+TALK_S = 5.0           # and for so long it is listened to once it has begun: one that goes on and on has said enough
+ANSWER_MOST = 1 << 16  # and of what it says to a line: a list of all that it understands, for one
 
 
 class Wire(Protocol):
@@ -77,14 +81,22 @@ def address(text: str, port: int = 0) -> Address:
     return Address(stick, host, port)
 
 
-def connect(text: str, port: int = 0, timeout_s: float = 5.0, last: bytes = b"") -> Wire:
+def connect(text: str, port: int = 0, timeout_s: float = 5.0, last: bytes = b"", tls: bool = False) -> Wire:
     """A connection to the machine at this address. last: sent to it by the stick, if the stick loses Puck while this is
     open: what makes it safe to be left. (On the home network nobody is left to send it, when it is Puck's own box that
-    goes: a machine that mustn't be left running by itself goes on a stick.) ValueError, or a WireError."""
+    goes: a machine that mustn't be left running by itself goes on a stick.) tls: encrypted, which a stick can't do by
+    itself, so that there is no last with it. ValueError, or a WireError."""
     at = address(text, port)
-    if at.stick:
-        return StickWire(at.stick, at.host, at.port, timeout_s, last)
-    return LocalWire(at.host, at.port, timeout_s)
+    if tls and last:
+        raise ValueError("a stick can't encrypt what it is to send when Puck is gone")
+    wire = StickWire(at.stick, at.host, at.port, timeout_s, last) if at.stick else LocalWire(at.host, at.port, timeout_s)
+    if not tls:
+        return wire
+    try:
+        return Tls(wire, timeout_s)
+    except BaseException:
+        wire.close()
+        raise
 
 
 # ---- from this computer ----
@@ -140,6 +152,103 @@ class LocalWire:
         self.sock.close()
 
 
+# ---- encrypted ----
+
+def _any_tls() -> ssl.SSLContext:
+    """Whatever the machine can do. One on a bench stays as its maker left it, with TLS 1.0 and a certificate that nobody
+    vouches for. So this keeps out who listens, and doesn't prove who is there: what it says of itself, and a cable of its
+    own, have to do that."""
+    how = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    how.check_hostname, how.verify_mode = False, ssl.CERT_NONE
+    how.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    how.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
+    # (its side may be from before 2010; and to begin anew in the middle, nobody needs that)
+    how.options |= ssl.OP_LEGACY_SERVER_CONNECT | ssl.OP_NO_RENEGOTIATION
+    return how
+
+
+class Tls:
+    """A wire.Wire in another: what goes through that one is encrypted. One thread may send while another receives."""
+
+    def __init__(self, inner: Wire, timeout_s: float = 5.0) -> None:
+        self.inner, self.peer, self._over = inner, inner.peer, False
+        self._came, self._goes = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self._tls = _any_tls().wrap_bio(self._came, self._goes)
+        self._lock, self._sending = threading.Lock(), threading.Lock()     # (for OpenSSL; and for the order of what goes out)
+        try:
+            self._do(self._tls.do_handshake, time.monotonic() + timeout_s)
+        except ssl.SSLEOFError:
+            raise Gone("it hung up instead of speaking encrypted") from None
+        except ssl.SSLError as e:
+            raise WireError(f"it doesn't speak encrypted there, or not as Puck does ({(e.reason or str(e)).lower().replace('_', ' ')})") \
+                from None
+        self.how = f"{self._tls.version()}, {(self._tls.cipher() or ('?',))[0]}"
+
+    def _do(self, what, until: float):
+        """what(), again each time that more has come from the machine, for as long as it needs more. Whatever it wants
+        the machine to have goes out."""
+        while True:
+            with self._lock:
+                try:
+                    done, more = what(), False
+                except ssl.SSLWantReadError:
+                    done, more = None, True
+                except ssl.SSLError:
+                    self._over = True
+                    raise
+            self._send_on(until)
+            if not more:
+                return done
+            some = self.inner.recv(16_384, max(0.0, until - time.monotonic()))
+            with self._lock:
+                self._came.write(some) if some else self._came.write_eof()
+
+    def _send_on(self, until: float) -> None:
+        with self._sending:
+            with self._lock:
+                data = self._goes.read()
+            if not data:
+                return
+            try:
+                self.inner.send(data, max(0.05, until - time.monotonic()))
+            except BaseException:          # (half of it is there, maybe: nothing after that would make sense to the machine)
+                self._over = True
+                raise
+
+    def send(self, data: bytes, timeout_s: float = 5.0) -> None:
+        left, until = memoryview(bytes(data)), time.monotonic() + timeout_s
+        while left:
+            if self._over:
+                raise Gone("that connection has ended")
+            try:
+                left = left[self._do(lambda: self._tls.write(left), until):]
+            except ssl.SSLError as e:
+                raise Gone("the connection ended") from e
+
+    def recv(self, size: int = 4096, timeout_s: float = 1.0) -> bytes:
+        try:
+            return self._do(lambda: self._tls.read(size), time.monotonic() + timeout_s)
+        except (ssl.SSLZeroReturnError, ssl.SSLEOFError):  # (with a goodbye, and without)
+            return b""
+        except ssl.SSLError as e:
+            raise Gone("what came from it makes no sense any more, and the connection was given up") from e
+
+    def close(self) -> None:
+        try:
+            if not self._over:
+                with self._lock:
+                    try:
+                        self._tls.unwrap()                 # (goodbye. Nobody waits for its own)
+                    except (ssl.SSLError, ValueError):
+                        pass
+                self._send_on(time.monotonic() + 1.0)
+        except WireError:
+            pass
+        finally:
+            self._over = True
+            self.inner.close()
+
+
 # ---- one that speaks in lines ----
 
 class Lines:
@@ -183,13 +292,16 @@ class Knock:
     answers: bool
     words: str             # what it said without being asked, or why it doesn't answer
     said: tuple[str, ...] = ()   # to each line it was asked
+    how: str = ""          # encrypted: with what
 
 
-def _heard(wire: Wire, listen_s: float, silence: str) -> str:
+def _heard(wire: Wire, listen_s: float, silence: str, most: int) -> str:
     """What it says within this time, and what comes right behind that."""
-    said, why = b"", "it hung up at once"
+    said, why, until = b"", "it hung up at once", float("inf")
     try:
-        while len(said) < HELLO_MOST and (more := wire.recv(HELLO_MOST - len(said), 0.2 if said else listen_s)):
+        while (len(said) < most and time.monotonic() < until
+               and (more := wire.recv(min(4096, most - len(said)), 0.2 if said else listen_s))):
+            until = until if said else time.monotonic() + TALK_S
             said += more
     except Timeout:
         why = silence
@@ -203,14 +315,14 @@ def _asked(wire: Wire, line: str, listen_s: float) -> str:
         Lines(wire).say(line)
     except WireError as e:
         return str(e)
-    return _heard(wire, listen_s, "no answer")
+    return _heard(wire, listen_s, "no answer", ANSWER_MOST)
 
 
 def knock(text: str, ports: Iterable[int], listen_s: float = 2.0, timeout_s: float = 3.0,
-          ask: Sequence[str] = ()) -> list[Knock]:
+          ask: Sequence[str] = (), tls: bool = False) -> list[Knock]:
     """Which of these ports of a machine answer, and what each says first. It is for getting to know one that nobody has a
-    driver for yet, and nothing is sent to any of them -- but for `ask`, the lines it is then asked, one after the other.
-    (A port in the address itself doesn't count.)"""
+    driver for yet, and nothing is sent to any of them -- but for `ask`, the lines it is then asked, one after the other,
+    and with `tls`, what it takes to speak encrypted. (A port in the address itself doesn't count.)"""
     at, out = address(text, 1), []
     for port in ports:
         try:
@@ -219,8 +331,14 @@ def knock(text: str, ports: Iterable[int], listen_s: float = 2.0, timeout_s: flo
             out.append(Knock(port, False, str(e)))
             continue
         try:
-            words = _heard(wire, listen_s, "it waits to be spoken to")
-            out.append(Knock(port, True, words, tuple(_asked(wire, line, listen_s) for line in ask)))
+            if tls:
+                try:
+                    wire = Tls(wire, max(timeout_s, 5.0))  # (a small machine takes its time over that)
+                except WireError as e:
+                    out.append(Knock(port, True, str(e)))
+                    continue
+            words = _heard(wire, listen_s, "it waits to be spoken to", HELLO_MOST)
+            out.append(Knock(port, True, words, tuple(_asked(wire, line, listen_s) for line in ask), getattr(wire, "how", "")))
         finally:
             wire.close()
     return out

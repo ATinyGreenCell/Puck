@@ -563,7 +563,7 @@ class FixScreen(quick.Case):
         self.drafted()
         s = self.session()
         said = [str(x) async for x in s._fixes(commands.Command("fix_list"))]
-        self.assertIn("It's on this watch's screen: tap Approve or Decline.", said)
+        self.assertEqual(said[-1], "Approve or decline it on this watch's screen.")
         shown = self.sent(s, "fixes")[-1]
         self.assertTrue(shown.get("open"), shown)
         self.assertGreater(s._fix_view_until, time.monotonic() + 60, "held while it is read")

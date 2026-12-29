@@ -22,6 +22,7 @@ static const char *TAG = "wifi";
 #define LOST BIT1
 #define STUCK_S 600                 // this long without joining: start again, radio and all
 #define LOOK_MS 15000
+#define FIND_MS 2000                // for a machine to say where it is
 
 static EventGroupHandle_t bits;
 static esp_netif_t *netif;
@@ -190,6 +191,13 @@ bool wifi_up(void)
 void wifi_name(char out[])
 {
     if (esp_netif_get_netif_impl_name(netif, out) != ESP_OK) out[0] = '\0';
+}
+
+// (Asked on the Wi-Fi alone: what is on the Ethernet cable isn't asked, sdkconfig.defaults.)
+bool wifi_find(const char *name, char ip[16])
+{
+    esp_ip4_addr_t at = {0};
+    return mdns_query_a(name, FIND_MS, &at) == ESP_OK && at.addr && esp_ip4addr_ntoa(&at, ip, 16);
 }
 
 bool wifi_wait(int timeout_ms)

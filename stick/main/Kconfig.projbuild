@@ -1,0 +1,19 @@
+menu "Puck stick: the board it is"
+
+    config STICK_BOARD
+        string "Its type"
+        default "p4-nano"
+        help
+            What this program is for: a stick takes no program over Wi-Fi that is for another type, and Puck sends none.
+            Another type of board gets a file of its own, stick/boards/TYPE, with this and whatever else is different there
+            (stick/README.md).
+
+    config STICK_PHY_ADDRESS
+        int "The address of its Ethernet chip"
+        default 1
+
+    config STICK_PHY_RESET
+        int "The GPIO that resets its Ethernet chip"
+        default 51
+
+endmenu

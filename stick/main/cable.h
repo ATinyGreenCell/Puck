@@ -4,9 +4,11 @@
 //   it serves  nothing there does. It is a machine alone, and the stick gives it an address;
 //   fixed      the stick has the address it was told: beside a machine alone that has a fixed one.
 //
-// What it must never do is give out addresses on somebody's network, where whoever asks would take them. No hardware and
-// no clock in here: main/wire.c has those, and test/test_stick_cable.py plays them. Addresses are numbers, the first
-// byte the highest; times are milliseconds since the start.
+// What it must never do is give out addresses on somebody's network, where whoever asks would take them. So it gives one to
+// one machine, and to another only once it has found out anew that this is alone there; and as long as Puck isn't there,
+// which can be told that something is wrong, only to the one it knows from before. No hardware and no clock in here:
+// main/wire.c has those, and test/test_stick_cable.py plays them. Addresses are numbers, the first byte the highest; times
+// are milliseconds since the start.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,9 +18,16 @@
 #define CABLE_NAME 33            // what a machine calls itself, and a zero
 #define CABLE_SAID 640           // room for cable_say()
 #define CABLE_WHY 128            // and for cable_find()'s why
+#define CABLE_KEPT 24            // and for cable_kept()
 
 typedef enum { CABLE_OFF, CABLE_ON, CABLE_ADDRESS, CABLE_NONSENSE } cable_setting_t;
 typedef enum { CABLE_GUEST, CABLE_SERVES, CABLE_FIXED } cable_role_t;
+typedef enum { CABLE_UNKNOWN, CABLE_ALONE, CABLE_NETWORK } cable_led_t;    // what it leads to: a machine alone, or others
+
+typedef struct {                 // what it led to when the stick last knew
+    cable_led_t to;
+    uint8_t machine[6];          // and which one that was, when it was one alone: the address of its network chip
+} cable_known_t;
 
 typedef struct {
     uint8_t mac[6];
@@ -37,6 +46,9 @@ typedef struct {
     bool moving;                 // it drops the link itself, to be something else there: who is there stays the same
     bool network;                // there are others there
     bool gives, gave;            // something there gives out addresses; and did, before the link was last down
+    bool puck;                   // Puck has been there since the stick started
+    uint8_t machine[6];          // the one it knows: it gives an address to that one. All zeros: none yet
+    bool other;                  // as it gives out addresses, somebody else is there now
     int64_t link_at, asking;     // when the link last changed; since when it has been asking for an address
     cable_peer_t peer[CABLE_PEERS];
     int peers;
@@ -46,7 +58,11 @@ typedef struct {
 // "off", "on", or "192.168.0.1/24": one of its own, in a private range
 cable_setting_t cable_setting(const char *text, uint32_t *ip, int *bits);
 
-void cable_begin(cable_t *c, bool fixed, const uint8_t mac[6], int64_t ms);
+void cable_begin(cable_t *c, bool fixed, const cable_known_t *led, const uint8_t mac[6], int64_t ms);    // led: before this start
+void cable_puck(cable_t *c, int64_t ms);                   // Puck is there
+bool cable_leads(const cable_t *c, cable_known_t *to);     // to be kept for the next start. False: that isn't known yet
+void cable_kept(const cable_known_t *led, char out[CABLE_KEPT]);           // as text, and back. Any other text: unknown
+void cable_known(const char *kept, cable_known_t *led);
 void cable_link(cable_t *c, bool up, int mbps, int64_t ms);
 bool cable_heard(cable_t *c, const uint8_t *frame, size_t n);              // false: it isn't to be let in
 void cable_has(cable_t *c, uint32_t ip, int bits, int64_t ms);             // a guest's address, or 0

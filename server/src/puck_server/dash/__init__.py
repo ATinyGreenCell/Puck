@@ -960,7 +960,7 @@ async def settings(request, who):
             "personality": {"humor": persona.humor, "honesty": persona.honesty} if persona is not None else None,
             "voice": voice, "only_me": only_me,
             "restart": {"possible": unit["possible"], "unit": unit["unit"],
-                        "how": "Puck ends itself and systemd starts it again (Restart=always): back in a few seconds."
+                        "how": f"Puck ends itself and systemd starts it again (Restart=always): back {fixes.back_in()}."
                         if unit["possible"] else "Nothing would start Puck again here (it isn't a systemd service that "
                         "restarts always): restart it by hand."}}
 
@@ -1066,7 +1066,7 @@ async def settings_only_me(request, who):
     return {"on": bool(vp.only_them), "said": said}
 
 
-@route("POST", "/api/v1/restart", "Restart Puck: it ends itself and systemd starts it again, back in a few seconds. "
+@route("POST", "/api/v1/restart", "Restart Puck: it ends itself and systemd starts it again (back_in_s: about how long that takes). "
                                   "A conversation going on ends.", writes=True)
 async def restart(request, who):
     unit = await asyncio.to_thread(look.restarts)
@@ -1075,7 +1075,7 @@ async def restart(request, who):
                            "restart it yourself")
     log.warning("dashboard: restarting Puck, as asked")
     fixes.restart_soon(1.5)
-    return {"restarting": True, "back_in_s": 6}
+    return {"restarting": True, "back_in_s": fixes.back_s()}
 
 
 # ---- machines ----
