@@ -152,6 +152,31 @@ class Connected(unittest.TestCase):
             with self.subTest(head=head), self.assertRaises(AssertionError):
                 c.scpi.ask(head, "x")
 
+    def test_an_argument_cannot_smuggle_a_second_command(self):
+        """The head is gated, but an argument carrying a line break or a tag would let the machine re-read what follows
+        as a fresh, un-gated command. The one argument not already name-safe is a run title the machine reflects back:
+        ask refuses any arg with a break or tag, and abort() scrubs the title before sending it."""
+        c = self.open(want="Controller")
+        for bad in ("x\nREBoot", "a<multiline.y></multiline.y>\nREBoot", "t>u", "<x"):
+            with self.subTest(arg=bad), self.assertRaises(ValueError):
+                c.scpi.ask(f"TBC{simpliamp.BLOCK}:AbortRun", bad)
+        self.block.fake_run("r")
+        c.abort("r<multiline.y></multiline.y>\nREBoot")     # a hostile reflected title: scrubbed to a bare label
+        self.assertIsNone(self.block.run)                   # it still aborted
+        self.assertNotIn("reboot", self.block.asked)        # ...and REBoot was never processed as a command
+
+    def test_terminal_operation_words_read_as_not_running(self):
+        """The real instrument's idle/terminal word for OPeration? is unconfirmed (its greeting says "READy"), so the
+        driver treats a broad set as not-running and anything else as a run going. An idle or finished word must never
+        read as running (which would be a false mid-run guard, and a watch never told the run finished)."""
+        c = self.open()
+        for word in ("idle", "-", "Ready", "Standby", "Finished", "Completed", "Done", "Halted", "Cancelled"):
+            self.block.op_word = word
+            self.assertFalse(c.progress().running, f"{word!r} should read as not running")
+        for word in ("Running", "Holding", "Heating"):     # an active word, even with no run fields, reads running
+            self.block.op_word = word
+            self.assertTrue(c.progress().running, f"{word!r} should read as a run going")
+
     def test_reads_only_take_observer_and_an_act_needs_controller(self):
         self.block.grants = "Observer"             # a secret that only reaches Observer
         c = self.open(want="Observer")
@@ -283,6 +308,12 @@ class FromPuck(quick.Case):
         self.assertEqual(r.job, "colony-3")
         self.assertFalse(r.acting)
 
+    async def test_a_run_title_reads_without_underscores_for_the_watch(self):
+        self.block.fake_run("colony_PCR_3")           # the machine stores the run name with underscores (what _name makes)
+        r = await self.status()
+        self.assertEqual(r.state, "printing")
+        self.assertEqual(r.job, "colony PCR 3", "the title rides to the watch said as spaces, not underscores")
+
     async def test_a_preheat_hold_is_idle_to_the_watcher_not_a_run(self):
         self.block.block.update(on=True, target=95.0, t=95.0)   # the block held outside a run: a preheat
         r = await self.status()
@@ -356,6 +387,13 @@ class Diagnostics(Connected):
             with self.assertRaises(AssertionError):
                 c.scpi.ask(blocked)
 
+    def test_an_alphanumeric_instrument_serial_is_masked_in_the_snapshot(self):
+        self.block.serial = "27PRETEND01"              # a serial with letters: health.py's digit mask alone would miss it
+        snap = self.open(want="Administrator").diagnostics()
+        self.assertNotIn("27PRETEND01", json.dumps(snap), "the serial is masked out of the stored snapshot")
+        self.assertIn("[serial]", json.dumps(snap))
+        self.assertIn("Linux", json.dumps(snap))       # the useful part of the OS-build string is kept
+
     def test_health_flags_a_bad_controller_rail(self):
         self.block.ctrl_rail_bad = "10.5"       # the controller's 12 V rail sags
         h = simpliamp.evaluate(self.open(want="Administrator").diagnostics())
@@ -411,9 +449,15 @@ class Shorthand(unittest.TestCase):
         self.assertEqual(p.stages[-1].steps[0].seconds, float("inf"))
 
     def test_nonsense_is_refused_in_words(self):
-        for bad in ("", "boil it", "999x1/30s", "95x1/30q"):
+        for bad in ("", "boil it", "999x1/30s", "95x1/30q", "95x0/30s"):   # x0: a stage that would run zero times
             with self.assertRaises(ValueError):
                 simpliamp._compile(bad, 105)
+
+    def test_a_giant_protocol_is_refused_rather_than_sent(self):
+        with self.assertRaises(ValueError):                                # 101 steps in one stage: over the step cap
+            simpliamp._compile(",".join("95/1s" for _ in range(101)), 105)
+        with self.assertRaises(ValueError):                                # 201 one-cycle stages: over the cycle cap
+            simpliamp._compile(";".join("95x1/1s" for _ in range(201)), 105)
 
     def test_a_name_is_made_safe(self):
         self.assertEqual(simpliamp._name("colony PCR / 3"), "colony_PCR_3")

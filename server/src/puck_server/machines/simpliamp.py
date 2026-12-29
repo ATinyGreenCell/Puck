@@ -158,16 +158,20 @@ class Scpi:
 
     def ask(self, head: str, *args: str, body: str = "", timeout_s: float = ASK_S, ok_on_next: bool = False) -> str:
         """Send one command, return its reply value (what follows "OK <index>"). Refused on ERRor. Only a head from
-        ALLOWED is ever sent."""
+        ALLOWED is ever sent -- and nothing in the head or an argument may carry a line break or a tag, which the
+        machine would re-read as a second, un-gated command (a reflected run title is the one argument not already
+        name-safe; abort() scrubs it). The multi-line body is the sole place a newline and tags belong, and it is built
+        from pure numbers (Protocol.body), so it can't forge the closing </multiline.outer>."""
         if head not in ALLOWED and not _diag_query(head):
             raise AssertionError(f"{head} is not a command this driver may send")   # (a bug, not the machine)
+        for part in (head, *args):
+            if any(c in part for c in "\r\n<>"):
+                raise ValueError("a command's head and arguments carry no line break or tag")
         self._n += 1
         n = self._n
         line = " ".join([str(n), head, *args])
         if body:
             line += f" <multiline.outer>\n{body}\n</multiline.outer>"
-        if "\n" in line[:line.find("<multiline") if "<multiline" in line else len(line)]:
-            raise ValueError("a command can't have a line break in it")
         self.wire.send((line + "\r\n").encode())
         until = time.monotonic() + timeout_s
         ceiling = time.monotonic() + max(timeout_s * 4.0, NEXT_CEILING_S)  # no run of NEXTs can push the wait past this
@@ -277,7 +281,11 @@ class Cycler:
         # the guards that must never act mid-run (off, a second start) aren't fooled by the lag.
         op = self.scpi.ask(f"TBC{BLOCK}:OPeration?").strip().strip('"').lower()
         p = {k: _clean(v) for k, v in _params(self.scpi.ask(f"TBC{BLOCK}:RunProgress?")).items()}
-        op_running = op not in ("idle", "-", "", "stopped", "done", "complete", "ended", "aborted")
+        # idle/terminal words: anything else counts as a run going, so the mid-run guards err toward leaving it alone.
+        # The exact vocabulary is the real instrument's to confirm (its greeting is "READy", so "ready" is the likely
+        # idle word); this set is deliberately broad, lest an idle or finished machine ever read as still running.
+        op_running = op not in ("idle", "-", "", "ready", "standby", "stopped", "done", "complete", "completed",
+                                "finished", "ended", "aborted", "cancelled", "canceled", "halted")
         progress_running = any(p.get(k) for k in ("RunMode", "Step", "Stage", "Cycle", "RunTitle"))
         running = op_running or progress_running
         mode = p.get("RunMode", "") or (op if op_running else "")
@@ -317,8 +325,9 @@ class Cycler:
 
     def clear(self) -> None:
         """Switch the cover and block off, leaving the instrument idle and safe. Not to be used during a protocol run.
-        Both are always attempted, cover first, so a failure part way leaves the block on (reported as holding) rather
-        than the cover (which would otherwise be a silent hot lid); if either didn't take, that is raised."""
+        Both are always attempted (one failing doesn't skip the other), and if either didn't take, that is raised. A
+        failure can still leave the lid on over a block that is off -- but that is never silent: the next look reports
+        it as a lone hot lid (Look.lid_only), on the tab and out loud, to be switched off by hand."""
         errs: list[WireError] = []
         for head, val in ((f"TBC{BLOCK}:COVER", COVER_IDLE), (f"TBC{BLOCK}:BLOCK", BLOCK_OFF)):
             try:
@@ -333,7 +342,8 @@ class Cycler:
         self.scpi.ask(f"TBC{BLOCK}:CONTinue", ok_on_next=True)
 
     def abort(self, title: str = "") -> None:
-        self.scpi.ask(f"TBC{BLOCK}:AbortRun", *( [title] if title else [] ))
+        title = re.sub(r"[^A-Za-z0-9_.-]", "", title)[:48]   # a label only, and it may be the machine's own reflected
+        self.scpi.ask(f"TBC{BLOCK}:AbortRun", *([title] if title else []))   # run title: never let it carry a tag/break
 
     def run_protocol(self, protocol: "Protocol", title: str, user: str = "Puck") -> None:
         """Define the protocol on the machine and start it. A run is the machine's own from here (it goes on without
@@ -382,6 +392,8 @@ class Cycler:
                 "tbc": {f: q(f"TBC:{f}?") for f in _TBC_FIELDS},
                 "controller": {f: q(f"TBC1:TBC:{f}?") for f in _CONTROLLER_FIELDS},
                 "boards": {}}
+        for part, key in ((snap["system"], "OperatingSystem"), (snap["network"], "HOSTname")):
+            part[key] = _hide_serial(part.get(key))   # the serial hides in these two, and it seeds the secret (PUCKIFY)
         boards = _int(re.sub(r"ERR.*", "", snap["tbc"].get("BoaRDCount") or "")) or 1
         for b in range(1, min(boards, 8) + 1):
             p = f"TBC:Board{b}:"
@@ -526,6 +538,15 @@ def _name(text: str) -> str:
     if not cleaned:
         raise ValueError("a name is needed")
     return cleaned
+
+
+def _hide_serial(v):
+    """The instrument's full serial seeds the secret that lets Puck in (PUCKIFY), and it sits inside its hostname and
+    OS-build string ("simpliamp-<serial>"). It is masked out of any stored snapshot whatever its shape -- health.py also
+    masks a long run of digits, but a serial with a letter in it would slip that net."""
+    if not isinstance(v, str):
+        return v
+    return re.sub(r"(?i)\b(simpliamp|proflex|veritipro|atc)-\S+", r"\1-[serial]", v)
 
 
 def _value(v) -> float | None:
@@ -804,7 +825,10 @@ class _SimpliAmp:
             if total > 0:
                 percent = max(0, min(100, round(100 * run.elapsed_s / total)))
         return Reading([_how(look, m)], busy=look.running or look.holding,
-                       state="printing" if run is not None else "idle", job=run.title if run is not None else "",
+                       state="printing" if run is not None else "idle",
+                       # the run title rides to the watch as the job: underscores (what _name makes of the spaces you
+                       # type) read better said aloud as spaces, the way a queued print's name does (alerts.spoken)
+                       job=run.title.replace("_", " ") if run is not None else "",
                        printing=run is not None, percent=percent)
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
@@ -981,6 +1005,8 @@ def _compile(text: str, cover_c: float) -> Protocol:
                 raise ValueError(f"{piece!r} isn't a step like 95x30/15s or 4x1/hold")
             if m["c"]:
                 count = int(m["c"])
+                if count < 1:
+                    raise ValueError(f"a stage runs at least once; x{count} makes no sense")
                 if counted and count != repeat:
                     raise ValueError(f"a stage has one cycle count; {repeat} and {count} were both given")
                 repeat, counted = count, True
@@ -991,6 +1017,8 @@ def _compile(text: str, cover_c: float) -> Protocol:
         raise ValueError("no stages")
     if sum(s.repeat for s in stages) > 200:
         raise ValueError("that is more than 200 cycles")
+    if sum(len(s.steps) for s in stages) > 100:
+        raise ValueError("that is more than 100 steps")
     return Protocol("Puck", tuple(stages), cover_c=_checked("cover temperature", cover_c, COVER_COLDEST, COVER_HOTTEST))
 
 

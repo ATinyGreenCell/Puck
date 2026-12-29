@@ -10,6 +10,20 @@
 
 ---
 
+## [1.43.1] — 2026-12-29
+
+An adversarial hardening pass on how I drive your PCR cycler: I turn away a protocol that can't be meant, nothing the machine hands back to me can become a command I didn't choose, and a finished run reads by the name you gave it.
+
+### Changes
+
+- **A protocol that makes no sense is refused in words, not sent.** A stage set to run zero times (`95x0/30s`), one with more than 200 cycles, or one with more than 100 steps now gets a plain "that doesn't make sense" before anything reaches the instrument -- instead of being compiled into a run the machine would choke on.
+- **Nothing the cycler reflects back can turn into a command I didn't mean.** The one piece of text it hands me -- a run's own title -- is scrubbed before I send it, and no command's arguments may carry a line break or a tag. So even an instrument answering strangely can't make me send anything outside my fixed allow-list; a test now tries exactly that and checks it's refused.
+- **I read the cycler's run state more carefully.** I now treat a broader set of its "idle" and "finished" words as not-running (its own greeting says "READy"), so an idle or finished machine is never mistaken for one with a run going -- and the safeguards that hold me back mid-run never fire when nothing is running.
+- **A finished run reads by the name you gave it.** When your watch says a run is done it now says "colony PCR 3," not "colony_PCR_3": the underscores the machine keeps in place of the spaces you type are read back as spaces, the way a print's name already is.
+- **Your instrument's serial stays out of my maintenance records even when it has letters in it.** The serial is part of the key that lets me in, so I mask it; I now mask it wherever it sits in the cycler's hostname or OS-build string, not only when it's a long run of digits.
+
+---
+
 ## [1.43.0] — 2026-12-29
 
 A PCR run finishes hours after you start it. Now your watch buzzes the moment it's done, so you can walk away from the cycler the way you already can from a print.

@@ -44,6 +44,7 @@ class FakeSimpliAmp:
         self.docs: set = set()                # report documents created (DOCument:NEW)
         self.refuse: dict = {}                # control leaf (e.g. "COVER") -> error id, to make a write fail for a test
         self.op_lag = False                   # OPeration? still says idle though a run is on (models the real one's lag)
+        self.op_word = None                   # ...or a pinned exact word, to exercise the driver's idle/terminal set
         self.room = 23.0
         self.block = {"on": False, "target": 25.0, "t": self.room}
         self.cover = {"on": False, "target": 105.0, "t": self.room}
@@ -303,6 +304,8 @@ class FakeSimpliAmp:
         if low in ("runmode",):
             return ok(self.run["mode"] if self.run else "Idle")
         if low == "operation":
+            if self.op_word is not None:               # a test pins the exact word, to exercise the idle/terminal set
+                return ok(self.op_word)
             if self.run and self.op_lag:
                 return ok("idle")                      # the real one lags: OPeration? can still say idle after a start
             return ok("Running" if self.run and not self.run["paused"] else "Paused" if self.run else "idle")
