@@ -311,7 +311,9 @@ class FakeSimpliAmp:
             return ok("Running" if self.run and not self.run["paused"] else "Paused" if self.run else "idle")
         if low == "runprogress":
             if not self.run:
-                return ok("-RunMode=- -Step=- -RunTitle=- -Cycle=- -Stage=-")
+                # idle: every field "-" EXCEPT Step, which the real instrument parks at 1 when nothing is running
+                # (observed on the machine, 2026-12-29). So Step alone must never read as a run going.
+                return ok("-RunMode=- -Step=1 -RunTitle=- -Cycle=- -Stage=-")
             r = self.run
             return ok(f"-RunMode=Fast -Step={r['step'] + 1} -RunTitle={r['title']} -Cycle={r['cycle'] + 1} "
                       f"-Stage={r['stage'] + 1}")

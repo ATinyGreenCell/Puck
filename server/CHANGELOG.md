@@ -10,6 +10,16 @@
 
 ---
 
+## [1.43.2] — 2026-12-29
+
+The first time I spoke to your real cycler it showed me something the stand-in machine couldn't: at rest it leaves a step counter sitting at 1, and I'd been reading that as a run in progress -- so I'd never have buzzed your watch when a run finished, and I'd have refused to switch an idle machine off. Now rest reads as rest.
+
+### Changes
+
+- **An idle cycler was being read as one with a run going.** Your SimpliAmp leaves its step counter parked at 1 when nothing is running -- every other field blank, the operation idle, no time left. I'd been treating any step number as a sign of a run, so on the real instrument an idle machine looked permanently busy: I'd have refused to switch its block off or start a preheat ("a run is already going"), held the self-tests back, and -- the one that matters most -- never buzzed your watch when a run finished, because a finished run settles right back into that same resting state. I now read a run only from the fields that truly mark one -- its mode, stage, cycle and title -- so an idle machine reads as idle. Caught the first time I spoke to the instrument itself, not a stand-in.
+
+---
+
 ## [1.43.1] — 2026-12-29
 
 An adversarial hardening pass on how I drive your PCR cycler: I turn away a protocol that can't be meant, nothing the machine hands back to me can become a command I didn't choose, and a finished run reads by the name you gave it.

@@ -286,7 +286,10 @@ class Cycler:
         # idle word); this set is deliberately broad, lest an idle or finished machine ever read as still running.
         op_running = op not in ("idle", "-", "", "ready", "standby", "stopped", "done", "complete", "completed",
                                 "finished", "ended", "aborted", "cancelled", "canceled", "halted")
-        progress_running = any(p.get(k) for k in ("RunMode", "Step", "Stage", "Cycle", "RunTitle"))
+        # Not "Step": the real instrument parks Step at 1 while idle (every other field "-", OPeration? idle, no time
+        # left -- seen on the machine itself, 2026-12-29), so Step alone is no run. A real run carries RunMode/Stage/
+        # Cycle/RunTitle, and OPeration? catches up; counting Step would make an idle machine read as forever running.
+        progress_running = any(p.get(k) for k in ("RunMode", "Stage", "Cycle", "RunTitle"))
         running = op_running or progress_running
         mode = p.get("RunMode", "") or (op if op_running else "")
         elapsed = self._maybe(f"TBC{BLOCK}:ELApsedTime?") if running else 0.0

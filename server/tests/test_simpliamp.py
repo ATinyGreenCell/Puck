@@ -177,6 +177,17 @@ class Connected(unittest.TestCase):
             self.block.op_word = word
             self.assertTrue(c.progress().running, f"{word!r} should read as a run going")
 
+    def test_idle_parks_step_at_one_and_that_alone_is_not_a_run(self):
+        """The real instrument leaves RunProgress Step at 1 when nothing is running -- every other field '-',
+        OPeration? idle, no time left -- seen on the machine itself, 2026-12-29. Step alone must never read as a run,
+        or an idle machine looks forever busy: off/preheat refused ("a run is already going"), the self-tests blocked,
+        and the watch never told a run finished (the printing->idle it buzzes on could never happen). A real run
+        carries RunMode/Stage/Cycle/RunTitle, so dropping Step as a signal loses no true run."""
+        c = self.open()
+        self.assertEqual(c.scpi.ask(f"TBC{simpliamp.BLOCK}:RunProgress?").strip(),
+                         "-RunMode=- -Step=1 -RunTitle=- -Cycle=- -Stage=-")   # the idle shape, Step parked at 1
+        self.assertFalse(c.progress().running, "idle with only Step=1 set must not read as a run going")
+
     def test_reads_only_take_observer_and_an_act_needs_controller(self):
         self.block.grants = "Observer"             # a secret that only reaches Observer
         c = self.open(want="Observer")
