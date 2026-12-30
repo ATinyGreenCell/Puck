@@ -10,6 +10,16 @@
 
 ---
 
+## [1.43.3] — 2026-12-29
+
+A new guide in the repository, *Make it yours*, on how an instrument whose maker has stopped supporting it can come fully under your own control, with a small bridge board and a capable model. This release adds the document and changes no code.
+
+### Changes
+
+- **New guide: [MAKE-IT-YOURS.md](../MAKE-IT-YOURS.md).** Why and how to reclaim an orphaned lab instrument: the ESP32-P4-bridge-and-model architecture, an eight-step method from "watch, touch nothing" to running software you wrote, and plain safety, legal, and "what we don't publish" sections, with the SimpliAmp as the worked example. Documentation only; nothing about how Puck runs has changed.
+
+---
+
 ## [1.43.2] — 2026-12-29
 
 The first time I spoke to your real cycler it showed me something the stand-in machine couldn't: at rest it leaves a step counter sitting at 1, and I'd been reading that as a run in progress -- so I'd never have buzzed your watch when a run finished, and I'd have refused to switch an idle machine off. Now rest reads as rest.
