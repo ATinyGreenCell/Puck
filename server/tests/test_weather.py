@@ -16,6 +16,7 @@ from puck_server import weather  # noqa: E402
 from puck_server.commands import parse, strip_wake  # noqa: E402
 
 TODAY = date(2026, 12, 16)          # a Wednesday
+TOMORROW = TODAY + timedelta(days=1)
 NOW = datetime(2026, 12, 16, 15, 45)
 
 
@@ -44,6 +45,20 @@ def forecast(*, hourly_rain=0, day_code=3, highs=(53,), lows=(33,), day_rain=0, 
                   "sunrise": [f"{d}T07:18" for d in daily], "sunset": [f"{d}T16:44" for d in daily]},
         "daily_units": {"wind_gusts_10m_max": "mp/h" if mph else "km/h"},
     }
+
+
+def stamped(chances: dict[str, int], data: dict | None = None, code: int | None = None) -> dict:
+    """With these chances of rain at these stamps ("2026-12-17T15"), and the days made of them as the service does: the most
+    of what is stamped 00:00 to 23:00."""
+    data = data or forecast()
+    hourly, daily = data["hourly"], data["daily"]
+    for stamp, chance in chances.items():
+        i = hourly["time"].index(stamp + ":00")
+        hourly["precipitation_probability"][i] = chance
+        hourly["weather_code"][i] = code or hourly["weather_code"][i]
+    for column, of_the_day in (("precipitation_probability", "precipitation_probability_max"), ("weather_code", "weather_code")):
+        daily[of_the_day] = [max(hourly[column][i:i + 24]) for i in range(0, len(hourly["time"]), 24)]
+    return data
 
 
 def said(q: str, data: dict | None = None, where: str = "Baltimore") -> str:
@@ -151,10 +166,7 @@ class WhatItSays(unittest.TestCase):
                          "No, it looks dry in Baltimore tomorrow, says Open-Meteo.")
 
     def test_rain_when_it_is_coming(self):
-        data = forecast(hourly_rain=0, day_code=61)
-        for i, t in enumerate(data["hourly"]["time"]):   # tomorrow, 3 PM to 5 PM
-            if t.startswith((TODAY + timedelta(days=1)).isoformat()) and t[11:13] in ("15", "16", "17"):
-                data["hourly"]["precipitation_probability"][i] = 80
+        data = stamped({f"{TOMORROW}T{h}": 80 for h in (16, 17, 18)}, forecast(day_code=61))   # 3 PM to 6 PM
         answer = said("will it rain tomorrow", data)
         self.assertIn("rain", answer)
         self.assertIn("3 PM", answer)
@@ -201,6 +213,57 @@ class WhatItSays(unittest.TestCase):
 
     def test_an_umbrella_is_a_question_about_rain(self):
         self.assertIn("dry", said("do I need an umbrella tomorrow"))
+
+
+class TheHourAStampIsFor(unittest.TestCase):
+    """Open-Meteo stamps the chance of rain, and the rain in a weather code, with the end of the hour: 80 percent at 15:00 is
+    for 2 to 3 PM. Taken for its start, all rain was told an hour late (2026-12-31)."""
+
+    def test_rain_is_told_in_the_hour_it_falls_in(self):
+        self.assertEqual(said("will it rain tomorrow", stamped({f"{TOMORROW}T15": 80})),
+                         "Yes: Open-Meteo has rain likely from about 2 PM to 3 PM in Baltimore, tomorrow.")
+
+    def test_the_hour_that_is_over_and_the_one_it_is(self):   # (it is a quarter to four)
+        self.assertEqual(said("will it rain today", stamped({f"{TODAY}T15": 90})),
+                         "No, it looks dry in Baltimore for the rest of today, says Open-Meteo.")
+        self.assertEqual(said("will it rain today", stamped({f"{TODAY}T16": 90})), "Yes: Open-Meteo has rain until about 4 PM in Baltimore.")
+        self.assertEqual(said("what's the weather like", stamped({f"{TODAY}T17": 90, f"{TODAY}T18": 90})).split("low of ")[1],
+                         "33 and rain likely from about 4 PM to 6 PM.")
+
+    def test_the_last_hour_of_a_day_is_stamped_tomorrow(self):
+        late = stamped({f"{TOMORROW}T00": 90})
+        self.assertEqual(said("will it rain today", late), "Yes: Open-Meteo has rain likely from about 11 PM on in Baltimore.")
+        self.assertEqual(said("will it rain tonight", late), "Yes: Open-Meteo has rain likely from about 11 PM to midnight in Baltimore.")
+        self.assertIn("rain likely today.", said("what's the forecast for the week", late))
+
+    def test_and_is_no_rain_of_tomorrow_s(self):
+        """The service's own figure for a day is the most of its stamps, so it says 90 percent for tomorrow."""
+        late = stamped({f"{TOMORROW}T00": 90}, code=63)
+        self.assertEqual((late["daily"]["precipitation_probability_max"][1], late["daily"]["weather_code"][1]), (90, 63))
+        self.assertEqual(said("will it rain tomorrow", late), "No, it looks dry in Baltimore tomorrow, says Open-Meteo.")
+        self.assertEqual(said("what's the weather tomorrow", late), "Tomorrow in Baltimore, Open-Meteo has cloudy, a high of 53 and a low of 33.")
+
+    def test_a_night_goes_on_past_midnight(self):
+        self.assertEqual(said("will it rain tonight", stamped({f"{TOMORROW}T0{h}": 90 for h in (0, 1, 2)})),
+                         "Yes: Open-Meteo has rain likely from about 11 PM to 2 AM in Baltimore.")
+        self.assertIn("dry", said("will it rain tonight", stamped({f"{TODAY}T18": 90, f"{TOMORROW}T08": 90})))   # (5 PM, and 7 AM)
+
+    def test_snow_or_rain_is_of_that_hour_too(self):
+        data = stamped({f"{TOMORROW}T15": 80}, code=73)
+        self.assertEqual(said("will it snow tomorrow", data), "Yes: Open-Meteo has snow likely from about 2 PM to 3 PM in Baltimore, tomorrow.")
+
+    def test_but_a_temperature_is_of_its_own(self):
+        data = forecast()
+        for stamp, degrees in (("T07:00", 10), ("T06:00", 20)):   # (the night ends at seven)
+            data["hourly"]["temperature_2m"][data["hourly"]["time"].index(f"{TOMORROW}{stamp}")] = degrees
+        self.assertIn("down to 20 degrees", said("what's the weather tonight", data))
+
+    def test_the_last_day_there_is(self):
+        """"On Wednesday", said on a Wednesday. Its last hour is stamped a day later: that one is asked for too."""
+        last = TODAY + timedelta(days=7)
+        data = stamped({f"{last + timedelta(days=1)}T00": 90}, forecast(days=weather.DAYS))
+        self.assertEqual(said("will it rain on wednesday", data), "Yes: Open-Meteo has rain likely from about 11 PM on in Baltimore on Wednesday.")
+        self.assertIn("dry", said("will it rain on wednesday", forecast(days=8)), "and without it, nothing is made up")
 
 
 class WhenTheAnswerIsNoGood(unittest.TestCase):

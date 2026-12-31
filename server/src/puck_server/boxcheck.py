@@ -32,6 +32,8 @@ import time
 
 import aiohttp
 
+from . import swap
+
 log = logging.getLogger(__name__)
 
 PS_TIMEOUT_S = 5.0
@@ -137,6 +139,8 @@ class Box:
         asked=False: it wasn't a reply. Puck, restarted for an update, read its prompt ahead, found no room, and threw
         the model another program was working with off the box: for nobody, and nobody was told (a review, 2026-12-22).
         Then whose model it is, is all that is found out: for what is said when somebody does ask."""
+        if swap.now() is not None:
+            return False         # (whatever is there was put there by them, and goes when they say so: swap.py)
         if asked and not self.may_take_it_back(last_worked_at):
             return False
         if not await self.someone_else(session):

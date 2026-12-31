@@ -361,7 +361,7 @@ _HOW = {"reminder_ask": "remind me on Friday, and what of", "reminder_set": "rem
 CONTENT_KINDS = frozenset({"note", "note_start", "remember", "unremember", "todo_add", "todo_ask", "dictate",
                            "timer_ask", "reminder_set", "reminder_ask", "routine_teach"})
 _SAY_LIST = re.compile(
-    r"(?:what(?:'s| is| else is)? (?:on|in) (?:my|your|the) wish ?list|(?:read|say|go through|tell me)(?: me)? "
+    r"(?:what(?:'?s| is| else is)? (?:on|in) (?:my|your|the) wish ?list|(?:read|say|go through|tell me)(?: me)? "
     r"(?:my|your|the) wish ?list|what (?:are|were) (?:my|your) wishes|what (?:have|did) i wish(?:ed)? for|"
     r"(?:my|your) wish ?list|what did you draft (?:last night|overnight|tonight)|"
     r"did you draft anything(?: last night| overnight)?|what skills are waiting(?: for me)?|"

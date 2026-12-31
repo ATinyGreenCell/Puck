@@ -618,10 +618,10 @@ _DOING = r"(?:\s+(?:doing|looking|getting on|coming along|going|at|now|today|the
 _END = r"\s*[?.!]*$"
 # "How's the mint callus?", "How is the basil plate doing?" -- but only ever of something in the register, because
 # that shape is how they ask after the weather, the Wi-Fi and the printers too.
-_HOW_IS = re.compile(r"^(?:so\s+|and\s+)?how(?:'s|\s+(?:is|are|was|were|about))\s+" + _WHICH + _DOING + _END, re.I)
+_HOW_IS = re.compile(r"^(?:so\s+|and\s+)?how(?:'?s|\s+(?:is|are|was|were|about))\s+" + _WHICH + _DOING + _END, re.I)
 _TELL_ME = re.compile(r"^(?:tell me|what do you (?:have|know)|what'?s|remind me)\s+(?:about|on|for)\s+" + _WHICH + _END, re.I)
 # What it sits on, and when it was last moved on.
-_WHAT_ON = re.compile(r"^what(?:'s| is| was)\s+" + _WHICH + r"\s+(?:on|in|growing on|sitting on|sat on)" + _END, re.I)
+_WHAT_ON = re.compile(r"^what(?:'?s| is| was)\s+" + _WHICH + r"\s+(?:on|in|growing on|sitting on|sat on)" + _END, re.I)
 _WHEN_MOVED = re.compile(
     r"^when\s+(?:did\s+i\s+(?:last\s+)?|was\s+|did\s+we\s+(?:last\s+)?)"
     r"(?:move|transfer|replate|re-?plate|subculture|sub-?culture|plate|pot|sow)\s+" + _WHICH +
@@ -630,13 +630,13 @@ _WHEN_MOVED = re.compile(
 _THE_LIST = re.compile(
     r"^(?:(?:what|which)\s+(?:cultures?|plates?|lines?)\s+(?:do\s+i\s+have|have\s+i\s+got|are\s+(?:there|going))|"
     r"(?:what|what'?s)\s+(?:have\s+i\s+got|do\s+i\s+have)\s+in\s+culture|"
-    r"what(?:'s| is)\s+(?:in\s+culture|growing|on\s+the\s+bench)|"
+    r"what(?:'?s| is)\s+(?:in\s+culture|growing|on\s+the\s+bench)|"
     r"(?:list|read(?: me)?|run through|go through)\s+(?:my|the|all my|all the)?\s*cultures)" + _END, re.I)
 # What has sat longest. This one asks the register nothing, so it has to be a question in its own right: with both
 # of its leading parts optional it came down to a single word, and answered "Transferred." and "Waiting." -- which
 # are things said at the bench, to nobody (2026-12-25).
 _WHAT_IS_DUE = re.compile(
-    r"^(?:so\s+|and\s+)?what(?:'s| is| has|\s+has)?\s+"
+    r"^(?:so\s+|and\s+)?what(?:'?s| is| has|\s+has)?\s+"
     r"(?:(?:needs?|wants?)\s+(?:to\s+be\s+)?"
     r"(?:moving|moved|transferring|transferred|replating|re-?plating|subculturing|sub-?culturing)(?:\s+on)?|"
     r"(?:is\s+)?due(?:\s+(?:to\s+be\s+moved|for\s+a\s+move|a\s+move))?|"

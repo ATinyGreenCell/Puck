@@ -22,7 +22,8 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut (ask.py)
+KINDS = ("puck", "watch", "phone")   # phone: a typed question, from a Siri Shortcut or on the Chat page (ask.py)
+CHAT_PAGE = "Chat page"              # ...the `model` of a "phone" that is that page (dash/chat.py)
 WATCH_APP = "1.13.0"   # the watch app that goes with this server (watch/app/build.gradle.kts; a test compares the two)
 # What a body may say it has. The first five are reported by themselves as they change; the rest are
 # read once, when asked (ASKED_FOR -> self.sensor.read on the watch).
@@ -213,6 +214,9 @@ def prompt_line(body: Body) -> str:
     """For the model: which body it speaks through and what it can do. The same for every question from that
     body: it stands at the top of the prompt, which the box has then already read (TiinyBrain.warm). How they
     seem right now changes by the minute and goes with the question (describe_state)."""
+    if body.kind == "phone" and body.model == CHAT_PAGE:
+        return ("Right now you are answering a question they typed on your Chat page, in a browser: they read your answer "
+                "there. You can't use the watch's screen, light or sensors from there.")
     if body.kind == "phone":
         return ("Right now you are answering a typed question, from a Shortcut on their phone or Apple Watch; Siri "
                 "reads your answer out. Keep it especially short, with no lists or symbols. You can't use the watch's "
@@ -355,7 +359,7 @@ def about(body: Body, settings) -> str:
     if body.kind == "watch":
         return f"I'm Puck. Right now I'm on your wrist, in your {body.model or 'watch'}. {brain}".strip()
     if body.kind == "phone":
-        return f"I'm Puck, answering a Shortcut on your phone. {brain}".strip()
+        return f"I'm Puck, answering {'you on my Chat page' if body.model == CHAT_PAGE else 'a Shortcut on your phone'}. {brain}".strip()
     return f"I'm Puck, in the puck on your bench: Puck OS on an ESP32-S3 with a round screen. {brain}".strip()
 
 

@@ -9,11 +9,15 @@
         computer    --address USER@HOST             one of yours with Puck's agent on it (tools/puck-enroll-computer)
         nanodrop    --address stick:NAME|local      a NanoDrop ND-1000, on a Puck stick (sticks.py) or on Puck's own USB
                     [--usb VID:PID]                 (2457:1002 unless said; its two paths are found by itself)
+        simpliamp   --address HOST|stick:NAME       an Applied Biosystems SimpliAmp, with the program it came with
+        puckos      --address HOST|stick:NAME       any instrument that runs PuckOS (puckos/): the key on its page about Puck
+                                                    is asked for. Puck learns from it what it is and what it can do
         box                                         the machine Puck runs on
-        One that speaks TCP (none yet: see PUCKIFY.md) takes --address HOST[:PORT] on the home network, or
+        One that speaks TCP (see PUCKIFY.md) takes --address HOST[:PORT] on the home network, or
         stick:NAME[/HOST][:PORT] when its Ethernet cable goes into a stick. One that wants a key or a code to let Puck
         in is asked for it as the reShape is.
-    tools/puck machines scopes ID read|read,act|read,act,start   what Puck may do there (start: a printer's prints)
+    tools/puck machines scopes ID read|read,act|read,act,start   what Puck may do there (start: a printer's prints,
+                                                  or by voice a protocol that is kept on a PuckOS instrument)
     tools/puck machines stage FILE --called NAME [--alias NAME ...] [--for ID]   a sliced print, waiting to be started
     tools/puck machines staged                    the prints waiting (prints.py)
     tools/puck machines unstage NAME              take one out of the queue

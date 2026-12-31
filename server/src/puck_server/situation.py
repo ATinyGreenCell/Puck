@@ -24,7 +24,8 @@ import re
 import socket
 from dataclasses import dataclass
 
-from . import homenet
+from . import homenet, swap
+from .bodies import CHAT_PAGE
 from .config import spoken_model
 
 log = logging.getLogger(__name__)
@@ -104,10 +105,9 @@ class Situation:
             if need == "web" and not self.web:
                 return "That needs the web, and my web lookups are switched off."
             if need in ("watch", "puck") and self.body != need:
-                here = BODY_SAID.get(self.body, "this")
-                return f"That needs {BODY_SAID[need]}. You're asking through {here}."
+                return f"That needs {BODY_SAID[need]}. You're asking through {self.body_said('this')}."
             if need == "home" and self.body == "phone":
-                return "That only works at home, and from a Shortcut I can't tell where you are."
+                return f"That only works at home, and from {'here' if self.on_a_page else 'a Shortcut'} I can't tell where you are."
             if need == "home" and (self.away or not self.home):
                 return "That only works at home, and you're reaching me from away." if self.away else \
                     "That only works on a home network, and this isn't one."
@@ -119,6 +119,14 @@ class Situation:
         return ""
 
     # ---- what Puck says ----
+
+    @property
+    def on_a_page(self) -> bool:
+        """Typed on the dashboard's Chat page, not into a Shortcut."""
+        return self.body == "phone" and self.body_model == CHAT_PAGE
+
+    def body_said(self, otherwise: str) -> str:
+        return "my Chat page" if self.on_a_page else BODY_SAID.get(self.body, otherwise)
 
     def where(self) -> list[str]:
         """"Where are you running?": the machine and the brain, then the body asking and how it reaches Puck."""
@@ -133,9 +141,9 @@ class Situation:
         return lines
 
     def how_you_reach_me(self) -> str:
-        body = BODY_SAID.get(self.body, "this device")
+        body = self.body_said("this device")
         if self.body == "phone":   # (which door a Shortcut came in by isn't known here: nothing is claimed about it)
-            return "You're asking through a Siri Shortcut."
+            return f"You're asking through {body}."
         if self.away:
             return f"You're talking to me through {body}, over the internet, through Tailscale Funnel."
         if not self.home:
@@ -148,7 +156,7 @@ class Situation:
         machine = self.machine
         lan = "your home network" if self.home else "this network, which I don't know as home"
         if self.body == "phone":
-            return f"You're asking through a Siri Shortcut, and I'm on {machine}."
+            return f"You're asking through {self.body_said('this')}, and I'm on {machine}."
         if self.body == "watch":
             if self.away:
                 return (f"I'm on your wrist, and I reach {machine} over the internet, through Tailscale Funnel: "
@@ -211,6 +219,8 @@ def _brain(ctx) -> tuple[str, str, str]:
     settings = getattr(ctx, "settings", None)
     brain = getattr(ctx, "brain", None)
     trouble = str(getattr(brain, "brain_fault", "") or "")
+    if getattr(brain, "on_box", False) and (lent := swap.trouble()):
+        trouble = f"my brain is {lent}"
     if settings is None:
         return "", "", trouble
     if getattr(settings, "brain", "tiiny") == "claude":

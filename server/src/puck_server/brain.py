@@ -332,6 +332,10 @@ class Conversation:
         self.where = ""  # where the puck is, a line for the model (location.py)
         self.body = ""   # which body Puck speaks through now (bodies.prompt_line)
         self.wearer = ""   # how they seem just now (bodies.describe_state): goes in front of the question
+        # The note the next question is asked behind (handback.briefing): what the model may hand back to Puck itself, and
+        # that it works things out first. On a typed question's own copy (ask.py), or for what is spoken too. "": none.
+        self.briefing = ""
+        self.not_taken = ("", "")   # a question, and what the model handed back for it that nothing came of (Session._puck_answers)
         self._asked_for_more: dict | None = None   # the message in which they did: see wants_longer
         self._answering: weakref.WeakSet[Conversation] = weakref.WeakSet()   # see asked: each goes when its answer ends
 

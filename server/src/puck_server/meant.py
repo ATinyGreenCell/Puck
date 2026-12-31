@@ -65,7 +65,7 @@ WAIT_S = 0.25        # at most, for phrasings not taken in yet (the rest come in
 TELLS = frozenset({"time", "date", "weather", "battery", "wifi", "health", "about", "about_net",
                    "about_firmware", "location", "memory", "abilities", "voice_ask", "voice_list",
                    "persona_ask", "volume_ask", "speech_level", "mic_gain_ask", "noise", "note_read",
-                   "remembered"})
+                   "remembered", "brain_ask"})
 
 # How each is asked for, in the words people use. Several each: one phrasing is one point in meaning,
 # and a kind with one phrasing only matches what is nearly that sentence. These are for matching, so
@@ -117,6 +117,7 @@ EXAMPLES: dict[str, tuple[str, ...]] = {
     "speech_level": ("how loud is my voice", "how loud am I talking", "what level is my voice coming in at",
                      "am I speaking loudly enough for you"),
     "mic_gain_ask": ("what's your mic gain", "what's your microphone set to"),
+    "brain_ask": ("where is your brain", "who has your brain right now", "is your brain lent out"),
 }
 
 # Whose it is. "How loud is my voice?" and "how loud is your voice?" are one sentence to an embedding
@@ -126,7 +127,7 @@ EXAMPLES: dict[str, tuple[str, ...]] = {
 # to a question about them, and their level is never the answer to one that isn't.
 _THEIR_VOICE = re.compile(r"\bmy (?:own )?(?:voice|speech|speaking|talking)\b"
                           r"|\b(?:am|was|should|shall|do|did|can|could|would|must) i\b"
-                          r"|\bi(?:'m| am| was| sound| should| speak| talk)\b|\bhear(?:ing)? me\b"
+                          r"|\bi(?:'?m| am| was| sound| should| speak| talk)\b|\bhear(?:ing)? me\b"
                           r"|\b(?:loud|quiet) enough for you\b|\bneed me to\b"
                           # "how loud is my boys?": "my voice" as it is sometimes heard, and still theirs
                           r"|\bhow (?:loud|quiet|soft) (?:is|was|are) my\b", re.I)
@@ -216,6 +217,10 @@ WAYS: dict[str, tuple[tuple[str, str], ...]] = {
     "mic_calibrate": (("calibrate your mic", "calibrate your mic"),
                       ("check your microphone", "calibrate your mic"),
                       ("set your mic for the room noise", "calibrate your mic")),
+    # (With its brain lent there is no model that could work out a rewording: this is all there is then.)
+    "brain_back": (("take your brain back", "take your brain back"), ("you can have your brain back now", "take your brain back"),
+                   ("get rid of the coding model and load yourself again", "take your brain back"),
+                   ("I'm finished with the other model, go back to your own", "take your brain back")),
 }
 DOES = frozenset(WAYS)
 

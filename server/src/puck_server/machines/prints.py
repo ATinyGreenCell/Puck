@@ -55,7 +55,7 @@ _THE_ONE_SAID = {"", "it", "that", "that one", "this", "this one", "print", "the
 # ...and said as a description of it: "print what is queued up" (2026-12-21: it went to a web search for print
 # queues), "whatever's waiting", "the one in the queue". As heard: "one" written "1", no "the" in front.
 _THE_ONE_RE = re.compile(
-    r"(?:what|whatever|thing|one|1|print|file|job)(?:'s| is| that(?:'s| is))? "
+    r"(?:what|whatever|thing|one|1|print|file|job)(?:'?s| is| that(?:'?s| is))? "
     r"(?:waiting|queued|staged|ready|lined up|in (?:the |my )?(?:print )?queue)(?: up)?"
     r"(?: (?:to (?:be )?print(?:ed)?|for (?:the |my )?printer|on (?:the |my )?printer))?|"
     r"what (?:i|we) (?:have|'ve got|got) (?:waiting|queued|staged|lined up)(?: up)?|(?:print )?queue|"

@@ -27,7 +27,7 @@ FORECAST = "https://api.open-meteo.com/v1/forecast"
 TOWNS = "https://geocoding-api.open-meteo.com/v1/search"
 TTL_S = 10 * 60
 TIMEOUT_S = 5.0
-DAYS = 8                      # today and a week: "on Sunday", said on a Sunday, is the next one
+DAYS = 9                      # today and a week ("on Sunday", said on a Sunday, is the next one), and the midnight that ends it
 LIKELY = 50                   # percent: from here on an hour counts as rain
 NIGHT_FROM, NIGHT_TO = 18, 7  # "tonight" goes on past midnight
 NIGHT_LATE = 5                # asked before this hour, it is what is left of this night
@@ -130,12 +130,32 @@ def _clock(hour: int) -> str:
     return "midnight" if hour == 0 else "noon" if hour == 12 else f"{hour % 12} {'AM' if hour < 12 else 'PM'}"
 
 
+# What Open-Meteo stamps with the END of the hour it is for: "a rain code at 14:00 reflects precipitation accumulated from
+# 13:00 to 14:00". The temperature is that of the stamp itself.
+_STAMPED_AT_THE_END = ("precipitation_probability", "weather_code")
+
+
 def _hours(data: dict, day: date, first: int, last: int) -> list[tuple[int, dict]]:
+    """Each of these hours, with the temperature it begins with, and the rain and the sky that are for it: those stand in
+    the next hour's entry, and the ones for 11 PM at 00:00 tomorrow. Rain was told an hour late (2026-12-31)."""
     out = []
     for hour in range(first, last + 1):
-        if (i := _index(data, "hourly", f"{day.isoformat()}T{hour:02d}")) is not None:
-            out.append((hour, _row(data, "hourly", i)))
+        begins = datetime(day.year, day.month, day.day, hour)
+        own, after = (_index(data, "hourly", f"{t:%Y-%m-%dT%H}") for t in (begins, begins + timedelta(hours=1)))
+        if own is not None:
+            falls = {} if after is None else _row(data, "hourly", after)
+            out.append((hour, _row(data, "hourly", own) | {key: falls.get(key) for key in _STAMPED_AT_THE_END}))
     return out
+
+
+def _day(data: dict, i: int, day: date) -> dict:
+    """A day's row, with the chance of rain and the sky of its own hours. The service's are the most of what is stamped 00:00
+    to 23:00: the last hour of the day before is in them, and the day's own last hour isn't."""
+    row, hours = _row(data, "daily", i), _hours(data, day, 0, 23)
+    for name, key in (("precipitation_probability_max", "precipitation_probability"), ("weather_code", "weather_code")):
+        if its := [n for _, r in hours if (n := _number(r.get(key), 0, 100)) is not None]:
+            row[name] = max(its)
+    return row
 
 
 def _night(data: dict, day: date, now_hour: int) -> list[tuple[int, dict]]:
@@ -230,7 +250,7 @@ def say(data: dict, where: str, what: str = "", when: str = "", now: datetime | 
     i = _index(data, "daily", day.isoformat()) if day else None
     if i is None:
         raise NoWeather("that day isn't in the forecast")
-    row = _row(data, "daily", i)
+    row = _day(data, i, day)
     name = {today: "Today", today + timedelta(days=1): "Tomorrow"}.get(day, f"{day:%A}")
     here = day == today
     if asks_now := when == "now" and what in ("rain", "snow", "dry"):
@@ -305,7 +325,7 @@ def _say_week(data: dict, where: str, today: date, now_hour: int = 0) -> str:
         day = today + timedelta(days=n)
         if (i := _index(data, "daily", day.isoformat())) is None:
             continue
-        row = _row(data, "daily", i)
+        row = _day(data, i, day)
         high, low = _number(row.get("temperature_2m_max"), -150, 150), _number(row.get("temperature_2m_min"), -150, 150)
         chance = _number(row.get("precipitation_probability_max"), 0, 100) or 0
         if day == today:

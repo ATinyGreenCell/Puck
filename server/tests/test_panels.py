@@ -296,6 +296,24 @@ class Started(Folder, quick.Case):
         self.assertIn("'explode'", str(e.exception))
 
 
+def are_as_they_should(case: unittest.TestCase, controls, **chosen) -> None:
+    """What holds for the controls of any panel. chosen: for a setting that has no value to begin with."""
+    ids = [c.id for c in controls]
+    case.assertEqual(len(set(ids)), len(ids))
+    case.assertTrue(any(c.main for c in controls), "nothing it is there for")
+    for c in controls:
+        case.assertTrue(c.about.endswith("."), c.id)
+        settle(c, {f.id: chosen[f.id] for f in c.fields if f.id in chosen})
+        before = []
+        for f in c.fields:
+            case.assertIn(f.type, ("text", "number", "numbers", "choice", "switch"))
+            if f.when is not None:
+                field, values = f.when
+                other = next(x for x in before if x.id == field)
+                case.assertLessEqual(set(values), {x.id for x in other.choices}, (c.id, f.id))
+            before.append(f)
+
+
 class EveryPanel(unittest.TestCase):
     def test_each_can_be_drawn_and_takes_its_own_settings(self):
         found = [k for k in kinds.known_kinds().values() if k.has_panel]
@@ -303,22 +321,10 @@ class EveryPanel(unittest.TestCase):
         for k in found:
             p = kinds.panel_of(k.id)
             m = Machine(id="x", called="the thing", kind=k.id, address="local")
-            ids = [c.id for c in p.controls]
             with self.subTest(kind=k.id):
-                self.assertEqual(len(set(ids)), len(ids))
-                self.assertTrue(any(c.main for c in p.controls), "nothing it is there for")
                 json.dumps(panel.described(m, p))
-                for c in p.controls:
-                    self.assertTrue(c.about.endswith("."), c.id)
-                    settle(c, {})
-                    before = []
-                    for f in c.fields:
-                        self.assertIn(f.type, ("text", "number", "numbers", "choice", "switch"))
-                        if f.when is not None:
-                            field, values = f.when
-                            other = next(x for x in before if x.id == field)
-                            self.assertLessEqual(set(values), {x.id for x in other.choices}, (c.id, f.id))
-                        before.append(f)
+                if type(p).asks is panel.Panel.asks:   # (one that asks its machine what it can do: test_puckos.py does, a real one)
+                    are_as_they_should(self, p.controls)
 
 
 class NanoDrop(Folder, quick.Case):

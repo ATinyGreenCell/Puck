@@ -210,7 +210,7 @@ class Scpi:
             except Refused as e:
                 if e.eid not in ("AuthError", "NoChallenge"):
                     raise
-        raise Refused("AuthError", "it would not accept the secret: check the serial it was enrolled with")
+        raise Refused("AuthError", "it would not accept the secret it was enrolled with")
 
     def access(self, level: str) -> None:
         self.ask("ACCess", "-stealth", level, timeout_s=LOGIN_S)
@@ -248,7 +248,7 @@ class Cycler:
         if self.product is None or self.product not in PRODUCTS:
             raise WireError(f"what answers there isn't a thermal cycler Puck knows: it greets {self.scpi.greeting[:60]!r}")
         if not secret:
-            raise WireError("Puck has no secret for it: enrol it with its serial first")
+            raise WireError("Puck has no secret for it: enrol it with one first")
         self.scpi.login(secret)
         self.scpi.access(want)
 
@@ -396,7 +396,7 @@ class Cycler:
                 "controller": {f: q(f"TBC1:TBC:{f}?") for f in _CONTROLLER_FIELDS},
                 "boards": {}}
         for part, key in ((snap["system"], "OperatingSystem"), (snap["network"], "HOSTname")):
-            part[key] = _hide_serial(part.get(key))   # the serial hides in these two, and it seeds the secret (PUCKIFY)
+            part[key] = _hide_serial(part.get(key))   # (the serial number hides in these two)
         boards = _int(re.sub(r"ERR.*", "", snap["tbc"].get("BoaRDCount") or "")) or 1
         for b in range(1, min(boards, 8) + 1):
             p = f"TBC:Board{b}:"
@@ -544,9 +544,9 @@ def _name(text: str) -> str:
 
 
 def _hide_serial(v):
-    """The instrument's full serial seeds the secret that lets Puck in (PUCKIFY), and it sits inside its hostname and
-    OS-build string ("simpliamp-<serial>"). It is masked out of any stored snapshot whatever its shape -- health.py also
-    masks a long run of digits, but a serial with a letter in it would slip that net."""
+    """The instrument's serial number is nobody else's business, and it sits inside its hostname and OS-build string
+    ("simpliamp-<serial>"). It is masked out of any stored snapshot whatever its shape -- health.py also masks a long run
+    of digits, but a serial with a letter in it would slip that net."""
     if not isinstance(v, str):
         return v
     return re.sub(r"(?i)\b(simpliamp|proflex|veritipro|atc)-\S+", r"\1-[serial]", v)
@@ -700,6 +700,15 @@ def _how(look: Look, m: Machine) -> str:
     return f"{m.said} is idle, the block at {block} degrees." + ("" if look.present is not False else " No block is in it.")
 
 
+def _lid(look: Look, m: Machine) -> str:
+    """How warm its lid is, for somebody who asks about that: how it is says it only of the block."""
+    at = (look.temps or {}).get("cover")
+    if at is None:
+        return ""
+    return f"{m.said}'s lid is at {at:.0f} degrees" + (f", set to {look.cover_target:g}." if look.cover_on and look.cover_target else
+                                                       ", and its heating is off." if look.cover_on is False else ".")
+
+
 # acts, out loud
 
 def off(m: Machine, secret: dict, job: panel.Job) -> Reading:
@@ -827,12 +836,26 @@ class _SimpliAmp:
             total = run.elapsed_s + run.remaining_s
             if total > 0:
                 percent = max(0, min(100, round(100 * run.elapsed_s / total)))
-        return Reading([_how(look, m)], busy=look.running or look.holding,
+        # While a run is on, carry the raw temperatures and the run's position on Reading.detail, for the run-log the
+        # watcher keeps (runlog.py): every variable per look, so there is a health record of each run. It rides only on
+        # the background look and changes nothing the voice or the tab reads (they take the lines and PANEL.live). Idle,
+        # none is attached, which is how the watcher's run-log sees the run has ended.
+        detail = None
+        if run is not None:
+            t = look.temps or {}
+            detail = {"telemetry": {
+                "state": "running", "mode": run.mode, "stage": run.stage, "cycle": run.cycle, "step": run.step,
+                "title": run.title, "block_zones": t.get("block_zones") or [], "sample_zones": t.get("sample_zones") or [],
+                "cover_c": t.get("cover"), "block_on": look.block_on, "block_set": look.block_target,
+                "cover_on": look.cover_on, "cover_set": look.cover_target,
+                "elapsed_s": run.elapsed_s, "remaining_s": run.remaining_s}}
+        lid = _lid(look, m)
+        return Reading([_how(look, m)], busy=look.running or look.holding, parts={"lid": lid, "cover": lid} if lid else {},
                        state="printing" if run is not None else "idle",
                        # the run title rides to the watch as the job: underscores (what _name makes of the spaces you
                        # type) read better said aloud as spaces, the way a queued print's name does (alerts.spoken)
                        job=run.title.replace("_", " ") if run is not None else "",
-                       printing=run is not None, percent=percent)
+                       printing=run is not None, percent=percent, detail=detail)
 
     async def act(self, m: Machine, secret: dict, action: str) -> Reading:
         jobs = {"off": ("Switching it off", off), "diagnose": ("Reading diagnostics", _diagnostics),
@@ -863,7 +886,7 @@ class _Panel(panel.Panel):
                     Field("stages", "Stages", "text", hint="95x1/30s; 95x30/15s,60x30/30s; 72x1/300s; 4x1/hold",
                           most=240),
                     Field("cover", "Cover", "number", value=COVER_IDLE, low=COVER_COLDEST, high=COVER_HOTTEST, unit="°C")),
-                sure="Start the run? It can't be undone from here"),
+                sure="Start the run? It can't be undone from here", starts=True),   # (a protocol run: start scope)
         Control("continue", "Continue", "Complete an indefinite hold and let the run carry on.", press="Continue"),
         Control("abort", "Stop the run", "Abort the run in progress. This can't be undone and the plate is lost.",
                 sure="Abort the run? The plate is lost"),
@@ -1049,8 +1072,8 @@ def _forms(name: str) -> list[tuple[str, str]]:
 
 
 KINDS = (Kind(
-    "simpliamp", "your SimpliAmp", SIMPLIAMP,
-    names=("simpliamp", "cycler", "pcr", "pcr machine", "thermal cycler", "thermocycler"),
+    "simpliamp", "your SimpliAmp", SIMPLIAMP, what="a PCR machine, a thermal cycler",
+    names=("simpliamp", "cycler", "pcr", "pcr machine", "thermal cycler", "thermocycler"), parts=("block", "lid", "cover"),
     reads="check how the run is going, how far it is and how warm the block is",
     acts="preheat it, run a protocol, continue a hold or stop a run from its tab, switch its heating off, run a full "
          "diagnostic and the built-in self-tests, and keep a maintenance record",
@@ -1060,5 +1083,5 @@ KINDS = (Kind(
     its_words=r"\bpcr\b|\bcycler\b|\bthermo ?cycler\b|\banneal|\bdenatur|\bpreheat|\bprotocol\b",
     address="stick:NAME where its Ethernet cable goes into a Puck stick, or HOST on the home network "
             f"(port {PORT}, TLS, is assumed)",
-    port=PORT, secret="its InstrumentServer secret (formed from its serial; enrol with --token-stdin)",
+    port=PORT, secret="its InstrumentServer secret (enrol with --token-stdin)",
     panel="simpliamp:PANEL"),)

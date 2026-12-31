@@ -132,5 +132,5 @@ class _Box:
 COMPUTER = _Computer()
 BOX = _Box()
 
-KINDS = (Kind("computer", "a computer of yours", COMPUTER, reads="check how busy it is", address="USER@HOST"),
-         Kind("box", "the box I run on", BOX, reads="check how busy it is"))
+KINDS = (Kind("computer", "a computer of yours", COMPUTER, what="a computer", reads="check how busy it is", address="USER@HOST"),
+         Kind("box", "the box I run on", BOX, what="the small computer Puck runs on", reads="check how busy it is"))

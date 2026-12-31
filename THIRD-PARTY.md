@@ -53,3 +53,12 @@ Education) and PyLabRobot's `nanodrop_1000` backend. Puck's driver is its own im
 
 **What Puck took:** which ports such a cycler answers at, and what it understands, as notes for a driver that isn't
 written yet (`PUCKIFY.md`, the SimpliAmp's sheet). No code, and not the maker's secret that the login takes.
+
+## The letters: Fredoka
+
+**From:** [Fredoka](https://github.com/hafontia/Fredoka-One), Copyright 2016 The Fredoka Project Authors.
+
+**What Puck took:** the font itself, for the dashboard's page (`server/src/puck_server/dash/static/fonts/`), and pictures of its
+letters in the sizes PuckOS's screens have (`puckos/src/font_data.c`, made by `puckos/tools/make_font.py`).
+
+**Licence:** SIL Open Font License 1.1. Its whole text is beside the fonts, in `OFL.txt`, and holds for those pictures as well.

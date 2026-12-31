@@ -26,7 +26,7 @@ from test_freeze import Bench  # noqa: E402
 from test_realtime import ClosableWS, Mic, Recorder  # noqa: E402
 
 from puck_server import bodies, commands, freezing, machines  # noqa: E402
-from puck_server.machines import freeze, stop_words  # noqa: E402
+from puck_server.machines import alerts, freeze, stop_words  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 
 setUpModule, tearDownModule = test_realtime.setUpModule, test_realtime.tearDownModule
@@ -377,6 +377,26 @@ class Shouted(Talk):
         self.assertFalse(s.closed)
         self.assertEqual(await self.say(s, "Stop listening."), ["Okay."])
         self.assertTrue(s.closed)
+
+    async def test_a_calm_stop_says_what_stops_a_cycler(self):
+        """No freeze stops one. With a run on the SimpliAmp Puck said to say "stop the SimpliAmp", and then that it doesn't
+        do that by voice (2026-12-31)."""
+        prusa = await self.prusa()
+        for mid, called, kind in (("simpliamp", "the SimpliAmp", "simpliamp"), ("seymour", "Seymour", "puckos")):
+            self.enrol(id=mid, called=called, kind=kind, address="192.0.2.51", scopes=("read", "act", "start"), aliases=())
+        its_tab = "stop it in its tab, or on its own screen."
+        for running, prints, told in (
+                (("simpliamp",), False, f"The SimpliAmp is still running. If you meant that, {its_tab}"),
+                (("seymour",), False, "Seymour is still running. If you meant that, say stop Seymour."),
+                (("simpliamp", "seymour"), False, "Seymour and the SimpliAmp are still running. If you meant that, say stop Seymour and "
+                                                  f"{its_tab.replace('stop it', 'stop the SimpliAmp')}"),
+                (("simpliamp",), True, "The SimpliAmp and the Prusa are still running. If you meant that, say freeze and "
+                                       f"{its_tab.replace('stop it', 'stop the SimpliAmp')}")):
+            prusa.goes("printing" if prints else "idle")
+            with mock.patch.dict(alerts.WATCHER.seen, {mid: alerts._Seen("printing", "Colony PCR") for mid in running}, clear=True):
+                self.assertEqual(" ".join(await self.say(self.conversation(), "Stop.")), told)
+        # (and what it says to say is done: machines._act asks the same)
+        self.assertEqual([m.id for m in machines.read() if m.kind in machines.CYCLERS and machines.stops_by_voice(m)], ["seymour"])
 
     async def test_a_machine_that_can_t_be_reached_is_said_first(self):
         robot, prusa = await self.robot(), await self.prusa()

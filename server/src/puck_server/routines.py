@@ -220,7 +220,7 @@ _TEACH_IN = re.compile(r"\b" + _TEACHES + r"\b", re.I)
 _QUOTED = re.compile(r"^[\"“'‘](?P<trigger>[^\"”'’]{1,60})[\"”'’]\s*[,:;.!?-]*\s*(?P<steps>.+)$", re.S)
 # (a hyphen in the words is part of them -- "gel-time" -- and only a dash between spaces ends them)
 _PUNCTUATED = re.compile(r"^(?P<trigger>[^,:;.!?\"“”]{1,60}?)(?:\s*[,:;.!?]+\s*|\s+[-–—]+\s+)(?P<steps>.+)$", re.S)
-_STEPS_LEAD = re.compile(r"^(?:(?:then|and|also|you(?:'ll| will| should| can| need to| have to)?|please|just|"
+_STEPS_LEAD = re.compile(r"^(?:(?:then|and|also|you(?:'?ll| will| should| can| need to| have to)?|please|just|"
                          r"go ahead and|i want you to|i'?d like you to|i need you to|to|it means|that means|"
                          r"it should|that should|can you|could you|would you)[\s,]+)+", re.I)
 # (a question, not steps: "can you set a timer" is a polite step, "will you stop the timer?" a question)

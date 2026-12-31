@@ -220,6 +220,17 @@ class WhatAnActionIsGoodForIsNoClaimThatItWasDone(unittest.TestCase):
                      "Added fresh plates to your to do list."):
             self.assertTrue(claims.says_done(said), said)
 
+    def test_yes_and_nothing_more_is_one(self):
+        """"For the notebook, the miniprep came out at 312" was "Got it.", and nothing was in the notebook (2026-12-31)."""
+        for asked in ("For the notebook, the miniprep came out at 312.", "into my notes: tray 3 is contaminated", "Delete that note.",
+                      "Can you set a timer for the gel?"):
+            for said in ("Got it.", "Sure thing.", "Okay, got it.", "No problem!", "Of course."):
+                self.assertTrue(claims.instead(asked) and claims.says_done(said), (asked, said))
+        for said in ("Got it, which one?", "Sure, which gel?", "Yes, it does.", "Okay, that sounds like a good plan for it."):
+            self.assertFalse(claims.says_done(said), said)
+        for asked in ("What do I need for the notebook?", "I ran out of pages in the notebook.", "The gel looks great."):
+            self.assertEqual(claims.instead(asked), "", asked)
+
     def test_but_what_it_claims_it_did_is_still_caught(self):
         for said in ("Starting the print now.", "Setting it now.", "Pausing it now.", "Okay, stopping the print now.",
                      "Turning it up.", "Adding milk to your list.", "Deleted.", "Done.", "It's gone.",

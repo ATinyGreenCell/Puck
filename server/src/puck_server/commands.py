@@ -33,7 +33,7 @@ class Command:
     # note_end | note_read | dictate | training_* | record_noise | todo_* | lookup | lookup_own | think |
     # volume | volume_ask | whisper_on, _off, _ask, _back, _louder (whisper.py) | speech_level | mic_gain | mic_gain_ask | mic_gain_range | mic_calibrate | mic_sample |
     # forget | forget_last | about | reminder_* (reminders.py) | usual_*, entry_checks (usual.py) | entry_* (entries.py) |
-    # bug_* (bugs.py) | culture_* (cultures.py) | recipe_* (recipes.py) | update_now, _later (update_words.py)
+    # bug_* (bugs.py) | culture_* (cultures.py) | recipe_* (recipes.py) | update_now, _later (update_words.py) | brain_back, _ask (swap.py)
     kind: str
     seconds: int = 0    # timer_set / timer_change / timer_too_long
     label: str = ""     # timer_set / timer_cancel: which timer ("gel"), "" for none
@@ -359,11 +359,11 @@ _STOP = re.compile(
 # Only whole questions about the clock: "what time point should I sample at?" is lab talk.
 _WHERE = r"(?P<where>(?: (?:in|at) [a-z][a-z .'-]*?)?)"
 _TIME = re.compile(r"^(?:(?:do you know|can you tell me|could you tell me|tell me) )?"
-                   r"(?:what(?:'s| is) the time|what time is it|what time it is|the time|time)" + _WHERE +
+                   r"(?:what(?:'?s| is) the time|what time is it|what time it is|the time|time)" + _WHERE +
                    r"(?: (?:right )?now| please| puck| today| currently| again)*$")
 _DATE = re.compile(r"^(?:(?:do you know|can you tell me|could you tell me|tell me) )?"
-                   r"(?:what(?:'s| is) (?:the |today'?s )?date|what day is (?:it|today)|what'?s today|"
-                   r"what is today|today'?s date|the date|what(?:'s| is) the day)" + _WHERE +
+                   r"(?:what(?:'?s| is) (?:the |today'?s )?date|what day is (?:it|today)|what'?s today|"
+                   r"what is today|today'?s date|the date|what(?:'?s| is) the day)" + _WHERE +
                    r"(?: (?:right )?now| please| puck| today| again)*$")
 
 TIME_ZONES = {
@@ -404,8 +404,8 @@ TIME_ZONES = {
 }
 
 _BATTERY = re.compile(r"\b(?:battery|batteries)\b.*\b(?:level|status|life|left|charge|charged|percent|"
-                      r"low|full|ok|okay|doing)\b|\bhow(?:'s| is| much)\b.*\bbattery\b|"
-                      r"\bwhat(?:'s| is) (?:your|the) battery\b|\bare you (?:charging|plugged in)\b|"
+                      r"low|full|ok|okay|doing)\b|\bhow(?:'?s| is| much)\b.*\bbattery\b|"
+                      r"\bwhat(?:'?s| is) (?:your|the) battery\b|\bare you (?:charging|plugged in)\b|"
                       r"\bhow long\b.*\b(?:your|the) battery\b.*\blast\b|"
                       # Its own power, never a gel box's: about "you", and not "...do you use for a run".
                       r"\byour (?:power|energy|current) (?:draw|consumption|usage|use)\b|"
@@ -431,11 +431,15 @@ _NOTE = re.compile(r"^\W*" + _ASK + r"(?P<trigger>note that|"
                    r"record that(?=\s+(?!(?:as|in|into|to|for|down|one|last|number|reading|value|sound|noise|please|"
                    r"puck|now|again|too|then)\b)\w)|"
                    rf"lab note|log that|log this|note(?=\s*:))\b{_MARK}*(?P<rest>.*)$", re.I | re.S)
+# "For the notebook, the miniprep came out at 312": where it goes, and what. (Not "for the record", which is only said; nor
+# what is asked or ordered with it: "For my notes, what's the Tm of this primer?")
+_NOTE_FOR = re.compile(r"^\W*" + _ASK + r"(?:(?:and|also|now|this is|this one(?:'?s| is))\b\W*)*for (?:my|the|our)(?: lab)? "
+                       rf"(?:notebook|notes|(?:log|note)book)\b\s*[,:;-]{_MARK}*(?P<rest>.+)$", re.I | re.S)
 # "Note the gel started at 3", "Log lane 3 is empty": without its "that", as long as it tells something. (Not "Note the
 # time", "Log the purified DNA", "Log in first".)
 _NOTE_CLAUSE = re.compile(
     r"^\W*" + _ASK + r"(?:note|log)\s+(?P<rest>(?:(?:i|we|he|she|they)(?:'\w+)?\s+\w|"
-    r"(?:it|there)(?:'s|\s+(?:is|was|has|ran|went|came|took))\b|"
+    r"(?:it|there)(?:'?s|\s+(?:is|was|has|ran|went|came|took))\b|"
     r"(?!(?:in|out|on|off|that|to|down|taking|book|pad)\b)[\w'-]+(?:\s+[\w'-]+){0,6}?(?:"
     r"\s+(?:is|are|was|were|has|have|had|isn't|aren't|wasn't|weren't|ran|went|came|took|got|broke|fell|spun|began)\b|"
     r"\s+\w{2,}ed(?=\W*$|\s+(?:at|in|on|to|for|with|by|from|again|now|already|fine|well|out|up|down|off|after|"
@@ -446,7 +450,7 @@ _POINTED_AT = (r"(?:that|it|(?:that|the|your)(?: last)? (?:answer|number|value|r
                r"what (?:you|i)(?: just)? (?:said|told (?:me|you)))")
 _BOOK = r"(?:my|the|our)(?: lab)? (?:notebook|notes?|book|log)"
 _ALSO = (r"(?:(?:and|also|now|then|just|yes|yeah|great|good|perfect|cool|nice|oh|wow|hmm|actually|thanks|thank you|"
-         r"i (?:want|need) you to|go ahead and|let'?s|let us|i(?:'d| would) like to|i (?:want|need|have|should|must|"
+         r"i (?:want|need) you to|go ahead and|let'?s|let us|i(?:'?d| would) like to|i (?:want|need|have|should|must|"
          r"better)(?: to)?|we (?:should|need to|have to)|you (?:can|should)|maybe) )*")
 _IN_THE_END = (r"(?: (?:down|please|puck|(?:right )?now|then|too|as well|for (?:me|us|later|next time|the record|today|"
                r"tomorrow)|real quick|quickly|right away|somewhere|in there|before i forget|"
@@ -561,7 +565,7 @@ _NOTE_END_TAIL = re.compile(rf"[\s,.;:-]+(?:end(?: of)?{_WHICH_ENTRY} (?:entry|n
                             r"[\s.!]*$", re.I)
 # "The map goes at the end of this note" doesn't end it.
 _GOES_ON = re.compile(r"\b(?:the|an?|at|by|to|till|until|near|before|after|for|in|on|of|this|that|my|week|month|year|day)$", re.I)
-_NOTE_READ = re.compile(r"\b(?:read|what(?:'s| is| was))\b.*\b(?:last|latest|previous|most recent) "
+_NOTE_READ = re.compile(r"\b(?:read|what(?:'?s| is| was))\b.*\b(?:last|latest|previous|most recent) "
                         r"(?:note|entry|notebook entry|lab entry)\b|\bread (?:me )?(?:back )?(?:my |the )?"
                         r"(?:last |latest )?(?:note|entry)\b")
 
@@ -665,7 +669,7 @@ _REMEMBER = re.compile(r"^\W*" + _ASK + r"(?:always |also )?remember(?:\s+(?:tha
 _UNREMEMBER = re.compile(r"^\W*" + _ASK + r"(?:forget|don't remember|do not remember|stop remembering) (?:that|about|the (?:fact|bit|thing|part) (?:that|about)|"
                          rf"what (?:you know|you remember|i (?:said|told you)) about)\s+(?!and\b)(?P<rest>(?:\w|{NUMBER_AHEAD}).*)$", re.I | re.S)
 _REMEMBERS = re.compile(r"what (?:do|did|have|else do) you (?:actually |really )?(?:remember|know|learn(?:ed|t)?|remembered) about (?:me|us|my work|our work|my lab|our lab)"
-                        r"(?: so far)?|what(?:'s| is) in your (?:long[ -]term )?memory|what(?:'s| is) in your long[ -]term memory|"
+                        r"(?: so far)?|what(?:'?s| is) in your (?:long[ -]term )?memory|what(?:'?s| is) in your long[ -]term memory|"
                         r"what do you remember(?: long[ -]term)?|read (?:me )?your (?:long[ -]term )?memory")
 
 
@@ -765,6 +769,12 @@ def parse_note(text: str) -> Command | None:
     if (m := _NOTE_CLAUSE.match(text.strip())) is not None and not text.rstrip().endswith("?"):
         rest = trimmed(m["rest"], " .,:;-")
         return Command("note", text=rest[0].upper() + rest[1:])
+    if (m := _NOTE_FOR.match(text.strip())) is not None and not text.rstrip().endswith("?"):
+        rest = trimmed(m["rest"], " .,:;-")
+        if (cmd := parse(rest)) is not None:
+            return cmd if cmd.kind.startswith("note") else None   # ("For my notebook, note that lane 3 was empty.")
+        if re.search(r"[A-Za-z0-9]", rest) and not _QUESTION.match(_clean(rest)):
+            return Command("note", text=rest[0].upper() + rest[1:])
     return None
 
 
@@ -788,7 +798,7 @@ _QUERY = re.compile(
     r"\bhow (?:much|long|many \w+)\b.*\b(?:left|remaining|to go|until|till|before)\b|"
     r"\b(?:time|timers?) (?:left|remaining)\b|\bwhat timers\b|\bany timers\b|\btimers? status\b|"
     r"\b(?:check|status of|list) (?:the |my |on (?:the |my )?)?(?:[\w'-]+ )?timers?\b|"
-    r"\bhow(?:'s| is| are) (?:the |my )?(?:[\w'-]+ )?timers?\b|"
+    r"\bhow(?:'?s| is| are) (?:the |my )?(?:[\w'-]+ )?timers?\b|"
     r"\b(?:when|what time) (?:does|will|is|did) (?:the |my )?(?:[\w'-]+ )?(?:timer|alarm|countdown)\b|"
     r"\b(?:is|are) (?:the |my )?(?:[\w'-]+ )?(?:timers?|alarms?) (?:still )?(?:running|going|on|done|finished|set|"
     r"ringing|up)\b|"
@@ -858,7 +868,7 @@ def _timer_label(text: str, start: int, end: int) -> str:
     # "remind me in 2 hours that the gel is done"
     m = re.search(rf"\b{_TELL_ME} me\b", before) and re.match(
         r"\s+that (?:(?:i|we)(?:'ve)? (?:need|have|want|got|ought) to |(?:i|we) (?:should|must) )?(?P<l>.+?)"
-        r"(?:(?:'s| is| are| will be| should be) (?:done|ready|finished|over|up|due|through))?\s*$", after)
+        r"(?:(?:'?s| is| are| will be| should be) (?:done|ready|finished|over|up|due|through))?\s*$", after)
     if m and (label := _label(m["l"])):
         return label
     m = re.search(r"\b(?:remind|alert|ping|tell|wake|buzz|nudge) me to (?P<l>.+?)\s+"
@@ -1026,7 +1036,7 @@ def _plainly(s: str) -> str:
 
 
 # (not "the gel is done")
-_A_THING_MORE = (r"(?:the|my) (?!.*(?:'s|\b(?:is|are|was|were|has|have|can|should|ran|went|looks?|stays?|\w+ed))\b)"
+_A_THING_MORE = (r"(?:the|my) (?!.*(?:'?s|\b(?:is|are|was|were|has|have|can|should|ran|went|looks?|stays?|\w+ed))\b)"
                  r"[\w'.-]+")
 _AND_THE = re.compile(rf" and {_A_THING_MORE}(?: [\w'.-]+)?$")
 
@@ -1331,7 +1341,7 @@ def _is_timer_question(t: str) -> bool:
     if re.fullmatch(r"(?:(?:how much|how many minutes) (?:longer|more time)|(?:and )?(?:the )?time left|how long (?:left|to go)|"
                     r"how many timers (?:are (?:there|running|on|going)|do i have(?: running)?|have i got)|"
                     r"(?:is|are) there (?:a|any) timers? (?:running|on|going|set)|"
-                    r"when(?:'s| is) (?:the |my )?(?:[\w'-]+ )?(?:timer|alarm) (?:done|up|over|finished|going off|due))", _POLITE_END.sub("", t)):
+                    r"when(?:'?s| is) (?:the |my )?(?:[\w'-]+ )?(?:timer|alarm) (?:done|up|over|finished|going off|due))", _POLITE_END.sub("", t)):
         return True
     if not (_TIMER_WORD.search(t) or (_HOW_LONG_LEFT.search(t) and not _NOT_TIME.search(t))):
         return False
@@ -1454,17 +1464,17 @@ _TODO_NEW = re.compile(_TODO_LEAD + r"(?:(?:add|make|create)\s+(?:a\s+)?(?:new\s
 # answered with the to-do list (2026-12-22).
 # (...and only words that are about the list itself in front of it: "What's the concentration of Triton in my list?" and
 # "Tell me about Dave, he's on my list." got all of it read out, 2026-12-22)
-_OF_THE_LIST = (r"(?:me|us|out|aloud|back|what(?:'s)?|that(?:'s)?|there(?:'s)?|which|is|are|was|were|left|still|else|"
+_OF_THE_LIST = (r"(?:me|us|out|aloud|back|what(?:'?s)?|that(?:'?s)?|there(?:'?s)?|which|is|are|was|were|left|still|else|"
                 r"currently|now|today|tomorrow|tonight|again|the|all|any|every|anything|everything|something|things?|"
                 r"items?|tasks?|to-?dos?|stuff|do|does|did|i|we|you|have|has|had|got|through|of|to|for|first|next|last|"
                 r"new|open|remaining|put|add(?:ed)?|already|on|in|from|please|puck|up|with|right|look|one|top|rest|"
                 r"contents?|whole|entire|full|current|see|hear|know|need|buy|order|get|done|finish(?:ed)?|due|so|far|"
                 r"many|exactly|even|"
                 r"written|write|wrote|down|and|just|it|be|supposed|must|should|can|could|would|like|read|show|tell)")
-_TODO_READ = re.compile(r"\b(?:what(?:'s)?|how many|read|tell me|list|show|go through|anything)"
+_TODO_READ = re.compile(r"\b(?:what(?:'?s)?|how many|read|tell me|list|show|go through|anything)"
                         rf"(?:[\s,]+{_OF_THE_LIST}\b){{0,14}}[\s,]+"
                         + _MY_LIST + r"\b|^\W*(?:my\s+)?" + _LIST + r"[\s?.!]*$|"
-                        r"\b(?:what (?:do|have) i (?:got |still )?(?:to do|need to do)|what(?:'s| is) (?:left )?to do)"
+                        r"\b(?:what (?:do|have) i (?:got |still )?(?:to do|need to do)|what(?:'?s| is) (?:left )?to do)"
                         r"(?:[\s,]+(?:today|tonight|tomorrow|(?:right )?now|next|first|again|then|please|puck|"
                         r"this (?:morning|afternoon|evening|week)|next week|on \w+day|for (?:today|tomorrow|the day)|"
                         r"(?:in the|in my|at) (?:lab|work)|before i (?:go(?: home)?|leave)))*[\s?.!]*$",
@@ -1481,7 +1491,7 @@ _TODO_REMOVE = re.compile(_TODO_LEAD + r"(?:remove|delete|take|drop|get rid of)\
 
 
 # "Add to my list that I need to order tips."
-_THAT_I_NEED = re.compile(r"^that\s+(?:(?:i|we)(?:'ve|\s+have)?\s+(?:(?:still|also|really)\s+)?"
+_THAT_I_NEED = re.compile(r"^that\s+(?:(?:i|we)(?:'?ve|\s+have)?\s+(?:(?:still|also|really)\s+)?"
                           r"(?:need|have|want|got|ought|must|should)(?:\s+to)?\s+)?(?=\w)", re.I)
 
 
@@ -1591,7 +1601,7 @@ _ABOUT_PUCK = re.compile(
     r"[^.?!]{0,30}\bdo you (?:have|know)\b"
     r"|\bdo you (?:have|possess)\s+(?:any |much |some |a lot of |enough )?(?:knowledge|training|experience|expertise|background|certification)\b"
     r"|\bare you (?:trained|certified|qualified|licensed)\b"
-    r"|\bwhat(?:'s| is| are)? your (?:power draw|clock speed|cpu|ram|memory size|chip|processor|firmware|"
+    r"|\bwhat(?:'?s| is| are)? your (?:power draw|clock speed|cpu|ram|memory size|chip|processor|firmware|"
     r"hardware|architecture|context window|model(?!\s+organism)|version|wake word|sample rate|latency|"
     r"battery(?: level)?|resolution|frame rate|uptime)\b"
     rf"|{_ITS_PARTS}[^.?!]{{0,30}}?\b(?:you have|you got|your|puck|the box|(?:left|free|(?:is|are) there)\W*$)"
@@ -1846,7 +1856,7 @@ _THEIR_BENCH = re.compile(
     rf"(?:is|are) (?:in|on|at) {_THEIR_THING}(?! (?:loading|running|sample|lysis|wash|buffer|dye|stain|kit)\b))|"
     rf"(?:what|which)(?: [\w'-]+){{0,4}} (?:is|are) (?:my|our) {_FEW}{_BENCH_THING}(?: (?:on|in|at|growing|sitting)){{0,2}}[?.! ]*$|"
     rf"how old (?:is|are) {_THEIR_THING}|"
-    r"where(?:'s| is| are) (?!.* in (?:the|an?) (?:plant|cell|leaf|flower|fruit|genome|body|wild|world)s?[\s?.!]*$)"
+    r"where(?:'?s| is| are) (?!.* in (?:the|an?) (?:plant|cell|leaf|flower|fruit|genome|body|wild|world)s?[\s?.!]*$)"
     rf"(?:(?:my|our|the) {_FEW}{_BENCH_THING}\b|{_NUMBERED})|"
     rf"which (?:of (?:my|our|the) )?{_FEW}{_BENCH_THING} (?:got|was|were|had|died|failed|worked|grew|came|gave|showed|looked)\b|"
     rf"{_HOW_MUCH}\b(?: [\w'-]+){{0,5}} did {_THEIR_THING}|"
@@ -2045,7 +2055,7 @@ _WHISPERING = r"(?:(?:the |your |a )?(?:whisper(?:s|ing)?(?: (?:mode|voice))?|(?
 _FOR_NOW = (r"(?: (?:to me|at me|back|again|now|only|instead|here|in here|from now on|any ?more|any longer|already|please|"
             r"for (?:now|a (?:bit|while|minute|moment|sec(?:ond)?))|when you (?:talk|speak|answer)))*")
 _WHISPER_WHY = (r"(?: (?:(?:because|since|as|cause) )?(?:people|every(?:one|body)|some(?:one|body)|they|he|she|it|we|i|the \w+|my \w+)"
-                r"(?:'s|'re|'m| is| are| am) (?:\w+ ){0,3}(?:asleep|sleeping|quiet|late|night|working|studying|talking|recording|"
+                r"(?:'?s|'re|'m| is| are| am) (?:\w+ ){0,3}(?:asleep|sleeping|quiet|late|night|working|studying|talking|recording|"
                 r"library|meeting|seminar|lecture|bed|bedroom|theat(?:er|re)|cinema))?")
 _WHISPER_UNTIL = re.compile(r" (?:until|till|while|as long as) .{2,60}$")   # "Whisper mode until I leave the library": its end isn't Puck's to see
 _WHISPER_ON = [re.compile(p) for p in (
@@ -2053,7 +2063,7 @@ _WHISPER_ON = [re.compile(p) for p in (
     rf"start|begin|use|enter|enable|activate|engage|try|do|keep(?: on)?|(?:(?:would|do) you )?mind) )?{_WHISPERING}(?: on)?{_FOR_NOW}{_WHISPER_WHY}",
     r"(?:(?:speak|talk|say (?:it|that)|tell me|answer|reply|respond|read (?:it|that))(?: (?:to me|me|back))* )?(?:in )?(?:a )?"
     rf"whisper(?:s|ing)?{_FOR_NOW}{_WHISPER_WHY}",
-    rf"(?:we|i)(?:'ll|'ve)? (?:have to|need to|got to|gotta|want to|should|must|better) whisper{_FOR_NOW}{_WHISPER_WHY}",
+    rf"(?:we|i)(?:'?ll|'ve)? (?:have to|need to|got to|gotta|want to|should|must|better) whisper{_FOR_NOW}{_WHISPER_WHY}",
 )]
 _WHISPER_OFF = [re.compile(p) for p in (
     rf"(?:turn|switch|shut) off {_WHISPERING}{_FOR_NOW}|(?:(?:turn|switch|shut) )?{_WHISPERING} off{_FOR_NOW}",
@@ -2074,18 +2084,18 @@ _OUT_LOUD = re.compile(
 _IT_OUT_LOUD = re.compile(rf"(?:(?:can|could|would|will) you )?(?:say|read|tell me)(?: (?:it|that|this))? (?:out loud|aloud){_FOR_NOW}")
 _NOT_LIKE_THAT = re.compile(r"\s*(?:no|nope|stop|enough|quit|wait|don'?t)\s*[,.!;:\u2014-]+\s*(?=\w)", re.I)   # "No, whisper."
 _WHISPER_ASK = re.compile(
-    r"(?P<why>why|how come)(?: (?:are|do|did) you| you(?:'re| are))(?: (?:still|always|even|now))* (?:whisper(?:ing)?|in whisper mode)"
+    r"(?P<why>why|how come)(?: (?:are|do|did) you| you(?:'?re| are))(?: (?:still|always|even|now))* (?:whisper(?:ing)?|in whisper mode)"
     r"(?: (?:to me|that|now|right now|at the moment))*|(?P<why2>why) is whisper mode (?:still )?on|"
     r"(?:are you|do you|you're|you are)(?: (?:still|always|even|now|not))* (?:whispering|in whisper mode)(?: (?:to me|now|right now|at the moment|again))*|"
     r"(?:is (?:the )?)?whisper mode (?:is )?(?:still |already |not )?(?:on|off|active)(?: now| right now)|"
     r"is (?:the )?whisper mode (?:still |already )?(?:on|off|active)|"
-    r"(?P<what>(?:what(?:'s| is)|what does|how does|how do i use|tell me about|explain|is there|do you have|have you got)(?: (?:the|your|a))? "
+    r"(?P<what>(?:what(?:'?s| is)|what does|how does|how do i use|tell me about|explain|is there|do you have|have you got)(?: (?:the|your|a))? "
     r"whisper mode(?: (?:do|work|for|mean))?|"
     r"(?:(?:can|do|will|would) you )?(?:hear|understand|notice)(?: me)?(?: (?:if|when) i)?(?: a)? whisper(?:s|ing)?(?: to you)?|(?:can|may) i whisper(?: to you)?)")
 _WHISPER_BACK = re.compile(
     r"(?:(?P<no>don'?t|do not|never|stop) (?:whisper(?:ing)? back|(?:whisper(?:ing)?|answer(?:ing)?(?: me)? in a whisper)(?= (?:when|if)))|"
     r"(?:always |you can )?(?:whisper back|(?:whisper|answer(?: me)? in a whisper)(?=(?: to me| back)* (?:when|if))))"
-    r"(?: (?:to|at) me)?(?P<when> (?:when(?:ever)?|if) i(?:'m| am)?(?: whisper(?:ing)?)?(?: to you)?)?")
+    r"(?: (?:to|at) me)?(?P<when> (?:when(?:ever)?|if) i(?:'?m| am)?(?: whisper(?:ing)?)?(?: to you)?)?")
 _WHISPER_STEP = re.compile(
     rf"whisper(?:ing)? (?:(?P<bit>{_A_BIT}) )?(?:(?P<up>louder|more loudly|up)|quieter|softer|more (?:quietly|softly))|"
     rf"(?:a )?(?:(?P<bit2>{_A_BIT}) )?(?:(?P<up2>louder)|quieter|softer) whisper(?:ing)?|"
@@ -2162,7 +2172,7 @@ _FORGET = re.compile(rf"(?:forget|clear|erase|wipe|reset|delete)(?: out)? {_REME
 _ABOUT = re.compile(r"(?:what|which)(?: kind of)? (?:(?:voice|speech|text to speech|tts|reasoning|language|large language|ai|chat|"
                     r"speech recognition|voice recognition) )?(?:model|voice|engine|llm|ai)s? (?:are you (?:currently |now )?(?:using|running)(?: on)?|"
                     r"do you (?:currently )?(?:use|run)(?: on)?)|what are you (?:running on|built on|based on)|"
-                    r"what(?:'s| is) your (?:voice |language |reasoning |ai )?(?:model|brain|llm)|what models do you (?:currently )?(?:use|run)(?: on)?")
+                    r"what(?:'?s| is) your (?:voice |language |reasoning |ai )?(?:model|brain|llm)|what models do you (?:currently )?(?:use|run)(?: on)?")
 
 
 # What it is and runs on, said other ways (the model made these up: "I do not run a language model",
@@ -2175,7 +2185,7 @@ _ABOUT_MORE = re.compile(
     r"(?:what|which)(?: kind of| type of)? (?:microcontroller|micro controller|chip|processor|cpu|board|hardware|device|"
     r"computer)(?: are you| do you)(?: currently| now)?(?: (?:using|running|running on|run on|use|built on|"
     r"on|have))?|"
-    r"what(?:'s| is) your (?:hardware|chip|processor|microcontroller|cpu|board)|"
+    r"what(?:'?s| is) your (?:hardware|chip|processor|microcontroller|cpu|board)|"
     r"who (?:made|built|created|designed|programmed) you|who are you|what are you|"
     r"(?:are you|is this) (?:chatgpt|gpt|claude|gemini|siri|alexa|qwen|an ai|a robot)")
 _ABOUT_MORE = re.compile("(?:" + _ABOUT_MORE.pattern + ")|(?:" + '(?:what|which) (?:language |large language |ai )?model powers you' + ")", _ABOUT_MORE.flags)   # learned: fix 20261221-0401-1
@@ -2190,7 +2200,7 @@ _MEMORY = re.compile(
     rf"how much {_CTX} (?:do you have|have you got|is there|are you using|have you used|is|are|remains)"
     rf"(?: (?:still|now))*(?: (?:left|remaining|used|used up|free|full|available))?(?: (?:now|right now|so far))?|"
     rf"how (?:full|big|large) is {_OWNER} {_CTX}(?: (?:now|right now|so far))?|"
-    rf"(?:what(?:'s| is)|check) {_OWNER} {_CTX}(?: (?:usage|use|level|status|size|left))?|"
+    rf"(?:what(?:'?s| is)|check) {_OWNER} {_CTX}(?: (?:usage|use|level|status|size|left))?|"
     rf"(?:is|are) {_OWNER} {_CTX} (?:full|filling up|almost full|getting full|running out)|"
     rf"how much (?:more )?can you (?:remember|hold|keep)(?: in {_OWNER} {_CTX})?")
 _FILLERS = re.compile(r"\b(?:uh+|um+|uhm|erm?|hmm+)\b\s*")
@@ -2205,7 +2215,7 @@ _ABOUT_NET = re.compile(
     r"(?: (?:modality|method|type|kind|mode|setup))? (?:are you|is this|do you)(?: currently| now)?"
     r"(?: (?:using|on|connected (?:to|through|over|with)|connecting (?:to|through|over|with)|have))?(?: right now| right| now)?|"
     r"are you (?:on|connected to|using) (?:the |my |our )?(?:home )?(?:network|wi-?fi|lan|internet|funnel|tailscale)|"
-    r"what(?:'s| is) your (?:connection|network|wi-?fi)(?: (?:type|modality|status|setup))?")
+    r"what(?:'?s| is) your (?:connection|network|wi-?fi)(?: (?:type|modality|status|setup))?")
 _ABOUT_FIRMWARE = re.compile(
     # "what firmware is this", "what version of the software are you running"
     # ("what software is that?" / "what OS is this?" may be about a computer: those need "you")
@@ -2218,10 +2228,14 @@ _ABOUT_FIRMWARE = re.compile(
     # bare "version"/"build" only about "you": "what version is that?" may be about anything
     r"(?:what|which) (?:version|build)(?: number)? (?:are you|do you)(?: currently| now)?"
     r"(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
-    r"what(?:'s| is) your (?:current )?(?:firmware|software|os|build)(?: version| build)?(?: number)?|"
-    r"what(?:'s| is) your (?:current |latest )?version(?: number)?(?: now| right now)?|"
+    r"what(?:'?s| is) your (?:current )?(?:firmware|software|os|build)(?: version| build)?(?: number)?|"
+    r"what(?:'?s| is) your (?:current |latest )?version(?: number)?(?: now| right now)?|"
+    # ("Puck version number? need it for a methods section": "I don't know my version number.", 2026-12-31. The "Puck" is
+    # taken for its name being called, and is gone by here.)
+    r"(?:(?:(?:what(?:'?s| is)|tell me|give me|i need) )?(?:the |your )?(?:(?:current |exact )?puck(?:'?s)? |(?<=your ))|(?=version number\b))"
+    r"(?:current |exact )?version(?: number)?(?: please| again)?(?: (?:i |we )?(?:need|want) (?:it|that)\b.{0,80})?|"
     r"(?:what|which) version (?:of puck )?are you(?: on| running| now)?(?: now| right now)?|"
-    r"what(?:'s| is) your (?:firmware |software |build |app )?version(?: number)?|"
+    r"what(?:'?s| is) your (?:firmware |software |build |app )?version(?: number)?|"
     # the watch's app; "the app" alone may be anyone's, so it needs "you". "What version of the watch are you
     # running?" went to what Puck thinks with, and no number (2026-12-22).
     r"(?:what|which) version of (?:the |your )?(?:puck|watch|(?:(?:puck|watch) )?app) (?:are you|do you)"
@@ -2229,15 +2243,15 @@ _ABOUT_FIRMWARE = re.compile(
     r"(?:what|which) version of (?:puck|(?:the |your )?(?:puck|watch) app) is (?:this|it|that)|"
     r"(?:what|which) version (?:is|of puck is) (?:the|your|my) watch(?: app)?(?: (?:on|running|using|at))?"
     r"(?: now| right now| currently)?|"
-    r"what(?:'s| is) (?:the|your|my) watch app(?:'s)? version(?: number)?|"
+    r"what(?:'?s| is) (?:the|your|my) watch app(?:'s)? version(?: number)?|"
     r"(?:what|which) app version (?:are you|do you)(?: (?:using|running|on|have|run))?(?: now| right now| right)?|"
-    r"what(?:'s| is) the (?:firmware |software |build )?version(?: number)? (?:of|for) "
+    r"what(?:'?s| is) the (?:firmware |software |build )?version(?: number)? (?:of|for) "
     r"(?:that|this|the|your) (?:build|firmware|software|puck ?os)|"
-    r"what(?:'s| is) the (?:firmware|software|build) version(?: number)?|"
+    r"what(?:'?s| is) the (?:firmware|software|build) version(?: number)?|"
     # "... the version number of your operating system" was searched for on the web, "every time" (their note, 2026-12-22)
-    r"(?:(?:what(?:'s| is)|tell me|check) )?the (?:current |latest |newest |exact )?version(?: number)? (?:of|for|on) your "
+    r"(?:(?:what(?:'?s| is)|tell me|check) )?the (?:current |latest |newest |exact )?version(?: number)? (?:of|for|on) your "
     r"(?:own )?(?:operating system|software|firmware|os|app|system|code)|"
-    r"what(?:'s| is) your (?:current |latest )?operating system(?: version)?(?: number)?|"
+    r"what(?:'?s| is) your (?:current |latest )?operating system(?: version)?(?: number)?|"
     r"(?:what|which)(?: version of(?: the| your)?)? operating system(?: version)?(?: number)? (?:are you|do you|is (?:this|it))"
     r"(?: currently| now)?(?: (?:using|running|on|have|run))?(?: now| right now| right| currently)?|"
     r"(?:when|how recently) (?:were you|was your (?:firmware|software)) (?:last )?(?:updated|built|flashed|installed)")
@@ -2334,7 +2348,7 @@ _VOICES_ALL = re.compile(
     r"|(?:what|which) voices (?:does|do) kokoro have|(?:tell me |list |name )?(?:all )?kokoro'?s voices"
     r"|every voice (?:you have|you know|kokoro has)")
 _VOICE_ASK = re.compile(
-    r"what(?:'s| is) (?:this|that|your current|your) voice(?: called)?|(?:what|which) voice is (?:this|that)|"
+    r"what(?:'?s| is) (?:this|that|your current|your) voice(?: called)?|(?:what|which) voice is (?:this|that)|"
     r"(?:what|which) voice are you (?:using|in|speaking (?:in|with))(?: now| right now)?|who do you sound like")
 _VOICE_SPEED = re.compile(
     r"(?:(?:speak|talk) (?P<bit>a (?:bit|little|lot) |much |way |even )?(?P<dir>slower|faster|quicker|more slowly|"
@@ -2442,8 +2456,8 @@ _PERSONA_STEP = [re.compile(p) for p in (
 _NO_JOKES = re.compile(r"no (?:more )?jokes|stop (?:joking|making jokes|with the jokes)|cut (?:out )?the jokes|"
                        r"(?:turn|switch) (?:off|your) (?:the )?(?:humou?r|jokes)(?: off)?")
 _PERSONA_ASK = re.compile(
-    rf"what(?:'s| is| are) (?:your |the |puck'?s )?{_SETTING}(?: setting| level)?(?: (?:at|set to))?(?: now| right now)?|"
-    r"what(?:'s| is| are) (?:your|puck'?s) (?:settings|personality(?: settings?)?|humou?r and honesty(?: settings?)?)"
+    rf"what(?:'?s| is| are) (?:your |the |puck'?s )?{_SETTING}(?: setting| level)?(?: (?:at|set to))?(?: now| right now)?|"
+    r"what(?:'?s| is| are) (?:your|puck'?s) (?:settings|personality(?: settings?)?|humou?r and honesty(?: settings?)?)"
     r"(?: (?:at|set to))?(?: now| right now)?|how funny are you(?: set)?|"
     r"how honest are you(?: set)?")
 
@@ -2468,7 +2482,7 @@ _ANYONE = re.compile(r"(?:answer|listen to|reply to|respond to) (?:anyone|anybod
                      r"(?:turn off|switch off|disable) (?:the )?voice ?(?:print|check|recognition)")
 _VOICEPRINT_ASK = re.compile(rf"(?:do you know|have you learned|have you learnt) {_MY_VOICE}|"
                              rf"whose voice (?:do you know|have you learned)|"
-                             rf"what(?:'s| is) (?:your )?voice ?print|"
+                             rf"what(?:'?s| is) (?:your )?voice ?print|"
                              rf"(?:can|could) you tell (?:my voice|voices|me) apart|"
                              rf"are you (?:only )?answering (?:only )?me")
 
@@ -2480,7 +2494,7 @@ _OTHER_ONE = (r"(?:a |my |our |the |this )?(?:friend|colleague|guest|visitor|lab
 _GUEST_CHECK = re.compile(
     rf"(?:test|check|try out|try) (?:my |your |the )?voice ?print(?: (?:with|on|against|using) {_OTHER_ONE})?(?: now)?|"
     r"(?:do |run |start )?(?:a |the )?voice ?print (?:test|check)(?: now)?|"
-    rf"(?:record|test|check|hear|listen to) {_OTHER_ONE}(?:'s| else's) voice(?: against mine)?|"
+    rf"(?:record|test|check|hear|listen to) {_OTHER_ONE}(?:'?s| else's) voice(?: against mine)?|"
     r"(?:record|test|check|hear|listen to) (?:another|a different|someone else's|somebody else's) (?:person'?s )?voice(?: against mine)?|"
     rf"(?:see|test|check|find out) (?:if|whether) you can tell (?:us|me and (?:my )?\w+|(?:my )?\w+ and me|our voices|"
     rf"(?:my voice|me) from {_OTHER_ONE}(?:'s(?: voice)?)?)(?: apart)?|"
@@ -2528,9 +2542,9 @@ _WHERE_WORDS = rf"(?:(?:in|at|for|around|near|out in) {_NOT_A_PLACE}{_A_PLACE})"
 _OUT = r"(?:outside|out there|outdoors|out|here|today|right)"
 _BIT = r"(?:\s+(?:like|going to be|gonna be|supposed to be|expected to be))?"
 _WEATHER = re.compile(
-    rf"(?:what(?:'s| is)|whats|what are|how(?:'s| is)|hows) (?:the |your |today'?s |tomorrow'?s )?{_WEATHER_WORD}s?{_BIT}"
+    rf"(?:what(?:'?s| is)|whats|what are|how(?:'?s| is)|hows) (?:the |your |today'?s |tomorrow'?s )?{_WEATHER_WORD}s?{_BIT}"
     rf"(?:\s+{_OUT})?(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?(?:\s+{_OUT})?|"
-    rf"(?:what(?:'s| is)|how(?:'s| is)) (?:it|the weather)(?:\s+(?:like|going to be|gonna be|supposed to be))?"
+    rf"(?:what(?:'?s| is)|how(?:'?s| is)) (?:it|the weather)(?:\s+(?:like|going to be|gonna be|supposed to be))?"
     rf"\s+(?:outside|out there|outdoors)(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?|"
     rf"(?:is|will) it (?:be |going to be |gonna be )?(?:really |very |too )?(?:cold|hot|warm|chilly|freezing|nice|humid|cool|muggy|icy)"
     rf"\s+(?:outside|out there|out|outdoors)(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?|"
@@ -2538,7 +2552,7 @@ _WEATHER = re.compile(
     rf"(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?|"
     rf"(?:is|will|does) it (?:be |going to |gonna |supposed to |look like )?(?:be )?(?P<wet>rain(?:ing)?|snow(?:ing)?|windy|sunny|wet|dry)(?:\s+(?:outside|out there|at all))?"
     rf"(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?|"
-    rf"(?:what(?:'s| is) )?(?:the )?{_WEATHER_WORD}(?:\s+{_WHERE_WORDS})?[\s,]+(?:for |over |during )?{_WHEN_WORDS}|"
+    rf"(?:what(?:'?s| is) )?(?:the )?{_WEATHER_WORD}(?:\s+{_WHERE_WORDS})?[\s,]+(?:for |over |during )?{_WHEN_WORDS}|"
     rf"when (?:is|does) (?:the )?(?P<sun>sunrise|sunset|the sun (?:rises?|sets?|comes? up|goes? down))"
     rf"(?:\s+{_WHERE_WORDS})?(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?|"
     rf"(?:do|will|am) i need (?:a|an|my) (?P<gear>umbrella|coat|jacket)(?:[\s,]+(?:for |over |during )?{_WHEN_WORDS})?")
@@ -2600,7 +2614,7 @@ _LOCATION = re.compile(
     r"(?:(?:do you know|can you tell me|tell me) )?where (?:am i|are we|are you|is (?:this|the puck))(?: right| (?:right )?now| at the moment)?"
     r"(?: located| in the world)?|"
     r"(?:do you know|can you tell(?: me)?|tell me|figure out|work out) where (?:i am|we are|you are)(?: right| (?:right )?now)?|"
-    r"what(?:'s| is) (?:my|our|your|the puck'?s) (?:current )?(?:location|position|whereabouts)|"
+    r"what(?:'?s| is) (?:my|our|your|the puck'?s) (?:current )?(?:location|position|whereabouts)|"
     r"where is (?:my|our|your) (?:current )?location|"
     r"what (?:city|town|country|state|place|area|neighbou?rhood) (?:am i|are we|are you|is this)(?: in)?(?: right now)?|"
     r"(?:locate|find) (?:me|us|my location|where i am|where we are)|"
@@ -2835,7 +2849,9 @@ def parse_sound(text: str) -> Command | None:
         return Command("about_net")
     if _ABOUT_FIRMWARE.fullmatch(bare):
         return Command("about_firmware")
-    from . import update_words   # (it makes its commands with this module)
+    from . import swap, update_words   # (they make their commands with this module)
+    if (cmd := swap.parse(bare)) is not None:
+        return cmd
     if (cmd := update_words.parse(bare, text)) is not None:
         return cmd
     if _ANY_UPDATES.fullmatch(bare):
@@ -2944,7 +2960,7 @@ _ITS_OWN_ONES = (rf"(?: (?:(?:right )?now|today|yet|out|out there|available|wait
                  r"(?:that )?(?:you|i) (?:can|could|should|need to|have to) (?:download|install|get)|"
                  r"to (?:be )?(?:download|install|get)(?:ed)?))*")
 _ANY_UPDATES = re.compile(
-    r"(?:(?:(?:(?:tell me|let me know|do you know|check|see) )?if there(?:'s| is| are)|(?:are|is) there|(?:do|did) you (?:have|get|need|want|see|know of)|"
+    r"(?:(?:(?:(?:tell me|let me know|do you know|check|see) )?if there(?:'?s| is| are)|(?:are|is) there|(?:do|did) you (?:have|get|need|want|see|know of)|"
     rf"have you got|got) (?:any |an |a |some |the )?|any |some )(?:(?:new|newer|more|other|recent|latest) )*?{_AN_UPDATE}{_ITS_OWN_ONES}"
     rf"|(?:are you|is {_ITS_SOFTWARE}) (?:(?:all|fully|completely|currently|still) )*(?:up to date|updated|on {_THE_LATEST}|"
     rf"(?:running|using) {_THE_LATEST})(?: (?:right )?now| today)?|is (?:this|that) {_THE_LATEST} of (?:you|puck)"
@@ -3089,7 +3105,8 @@ _SENSORS_ASK = re.compile(
 _ABILITIES = re.compile(
     # "What can you currently do?", "Tell me what you can do." (2026-12-20: both went to meant.py's second look)
     r"(?:(?:tell\s+me\s+)?what\s+(?:else\s+)?(?:can|could)\s+you\s+(?:currently\s+|actually\s+|really\s+|now\s+)?do"
-    r"|(?:tell\s+me\s+)?what\s+(?:else\s+)?you\s+(?:can|could)\s+(?:currently\s+|actually\s+|really\s+)?do"
+    r"|(?:(?:tell|remind)\s+me\s+)?what\s+(?:else\s+)?you\s+(?:can|could)\s+(?:currently\s+|actually\s+|really\s+)?do"
+    r"|(?:tell|remind)\s+me\s+what\s+(?:else\s+)?you(?:'?re|\s+are)\s+(?:able\s+to\s+do|capable\s+of)"
     r"|what\s+(?:else\s+)?are\s+you\s+(?:able\s+to\s+do|capable\s+of)"
     r"|(?:tell\s+me\s+|list\s+)?(?:everything|all\s+(?:the\s+)?things|all)\s+(?:that\s+)?you\s+(?:can|could)\s+do"
     r"|what\s+(?:are\s+)?(?:your|all\s+your)\s+(?:abilities|skills|features|functions|commands|"
@@ -3134,7 +3151,7 @@ _THEIR_THINGS = re.compile(r"\b(?:plates?|cells?|colon(?:y|ies)|gels?|samples?|t
 _HEALTH_ASK = re.compile(
     r"(?:"
     r"(?:is|are)\s+(?:there\s+)?(?:any|anything|something|all|everything)\b.*?"
-    r"\b(?:working|broken|wrong|failing|down|ok|okay|alright|fine)\b"
+    r"\b(?<!\bmy )(?<!\bto )(?:working|broken|wrong|failing|down|ok|okay|alright|fine)\b"   # (not "waiting for my ok")
     r"|(?:everything|anything)\s+(?:ok|okay|alright|fine|working|good)\b"
     r"|(?:what(?:'?s| is)|any)\s+(?:wrong|broken|the matter|up)\s+with\s+you\b"
     r"|(?:(?:run|do|give me|show me|tell me)\s+)?(?:me\s+)?(?:a\s+|the\s+|your\s+)?(?:self[-\s]?)?"
@@ -3150,7 +3167,7 @@ _ASK_LEAD = (r"(?:(?:hey |hi |ok(?:ay)? |so |um |puck,? |please |can you |could 
 _PAPER_WORD = r"(?:paper|article|publication|study|pdf|preprint|manuscript)"
 # What comes before what it is about: "Find a paper that focuses on X" was answered "Looking for that focuses on X"
 # (2026-12-22), and looked for in those words.
-_PAPER_ON = (r"(?:(?:that|which)(?:'s|\s+is|\s+are|\s+was|\s+were)?\s+)?(?:(?:mainly|mostly|really|specifically|only|also)\s+)?"
+_PAPER_ON = (r"(?:(?:that|which)(?:'?s|\s+is|\s+are|\s+was|\s+were)?\s+)?(?:(?:mainly|mostly|really|specifically|only|also)\s+)?"
              r"(?:on|about|regarding|covering|concerning|focus(?:es|ed|ing)?\s+on|focuss(?:es|ed|ing)\s+on|cent(?:er|re)(?:s|ed)?\s+on|"
              r"deal(?:s|t|ing)?\s+with|look(?:s|ed|ing)?\s+(?:at|into)|talk(?:s|ed|ing)?\s+about|cover(?:s|ed)|describ(?:es|ed|ing)|"
              r"explain(?:s|ed|ing)|discuss(?:es|ed|ing)|investigat(?:es|ed|ing)|examin(?:es|ed|ing)|explor(?:es|ed|ing))")
@@ -3170,11 +3187,11 @@ _PAPER = re.compile(
 _ANOTHER_DAY = (r"(?:yesterday|the other day|on \w{3,6}day|last (?:week|night|month|time|\w{3,6}day)|"
                 r"(?:a|one|two|three|\d{1,2}|a few|a couple of) (?:day|week|month)s? ago)")
 _ONE_OF_BEFORE = re.compile(
-    r"^\s*(?:(?:(?:that |which )?(?:you(?:'ve| have| had| were| did)? (?:just |already |only )?"
+    r"^\s*(?:(?:(?:that |which )?(?:you(?:'?ve| have| had| were| did)? (?:just |already |only )?"
     r"(?:found|sent|got|gave|showed|fetched|mentioned|cited|quoted|named|recommended|suggested|used|looked up|"
     r"brought up|pulled up|read|talked|talking|spoke|told)|"
-    r"we(?:'ve| have| had| were| did)? (?:just |already |only )?(?:talked|talking|spoke|discussed|looked up|found))"
-    r"(?: (?:me|us|out|up|to me|for me))?|i(?:'d| had)? (?:just |already )?asked(?: you)?(?: for)?)\b|"
+    r"we(?:'?ve| have| had| were| did)? (?:just |already |only )?(?:talked|talking|spoke|discussed|looked up|found))"
+    r"(?: (?:me|us|out|up|to me|for me))?|i(?:'?d| had)? (?:just |already )?asked(?: you)?(?: for)?)\b|"
     rf"(?:from )?(?={_ANOTHER_DAY})|(?:another|other|next|first|second|last|same|right|whole|full)$)"
     rf"(?: ?(?:(?P<day>{_ANOTHER_DAY}(?:'s)?)|just now|earlier(?: today)?|before|today|this (?:morning|afternoon|week)|"
     r"(?:an?|\w+) (?:minute|hour|while)s? ago))?(?: (?:about|on|regarding|covering|by))?\s*", re.I)
@@ -3209,7 +3226,7 @@ def that_paper(text: str) -> Command | None:
 _ANOTHER_ONE = re.compile(
     r"^\W*(?:(?:okay|ok|yes|yeah|sure|please|and|no|hmm|well)\W+){0,3}"
     r"(?:(?:say|tell me|give me|show me|send me|get me|read me|let'?s hear|let me hear|what about|how about|"
-    r"what(?:'s| is| are)) )?(?:(?:the )?(?:next|others?|second|following)(?: (?:one|ones|" + _PAPER_WORD + r"s?))?|"
+    r"what(?:'?s| is| are)) )?(?:(?:the )?(?:next|others?|second|following)(?: (?:one|ones|" + _PAPER_WORD + r"s?))?|"
     r"another(?: (?:one|" + _PAPER_WORD + r"))?|one more(?: " + _PAPER_WORD + r")?)(?:,? please)?\W*$", re.I)
 # What lies about in a lab, and a paper handed to somebody else.
 _JUST_PAPER = re.compile(r"\b(?:filter|weighing|weigh|blotting|blot|ph|litmus|wax|lens|toilet|paper)\s+(?:paper|towels?)\b|"
@@ -3417,7 +3434,7 @@ def parse_followup(text: str, was: int = 0, unit: int = 60) -> Command | None:
 
 _NOT_WANTED = re.compile(
     r".+?[.,!;]\s+(?P<why>(?:i|we) (?:don't|do not|no longer) (?:need|want) (?:it|that|one|(?:a|the) timer)"
-    r"(?: any ?more| after all| now)?|(?:i|we)(?:'ve| have)? changed my mind|(?:i|we) (?:said|gave you|set) the wrong "
+    r"(?: any ?more| after all| now)?|(?:i|we)(?:'?ve| have)? changed my mind|(?:i|we) (?:said|gave you|set) the wrong "
     r"\w+)[\s.!]*",
     re.I | re.S)
 # "It's a big gel, make it fifteen minutes." (with its unit: "The label is wrong, make it ten." is of something else)
@@ -3480,7 +3497,7 @@ _P_LIST = re.compile(r"^(?:what|which|how many)\s+" + _WORD + r"\b(?!.*\b(?:step
                      r"\b(?!.*\bstep\b)(?:\s+(?:available|again)|(?:\s+that)?" + _P_HAVE + r")?$|"
                      r"^(?:do (?:i|you) have|have (?:i|you) got)\s+(?:any\s+)?" + _WORD + r"\s*$")
 # "what's the protocol for colony cracking": a question, so it describes rather than starts.
-_P_ABOUT = re.compile(r"^(?:what(?:'s| is)|which is|tell me about)\s+(?:the|my|your)?\s*" + _WORD +
+_P_ABOUT = re.compile(r"^(?:what(?:'?s| is)|which is|tell me about)\s+(?:the|my|your)?\s*" + _WORD +
                       r"\s+(?:for|on|about)\s+(?P<name>.{2,70}?)\s*$|"
                       r"^tell me (?:the|my)\s+" + _WORD + r"\s+(?:for|on|about)\s+(?P<name3>.{2,70}?)\s*$|"
                       r"^(?:do (?:i|you) have|is there|have (?:i|you) got)\s+(?:a|an|any)?\s*" + _WORD +
@@ -3526,7 +3543,7 @@ def _whole(*alternatives: str) -> re.Pattern:
 # "Go to the next step", "Done, next", "Go back one step" and "Skip this step" went to the model, and the run stayed
 # where it was (2026-12-22). ("One" is a 1 by the time it gets here.)
 _S_NEXT = _whole(r"next", r"next step", r"ok(?:ay)? next", r"move on", r"onwards?",
-                 r"(?:(?:(?:go|move|skip|jump|proceed|continue|carry on)(?: on| ahead)?|on) to |what(?:'s| is) |"
+                 r"(?:(?:(?:go|move|skip|jump|proceed|continue|carry on)(?: on| ahead)?|on) to |what(?:'?s| is) |"
                  r"(?:give|read|tell|show) (?:me )?|(?:i'?m |we'?re )?ready for )?the next",
                  r"(?:that'?s |all )?(?:done|finished|got it|good|great|ready) next", r"skip (?:this|that|the) step",
                  r"(?:(?:i'?m|we'?re) )?(?:done|finished) with (?:this|that|the) step",
@@ -3543,7 +3560,7 @@ _S_WHERE = _whole(r"where (?:am i|was i|are we)", r"what step (?:am i on|is (?:t
                   r"where (?:am i|are we) in the protocol",
                   r"which step (?:am i on|is (?:this|it)|are we on)", r"how (?:far|much) (?:along|left|more)",
                   r"how many steps (?:are )?(?:left|to go|remain)", r"how much longer")
-_S_MATERIALS = _whole(r"what do i need", r"what do we need", r"what(?:'s| is) needed",
+_S_MATERIALS = _whole(r"what do i need", r"what do we need", r"what(?:'?s| is) needed",
                       r"what are the materials", r"the materials", r"materials",
                       r"what do i need for (?:this|it)", r"the equipment", r"what equipment")
 # Words Puck itself uses for other things, so they only mean the protocol when the LAST thing
@@ -3551,13 +3568,13 @@ _S_MATERIALS = _whole(r"what do i need", r"what do we need", r"what(?:'s| is) ne
 # answer (tiiny_brain), and "say that again" after a calculation means the number, not the step.
 _S_NEXT_LOOSE = _whole(r"done", r"all done", r"finished", r"got it", r"go on", r"carry on",
                        r"keep going", r"continue", r"proceed", r"and then", r"(?:and )?then what", r"after that",
-                       r"what(?:'s| is| comes) next", r"what now", r"now what", r"skip(?: this| ahead)?",
+                       r"what(?:'?s| is| comes) next", r"what now", r"now what", r"skip(?: this| ahead)?",
                        r"what (?:do|should) (?:i|we) do (?:now|next)")
 _S_AGAIN_LOOSE = _whole(r"again", r"repeat that", r"say (?:that|it) again", r"come again",
                         r"what was that", r"i missed that", r"say again")
 _S_MORE_LOOSE = _whole(r"more", r"tell me more", r"more detail", r"the details", r"details",
                        r"what does it say", r"read that")
-_S_WHERE_LOOSE = _whole(r"status", r"what(?:'s| is) left", r"where were we")
+_S_WHERE_LOOSE = _whole(r"status", r"what(?:'?s| is) left", r"where were we")
 # NOT "finish": "let's finish the protocol" asks to carry on with it, not to abandon it.
 _S_STOP = re.compile(r"^(?:stop|end|close|quit|exit|cancel|abandon|forget|leave)\s+"
                      r"(?:the|this|my)?\s*" + _WORD + r"\s*$|"
@@ -3587,7 +3604,7 @@ def is_pause_it(text: str) -> bool:
 
 def is_got_it(text: str) -> bool:
     """"Got it.": the step is done, or what Puck has just told them by itself has reached them."""
-    return bool(re.fullmatch(r"(?:i(?:'ve| have)? )?got (?:it|that)", _strip_lead(_clean(text)).strip(" .!?,")))
+    return bool(re.fullmatch(r"(?:i(?:'?ve| have)? )?got (?:it|that)", _strip_lead(_clean(text)).strip(" .!?,")))
 
 
 def parse_protocol_step(text: str, offered_timer: bool = False,
@@ -3611,8 +3628,8 @@ _THE_STEP_FIRST = re.compile(r"(?P<step>[^.,!;?]+)(?P<mark>[.,!;?])\s+(?P<why>.+
 # ...and what people say with one. Any other remark only behind the full stop of "Next step.", or before a "next" if it
 # is about themselves or a thing: "Next, the gel is stained." and "Dave is done, next!" are said to somebody else.
 _MOVES_ON = re.compile(
-    r"\W*(?:(?:i|we)(?:'m|'re| am| are) (?:all )?(?:done|finished|ready|set)|(?:that|this|it)(?: (?:one|step|part))?"
-    r"(?:'s| is| was) (?:all )?(?:done|finished|ready|(?:too|so) (?:fast|quick))|(?:i|we)(?:'ve| have)? (?:already )?"
+    r"\W*(?:(?:i|we)(?:'?m|'re| am| are) (?:all )?(?:done|finished|ready|set)|(?:that|this|it)(?: (?:one|step|part))?"
+    r"(?:'?s| is| was) (?:all )?(?:done|finished|ready|(?:too|so) (?:fast|quick))|(?:i|we)(?:'?ve| have)? (?:already )?"
     r"(?:missed|did|done|skipped|finished|forgot) (?:it|that|this|something)(?: (?:one|step|part))?|(?:i|we) (?:didn't|"
     r"did not|couldn't) (?:hear|catch|get|see) (?:it|that|you)|(?:i|we) (?:wasn't|weren't) listening|"
     r"(?:i|we) (?:don't|do not) need (?:it|that|to)|that took (?:forever|ages|long|a while))"
@@ -3718,8 +3735,8 @@ _GO_AHEAD = _whole(r"run it", r"start it", r"do it", r"let'?s do it", r"go ahead
                    r"open it", r"load it", r"run")
 # The answer to "Is the bed clear?" before a print starts (machines._offer_print), besides a plain yes: only ever
 # asked of that offer (session.command_for), never of a protocol's or a lab note's.
-_BED_CLEAR = _whole(r"(?:(?:yes|yeah|yep),? )?(?:the )?bed(?:'s| is) clear(?:,? (?:go ahead|start it|go))?",
-                    r"(?:(?:yes|yeah|yep),? )?it(?:'s| is) clear", r"(?:yes|yeah|yep),? all clear", r"all clear",
+_BED_CLEAR = _whole(r"(?:(?:yes|yeah|yep),? )?(?:the )?bed(?:'?s| is) clear(?:,? (?:go ahead|start it|go))?",
+                    r"(?:(?:yes|yeah|yep),? )?it(?:'?s| is) clear", r"(?:yes|yeah|yep),? all clear", r"all clear",
                     r"(?:yes|yeah|yep),? (?:start it|go ahead|print it|go)")
 
 
@@ -3745,9 +3762,12 @@ def is_bed_clear(text: str) -> bool:
 # to an offer is read here, for every offer Puck makes: all of it, phrase by phrase, before anything in front is taken
 # off as a filler. What has a word in it that isn't here is never a yes.
 
+# What a machine starts, on the yes to a question of its own: a print, once the bed is clear, and one of the protocols kept on
+# an instrument, once the plate is in (machines/prints.py, runs.py)
+A_START = frozenset({"machine_print_go", "machine_run_go"})
 # Acts that are hard to take back, or that a machine does: for these "okay" is what people say while they think, or to
 # someone else, and Puck asks once more.
-_TAKES_A_CLEAR_YES = frozenset({"machine_print_go", "machine_act", "machine_resume_go", "machine_kill_go", "unremember", "forget_last", "skill_approve",
+_TAKES_A_CLEAR_YES = frozenset({*A_START, "machine_act", "machine_resume_go", "machine_kill_go", "unremember", "forget_last", "skill_approve",
                                 "skill_decline", "fix_undo", "fix_decline", "reminder_cancel",
                                 "culture_forget", "recipe_forget"})
 _A_MOMENT = r"(?:a|1|another|half a|a few|a couple of) (?:more )?(?:second|sec|moment|minute|min|tick)s?"
@@ -3757,6 +3777,15 @@ _THAT_ONE = r"(?:that 1|this 1|it|that|this)"
 _THE_FIX = rf"(?:{_THAT_ONE}|(?:the|that)(?: last)? fix)"
 _THE_BED = r"(?:the |my )?(?:print |build |printer )?(?:bed|plate)"
 _CLEAR = r"(?:(?:quite |really |all |completely |totally )?(?:clear(?:ed)?|empty|free|clean))"
+_THE_PLATE = (r"(?:(?:(?:both|all)(?: of)? )?(?:the |my )?(?:plates?|samples?|tubes?|strips?|reactions?)|it|they|everything|"
+              r"(?:the |my )?(?:heated )?(?:lid|cover))")
+# For a run's "Is the plate in, and the lid closed?": what goes in, and a lid that shuts, kept apart -- so a sentence to a
+# colleague doesn't start the run (2026-12-30). "put"/"shut" take an "I" ("I've put it in"); "closed"/"shut" on their
+# own are for the lid or "it", not the plate; "sealed" starts nothing. ("The plate's in." alone still answers the question.)
+_PLATES = r"(?:(?:(?:both|all)(?: of)? )?(?:the |my )?(?:plates?|samples?|tubes?|strips?|reactions?)|it|they|everything)"
+_THE_LID = r"(?:(?:the |my )?(?:heated )?(?:lid|cover)|it)"
+_NOW_IN, _NOW_SHUT = r"(?:(?:all |both |already )?(?:in(?: there| place)?|loaded)(?: now)?)", r"(?:(?:already )?(?:closed|shut|down)(?: now)?)"
+_IS, _IN = r"(?:'?s|'re| is| are| has been| have been)", (r"(?:(?:all |both |already )?(?:in(?: there| place)?|loaded|closed|shut|sealed)(?: now)?)")
 # What is said, in the order it is looked for: a longer phrase before the shorter one it begins with.
 _SAID_TO_AN_OFFER = (
     ("doubts", r"yeah right(?! now)"),
@@ -3768,19 +3797,19 @@ _SAID_TO_AN_OFFER = (
               rf"(?:don't|do not)(?: (?:start|print|do|run))?(?: {_THAT_ONE})?(?: just)? yet"),
     ("agrees", r"no (?:problem|worries)"),
     ("no", r"no way|no|nope|nah|negative|(?:maybe )?later(?: on)?|never ?mind|scratch that|"
-           rf"i(?:'ve| have)? changed my mind|skip {_THAT_ONE}|forget (?:about )?{_THAT_ONE}|"
+           rf"i(?:'?ve| have)? changed my mind|skip {_THAT_ONE}|forget (?:about )?{_THAT_ONE}|"
            rf"not (?:now|today|right now|at the moment|really|this time|{_THAT_ONE})|"
            r"(?:don't|do not)(?: (?:do|start|print|run|bother|worry|delete|erase|remove|wipe|forget|undo|approve|use)"
            rf"(?: (?:{_THAT_ONE}|about it|the print))?)?|"
            rf"(?:leave|keep) {_THAT_ONE}(?: (?:as it is|alone|be|in|on|off|there))?|cancel(?: {_THAT_ONE})?|"
-           r"i(?:'m| am) (?:good|fine)|i (?:didn't|did not|don't|do not)|it(?:'s| is) not|it isn't|"
+           r"i(?:'?m| am) (?:good|fine)|i (?:didn't|did not|don't|do not)|it(?:'?s| is) not|it isn't|"
            r"(?:that's |that is )?(?:wrong|not (?:right|it|what i (?:meant|said|want|wanted)))"),
     ("yes", r"yes(?: sir)?|yeah|yep|yup|yea|affirmative"),
-    ("sure", rf"(?:i'm )?sure(?: thing)?|please do(?: {_THAT_ONE}| so)?|(?:that(?:'s| is) )?correct|(?:let's )?go for it|"
-             rf"that(?:'s| is) right|it is|go ahead(?: and (?:do|start|print|run) {_THAT_ONE})?|"
+    ("sure", rf"(?:i'm )?sure(?: thing)?|please do(?: {_THAT_ONE}| so)?|(?:that(?:'?s| is) )?correct|(?:let's )?go for it|"
+             rf"that(?:'?s| is) right|it is|go ahead(?: and (?:do|start|print|run) {_THAT_ONE})?|"
              rf"(?:let's |just )?do (?:{_THAT_ONE}|so)"),
-    ("meant", r"that(?:'s| is) (?:the 1|what i (?:meant|said|want|wanted))|that 1|i (?:did|do)"),
-    ("that's it", r"that(?:'s| is)(?: it)?"),
+    ("meant", r"that(?:'?s| is) (?:the 1|what i (?:meant|said|want|wanted))|that 1|i (?:did|do)"),
+    ("that's it", r"that(?:'?s| is)(?: it)?"),
     ("doubts", r"i (?:think|guess|suppose|believe|hope)(?: so| that| it's)?|probably|maybe|possibly|"
                r"(?:it )?should be|got it|i see|cool|nice"),
     ("agrees", r"(?:(?:it|that|everything)'s |we're |i'm )?(?:all )?(?:good|ready|set|fine|okay|ok|great|perfect)"
@@ -3794,25 +3823,35 @@ _ERASE, _FOR_GOOD = r"erase|wipe|scrub|get rid of", r"(?: (?:for good|permanentl
 # The act on offer by its own name, looked for before those: "print it" to "Is the bed clear?".
 _ITS_OWN = {
     "machine_print_go": (
-        ("later", rf"(?:{_THE_BED}|{_THAT_ONE})(?:'s| is) (?:not|nearly|almost) {_CLEAR}(?: yet)?|"
+        ("later", rf"(?:{_THE_BED}|{_THAT_ONE})(?:'?s| is) (?:not|nearly|almost) {_CLEAR}(?: yet)?|"
                   rf"(?:{_THE_BED}|{_THAT_ONE}) isn't {_CLEAR}(?: yet)?|not {_CLEAR}(?: yet)?|"
-                  r"it isn't(?: yet)?|it(?:'s| is) not(?: yet)?|"
-                  r"there(?:'s| is) (?:still )?(?:something|stuff|a print|an? (?:old|other) 1)(?: still)? on "
+                  r"it isn't(?: yet)?|it(?:'?s| is) not(?: yet)?|"
+                  r"there(?:'?s| is) (?:still )?(?:something|stuff|a print|an? (?:old|other) 1)(?: still)? on "
                   rf"(?:it|there|{_THE_BED})"),
         ("no", r"cancel the print"),   # (to "Did you mean: pause the print on the Prusa?" it is something else to do)
         ("doubts", rf"please {_CLEAR}|{_CLEAR} please"),   # (whoever is asked to clear it stands there)
-        ("act", rf"(?:(?:{_THE_BED}|it)(?:'s| is| looks) |bed )?{_CLEAR}|"
-                rf"i(?:'ve| have)? (?:just |already )?(?:cleared|emptied) (?:{_THAT_ONE}|{_THE_BED})(?: off)?|"
+        ("act", rf"(?:(?:{_THE_BED}|it)(?:'?s| is| looks) |bed )?{_CLEAR}|"
+                rf"i(?:'?ve| have)? (?:just |already )?(?:cleared|emptied) (?:{_THAT_ONE}|{_THE_BED})(?: off)?|"
                 rf"(?:print|start|run)(?: (?:{_THAT_ONE}|the print|printing|the printer))?|begin"),
         # ("You can go." is said to a colleague, "Okay, that's clear." to whoever has explained something)
-        ("agrees", rf"(?:{_THAT_ONE}|everything)(?:'s| is| looks) {_CLEAR}|go(?! ahead| for)")),
+        ("agrees", rf"(?:{_THAT_ONE}|everything)(?:'?s| is| looks) {_CLEAR}|go(?! ahead| for)")),
+    # ("Is the plate in, and the lid closed? Say yes to start it.": the instrument's own question, runs.py)
+    "machine_run_go": (
+        ("later", rf"{_THE_PLATE}(?:{_IS} (?:not|nearly|almost|still)| isn't| aren't) (?:{_IN}|open|out)(?: yet)?|not {_IN}(?: yet)?|"
+                  rf"(?:it|the lid)(?:'?s| is) open|(?:it|they) (?:isn't|aren't)(?: yet)?|(?:it's|it is|they're|they are) not(?: yet)?|"
+                  rf"let me (?:just )?(?:(?:put|get) {_THE_PLATE} in|(?:close|shut|load|seal|spin) {_THE_PLATE}(?: down)?)(?: first)?"),
+        ("no", r"cancel the (?:run|protocol|program|pcr)"),
+        ("act", rf"i(?:'?ve| have)? (?:just |already )?(?:put {_PLATES} in|loaded {_PLATES}|(?:closed|shut) {_THE_LID})|"
+                rf"(?:loaded {_PLATES}|closed {_THE_LID})|{_PLATES}(?:{_IS})? {_NOW_IN}|{_THE_LID}(?:{_IS})? {_NOW_SHUT}|"
+                rf"{_NOW_IN}|{_NOW_SHUT}|they are|both(?: are)?|"
+                rf"(?:run|start|begin)(?: (?:{_THAT_ONE}|the (?:run|protocol|program|pcr|cycler)))?")),
     # ("Let Jacques go on? Say yes if everything is clear.")
     "machine_resume_go": (
-        ("later", rf"(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'s| is) (?:not|nearly|almost) {_CLEAR}(?: yet)?|not {_CLEAR}(?: yet)?|"
-                  r"it isn't(?: yet)?|it(?:'s| is) not(?: yet)?"),
+        ("later", rf"(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'?s| is) (?:not|nearly|almost) {_CLEAR}(?: yet)?|not {_CLEAR}(?: yet)?|"
+                  r"it isn't(?: yet)?|it(?:'?s| is) not(?: yet)?"),
         ("no", rf"(?:stay|keep (?:{_THAT_ONE}|them)) (?:frozen|paused|still)|(?:leave|keep) them(?: (?:as they are|alone|be|there))?"),
         # ("Resume the print." is one as well, if it is that print that was asked about: Freezing._says_which. It let the robot go)
-        ("act", rf"(?:(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'s| is| looks) )?{_CLEAR}|"
+        ("act", rf"(?:(?:{_THAT_ONE}|everything|the (?:deck|bed|rack))(?:'?s| is| looks) )?{_CLEAR}|"
                 rf"(?:resume|unfreeze|unpause|continue)(?: (?:{_THAT_ONE}|them))?|carry on|"
                 rf"let (?:{_THAT_ONE}|them|him|her) go(?: on)?|go on")),
     # ("End the print on the Prusa for good? Say yes to end it.": "Cancel it." is said to take that back, too: asked again)
@@ -3838,6 +3877,7 @@ _ITS_OWN = {
 # Said to a print's question without being an answer in so many words, but about nothing else: "I think the bed is
 # clear.", "Is it clear?", "Start it when it's empty.", "Once I've cleared it." Not left to the model either.
 _ABOUT_THE_BED = re.compile(r"\b(?:clear(?:ed|ing)?|empt(?:y|ied))\b")
+_ABOUT_THE_PLATE = re.compile(r"\b(?:plates?|tubes?|strips?|lid|cover|loaded|sealed)\b|\b(?:is|are) (?:it|they) (?:all )?in\b")
 _ABOUT_STARTING = re.compile(r"\b(?:start|print|run) (?:it|that|the print)\b")
 _BEGINS_WITH_YES = re.compile(r"(?:(?:oh|um|uh|well|so|okay|ok)\s+)*(?:yes|yeah|yep|yup|sure)\b")
 _WORDS_IN_AN_ANSWER = 24   # longer than this, it is talk, not an answer
@@ -3849,7 +3889,7 @@ def _answers_to(kind: str, what: str) -> tuple[re.Pattern, tuple[str, ...]]:
     act, on, machine = _clean(what.replace("_", " ")).rpartition(" on ")
     whole = act + on + machine
     said = []   # ("named": the act in full. Without a yes it is the request itself, made again)
-    if kind == "machine_print_go" and on:   # "start the P4 case on the Prusa"
+    if kind in A_START and on:   # "start the P4 case on the Prusa"
         job = re.escape(re.sub("^start ", "", act))
         said.append(("named", rf"(?:print|start|run) {job}(?: on {re.escape(machine)})?"))
     elif kind == "skill_approve" and whole:   # "turn on coin_flip"
@@ -3859,6 +3899,14 @@ def _answers_to(kind: str, what: str) -> tuple[re.Pattern, tuple[str, ...]]:
         verb = re.escape(whole.split(" ")[0])
         said += [("no", rf"(?:don't|do not) (?:{re.escape(whole)}|{verb}(?: {_THAT_ONE})?)"),
                  ("named", re.escape(whole)), ("act", rf"{verb} {_THAT_ONE}")]
+        if kind == "machine_act":   # behind a stop/skip/go-on question (puckos.Asked): its own verb is the act, after a
+            # yes ("Yes, stop!") or as the act in full ("Stop the run."). A lone "Stop." stays Puck's own and isn't a yes
+            # here (its "bare" group maps to nothing): what runs is said by freezing._after_a_stop.
+            verbs = r"go on|carry on|continue" if verb == "let" else verb
+            of_it = rf"(?:{_THAT_ONE}|the (?:run|protocol|program|pcr|step))"
+            ends = "|end|abort" if verb == "stop" else ""
+            said += [("act", rf"(?:let {_THAT_ONE} (?:{verbs})|(?:{verbs}{ends}) {of_it})" + ("(?: for good)?|for good" if ends else "")),
+                     ("bare", rf"(?:{verbs})")]
     said += [*_ITS_OWN.get(kind, ()), *_SAID_TO_AN_OFFER]
     phrases = "|".join(f"({words})" for _, words in said)
     return re.compile(rf"(?:{phrases})(?:\s+|$)"), tuple(says for says, _ in said)
@@ -3888,7 +3936,8 @@ def answer_to_offer(text: str, kind: str, what: str = "") -> str:
         last = is_said if is_said not in ("", "thanks") else last
         at = m.end()
     if at < len(said):   # (a word in it that is no part of an answer)
-        if kind == "machine_print_go" and (_ABOUT_THE_BED.search(said) or not asked and _ABOUT_STARTING.search(said)):
+        if kind in A_START and ((_ABOUT_THE_BED if kind == "machine_print_go" else _ABOUT_THE_PLATE).search(said) or
+                                not asked and _ABOUT_STARTING.search(said)):
             return "unsure"
         # ("Yes, but ...": what comes behind it is about the offer. "Yes, how much filament is that?" is a question.)
         return "unsure" if _BEGINS_WITH_YES.match(said) and not asked else ""
@@ -4055,7 +4104,7 @@ def answer_to_which(text: str, asked: Which) -> Command | None:
         return asked.choices[picked[0]]
     if asked.every is not None and picked == list(asked.said):
         return asked.every
-    if any(kind.startswith("protocol_") or kind == "machine_print" for kind in kinds):
+    if any(kind.startswith("protocol_") or kind in ("machine_print", "machine_run") for kind in kinds):
         return Command("hold_on", text="One at a time: which one first?")
     return _in_turn([asked.choices[name] for name in picked])
 
@@ -4100,7 +4149,7 @@ _NOT_HEARD = r"(?:i |sorry i )?(?:didn't|did not|couldn't|could not|can't) (?:qu
 # "Continue, you were cut off." (2026-12-22: the model went on with an answer from seven minutes before.) What they
 # missed is said again.
 _CUT_OFF = (r"(?:(?:go on|keep going|continue|carry on|finish|sorry|wait|hey|and|but|no|because|i think)[ ,]+)*"
-            r"(?:(?:you|your (?:voice|answer|audio)|the (?:sound|audio|voice|answer))(?:'re|'s)? "
+            r"(?:(?:you|your (?:voice|answer|audio)|the (?:sound|audio|voice|answer))(?:'?re|'s)? "
             r"(?:(?:were|was|got|are|is|just|have|has|been|being|had|kept|keep) )*(?:cut off|cut out|cutting out|cut short|interrupted)|"
             r"you (?:just )?(?:broke up|were breaking up|are breaking up|didn't finish|"
             r"stopped (?:halfway|midway|in the middle|mid[- ]?(?:sentence|way))(?: (?:through|of (?:it|that|the sentence)))?))")
@@ -4292,6 +4341,9 @@ def parse_one(text: str) -> Command | None:
                 asked.kind == "stop" and re.search(r"\b(?:done|all|everything|that'?s it|good|fine|okay|ok|thanks|you)\W*$",
                                                    text[:m.start()], re.I)):   # ("Done, the gel is loaded.")
             return asked
+    if cmd is None:
+        from . import swap   # (as reminders, above: it makes its commands with this module)
+        return swap.loosely(text)
     return cmd
 
 
@@ -4326,7 +4378,7 @@ def points_behind(question: str) -> str:
     return cmd.kind if cmd is not None else ""
 
 
-_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask", "machine_print",
+_ASKS_BACK = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_ask", "bug_ask", "protocol_ask", "machine_print", "machine_run",
               "machine_kill", "machine_resume")   # (one at a time, and last)
 # Of Puck itself, in a line or two. (Behind a question for the model they are the model's too: "What's EDTA? Who are
 # you?")
@@ -4422,7 +4474,7 @@ _NOT_YET = (r"(?:if|when(?:ever)?|once(?! (?:more|again))|until|till|unless|whet
             r"before(?! i forget)|in case|as (?:soon|long) as|by the time|provided|assuming)")
 # ...in a few words, or as something that has happened, or is so: "The tubes are spinning", "Incubation started"
 _IN_SHORT = (
-    rf"{_BY_THE_WAY}|(?:i|we)(?:'ve| have)? forgot|(?:my |both )?hands(?: are)? (?:full|wet|dirty)|"
+    rf"{_BY_THE_WAY}|(?:i|we)(?:'?ve| have)? forgot|(?:my |both )?hands(?: are)? (?:full|wet|dirty)|"
     r"(?:it'?s )?(?:(?:so|too|very|really|pretty) )?dark(?: in here)?|can'?t see(?: a thing| anything)?|"
     r"(?:i'?m |we'?re )?(?:all )?(?:done|finished|set|ready)(?: with [^\W\d][^,.]{1,25})?")
 # (not "All you have to do is, ...", "Tell Dave he is late, ...")
@@ -4430,9 +4482,9 @@ _THING = (r"(?!(?:i|we|you|he|she|it|they|there|who|what|which|how|where|when|wh
           r"make|see|check|keep|give|remember|note|perhaps|steps?|rules?|everyone|everybody|nobody|anyone|ones?|is|are|"
           r"and|or|the|my|our|your|an?)\b)[a-z][\w-]*")
 _SO_IT_IS = (
-    r"(?:(?:i|we)(?:'ve| have)? (?:just|forgot)|(?:i|we) (?:can'?t|cannot) (?:see|hear|find|reach|read)|i'?m|i am|"
+    r"(?:(?:i|we)(?:'?ve| have)? (?:just|forgot)|(?:i|we) (?:can'?t|cannot) (?:see|hear|find|reach|read)|i'?m|i am|"
     r"we'?re|we are|it'?s|that'?s|there'?s|there (?:is|are)|(?:the|my|our|this|that|it)\b[^,.]{0,40}?"
-    rf"(?:'s| is| are| has| have)|(?:{_THING} ){{0,2}}{_THING}(?:'s| is| are| has| have)) .*|"
+    rf"(?:'?s| is| are| has| have)|(?:{_THING} ){{0,2}}{_THING}(?:'?s| is| are| has| have)) .*|"
     rf"(?:(?:the|my|our) )?(?:{_THING} ){{1,3}}(?:started|finished|failed|stopped|broke|fell|spilled|came|went|died|"
     r"crashed|arrived)"
     r"(?: .*)?")
@@ -4454,31 +4506,31 @@ _WHY_ELSE = re.compile(
     r"\s+(?=(?:it's|i'm|we're|there's|something's|something is|(?:i|we) (?:can't|don't))\s))"
     r"(?:i (?:think|guess) )?(?P<why>(?:"
     r"(?:i|we|it|they|he|she|there|something|somebody|someone|everything|nothing|people)(?:'\w+)?|"
-    r"(?:that|this)(?: one)?(?:'s| is| was| has| isn't| wasn't| will| won't| did| didn't| doesn't| went| looks|"
-    r" sounds)|(?:the|my|our) [\w'-]+(?: [\w'-]+){0,3}?(?:'s| is| are| was| were| has| have| had| isn't| aren't|"
+    r"(?:that|this)(?: one)?(?:'?s| is| was| has| isn't| wasn't| will| won't| did| didn't| doesn't| went| looks|"
+    r" sounds)|(?:the|my|our) [\w'-]+(?: [\w'-]+){0,3}?(?:'?s| is| are| was| were| has| have| had| isn't| aren't|"
     r" wasn't| won't| can't| doesn't| don't| came| went| got| looks?| sounds?| keeps?| needs?| broke| fell| ran|"
     r" \w+ed)|"
     r"(?-i:[A-Z][a-z]+) (?=(?:needs|wants|is|has|took|used|already|just)\b)|"
     r"[a-z][\w-]*'s(?= (?:done|finished|ready|over|out|gone|stuck|failing)\b)) ?\b\w.*|no need\b.*|"
     r"(?:the|my|our) [\w'-]+(?: [\w'-]+){0,3}? (?:broke|died|fell|\w{3,}ed)[\s.!]*$|"
-    r"you(?:'re| are) (?:\w+ )?(?:too|so|very) (?:loud|quiet)\b.*)", re.I | re.S)
+    r"you(?:'?re| are) (?:\w+ )?(?:too|so|very) (?:loud|quiet)\b.*)", re.I | re.S)
 # ...and sets no condition, puts nothing right ("..., I mean the PCR one", "..., just kidding"), names no other timer
 _NO_REASON = re.compile(
     rf"\b(?:{_NOT_YET}|instead|rather|mean|meant|kidding|joking|not (?:the|that)|sure|maybe|perhaps|says?|tells?|told|"
     rf"asks?|asked|said|other|another|also|as well|either|ones?|{_TIMER_NOUN}|(?:i|we) (?:think|guess|suppose|hope)|"
-    r"(?:need|want|more|only) .*(?:hour|minute|second)s?|(?:it|that)(?:'s| is) (?:the|my) (?!wrong|last|same|only|end)|"
-    r"(?:it|that) (?:isn't|wasn't) (?:the|my)|that(?:'s| is| was) (?:\w+ )?(?:wrong|mistake))\b|\btoo\W*$|"
+    r"(?:need|want|more|only) .*(?:hour|minute|second)s?|(?:it|that)(?:'?s| is) (?:the|my) (?!wrong|last|same|only|end)|"
+    r"(?:it|that) (?:isn't|wasn't) (?:the|my)|that(?:'?s| is| was) (?:\w+ )?(?:wrong|mistake))\b|\btoo\W*$|"
     r",\s*and (?:(?:the|my|some|more) )?[\w-]+\W*$|"
     r"(?:^|[.,;!]\s*)(?:no(?! need\b)|nope|wait|sorry|actually|never ?mind)\b", re.I)
 _CAN_YOU = re.compile(r"\W*(?:\w+\W+){0,2}(?:can|could|would|will) you\b", re.I)
 _WANTED_FOR = _ONLY_TOLD - _OF_ITSELF | {
     "timer_cancel", "timer_extend", "timer_clock", "todo_add", "todo_ask", "todo_done", "todo_remove", "flashlight",
-    "screen_mode", "screen_brightness", "volume", "machine_act", "machine_print", "machine_freeze", "machine_kill",
+    "screen_mode", "screen_brightness", "volume", "machine_act", "machine_print", "machine_run", "machine_freeze", "machine_kill",
     "machine_resume", "note_delete", "protocol_start", "stop"}
 
 
 # ("Cancel the gel timer, that's wrong." may be about what Puck has just done. A note is what is wrong itself.)
-_SAID_WRONG = re.compile(r"(?:(?:i|we) (?:said|got) (?:it|that)|(?:it|that)(?:'s| is| was)) (?:\w+ )?(?:wrong|mistake)[\s.!]*",
+_SAID_WRONG = re.compile(r"(?:(?:i|we) (?:said|got) (?:it|that)|(?:it|that)(?:'?s| is| was)) (?:\w+ )?(?:wrong|mistake)[\s.!]*",
                          re.I)
 
 
@@ -4500,18 +4552,18 @@ _TO_SOMEBODY = re.compile(
     rf"\W*(?:(?:{_LEADS_IN})[\s,.!]+){{0,3}}?(?:hey|hi|hello|sorry|thanks|thank you)[\s,]+(?!(?:{_LEADS_IN})\b)"
     r"(?-i:[A-Z][a-z]+)\b", re.I)
 _EXPLAINS = re.compile(
-    r"\b(?:(?:this|that)(?:'s| is) how|here(?:'s| is)|for (?:example|instance)|"
-    r"it(?:'s| is) (?:\w+ )?(?:written|printed|easy|simple)|it(?:'s| is) not (?:that |so )?hard|"
+    r"\b(?:(?:this|that)(?:'?s| is) how|here(?:'?s| is)|for (?:example|instance)|"
+    r"it(?:'?s| is) (?:\w+ )?(?:written|printed|easy|simple)|it(?:'?s| is) not (?:that |so )?hard|"
     r"(?:i'm|i am) (?:just )?(?:telling|saying|explaining|showing|teaching|quoting|"
     r"trying to (?:tell|say|explain|show|teach)|reading (?:it|this|that|out|aloud|from)))\b", re.I)
 # Told, not asked: "the protocol says: set a timer for 5 minutes", "note that I loaded the gel and set a timer".
 _READ_OUT = re.compile(r":(?!\d)|\b(?:says?|said|reads|told|asked)\b", re.I)
 _WHO = r"\b(?:i|we|you|they|he|she|(?-i:[A-Z][a-z]+))"
-_SOMEBODY_DID = re.compile(r"\b(?:i|we|you|they|he|she)\b(?!(?:'m|'re| am| are)\b(?! (?:going|about|supposed|"
+_SOMEBODY_DID = re.compile(r"\b(?:i|we|you|they|he|she)\b(?!(?:'?m|'re| am| are)\b(?! (?:going|about|supposed|"
                            r"ready) to\b))|" + _WHO +
                            r" (?:\w+ed|ran|took|put|made|did|spun|poured|let|left|went|got|began|will|would|can|"
                            r"should|must|has to|needs to|is going to)\b", re.I)
-_SOMEBODY_SHOULD = re.compile(_WHO + r"(?:'ll| (?:should|must|will|would|can|could|may|might|shall))\b|"
+_SOMEBODY_SHOULD = re.compile(_WHO + r"(?:'?ll| (?:should|must|will|would|can|could|may|might|shall))\b|"
                               r"\b(?:needs?|wants?|have|has|had|going|"
                               r"about|supposed|remember|forget|forgot|try|trying|us|you|(?<!remind )me|them|him|her) to \w",
                               re.I)
@@ -4578,7 +4630,7 @@ def _leads_up(before: str, mark: bool) -> bool:
 _A_VERB = re.compile(r"\b(?:is|are|was|were|has|have|had|(?:is|are|was|were|has|have|had|did)n't|(?!need)\w{2,}ed|ran|came|went|took|"
                      r"got|gave|made|put|grew|left|found|saw|broke|fell|lost|spun|began)\b|\w'(?:s|re|ve)\b")
 # "That's really useful": about what was just said
-_NO_NEWS = re.compile(r"^(?:\w+ )?(?:that|it|this)(?:'s| is| was)(?: \w+){0,2} (?:good|great|right|correct|perfect|nice|cool|"
+_NO_NEWS = re.compile(r"^(?:\w+ )?(?:that|it|this)(?:'?s| is| was)(?: \w+){0,2} (?:good|great|right|correct|perfect|nice|cool|"
                       r"useful|helpful|interesting|important|amazing|wonderful|it|all)\b")
 # "I need a recipe", "I was wondering how big it is": a request in other words
 _WANTS = re.compile(r"\b(?:i|we)(?: \w+)? (?:need|want|wish|wonder)\b|\bi'd like\b|"
@@ -4907,8 +4959,8 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
 # Deleting what was just said, for good, everywhere it is kept, and checking (forget.py). Not the conversation
 # ("forget everything", _FORGET), not a fact ("forget that my tips are in drawer two", _UNREMEMBER), not taking back
 # a timer ("delete that", _UNDO): the words say which -- what was said, or "that" with "for good".
-_JUST_SAID = (r"(?:what (?:i|we)(?:'ve| have)? (?:just )?said|what (?:i|we)(?:'ve| have)? just told you|"
-              r"(?:the|that) last thing (?:i|we)(?:'ve| have)? (?:just )?(?:said|told you))(?: (?:just now|to you))*")
+_JUST_SAID = (r"(?:what (?:i|we)(?:'?ve| have)? (?:just )?said|what (?:i|we)(?:'?ve| have)? just told you|"
+              r"(?:the|that) last thing (?:i|we)(?:'?ve| have)? (?:just )?(?:said|told you))(?: (?:just now|to you))*")
 _THE_EXCHANGE = r"(?:that|it|this|(?:our|the|that) last exchange|that last bit)"
 _FROM_THERE = r"from (?:your|the) (?:memory|memories|records?|logs?|history)"
 _FORGET_ENDS = (rf"(?: (?:{_FROM_THERE}|for good|permanently|forever|completely|everywhere|"
@@ -4923,12 +4975,12 @@ _FORGET_MAYBE = re.compile(
     rf"(?:forget|delete|erase|remove|wipe) {_THE_EXCHANGE} (?:for good|permanently|forever|completely|everywhere)|"
     rf"(?:permanently|completely) (?:forget|delete|erase|remove|wipe) {_THE_EXCHANGE}|"
     rf"(?:forget(?: about)?|delete|erase|remove|wipe|scrub|clear|get rid of|scratch|strike) (?:{_JUST_SAID}|"
-    r"what (?:i|we) told you|what you(?:'ve| have)? (?:just )?(?:said|told me)|"
-    r"(?:everything|all) (?:i|we)(?:'ve| have)? just said|my last words|"
+    r"what (?:i|we) told you|what you(?:'?ve| have)? (?:just )?(?:said|told me)|"
+    r"(?:everything|all) (?:i|we)(?:'?ve| have)? just said|my last words|"
     r"(?:my|our|the|that|this) (?:last )?(?:question|message|request|sentence|recording|exchange))|"
     rf"(?:don't|do not) (?:keep|save|store|record|log|remember) (?:that|{_JUST_SAID}|"
     r"(?:that|my|this) (?:last )?(?:question|recording))|"
-    r"(?:take|leave|keep) that (?:off|out of) the records?|that(?:'s| is| was) off the record)" + _FORGET_ENDS)
+    r"(?:take|leave|keep) that (?:off|out of) the records?|that(?:'?s| is| was) off the record)" + _FORGET_ENDS)
 # ...and the plain words, said as an answer or to go on ("Yes, delete it for good.": what Puck had asked about, or the
 # note of a moment ago), or as people wave something away ("Let's forget what I just said.").
 _NOT_ALONE = re.compile(r"\b(?:yes|yeah|(?<!all )right|(?<!ahead )and|then|now|but|let'?s|let us|will you)\b")
@@ -5020,8 +5072,10 @@ _SAME_AS.append(("faster(?: please| than that)?|quicker|talk faster|speak faster
 _SAME_AS.append(('(?:turn|switch|flip) (?:on|up) the flashlight|(?:turn|switch|flip) the flashlight (?:on|up)|light (?:up )?the flashlight|get the flashlight going|give me a light|light up|flashlight on', 'flashlight on'))   # learned: fix 20261226-0443-1
 _SAME_AS.append(('(?:how fast is|what is|what s|give me) my(?: heart| pulse)(?: rate| beating| beat| reading)?(?: am i at)?(?: right now)?|how many beats per minute am i at', "what's my heart rate"))   # learned: fix 20261226-0830-1
 _SAME_AS.append(('current time|the current time|the time|what time is it|what time is it now|what s the time|give me the time|time check|what time do we have', 'what time is it'))   # learned: fix 20261227-0459-1
-_SAME_AS.append(("(?:tell me )?(?:any news|what(?:'s| is) (?:the )?news|what(?:'s| is) new(?: in the (?:lab|world|room))?)", "what's new"))   # learned: fix 20261228-2041-1
+_SAME_AS.append(("(?:tell me )?(?:any news|what(?:'?s| is) (?:the )?news|what(?:'?s| is) new(?: in the (?:lab|world|room))?)", "what's new"))   # learned: fix 20261228-2041-1
 _SAME_AS.append(('(?:set|turn on|turn|hit|switch to|enable|go into|go to)? ?blackout(?: mode| the room)?|put (?:us|it|everything|the room) in blackout|make it dark in here', 'blackout mode'))   # learned: fix 20261228-2046-1
+_SAME_AS.append(("what do i have waiting for me|(?:what|whats|what's)(?: is|'s|s)?(?: waiting for me| sitting there for me| there for me)|anything for me|anything waiting for me|got anything for me(?: today)?", "what's waiting for me"))   # learned: fix 20261229-1917-1
+_SAME_AS.append(("(?:what(?:'?s| is)(?: on)?|pull up|read out|open|let me see|give me|show me|display) my wish list(?: again)?", "what's on my wish list"))   # learned: fix 20261229-1921-1
 
 
 def words_of(text: str) -> str:

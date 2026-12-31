@@ -408,6 +408,44 @@ class AnyTab(Tab):
         self.assertEqual(out, {"n": "x", "s": "0", "trouble": ""})
         self.assertEqual(self.slow.did[0][1], {"s": 0.0, "n": "x"})
 
+    async def test_one_of_many_is_found_in_a_list_that_can_be_narrowed(self):
+        """The protocols an instrument keeps: with thirty pills in a heap nobody finds theirs. What was typed to narrow it, and what
+        was chosen, outlive the page drawing itself again (another protocol was kept meanwhile)."""
+        many = [panel.Choice(f"P{i}", f"Protocol {i}", "touchdown" if i % 10 == 7 else "") for i in range(30)]
+        def with_(choices):
+            self.slow.controls = (panel.Control("run", "Run", "Runs one.", (panel.Field("p", "Which", "choice", tuple(choices), value=None),), main=True),)
+        with_(many)
+
+        def another():
+            with_([panel.Choice("new", "Brand new", "touchdown"), *many])
+            return {}
+        out = await self.page("""
+          const box = () => page.$('[data-setting="p"] input');
+          const seen = () => page.$$('.pick').filter((b) => !b.hidden).map((b) => b.dataset.choice), on = () => page.$$('.pick.on').map((b) => b.dataset.choice);
+          await page.until(box);
+          const out = { all: seen().length, says: box().getAttribute('placeholder'), on: on() };
+          page.type(box(), 'proTO touch'); out.narrowed = seen();
+          page.$('.pick[data-choice="P17"]').click();
+          page.type(box(), 'nothing like it'); out.none = [seen(), page.$('.picks p').hidden];
+          box().focus();
+          page.type(box(), 'touch');
+          await page.act('another');
+          await page.until(() => page.$('.pick[data-choice="new"]'), 6000);
+          out.after = [box().value, seen(), on(), page.doc.activeElement === box()];
+          page.type(box(), 'brand'); page.press(box(), 'Enter'); out.entered = on();
+          page.type(box(), ''); page.press(box(), 'ArrowDown'); page.press(page.doc.activeElement, 'ArrowDown'); page.press(page.doc.activeElement, 'ArrowDown');
+          out.arrows = [on(), page.$$('.pick').filter((b) => b.getAttribute('tabindex') === '0').length];
+          page.$('button[data-do="run"]').click();
+          await page.until(() => page.$('.result').textContent.includes('Waited.'));
+          return out;
+        """, at="#/machine/nanodrop", another=another)
+        self.assertEqual((out["all"], out["says"], out["on"]), (30, "Find one of these 30", []))
+        self.assertEqual(out["narrowed"], ["P7", "P17", "P27"])
+        self.assertEqual(out["none"], [["P17"], False], "the chosen one stays: it is what would be started")
+        self.assertEqual(out["after"], ["touch", ["new", "P7", "P17", "P27"], ["P17"], True])
+        self.assertEqual((out["entered"], out["arrows"]), (["new"], [["P1"], 1]))
+        self.assertEqual(self.slow.did, [("run", {"p": "P1"}, self.slow.did[0][2])])
+
     async def test_signed_out_on_purpose_nothing_typed_is_left_for_the_next_one(self):
         for way in ("Sign out", "Sign out everywhere"):
             with self.subTest(way=way):

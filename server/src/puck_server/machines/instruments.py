@@ -731,7 +731,7 @@ RESHAPE = _Reshape()
 # ---- what each kind is to Puck (kinds.py) ----
 
 def _lights_forms(name: str) -> list[tuple[str, str]]:
-    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    n = rf"(?:the |my )?{name}(?:'?s|s|')?"
     the, on = "(?:the )?(?:deck )?lights?", f"(?:on|of|in|at|for) {n}"
     return [(rf"(?:turn|switch|put) {way} {n} (?:deck )?lights?|(?:turn|switch) {n} (?:deck )?lights? {way}|"
              rf"{n} (?:deck )?lights? {way}|lights? {way} (?:on|for) (?:the )?{name}|"
@@ -740,7 +740,7 @@ def _lights_forms(name: str) -> list[tuple[str, str]]:
 
 
 def _print_forms(name: str) -> list[tuple[str, str]]:
-    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    n = rf"(?:the |my )?{name}(?:'?s|s|')?"
     return [(rf"pause (?:(?:the (?:print|job)|printing) on )?{n}(?: print)?", "pause"),
             (rf"{_CANCEL} (?:(?:the print|printing) on )?{n}(?: print)?", "cancel")]
 
@@ -750,7 +750,7 @@ _PRINTER = dict(forms=_print_forms, says=_PAUSE, its_words=r"\bpause\b", acts="p
                 never="I don't start prints.")
 # (the names: what a scientist calls them by, and as a recognizer may write them)
 KINDS = (
-    Kind("opentrons", "your OT-2", OT2,
+    Kind("opentrons", "your OT-2", OT2, what="an Opentrons OT-2, the pipetting robot",
          names=("opentrons", "open trons", "open tron", "ot-2", "ot 2", "ot2", "ot two", "o t 2", "o t two", "robot",
                 "liquid handler", "pipetting robot"),
          reads="check how it is and what it ran last", acts="switch its deck lights",
@@ -758,15 +758,16 @@ KINDS = (
          says={"lights_on": ("Turning on {}'s lights.", "turn on {}'s lights"),
                "lights_off": ("Turning off {}'s lights.", "turn off {}'s lights")},
          address="its IP address (port 31950 is assumed)", halts="halts:OT2"),
-    Kind("prusalink", "your Prusa printer", PRUSA,
+    Kind("prusalink", "your Prusa printer", PRUSA, what="a filament 3D printer",
          names=("prusa", "prusa printer", "mk4", "mk 4", "filament printer", "fdm printer"),
+         parts=("bed", "heat bed", "heatbed", "nozzle", "hotend", "hot end", "extruder"),
          reads="check how it is and how far along a print is",
          starts="start a print you put in its queue, once you tell me the bed is clear", halts="halts:Prusa",
          **_PRINTER),
-    Kind("elegoo", "your resin printer", ELEGOO, names=("elegoo", "resin printer", "saturn", "mars"),
+    Kind("elegoo", "your resin printer", ELEGOO, what="an Elegoo resin 3D printer", names=("elegoo", "resin printer", "saturn", "mars"),
          reads="check how it is and how far along a print is", address="its IP address", halts="halts:Elegoo",
          **_PRINTER),
-    Kind("reshape", "your incubator", RESHAPE, names=("reshape", "incubator"), secret="its API key"),
+    Kind("reshape", "your incubator", RESHAPE, what="an incubator", names=("reshape", "incubator"), secret="its API key"),
 )
 
 

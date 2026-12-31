@@ -795,5 +795,62 @@ class CyclerAlerts(unittest.TestCase):
         self.assertEqual(self.look(run("idle")), [])
 
 
+SEYMOUR = Machine(id="seymour", called="Seymour", kind="puckos", address="192.0.2.51")
+
+
+def seymour(state, job="Colony PCR", trouble=""):
+    """A PuckOS cycler's reading, as puckos._reading builds it: the state is already worked out by the driver (finished /
+    stopped / idle), and trouble is the "pull its plug" sentence when it can't switch its heating off."""
+    return Reading([f"Seymour is {state}"], state=state, trouble=trouble,
+                   job=job if state in ("printing", "paused") else "", busy=state in ("printing", "paused"),
+                   printing=state == "printing")
+
+
+class PuckosCyclerAlerts(unittest.TestCase):
+    """A PuckOS cycler says itself how a run ended, so Puck never guesses a finish it can't vouch for; and a block
+    whose heating it can't switch off is the "pull its plug" alert, whatever its state (not "stopped at 40 percent" or
+    silence)."""
+
+    def setUp(self):
+        self.w = alerts.Watcher()
+
+    def look(self, reading):
+        return [(a.kind, a.text) for a in self.w.look({"seymour": (SEYMOUR, reading)})]
+
+    def test_a_run_switched_off_before_it_said_how_it_ended_isnt_called_finished(self):
+        # It was stopped at the screen and the block switched off; the driver can't read how it ended -> idle.
+        self.look(seymour("printing"))
+        self.assertEqual(self.look(seymour("idle")),
+                         [("ended", "Seymour isn't running Colony PCR any more, and I can't say how it ended.")])
+
+    def test_a_run_it_says_was_stopped_is_told_as_stopped_not_finished(self):
+        self.look(seymour("printing"))
+        self.assertEqual([t for _, t in self.look(seymour("stopped"))], ["Seymour's run, Colony PCR, was stopped."])
+
+    def test_a_run_it_says_finished_is_told_as_finished(self):
+        self.look(seymour("printing"))
+        self.assertEqual([t for _, t in self.look(seymour("finished"))], ["Seymour finished Colony PCR."])
+
+    def test_heating_that_cant_switch_off_during_a_run_is_pull_its_plug(self):
+        # Without the fix this was "Seymour has an error: Colony PCR stopped at ..." -- the wrong thing to hear.
+        plug = "Seymour can't switch its heating off. Pull its plug."
+        self.look(seymour("printing"))
+        self.assertEqual(self.look(seymour("error", trouble=plug)), [("error", plug)])
+
+    def test_heating_that_cant_switch_off_from_an_idle_hold_is_still_an_alert(self):
+        # An open hold reads idle, and stays idle when the off fails -- no state change, yet it must not be silence.
+        plug = "Seymour can't switch its heating off. Pull its plug."
+        self.look(seymour("idle", job=""))
+        self.assertEqual(self.look(seymour("idle", job="", trouble=plug)), [("error", plug)])
+
+    def test_the_pull_its_plug_alert_is_said_once_and_clears_when_it_can_switch_off(self):
+        plug = "Seymour can't switch its heating off. Pull its plug."
+        self.look(seymour("printing"))
+        self.assertEqual(len(self.look(seymour("error", trouble=plug))), 1)
+        self.assertEqual(self.look(seymour("error", trouble=plug)), [], "said once, kept alive while it is so")
+        self.look(seymour("idle", job=""))   # it switched off after all
+        self.assertEqual([a for a in self.w.alerts if a.kind == "error" and not a.over], [], "no longer 'pull its plug'")
+
+
 if __name__ == "__main__":
     unittest.main()

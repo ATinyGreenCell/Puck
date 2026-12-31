@@ -179,6 +179,7 @@ def sane(text: str) -> str:
     """What a recognizer makes of noise ("Puck, Puck, Puck, Puck...", ", , , ,", a hundred digits) cut down
     to one of each: the patterns below are for sentences, and some took seconds over those, on the loop that
     also carries the sound and the alarms."""
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")  # smart/transcribed apostrophes -> straight
     text = re.sub(r"\d{25,}", lambda m: m[0][:25], re.sub(r"\s{3,}", "  ", text))
     return _SAME_WORD.sub(r"\1", _SAME_MARK.sub(r"\1", text))
 
@@ -224,6 +225,9 @@ def normalize(text: str) -> str:
     t = _NUMBER_PHRASE.sub(phrase, t)
     # "a liter", "half a liter", "a quarter liter", "a liter and a half", "1 and a half liters"
     t = re.sub(rf"\bhalf (?:of )?an? (?={_VOLUME_WORD})", "0.5 ", t, flags=re.I)
+    t = re.sub(r"\b(\d+) and a half (?=percent\b|%)", r"\1.5 ", t, flags=re.I)   # "bleach at half a percent" was no strength
+    t = re.sub(r"(?<!\band )(?<!\band a )\b(half|an? quarter|an? tenth)(?: of)?(?: (?:an?|one|1))? (?=percent\b|%)",
+               lambda m: {"half": "0.5 ", "rter": "0.25 ", "enth": "0.1 "}[m[1][-4:].lower()], t, flags=re.I)
     t = re.sub(r"(?<!\band )(?<!\band [a1] )\b(?:(3) quarters|(?:an? |1 )?quarter) (?:of )?(?:an? )?"
                rf"(?={_VOLUME_WORD})", lambda m: "0.75 " if m[1] else "0.25 ", t, flags=re.I)
     t = re.sub(rf"\b(?:an?|one|1) ({_VOLUME_WORD}) and a half\b", r"1.5 \1", t, flags=re.I)
@@ -260,12 +264,27 @@ def without_times_and_sizes(text: str) -> str:
 
 def numbers_in(text: str) -> set[float]:
     """Every number in the text (after normalization), for checking a model's extraction."""
-    return {float(n) for n in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", normalize(text))}
+    return {float(n) for n in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", normalize(_apart(text)))}
+
+
+# "Three six-well plates", "two ninety-six well plates", "two one-liter bottles": how many, and what each of them is.
+_NUMBER_WORDS = rf"(?:{_NUM_WORD})(?:[\s-](?:{_NUM_WORD}))?"
+_SO_MANY_OF = re.compile(rf"\b(?P<many>{_NUM_WORD})\s+(?P<each>{_NUMBER_WORDS})(?=[\s-](?:well|liter|litre|milliliter|millilitre|gram|"
+                         r"day|hour|minute|slot|place|lane|tube|channel)s?\b)", re.I)
+
+
+def _apart(text: str) -> str:
+    """Two numbers side by side that count and describe, each as a number of its own. Together they are none that normalize
+    reads ("three six"), and what was worked out with them counted as made of nothing they had said (2026-12-31)."""
+    def both(m: re.Match) -> str:
+        many, each = _phrase_value(m["many"]), _phrase_value(m["each"])
+        return f"{many} {each}" if many and each and _phrase_value(f"{m['many']} {m['each']}") is None else m[0]
+    return _SO_MANY_OF.sub(both, text)
 
 
 def bare_numbers(text: str) -> set[float]:
     """The numbers in the text that are no amount: the 6 of "6 flasks of 300 milliliters"."""
-    read = normalize(as_units(text)).lower()
+    read = normalize(as_units(_apart(text))).lower()
     amounts = {start for _, _, start in _located(read)}
     return {float(m[0]) for m in re.finditer(r"(?<![\w.])\d+(?:\.\d+)?", read) if m.start() not in amounts}
 
@@ -421,7 +440,7 @@ def _lead(t: str, i: int) -> str | None:
 
 
 _ASKED = re.compile(r"\b(?:how much(?: of)?|how many [a-zµμ]+ of|"
-                    r"(?:what|which)(?:'s| is)?(?: the)? (?:volume|amount) of)\s+"
+                    r"(?:what|which)(?:'?s| is)?(?: the)? (?:volume|amount) of)\s+"
                     rf"{_ART}(?:(?!(?:to|for|in|from|and|with|i|we|it|final)\b)[a-z-]+\s+){{0,3}}$")
 _COMES_OUT = re.compile(r"^\s*(?:[a-z-]+\s+){0,3}?(?:(?:can|could|will|would|do|does|did) (?:i|we|you|it|that|this) "
                         r"(?:make|get|give|prepare)\b|(?:can|will|would|does)\s+\d)")
@@ -625,7 +644,7 @@ def _is_diluted(t: str, reaction: Qty, stock: Qty | None) -> bool:
     word = _lead(t, reaction.start)
     if stock is not None:       # (that's of what goes into it, but for "I have a 20 µL PCR, it's at 100 nM")
         between = t[reaction.end:stock.start]
-        return word is not None and bool(re.fullmatch(r"[^\d.?!;]*\bit(?:'s| is)(?: at)? ", between))
+        return word is not None and bool(re.fullmatch(r"[^\d.?!;]*\bit(?:'?s| is)(?: at)? ", between))
     return word in ("dilute", "diluting") or bool(_DILUTED.search(t))
 
 
@@ -637,9 +656,9 @@ _OF_THE_STOCK = re.compile(rf" (?:(?:bottle |flask |tube |vial |aliquot )?of (?:
 _STOCK_IS = re.compile(rf" {_NAMES}stock is (?:at )?")
 # "dilute my 20 µL"; "it's at 100 µM"; "100 µM primer in 20 µL"; "the IPTG is 1 M"
 _DILUTES = re.compile(r"\bdilut(?:e|ing)(?: (?:my|the|our|this|that|about|around))* $")
-_IT_IS = re.compile(r"\b(?:it|that|this|which|they)(?:'s| is| are)(?: an?| at| about)* $")
+_IT_IS = re.compile(r"\b(?:it|that|this|which|they)(?:'?s| is| are)(?: an?| at| about)* $")
 _KEPT_IN = re.compile(r" (?:(?!and\b)[a-z-]+ ){0,4}in (?:an? |the |my )?")
-_IS_AT = re.compile(r"([a-z][\w-]*)(?: (?:stock|solution))?(?:'s| is| are)(?: at| about)* $")
+_IS_AT = re.compile(r"([a-z][\w-]*)(?: (?:stock|solution))?(?:'?s| is| are)(?: at| about)* $")
 _VESSEL = r"(?:flask|bottle|beaker|carboy|fermenter|jar)s?"
 _IN_A_VESSEL = re.compile(rf" (?:in (?:the|my|our|an?|this|that|each) (?:[a-z]+ )?)?{_VESSEL}\b")
 _A_VESSEL_HAS = re.compile(rf"\b{_VESSEL} (?:has|have|holds?|contains?|with)(?: about)? $")
@@ -1053,7 +1072,7 @@ def parse_mass(text: str, *, reagent: molar_masses.Reagent | None = None, mw: fl
 
 _MOLARITY_CUE = re.compile(
     r"\bmolarity\b|\bmolar concentration\b|\bhow (?:many )?(?:molar|millimolar|micromolar|nanomolar)\b|"
-    r"\bwhat(?:'s| is) (?:the |its |that )?concentration\b|\bconcentration in (?:molar|millimolar|micromolar)\b|"
+    r"\bwhat(?:'?s| is) (?:the |its |that )?concentration\b|\bconcentration in (?:molar|millimolar|micromolar)\b|"
     r"\bin (?:molar|millimolar|micromolar|nanomolar)\b|\bhow concentrated\b|\bhow many moles per\b")
 _MASS_UNITS = {"g": "g", "gram": "g", "grams": "g", "mg": "mg", "milligram": "mg", "milligrams": "mg",
                "ug": "ug", "µg": "ug", "μg": "ug", "microgram": "ug", "micrograms": "ug",
@@ -1355,13 +1374,13 @@ _YES_OR_NO = re.compile(r"\W{0,5}(?:(?P<yes>yes|yeah|yep|yup|right|correct|it is
 # A primer's Tm or a molecular weight is asked for: what the calculator or the table couldn't give, the model may take
 # from a page or from their own words, not from its memory (it said 205.2 for kinetin, which is 215.21; 2026-12-22).
 _ASKS_FOR_A_TM = re.compile(
-    r"\b(?:what(?:'s| is| are|s)?|calculate|work out|tell me|give me|find|estimate|need|know)\b.{0,30}"
+    r"\b(?:what(?:'?s| is| are|s)?|calculate|work out|tell me|give me|find|estimate|need|know)\b.{0,30}"
     r"(?<!with a )(?<!has a )\b(?:tm|t\.m\.|melting temp\w*)\b")
 _OF_A_PRIMER = re.compile(r"\b(?:primers?|oligos?|probes?|m13|t7|t3|sp6|\d+[ -]?(?:mers?|bases?|nucleotides?|nt|bp))\b")
 _IN_GENERAL = re.compile(r"\b(?:good|ideal|typical|usual\w*|best|recommended|optimal|normal\w*|should|aim|range|"
                          r"difference|max\w*|min\w*|highest|lowest|mean|stand for)\b")
 _ASKS_FOR_AN_MW = re.compile(
-    r"\b(?:what(?:'s| is| are|s)?|tell me|give me|find|need|know)\b.{0,20}\b(?:molecular weight|molar mass|"
+    r"\b(?:what(?:'?s| is| are|s)?|tell me|give me|find|need|know)\b.{0,20}\b(?:molecular weight|molar mass|"
     r"molecular mass|formula weight|mw|fw)s?\b(?!.{0,3}(?:cut|marker|ladder|standard))")
 
 
@@ -1495,7 +1514,7 @@ _CHECK_IT = re.compile(
     r"(?:(?:double|triple)[- ]?check(?: that| this| it| again| your (?:answer|math|maths|work|number))?"
     r"|check (?:that|this|it|your (?:answer|math|maths|work|number))(?: again)?"
     r"|are you (?:really |quite |absolutely )?(?:sure|certain|positive)"
-    r"(?: about (?:that|this|it))?(?: that(?:'s| is| was)? (?:right|correct|true|accurate))?"
+    r"(?: about (?:that|this|it))?(?: that(?:'?s| is| was)? (?:right|correct|true|accurate))?"
     r"|is that (?:really )?(?:right|correct|true|accurate)"
     r"|was that (?:right|correct)"
     r"|you'?re (?:sure|certain)"
@@ -1545,7 +1564,7 @@ _PIECES = {
 }
 _WHICH_VOLUME = {
     "final": re.compile(r"\b(?:total|final|to make|making|end up with|what (?:i|we) (?:want|need))\b"),
-    "stock": re.compile(r"\bstock\b|\bwhat (?:i|we)(?:'ve| have)(?: got)?\b(?! to\b)"),
+    "stock": re.compile(r"\bstock\b|\bwhat (?:i|we)(?:'?ve| have)(?: got)?\b(?! to\b)"),
     "diluent": re.compile(r"\b(?:water|diluent|cultures?|medium|media|neither|goes? in(?:to)?|"
                           r"add(?:ed|ing)? (?:it )?to)\b")}
 _DENIES = r"\b(?:not|never|forget|cancel|instead|\w+n't)\b"

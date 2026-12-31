@@ -339,10 +339,11 @@ class ATownElsewhereInTheUnitsTheyLiveIn(_Puck):
         self.assertEqual(asked, ["US"] * 4 + ["DE"] * 4)
 
 
-def forecast(sky, now: datetime, days: int = 8) -> dict:
-    """An answer of Open-Meteo's shape, `sky(day, hour)` being (degrees, percent chance of rain, WMO code)."""
+def forecast(sky, now: datetime, days: int = weather.DAYS) -> dict:
+    """An answer of Open-Meteo's shape, `sky(day, hour)` being (degrees, percent chance of rain, WMO code) in the hour that
+    begins then. The service stamps the last two with the end of it, and makes its days out of the stamps 00:00 to 23:00."""
     start = now.replace(hour=0, minute=0)
-    hours = [(start + timedelta(hours=h), *sky(h // 24, h % 24)) for h in range(24 * days)]
+    hours = [(start + timedelta(hours=h), sky(h // 24, h % 24)[0], *sky((h - 1) // 24, (h - 1) % 24)[1:]) for h in range(24 * days)]
     by_day = [hours[i:i + 24] for i in range(0, len(hours), 24)]
     return {"current": {"time": f"{now:%Y-%m-%dT%H:%M}", "temperature_2m": sky(0, now.hour)[0],
                         "weather_code": sky(0, now.hour)[2]},
@@ -439,7 +440,7 @@ class YesOrNoToWhatWasAsked(unittest.TestCase):
     def test_no_numbers_are_no_dry_weather(self):
         """An answer without its hours said "No, it looks dry" for today."""
         data = forecast(lambda d, h: (50, 0, 1), datetime(2026, 12, 22, 12, 0))
-        data["hourly"]["precipitation_probability"] = data["daily"]["precipitation_probability_max"] = [None] * 192
+        data["hourly"]["precipitation_probability"] = data["daily"]["precipitation_probability_max"] = [None] * 24 * weather.DAYS
         for when in ("today", "tonight", "tomorrow"):
             with self.assertRaises(weather.NoWeather):
                 weather.say(data, "Boston", what="rain", when=when, now=datetime(2026, 12, 22, 12, 0))

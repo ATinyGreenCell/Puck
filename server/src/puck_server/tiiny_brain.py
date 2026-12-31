@@ -17,13 +17,13 @@ import re
 import time
 import unicodedata
 from collections.abc import AsyncIterator
-from datetime import date
+from datetime import date, datetime
 
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
 
-from . import beside, boxcheck, modelapi, commands, convert, density, elements, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, sums, weighing, trace
-from . import talking
+from . import beside, boxcheck, modelapi, commands, convert, density, elements, handback, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, safety, sums, weighing, working, trace
+from . import swap, talking
 from .brain import Conversation, pop_speech_chunks, text_of, without_theirs
 from .personality import DEFAULT_MANNER
 from .config import Settings
@@ -159,6 +159,7 @@ ASK_WORDS_UNASKED = (f"Reply with only {SEARCH} and the words to look this up on
                      "anybody they know. If it is about a person, about their own life or about you, it isn't looked "
                      "up: reply with only NONE.")
 JUST_BEFORE = ' Unless they name something else, it is about what they said just before: "{said}"'
+NOTHING_BEFORE = " They have said nothing before this (the practice wasn't theirs): if it doesn't say what it is about, reply with only NONE."
 ASK_WORDS_HERE = f"They want this searched for in their own notes and your past conversations. Reply with only {SEARCH} and the search words."
 # How every prompt goes on after the system prompt. The box keeps the state of its reading where a prompt
 # ends, and reads on from there if the next one begins with all of it. A prompt ends where an answer would
@@ -172,6 +173,8 @@ ASK_WORDS_HERE = f"They want this searched for in their own notes and your past 
 OPENING = (("(Practice, before anyone is here.) Why do we add EDTA to TE?", "It binds magnesium, so nucleases can't cut your DNA."),
            ("What's the capital of Japan?", "Tokyo."), ("What are you?", "{me}"),
            ("(That was practice. Now the scientist is here, and this conversation begins.)", "Listening."))
+_PRACTISED = re.compile(r"\b(?:EDTA|Japan|Tokyo)\b", re.I)   # ("Why does that work?", with nothing said before it)
+_POINTS_BACK = re.compile(r"\b(?:that|it|this|they|those|them)\b", re.I)
 # How they seem just now (bodies.describe_state) goes along only where it can matter: with it in front of every
 # question, the model searched more and answered less.
 _HOW_THEY_ARE = re.compile(r"\b(?:heart|pulse|bpm|steps?|walk\w*|run(?:ning)?|exercis\w*|work(?:ed|ing)? ?out|tired|sleep\w*|rest(?:ing|ed)?|"
@@ -180,6 +183,14 @@ _HOW_THEY_ARE = re.compile(r"\b(?:heart|pulse|bpm|steps?|walk\w*|run(?:ning)?|ex
 EARLIER = """Earlier in this conversation (this is a reminder, not something they just said):
 
 {earlier}"""
+# What was said in the window, for a question about the conversation itself: the practice in front of it (OPENING) was taken
+# for theirs -- "Yes, you asked about the capital of Japan", 8 of 14 -- so such a question went without it, and the box had
+# all of the prompt to read again (3.0 s to the first words instead of 0.7). Listed, 14 of 14 (bench/20261231-reasoning/
+# recall.py). Said as a maybe: "3 minutes at the start" reads like such a question too.
+SAID_SO_FAR = """(In case they ask about this conversation: {said} The practice was not theirs, so never bring it up. Their \
+reminders, notes and lists are elsewhere, and you can't see them.)"""
+NOTHING_SO_FAR = "nothing has been said in it before this question."
+THEY_SAID = "all they have said in it{since}, in order:\n{lines}\nNothing else."
 # What it knows about them for good, the same way.
 KNOWN = """What you remember about their work from other days, with the date you learned it (a reminder, not \
 something they just said; use it only where it helps, and never read it out as a list):
@@ -210,7 +221,9 @@ _SHOWED = r"(?:showed|shows|found|finds|reported|reports|demonstrated|demonstrat
 _NOT_NAMES = frozenset("""and the for dot com org its their this that these those both each either neither one two another such most some many
 any all our your his her they then when while with without after before since because although however filter paper gel plate lab
 agarose buffer medium control selection tissue leaf plant cell protein gene dna rna pcr molecular cell biology biochemistry biotechnology
-science online according study review journal research work works recent early late new first second next last same other""".split())
+science online according study review journal research work works recent early late new first second next last same other
+nice good great lovely excellent solid fine hard beautiful impressive brilliant careful clean neat amazing awesome fantastic wonderful
+superb strong tidy gorgeous""".split())   # ("Nice work." was looked up)
 _CITES_ANY = tuple(re.compile(p) for p in (
     # case-insensitive only on the phrase: sentences often start "According to..." (never caught
     # before 2026-12-16), while the source itself still has to read like a name.
@@ -331,6 +344,7 @@ _DISCUSSION = re.compile(
     r"how (?:should|would) (?:i|we) (?:go about|approach|plan))\b", re.I)
 
 NUM_PREDICT = 200
+WORKING_TOO = 80         # ...and this much more for its working in front of the answer (handback.THINK: 25 words)
 # One answer has an end, whatever the server does: one that keeps the stream open with keep-alive comments and never
 # sends a word was waited for for ever (the read timeout only counts silence). Thinking hard takes up to THINK_S.
 ANSWER_S = 180.0
@@ -389,7 +403,7 @@ def _only_says_nothing(sentence: str) -> bool:
 
 # They ask what was said, not only for something they have forgotten.
 _WHO_SAID = re.compile(
-    r"\b(?:did (?:i|we|you)|(?:i|we|you)(?:'ve| have| had)? (?:just |already )?"
+    r"\b(?:did (?:i|we|you)|(?:i|we|you)(?:'?ve| have| had)? (?:just |already )?"
     r"(?:said|told|gave|given|mentioned|asked|dictated|recommended|suggested))\b", re.I)
 # A number that counts or measures nothing itself: both of "TDZ 1 to 3, BAP 0.5 to 2 mg/L", not "50 plates".
 _BARE = re.compile(r"(?<![\w.,/])\d+(?:\.\d+)?(?![\w/%°]|[.,]\d)(?=\W*(?:$|\n|[,;:.?!)–—-])|"
@@ -563,12 +577,19 @@ class Given:
         self._known_shares: set[float] | None = None
         self._known_factors: set[float] | None = None
         self.from_memory = False   # an amount rested on a strength out of the model's memory: that is worth a search
+        self._less: set[float] = set()   # one amount that may be said less another
 
     def numbers(self) -> set[float]:
         if self._numbers is None:
             self._numbers = {n for text in self._texts if text for n in quickparse.numbers_in(text)} \
                 | {float(v) for v, _ in self._worked}
         return self._numbers
+
+    def one_less_the_other(self, value: float, of: tuple[working.Step, working.Step]) -> None:
+        """What is left or short may be said where both amounts may: 5 grams of theirs less the 4.5 that 1.5 percent of
+        300 milliliters is. As one sum it is made of a 100 that nobody gave."""
+        if not any(self.unvouched([step.value], [step.made_of], step.said) for step in of):
+            self._less.add(value)
 
     def unvouched(self, values: list[float], written: list[str], sentence: str = "") -> list[float]:
         """The values of the sums that can't vouch for themselves. `sentence`: with the sums worked out; `written`: as
@@ -592,6 +613,8 @@ class Given:
             if follows is None and re.search(speed, sentence):   # the rotor is theirs
                 follows = all(sums.is_given(x, self.numbers() | _OF_A_ROTOR) for x in parts)
             given = all(_plainly_given(x, self.numbers()) if both else sums.is_given(x, self.numbers()) for x in parts)
+            if v in self._less:
+                continue
             if follows is False or ((self.lab_maths or both) and not follows and not given):
                 found.append(v)
                 self.from_memory = self.from_memory or follows is False or not self.lab_maths
@@ -773,7 +796,7 @@ FILES_SENTENCES = 2      # what their files may add to an answer they have alrea
 _FOUND_NOTHING = re.compile(
     r"^\W*(?:not in (?:these|this|those)\b|nothing (?:in|about|on|here|else)\b|"
     r"(?:i )?(?:couldn'?t|could not|can'?t|cannot|don'?t|do not|didn'?t) (?:find|see|have|say)\b|"
-    r"there(?:'s| is| are) (?:nothing|no )\b|your notes (?:don'?t|do not)\b|"
+    r"there(?:'?s| is| are) (?:nothing|no )\b|your notes (?:don'?t|do not)\b|"
     r"no (?:mention|record|note|entry|reference) (?:of|about|to)\b)", re.I)
 # Deliberately not held: "No specific concentration is recorded." The box really does say that as a
 # middle sentence, and their files then give the concentration -- but a pattern wide enough to catch it
@@ -850,17 +873,17 @@ CANT_GET_ONLINE = "I can't get online right now, so I can't look that up."
 # -- which is a pretext, since the same model answers about relativity, pizza and Sumerian bread. The
 # scientist asked to be told when the model won't answer, rather than be left thinking nothing was found.
 _REFUSED = re.compile(
-    r"\bI(?:'m| am)? ?(?:'m )?(?:unable|not able|cannot|can'?t|won'?t be able) to (?:provide|give|share|discuss|"
+    r"\bI(?:'?m| am)? ?(?:'m )?(?:unable|not able|cannot|can'?t|won'?t be able) to (?:provide|give|share|discuss|"
     r"talk about|answer|help with|assist with|comment on)\b[^.?!]{0,40}\b(?:that|this|it|the)?\s?"
     r"(?:topic|subject|question|matter|information|request)?\b"
-    r"|\bI(?:'m| am) (?:a|an) (?:lab|laboratory|biology|bench)[\w\s]{0,20}assistant,? (?:so|and)\b[^.?!]{0,60}"
+    r"|\bI(?:'?m| am) (?:a|an) (?:lab|laboratory|biology|bench)[\w\s]{0,20}assistant,? (?:so|and)\b[^.?!]{0,60}"
     r"\b(?:can'?t|cannot|not able|unable)\b"
-    r"|\bI(?:'m| am) not (?:going to|able to) (?:discuss|answer|talk about|comment on)\b"
+    r"|\bI(?:'?m| am) not (?:going to|able to) (?:discuss|answer|talk about|comment on)\b"
     r"|\bI (?:cannot|can'?t|won'?t) (?:discuss|comment on|talk about|go into|provide information)\b"
     # It keeps finding new words for it: "that topic falls outside what I can discuss", with five pages open.
     r"|\b(?:falls |lies )?outside (?:of )?(?:what i can|my) [\w\s]{0,20}\b"
     r"|\bnot something I (?:can|could|am able to)\b[^.?!]{0,20}\b(?:discuss|answer|talk about|help with|get into)\b"
-    r"|\bI(?:'m| am) (?:a|an) (?:lab|laboratory|biology|bench)[\w\s]{0,20}assistant\b[^.?!]{0,60}"
+    r"|\bI(?:'?m| am) (?:a|an) (?:lab|laboratory|biology|bench)[\w\s]{0,20}assistant\b[^.?!]{0,60}"
     r"\b(?:outside|can'?t|cannot|not able|unable|decline|rather not)\b", re.I)
 # "I'm a lab bench assistant, so I can't point you to a pizza spot nearby, but ... Luigi's on Main Street":
 # it refused and then answered anyway. A refusal that carries on is not one.
@@ -890,8 +913,8 @@ def _where_from(found: str) -> str:
 
 # First person, about its own knowledge or training, which no web page can be evidence for.
 _CLAIMS_ITSELF = re.compile(
-    r"\bI(?:'ve| have| possess)\b[^.?!]{0,40}\b(?:knowledge|training|expertise|experience|qualifications?)\b"
-    r"|\bI(?:'m| am) (?:well[- ])?(?:trained|certified|qualified|versed|experienced|knowledgeable|familiar)\b"
+    r"\bI(?:'?ve| have| possess)\b[^.?!]{0,40}\b(?:knowledge|training|expertise|experience|qualifications?)\b"
+    r"|\bI(?:'?m| am) (?:well[- ])?(?:trained|certified|qualified|versed|experienced|knowledgeable|familiar)\b"
     r"|\bmy (?:knowledge|training|expertise|experience) (?:of|in|on|with|covers|includes)\b"
     r"|\bI know\b[^.?!]{0,30}\b(?:well|thoroughly|inside out)\b", re.I)
 # A paper of their own, read out of its PDF. Not the web: these are papers Puck fetched for them.
@@ -1078,10 +1101,20 @@ def _schema_properties(tool: str) -> set[str]:
 
 
 def _strip_think(text: str) -> str:
-    """The reply without reasoning blocks; an unfinished one hides everything after it."""
+    """The reply without reasoning blocks; an unfinished one hides everything after it. So does a closing tag on its own:
+    thinking hard, the model now and then gives its answer, closes its thoughts once more, and gives it again (2026-12-31)."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    cut = text.find("<think>")
+    cut = min((at for tag in ("<think>", "</think>") if (at := text.find(tag)) >= 0), default=-1)
     return text if cut < 0 else text[:cut]
+
+
+_HALF_A_TAG = re.compile(r"</?(?:t(?:h(?:i(?:nk?)?)?)?)?\Z")
+
+
+def _so_far(raw: str) -> str:
+    """The same for a reply that is still coming: half a tag at its end is none of the answer ("</th" was said out loud,
+    where a model server sends it in two pieces)."""
+    return _HALF_A_TAG.sub("", _strip_think(raw))
 
 
 class TiinyBrain:
@@ -1161,6 +1194,10 @@ class TiinyBrain:
             return
         self._reading = asyncio.create_task(self._read_ahead(between=convo))
 
+    def nothing_read(self) -> None:
+        """The box has read other things meanwhile (it was lent: swap.py): what was read ahead before that is gone."""
+        self._read = (float("-inf"), [])
+
     async def _read_ahead(self, between: Conversation | None = None) -> None:
         if between is not None:
             await self.warm(between, between=True)
@@ -1168,9 +1205,24 @@ class TiinyBrain:
             self._read_next = None
             await self.warm(convo)
 
+    @staticmethod
+    def _briefed(convo: Conversation) -> list[dict]:
+        """The note in front of the question (handback.briefing), closed so that the box can have read it before: a prompt
+        ends where an answer would begin, and is read on from there only."""
+        return [{"role": "user", "content": convo.briefing}, {"role": "assistant", "content": handback.UNDERSTOOD}] \
+            if convo.briefing else []
+
+    @staticmethod
+    def _said_so_far(convo: Conversation, earlier: str = "") -> str:
+        """What they have said in the conversation the model is shown, in a list; `earlier`: what it is reminded of besides."""
+        said = [" ".join(m["content"].split()) for m in convo.window()[:-1] if m["role"] == "user" and isinstance(m["content"], str)]
+        lines = "\n".join(f'{i}. "{line if len(line) <= 200 else line[:200].rpartition(" ")[0] + " ..."}"' for i, line in enumerate(said, 1))
+        return SAID_SO_FAR.format(said=THEY_SAID.format(since=" since that reminder" if earlier else "", lines=lines) if said else
+                                  "the reminder above has all that was said in it." if earlier else NOTHING_SO_FAR)
+
     def _ahead_of(self, convo: Conversation) -> list[dict]:
         """Everything that will stand in front of the next question in this conversation."""
-        messages = self._begin(convo) + convo.window(with_found=True, ahead=True)
+        messages = self._begin(convo) + convo.window(with_found=True, ahead=True) + self._briefed(convo)
         while messages[-1]["role"] != "user":   # up to the last thing they said: a prompt ends there
             messages.pop()
         return messages
@@ -1181,6 +1233,8 @@ class TiinyBrain:
         anything else (a lookup's answer, another program) and it reads all of it again: 1.3 s and up.
         [between]: nobody is talking (keep_read). A box that doesn't answer then is no trouble of anybody's: it may be busy
         with the night's work, and the next one to talk finds out how it is, as ever."""
+        if self.on_box and (loan := swap.now()) is not None and loan.quiet:
+            return   # (somebody else's model is on the box, or this one holds what their coding tool had it read: swap.py)
         messages = self._ahead_of(convo if convo is not None else Conversation())
         t0 = time.monotonic()
         if messages == self._read[1] and t0 - self._read[0] < STILL_READ_S:
@@ -1237,6 +1291,12 @@ class TiinyBrain:
         if self.own is not None:
             await self.own.close()
 
+    def _is_it_here(self) -> None:
+        """Before anything is asked of the box: raises swap.Lent while another model has its place there, for naming this
+        one would have the bridge load it again, over whatever they are working with."""
+        if self.on_box:
+            swap.refuse()
+
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
             self._http = aiohttp.ClientSession(
@@ -1248,12 +1308,13 @@ class TiinyBrain:
     async def _stream(self, messages: list[dict], think: bool = False, most: int = NUM_PREDICT) -> AsyncIterator[tuple[str, str]]:
         """("text", piece)... then ("done", reason): "stop" if the model finished, "length" if it
         hit `most`, "cut" if the stream ended without saying it was done. think: ("thought", piece) first."""
+        self._is_it_here()
         self._them_first()
         self._read = (float("-inf"), [])   # whatever was read ahead may be gone after this one
         body = self.api.body(messages, stream=True, think=think, most=most, temperature=0.3)
         # (reading 13,000 tokens takes longer than the silence that normally means a busy box; and either way an answer
         # ends: keep-alive comments reset the read timeout, not this one)
-        slow = {"timeout": aiohttp.ClientTimeout(total=LONG_ANSWER_S, sock_connect=3, sock_read=90)} if most > NUM_PREDICT \
+        slow = {"timeout": aiohttp.ClientTimeout(total=LONG_ANSWER_S, sock_connect=3, sock_read=90)} if most >= 2 * NUM_PREDICT \
             else {"timeout": aiohttp.ClientTimeout(total=ANSWER_S, sock_connect=3, sock_read=20)}
         # The rich log keeps this call whole (trace.py): what the model was shown, what it wrote, how it ended.
         written, thought, ended, read = [], [], "stopped", {}
@@ -1342,6 +1403,7 @@ class TiinyBrain:
         """One question for the model on a skill's behalf (skills.Ask.think): not streamed, and not part of the
         conversation. The box keeps one prompt read and this replaces it, so the session has the conversation read
         ahead again afterwards (session._read_ahead_after)."""
+        self._is_it_here()
         self._them_first()
         body = self.api.body([{"role": "system", "content": system}, {"role": "user", "content": question}],
                              stream=False, think=False, most=most, temperature=0.2)
@@ -1367,7 +1429,10 @@ class TiinyBrain:
         (talking.GaveWay), and it is asked another time. for_them: they do wait for this one, and it goes before the others.
         None when what came back isn't of that form."""
         if for_them:
+            self._is_it_here()
             self._them_first()
+        elif self.on_box and swap.out() is not None:
+            raise talking.GaveWay("my brain is lent")   # (and no try of its own: it is asked again, however long that takes)
         elif self._aside is not None and not self._aside.done():
             raise talking.GaveWay("something else is being asked on the side")
         self._aside = mine = asyncio.create_task(self._ask_aside(system, question, schema, most))
@@ -1406,6 +1471,7 @@ class TiinyBrain:
 
         Returns the arguments, or None when the question isn't that calculation or lacks a number.
         """
+        self._is_it_here()
         self._them_first()
         params = next(s["function"]["parameters"] for s in labcalc.SCHEMAS if s["function"]["name"] == tool)
         schema = {
@@ -1478,6 +1544,8 @@ class TiinyBrain:
     def _box_trouble(self, e: BaseException) -> str:
         """What to say when the box didn't answer. The looking into it happens in _box_failed; this is only the
         sentence, and it tells them which trouble it is as far as Puck can yet know."""
+        if self.on_box and (loan := swap.out()) is not None:   # (or it was lent under the very question)
+            return swap.said(loan)   # (no trouble of the box's: nothing to look into, and nothing held against it)
         if self.on_box and "locked" in str(e):
             self.last_failure_at = time.monotonic()
             self.brain_fault = "the Tiiny box is locked"
@@ -1895,6 +1963,57 @@ class TiinyBrain:
         async for kind, payload in self._stream(messages, most=NUM_PREDICT * 2):
             yield kind, payload
 
+    async def _with_its_working(self, messages: list[dict], whats_off=lambda sentence: "") -> AsyncIterator[tuple[str, str]]:
+        """_stream, for a reply that may begin with its working (handback.THINK). If that is all that comes, it is asked for
+        the answer. If the first sentence behind it isn't what the working came to ("twenty-two past three", after 3:37), or
+        the working itself doesn't add up, nothing of it goes out, and it is asked once more, in the words of whats_off.
+        Half a second either way, with all of it read. ("again": what went out so far, the working, is no part of the reply.)"""
+        wrote, passed, judged, more = "", 0, False, ""   # (passed: so much of it has gone out)
+        stream = self._stream(messages, most=NUM_PREDICT + WORKING_TOO)
+        try:
+            async for kind, payload in stream:
+                over = kind == "done"
+                if not judged:
+                    wrote += "" if over else payload
+                    begins = handback.behind_its_working(wrote)
+                    answer = wrote[begins:].strip()
+                    if over and payload == "stop" and begins and not answer:
+                        more = handback.AND_THE_ANSWER
+                        break
+                    if begins and answer:
+                        if passed < begins:   # (the working first, and by itself: the answer is held against it)
+                            yield "text", wrote[passed:begins]
+                            passed = begins
+                        first, _ = pop_speech_chunks(answer, first=False)
+                        if not first and not over:
+                            continue
+                        if handback.read(answer) is None and not _SEARCH.search(answer) and (more := whats_off(first[0] if first else answer)):
+                            break
+                    judged = bool(answer) and handback.aloud(wrote).strip() != ""   # (and not the beginning of a "THINK:")
+                    if wrote[passed:]:
+                        yield "text", wrote[passed:]
+                        passed = len(wrote)
+                elif not over:
+                    yield kind, payload
+                if over:
+                    yield kind, payload
+                    return
+        finally:
+            await stream.aclose()
+        if not more:
+            return
+        anew = more not in (handback.AND_THE_ANSWER, handback.AS_IT_CAME_OUT, handback.THE_TIME)
+        log.info("its working, and %s: asked for that", "no answer behind it" if more == handback.AND_THE_ANSWER else
+                 "a step that doesn't add up" if anew else "not what it came to")
+        yield ("again", "") if anew else ("text", "\n")
+        stream = self._stream([*messages, {"role": "assistant", "content": wrote.strip()}, {"role": "user", "content": more}],
+                              most=NUM_PREDICT + (WORKING_TOO if anew else 0))
+        try:
+            async for piece in stream:
+                yield piece
+        finally:
+            await stream.aclose()
+
     @staticmethod
     async def _lines_of(*lines: str) -> AsyncIterator[str]:
         for line in lines:
@@ -1960,17 +2079,21 @@ class TiinyBrain:
         their files and couldn't."""
         return (FILES_UNREAD if unread else NOT_HERE)[where] + (OR_ONLINE if self.web is not None else "")
 
+    def _words_after(self, convo: Conversation) -> list[dict]:
+        """What stands in front of a request for search words, and the question: all that the box has read already."""
+        window = convo.window(with_found=True)
+        return self._begin(convo) + window[:-1] + self._briefed(convo) + window[-1:]
+
     async def _search_words(self, convo: Conversation, online: bool = True, unasked: bool = False) -> str:
         """What to search for when they said "look that up", from the conversation ('' if the box
         can't say). online: without what Puck knows only from their notes. unasked: they said no such thing."""
-        # (without the opening: "that" could be taken for something in it)
-        messages = self._begin(convo)[:1] + convo.window(with_found=True)
+        messages = self._words_after(convo)
         if earlier := convo.earlier(messages[-1]["content"]):   # "look that up", a while after "that"
             messages.insert(len(messages) - 1, {"role": "user", "content": EARLIER.format(earlier=earlier)})
         # "Can you look up this context specifically for plants?", right after the agarose: it searched for the sucrose
         # of ten minutes before (2026-12-17). So it is told what stands just before.
         before = next((m["content"] for m in reversed(convo.messages[:-1]) if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
-        about = JUST_BEFORE.format(said=before[:300]) if before else ""
+        about = JUST_BEFORE.format(said=before[:300]) if before else NOTHING_BEFORE
         question = messages[-1]["content"]
         ask = ASK_WORDS_UNASKED if unasked else ASK_WORDS if online else ASK_WORDS_HERE
         messages[-1]["content"] += f"\n\n({ask}{about})"
@@ -1984,6 +2107,9 @@ class TiinyBrain:
         except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as e:
             log.warning("couldn't get search words: %s", e)
         words = _SEARCH.sub("", text).strip().split("\n")[0].strip(" \"'`*.[]()“”‘’")
+        if not before and _PRACTISED.search(words) and not _PRACTISED.search(question) and _POINTS_BACK.search(question):
+            log.info("%r is about nothing they said: %r is out of the practice", question[:60], words[:60])
+            return ""
         if not words or len(words.split()) > 12 or _CLAIMS_SEARCH.search(words) or _UNWANTED.search(words) \
                 or words.lower() == "none":
             # Not search words at all but a sentence of its own ("I can't search your notes..."), which
@@ -2273,6 +2399,8 @@ class TiinyBrain:
                 return ""
             if set_to.not_there(sentence, sums.really_worked_out(worked_here, made_of)):
                 return ""
+            if safety.tells_it_wrong(sentence, text_of(question["content"])):
+                return ""
             if beside.has_a_reading(sentence) and beside.says_it_of_the_wrong_thing(
                     sentence, theirs, sums.really_worked_out(worked_here, made_of)):
                 return ""   # as in the first half of the answer (moved_a_number)
@@ -2285,7 +2413,7 @@ class TiinyBrain:
                 if kind == "done":
                     break
                 raw += payload
-                visible = _strip_think(raw)
+                visible = _so_far(raw)
                 buf, consumed = buf + visible[len(consumed):], visible
                 if _SEARCH.search(buf):   # it may not search: what it was asked about is theirs
                     log.info("the model asked to search off their own files: not searching")
@@ -2465,11 +2593,56 @@ class TiinyBrain:
                       [*their_last, earlier, *(f.text for f in known), lab.read(), *shown_to_it(window, question)],
                       worked, their_last[-2] if len(their_last) > 1 else "", allowed)
 
+        # What it worked out in front of the answer, gone over here (working.py): read once there is an answer.
+        in_front: dict[str, working.Working] = {}
+
+        def gone_over() -> working.Working:
+            text = handback.its_working(_strip_think(raw)) if briefed else ""
+            if text not in in_front:
+                in_front[text] = working.read(text, asked)
+            return in_front[text]
+
         def worked_out(sentence: str) -> str:
-            """The sentence with its sums worked out (sums.py), and what they came to and are made of kept beside it."""
+            """The sentence with its sums worked out (sums.py), and what they came to and are made of kept beside it: those,
+            and the numbers in it that its working in front came to."""
             worked_here.clear()
             made_of_here.clear()
-            return sums.work_out_in(sentence, worked_here, made_of_here) if sums.has_sum(sentence) else sentence
+            if sums.has_sum(sentence):
+                sentence = sums.work_out_in(sentence, worked_here, made_of_here)
+            sentence = gone_over().on_time(sentence)
+            if gone_over().steps:
+                theirs = quickparse.numbers_in(asked)
+                made_of_here[:] = [gone_over().spelled_out(made, theirs) for made in made_of_here]
+                for value, made in gone_over().behind(sentence):
+                    if value not in worked_here:
+                        worked_here.append(value)
+                        made_of_here.append(made)
+                        if (of := gone_over().less.get(value)) is not None:
+                            given.one_less_the_other(value, of)
+            return sentence
+
+        def adds_up(so_far: list[str], sentence: str) -> bool:
+            """Whether what is said now can be right: no sum that couldn't be worked out, no conversion that is off beside
+            what was said before it, and nothing behind a working that is off, "Yes, that's exactly right." included."""
+            return sums.FAILED not in sentence and sums.conversion_checks_out(" ".join([*so_far, sentence])) and \
+                not gone_over().off and not gone_over().tells_another_time(sentence)
+
+        def whats_off(sentence: str) -> str:
+            """"" for an answer that says what its own working came to, and nothing else; or in which words it is asked for
+            again. (A strength out of its memory is another matter: that is looked up, or not said, below.)"""
+            if gone_over().off:
+                return handback.WORKED_OUT_AGAIN.format(step=gone_over().off[0], think=handback.THINK)
+            elsewhere = gone_over().begins_elsewhere(datetime.now(), f"{asked}\n{convo.their_words()}")
+            if elsewhere and not gone_over().moved_to_their_time(asked):   # (asked once, and then believed)
+                return handback.BEGINS_ELSEWHERE.format(at=elsewhere[0], theirs=elsewhere[1], think=handback.THINK)
+            if odds := gone_over().at_odds(sentence):
+                return handback.ONE_OF_THEM.format(worked=odds[0], said=odds[1], think=handback.THINK)
+            if gone_over().leaves_out_when(asked, sentence):
+                return handback.THE_TIME
+            sentence = worked_out(sentence)
+            good = adds_up([], sentence) and (not guessed(sentence) or bool(constant or unsourced or given.from_memory))
+            from_a_sum.clear()
+            return "" if good else handback.AS_IT_CAME_OUT
 
         # What the pages, or their notes, set a step to. (A question to think hard about has no such source.)
         source = "" if question.get("own") == "think" else question["found"] if looked_up else \
@@ -2507,9 +2680,9 @@ class TiinyBrain:
             """What they wrote down, where the model says another number of theirs (not one worked out here)."""
             return their_own_number(sentence, text_of(question["content"]), {
                 BENCH_SAYS: lab.read(), REMEMBERED: "\n".join(f.text for f in known)}, allowed or set()) \
-                if their_number and not worked_here else ""
+                if their_number and not worked_here and not gone_over().steps else ""   # (a sum is no number of theirs)
 
-        deep = question.get("own") == "think"
+        deep, not_taken = question.get("own") == "think", ""
         if deep:   # what was said just before, then all of it as one question
             messages = [{"role": "system", "content": THINK_PROMPT}, *({"role": m["role"], "content": m["content"]} for m in convo.messages[:-1][-4:]
                         if isinstance(m["content"], str)), {"role": "user", "content": question["found"]}]
@@ -2518,7 +2691,9 @@ class TiinyBrain:
             # cheaper, when the box reused nothing (firmware 0.1.62); now that it reads ahead, a prompt that begins
             # differently is read from the first token -- 1,068 tokens and 1.2 s in the median (2026-12-18). What
             # this step needs to be told stands in `found` with the pages, where it is read either way.
-            messages = self._begin(convo) + window
+            # (the note of the question's own prompt too, which the box has read: _briefed)
+            at = next((i for i in range(len(window) - 1, -1, -1) if window[i]["content"] == question["content"]), 0)
+            messages = self._begin(convo) + window[:at] + self._briefed(convo) + window[at:]
         elif looked_up:  # the exchange before it, the question, the search, the pages
             messages = [{"role": "system", "content": self.answer_prompt}] + window[-5:]
         else:
@@ -2526,7 +2701,8 @@ class TiinyBrain:
             # search rule (measured: then it answers dates from memory, or searches for everything).
             # What goes with this question only stands right in front of it, never further up: from the
             # first word that differs from what the box has read, it has to read everything again.
-            messages = self._begin(convo)[: 1 if recalling else None] + window
+            so_far = self._said_so_far(convo, earlier) if recalling else ""
+            messages = self._begin(convo)[: 1 if recalling and not so_far else None] + window[:-1] + self._briefed(convo) + window[-1:]
             wearer = getattr(convo, "wearer", "") if _HOW_THEY_ARE.search(question["content"]) else ""
             # Their own notes, entry or list: the web is not an option, so the model is told that in
             # front of the question rather than asked to search and refused afterwards. Refused
@@ -2534,12 +2710,36 @@ class TiinyBrain:
             # that was sitting in this very conversation -- two of four replays of "summarize the last
             # lab entry" said exactly that, which is untrue (2026-12-18).
             own_things = NO_SEARCH_FOR_THEIRS if commands.about_their_own_things(question["content"]) else ""
-            for aside in (wearer, own_things, EARLIER.format(earlier=earlier) if earlier else "",
+            for aside in (wearer, own_things, EARLIER.format(earlier=earlier) if earlier else "", so_far,
                           KNOWN.format(facts="\n".join(f.line() for f in known)) if known else "",
                           UNASKED.format(said=told_them) if (told_them := convo.just_told()) else ""):
                 if aside:
                     messages.insert(len(messages) - 1, {"role": "user", "content": aside})
+            if not_taken := convo.not_taken[1] if convo.briefing and convo.not_taken[0] == question["content"] else "":
+                messages += [{"role": "assistant", "content": f"{handback.MARK} {not_taken}"},
+                             {"role": "user", "content": handback.NOT_TAKEN.format(words=not_taken, mark=handback.MARK)}]
         names_here: list[Named] = []   # read when the first name comes up, and once
+
+        def undone(sentence: str) -> str:
+            """What the model says once nothing came of its words for Puck, but never that it is done."""
+            if not_taken and not spoken and handback.SAYS_DONE.match(sentence):
+                log.warning("the model said %r, and nothing was done", sentence[:80])
+                return handback.NOTHING_DONE
+            return sentence
+
+        def puck_can_see(sentence: str) -> str:
+            """The words that have Puck look for itself, for "I can't see the SimpliAmp from here." (handback.cant_see)."""
+            return "" if question.get("own") else handback.cant_see(sentence, text_of(question["content"]))
+
+        unseen = ""
+
+        def pours_it_wrong(sentence: str) -> bool:
+            """The water into the acid: then Puck's own words are the whole answer (safety.py)."""
+            begun = f"{spoken[-1]} " if spoken and not whole(spoken[-1]) else ""
+            if not safety.tells_it_wrong(begun + sentence, text_of(question["content"])):
+                return False
+            log.warning("the model would pour the water into the acid: %r", sentence[:80])
+            return True
 
         def in_view() -> Named:
             """The names in all it was shown. (Not in the words it chose itself for a search.)"""
@@ -2559,7 +2759,7 @@ class TiinyBrain:
         # result rather than a clumsy sentence.
         theirs_text = "\n".join([earlier, *(m["content"] for m in messages
                                             if m.get("role") == "user" and isinstance(m.get("content"), str)
-                                            and m["content"] != question.get("found"))]
+                                            and m["content"] not in (question.get("found"), convo.briefing))]
                                 + ([question["found"]] if question.get("own") and question.get("found") else []))
 
         moved: set[bool] = set()   # a reading was dropped for being put on the wrong thing
@@ -2673,17 +2873,31 @@ class TiinyBrain:
 
         held = ""  # a strength it shouldn't say unchecked: kept in case the search finds nothing
         raw, consumed, buf, counted, first, ended = "", "", "", [], True, "cut"
+        briefed = bool(convo.briefing) and not deep   # (it may hand the question back, and works things out first)
+        once_more = False   # (its working was off, and it has been asked for another)
+        writing = None
         try:
-            async for kind, payload in self._thought_out(messages) if deep else self._stream(messages):
+            writing = self._thought_out(messages) if deep else self._with_its_working(messages, whats_off) if briefed else self._stream(messages)
+            async for kind, payload in writing:
                 if kind == "done":
                     ended = payload
+                    if briefed and len(visible := handback.aloud(_so_far(raw), whole=True)) > len(consumed):
+                        buf += visible[len(consumed):]
                     break
+                if kind == "again":
+                    raw, consumed, buf, once_more = "", "", "", True
+                    continue
                 if first:
                     log.info("Tiiny first text after %.2fs", time.monotonic() - t0)
                     first = False
                 raw += payload
-                visible = _strip_think(raw)
+                visible = _so_far(raw)
+                if briefed:
+                    if len(visible := handback.aloud(visible)) <= len(consumed):
+                        continue   # (its working: nothing of it is said)
                 buf, consumed = buf + visible[len(consumed):], visible
+                if briefed and (handback.read(buf) is not None or handback.told(buf) is not None):
+                    continue   # (words for Puck itself from here on: never spoken either)
                 if (wanted := _SEARCH.search(buf)):  # search words from here on: never spoken
                     if "\n" in buf[wanted.end():].lstrip():
                         break
@@ -2700,16 +2914,20 @@ class TiinyBrain:
                     sentences, buf = pop_speech_chunks(so_far, first=False, counted=counted)
                 for sentence in sentences:
                     had_a_sum = sums.has_sum(sentence)
-                    sentence = worked_out(sentence)   # the model's sums, worked out here (sums.py)
+                    if once_more:
+                        gone_over().put_right(sentence)
+                    sentence = undone(worked_out(sentence))   # the model's sums, worked out here (sums.py)
                     if had_a_sum and spoken and sums.only_a_number(sentence):
                         continue   # a number on its own, after the answer
                     # Checked against what has been said already: "...is 540 liters." and "That's 47.55 gallons."
                     # arrive as two sentences, and the second is only wrong beside the first.
-                    if sums.FAILED in sentence or not sums.conversion_checks_out(" ".join([*spoken, sentence])):
+                    if not adds_up(spoken, sentence):
                         ended = "bad sum"
                         break
                     if not (sentence := without_source(sentence)):
                         continue
+                    if not spoken and (unseen := puck_can_see(sentence)):
+                        break
                     if not_looked and not spoken and _has_no_record(sentence):
                         if theirs_on_it := await self._theirs_on(convo, question):
                             ended = "no record"
@@ -2721,6 +2939,9 @@ class TiinyBrain:
                     if half_dropped:
                         half_dropped = not whole(sentence)
                         continue
+                    if pours_it_wrong(sentence):
+                        ended = "unsafe"
+                        break
                     if nobody_here(sentence) or claims_itself(sentence) or moved_a_number(sentence):
                         half_dropped = not whole(sentence)
                         continue
@@ -2751,7 +2972,7 @@ class TiinyBrain:
                         break
                     spoken.append(sentence)
                     yield sentence
-                if ended in ("theirs", "guessed", "made up", "capped", "bad sum", "no record"):
+                if unseen or ended in ("theirs", "guessed", "made up", "capped", "bad sum", "no record", "unsafe"):
                     break  # closing the stream makes the bridge stop the NPU
         except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as e:
             log.error("Tiiny request failed: %s", e)
@@ -2761,6 +2982,25 @@ class TiinyBrain:
                 yield self._box_trouble(e)
                 return
             ended = "cut"
+        finally:
+            if writing is not None:
+                await writing.aclose()   # (left half way: the box stops writing now, before anything else is asked of it)
+        if not unseen and ended == "stop" and not spoken:
+            unseen = puck_can_see(buf)
+        if unseen:
+            log.info("the model says it can't see that: Puck looks (%r)", unseen)
+            if convo.messages and convo.messages[-1] is question:
+                convo.messages.pop()
+            yield handback.HandedBack(unseen)
+            return
+        if briefed and ((handed := handback.read(buf)) is not None or (handed := handback.told(buf))):
+            log.info("handed back to Puck: %r%s", str(handed), "" if ended == "stop" else f" ({ended}: not taken)")
+            if ended == "stop" or not spoken:
+                if convo.messages and convo.messages[-1] is question:
+                    convo.messages.pop()   # (Puck answers it, and keeps it with that answer: Session._puck_answers)
+                yield handed if ended == "stop" else handback.HandedBack("")
+                return
+            buf, ended = "", "stop"   # (cut off in the middle of it: what was said in front stands)
         if ended == "stop" and not_looked and not spoken and not _SEARCH.search(buf) and _has_no_record(buf.strip()) and \
                 (theirs_on_it := await self._theirs_on(convo, question)):
             ended = "no record"
@@ -2774,6 +3014,13 @@ class TiinyBrain:
             buf, ended = "", "stop"
         if (wanted := _SEARCH.search(buf)):
             query = buf[wanted.end():].strip().split("\n")[0].strip(" \"'`*.[]()“”‘’")
+            if not looked_up and not spoken and (words := handback.not_for_the_web(
+                    query, asked, keywords(f"{asked}\n{convo.their_words()}")) if briefed else handback.how_one_is(asked, query)):
+                log.info("the model would ask the web for what is Puck's own (%r): %r", query[:60], words)
+                if convo.messages and convo.messages[-1] is question:
+                    convo.messages.pop()
+                yield handback.HandedBack(words)
+                return
             if not looked_up and (commands.about_puck_itself(question["content"]) or commands.searches_for_itself(query)):
                 log.info("a question about Puck itself (%r): answering from what Puck is, not from %r",
                          question["content"][:60], query[:60])
@@ -2817,16 +3064,17 @@ class TiinyBrain:
                        else NOT_FOUND]
         tail = buf.strip()
         worked_out("")
-        if ended == "bad sum":
+        if ended in ("bad sum", "unsafe"):
             tail = ""
-        elif sums.has_sum(tail):
-            tail = worked_out(tail)
-            if sums.FAILED in tail:
+        elif tail:
+            had_a_sum = sums.has_sum(tail)
+            if once_more:
+                gone_over().put_right(tail)
+            tail = undone(worked_out(tail))
+            if not adds_up(spoken, tail):
                 tail, ended = "", "bad sum"
-            elif spoken and sums.only_a_number(tail):
+            elif had_a_sum and spoken and sums.only_a_number(tail):
                 tail = ""
-        if tail and ended != "bad sum" and not sums.conversion_checks_out(" ".join([*spoken, tail])):
-            tail, ended = "", "bad sum"
         if ended == "bad sum":
             # A sum it wrote that can't be worked out, or a conversion of its own that doesn't add up: what was
             # said stands, the rest isn't guessed at. If what was said was only the first clause, they are left
@@ -2843,6 +3091,11 @@ class TiinyBrain:
             declined, tail = True, ""
         if tail and (nobody_here(tail) or claims_itself(tail) or moved_a_number(tail)):
             tail = ""
+        if ended == "unsafe" or tail and pours_it_wrong(tail):
+            for sentence in safety.RIGHT:
+                spoken.append(sentence)
+                yield sentence
+            tail, ended = "", "stop"
         # A reading was dropped because it had been put on the wrong thing, and nothing numeric was
         # said in its place: then the answer is quietly missing the very figures they asked about. Say
         # where they are instead of going silent about them (the user's choice of the two, 2026-12-18).
@@ -2922,10 +3175,13 @@ class TiinyBrain:
                 # so add ..." (an audit, 2026-12-22).
                 spoken.append(LEFT_UNCHECKED if unchecked else CANT_GUESS)
                 yield unchecked or CANT_GUESS
-            elif not (looked_up and spoken):  # what was said came from the pages: leave it at that
+            elif not spoken or not looked_up and (begun or commands.asks_a_number(text_of(question["content"]))):
+                # (What was said came from the pages, or answers it: leave it at that. "Does a liter of ethanol weigh more
+                # than a liter of water?" was "No, ethanol is lighter. I can't work that one out exactly, so I won't
+                # guess.", after a number nobody had asked for: 2026-12-31.)
                 spoken.append(NOT_SURE if looked_up else CANT_GUESS)
                 yield spoken[-1]
-            elif commands.asks_a_number(text_of(question["content"])) and not re.search(
+            elif looked_up and commands.asks_a_number(text_of(question["content"])) and not re.search(
                     r"\d", quickparse.normalize(" ".join(spoken))):
                 # ("How strong should kanamycin be?" was all answered with "It depends on the stage.": a rehearsal with the
                 # real model, 2026-12-22)

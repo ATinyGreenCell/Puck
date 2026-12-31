@@ -361,13 +361,13 @@ _WHICH = r"(?P<which>[^?.!,;]{2,80}?)"
 _END = r"\s*[?.!]*$"
 _A_RECIPE = r"(?:recipe|make-?up|composition|formula|ingredients)"
 # "What's in my wash buffer?", "What's my rooting mix?", "How do I make the rooting mix?", "What did I put in it?"
-_WHAT_IS_IN = re.compile(r"^what(?:'s| is| was| goes)\s+(?:in|into)\s+(?:my|the|that|this|our)?\s*" + _WHICH + _END, re.I)
-_WHAT_IS = re.compile(r"^what(?:'s| is| was)\s+(?:my|the|our)\s+" + _WHICH + _END, re.I)
+_WHAT_IS_IN = re.compile(r"^what(?:'?s| is| was| goes)\s+(?:in|into)\s+(?:my|the|that|this|our)?\s*" + _WHICH + _END, re.I)
+_WHAT_IS = re.compile(r"^what(?:'?s| is| was)\s+(?:my|the|our)\s+" + _WHICH + _END, re.I)
 _HOW_MADE = re.compile(r"^how\s+(?:do|did|should)\s+(?:i|we|you)\s+(?:make|mix|prepare|make\s+up|do)\s+"
                        r"(?:my|the|that|this|our|a|an)?\s*" + _WHICH + _END, re.I)
 _WHAT_PUT_IN = re.compile(r"^what\s+(?:did|do)\s+(?:i|we)\s+(?:put|use)\s+in(?:to)?\s+(?:my|the|that|this|our)?\s*"
                           + _WHICH + _END, re.I)
-_THE_RECIPE = re.compile(r"^(?:(?:what(?:'s| is| was)|read me|tell me|give me|remind me of)\s+)?"
+_THE_RECIPE = re.compile(r"^(?:(?:what(?:'?s| is| was)|read me|tell me|give me|remind me of)\s+)?"
                          r"(?:my|the|our)?\s*" + _A_RECIPE + r"\s+for\s+(?:my|the|that|this|our|a|an)?\s*" + _WHICH + _END, re.I)
 _LAST_TIME = re.compile(r"^(?:what|how)\s+(?:did\s+i\s+make|was)\s+(?:my|the|our)?\s*" + _WHICH +
                         r"\s+(?:last\s+time|before|the\s+last\s+time)" + _END, re.I)

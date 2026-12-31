@@ -57,6 +57,9 @@ _ABOUT = [(re.compile(rf"(?:{about})\b", re.I | re.S), said) for about, said in 
     (r"(?:(?:start|stop|begin|quit|end|keep|switch|turn|talk|speak|answer)\b.*\b)?whisper\w*",
      "I haven't changed how I speak: say whisper mode, or normal voice."),
 )]
+# "For the notebook, the miniprep came out at 312": no order, and asked for all the same.
+_FOR_THE_BOOK = re.compile(r"^\W*(?:(?:and|also|okay|ok|so|now)\b\W*)*(?:for|in|into|to) (?:the|my|our) (?:lab )?"
+                           r"(?:notebook|notes?|(?:log|note)?book|log|records?)\b\s*[,:;-]", re.I)
 _UNITS = frozenset("second seconds minute minutes min mins hour hours".split())
 _WITH_A_TIME = _UNITS | frozenset("a an and half of about another more for make it just um uh please".split())
 
@@ -84,6 +87,8 @@ def instead(asked: str) -> str:
     words = re.findall(r"[a-z]+|\d+", commands.normalize(asked).lower())
     if _UNITS & set(words) and all(w.isdigit() or w in _WITH_A_TIME for w in words):
         return _TIMER   # "Ten minutes.": they have been asked how long
+    if _FOR_THE_BOOK.match(asked):
+        return _ABOUT[0][1]
     if (m := _AN_ORDER.search(asked)) is None or re.search(r"\b(?:if|when) i say\b", asked, re.I):
         return ""
     said = next((said for about, said in _ABOUT if about.match(m["order"])), "")
@@ -96,6 +101,9 @@ def instead(asked: str) -> str:
     return said
 
 
+# "Got it.", and nothing else: said to an order, that is as good as "Done."
+_ONLY_YES = (r"^\W*(?:(?:okay|ok|sure(?: thing)?|yes|yeah|yep|alright|all right|got it|great|perfect|no problem|of course|certainly|"
+             r"absolutely|understood|you got it|consider it done)\b[\s,.!:-]*)+$")
 _LEAD = (r"^\W*(?:(?:okay|ok|sure|yes|yeah|yep|alright|all right|right|got it|great|perfect|no problem|of course|"
          r"certainly|absolutely|understood|and|then)\b[\s,.!:-]*)*")
 # ...and nothing is told of it: "Setting the gel takes an hour.", "Printed parts are brittle." More verbs than any list has
@@ -115,8 +123,9 @@ _THING = (r"\b(?:timers?|alarms?|reminders?|countdown|clock|notes?|notebook|entr
           r"sound|brightness|screen|(?:flash)?lights?|machine)\b")
 _LIKE_SO = "louder|quieter|brighter|dimmer"
 _SAYS_DONE = re.compile("|".join((
+    _ONLY_YES,
     # "Done.", "Deleted.", "It's gone.", "That's been removed.", "All set.", "Consider it done."
-    rf"{_LEAD}(?:(?:it|that|this|they|those)(?:'s|'re| is| are| has| have)? (?:(?:been|all|now|just) )*|"
+    rf"{_LEAD}(?:(?:it|that|this|they|those)(?:'?s|'re| is| are| has| have)? (?:(?:been|all|now|just) )*|"
     r"(?:you'?re |you are |it'?s |that'?s )?all |consider (?:it|that) )?"
     rf"(?:{_DID}|{_DOING}|{_LIKE_SO}|done|gone|on|off)(?: (?:now|for you|too|as well|again|up|down|off))*\W*$",
     # "Print paused.", "Timer set for ten minutes.", "Will do."
@@ -126,20 +135,20 @@ _SAYS_DONE = re.compile("|".join((
     rf"{_LEAD}(?:now |just )?(?!set\b(?! (?:for|to))|(?:put|reset|run)\b)(?:{_DID})\b{_AND_NO_MORE}",
     rf"{_LEAD}(?:i'?m |i am )?(?:(?:now|just) )*(?:{_DOING})\b{_AND_NO_MORE}",
     # "I'll set one.", "I've paused it.", "Let me delete that.", "I've got a timer going."
-    r"\b(?:i(?:'ve|'ll|'m)?|let me)(?: (?:have|will|am|just|now|also|going to|go(?:ne)? ahead and))* "
+    r"\b(?:i(?:'?ve|'ll|'m)?|let me)(?: (?:have|will|am|just|now|also|going to|go(?:ne)? ahead and))* "
     rf"(?:(?:{_DO}|{_DID}|{_DOING}|wrote|took|began|forgot(?! to))\b(?! (?:with|from|by)\b)|take care of|"
     r"(?:got|get|have) (?:it|that|an?|the|your)\b.{0,40}\b(?:going|running|started|set)\b)",
     # "Your ten minute timer has started.", "The Prusa is paused.", "Everything you said has been deleted."
-    rf"{_THING}(?:'s|[^.?!,;]{{0,30}}? (?:is|are|has|have|will be))(?: (?:now|just|been|being|all))* "
+    rf"{_THING}(?:'?s|[^.?!,;]{{0,30}}? (?:is|are|has|have|will be))(?: (?:now|just|been|being|all))* "
     rf"(?:{_DID}|{_DOING}|{_LIKE_SO}|counting|going(?! to)|gone|on|off|up(?! to)|down)\b",
     r"\b(?:everything|conversation|recordings?|what (?:you|i)|the last)\b[^.?!,;]{0,30}? (?:is|are|has|have)"
     rf"(?: (?:now|just|been|all))* (?:{_DID}|gone)\b",
     # "Milk is on your list."
-    r"(?:'s|\bis|\bare|\bhas|\bhave)(?: (?:now|just|been|also))* "
+    r"(?:'?s|\bis|\bare|\bhas|\bhave)(?: (?:now|just|been|also))* "
     r"(?:added|crossed|ticked|(?:back )?o(?:n|ff) (?:your|the) (?:[\w-]+ )?list)\b",
     # "Ten minutes, starting now.", "It'll ring in ten minutes."
     r"\bstart(?:s|ing|ed)? (?:right )?now\b|\bcounting(?: down)?\W*$|\bon the clock\b|"
-    r"\bclock'?s? (?:is )?(?:running|ticking)\b|\b(?:it|timer|alarm)(?:'ll| will) (?:ring|go off|beep|buzz)\b",
+    r"\bclock'?s? (?:is )?(?:running|ticking)\b|\b(?:it|timer|alarm)(?:'?ll| will) (?:ring|go off|beep|buzz)\b",
 )), re.I)
 # "Say note that, and I'll save it." is true, and so is "I haven't deleted anything."
 _NOT_DONE = re.compile(r"\?\W*$|\b(?:say|says|saying|not|never|nothing|none|cannot|unable|if|unless)\b|n't\b", re.I)

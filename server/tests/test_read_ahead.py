@@ -63,13 +63,34 @@ class WhatWasReadIsHowThePromptBegins(Reads):
         self.goes_on_from(read, prompt)
         self.assertEqual(len(prompt), len(read) + 2, "nothing else in front of it")
 
-    async def test_a_question_about_the_conversation_goes_without_the_opening(self):
-        """It said they had asked about EDTA and the capital of Japan."""
+    async def test_a_question_about_the_conversation_is_told_what_was_said_in_it(self):
+        """It said they had asked about EDTA and the capital of Japan. Without those in front the box read it all again, 3 s:
+        now they stay, and what they did say stands in a list (bench/20261231-reasoning/recall.py)."""
+        read = await self.read_ahead()
+        prompt = await self.turn("What did I ask you before?")
+        self.goes_on_from(read, prompt)
+        self.assertIn(tiiny_brain.NOTHING_SO_FAR, prompt[-2]["content"])
         await self.turn("How do tomatoes root?")
-        for question in ("What did I ask you before?", "Can you recap our conversation?", "What was the first thing I asked you?"):
+        for question in ("Can you recap our conversation?", "What was the first thing I asked you?"):
+            read = await self.read_ahead()
             prompt = await self.turn(question)
-            self.assertEqual(prompt[1]["content"], "How do tomatoes root?")
-            self.assertNotIn("EDTA", json.dumps(prompt[1:]))
+            self.goes_on_from(read, prompt)
+            self.assertIn('1. "What did I ask you before?"\n2. "How do tomatoes root?"\n', prompt[-2]["content"])
+            self.assertNotIn("EDTA", prompt[-2]["content"])
+            self.assertEqual(prompt[-1]["content"], question)
+        self.assertNotIn("practice", " ".join(m["content"] for m in self.convo.messages))
+
+    async def test_and_of_what_came_before_that(self):
+        for i in range(10):
+            await self.turn(f"Question {i} about the gel?")
+        listed = (await self.turn("What did I ask you first?"))[-2:]
+        self.assertIn("since that reminder", listed[0]["content"])
+        self.assertNotIn("Question 0 ", listed[0]["content"])
+        self.assertIn("They said: Question 0 about the gel?", "".join(m["content"] for m in self.sent() if "Earlier in this" in m["content"]))
+        convo = brain.Conversation()
+        convo.messages = [{"role": "user", "content": "I put " + "a drop of water and " * 30 + "salt in it."}, {"role": "assistant", "content": "Noted."},
+                          {"role": "user", "content": "What did I say?"}]
+        self.assertRegex(self.brain._said_so_far(convo), r'1\. "I put a drop of .{150,190} \.\.\."\nNothing else')
 
     async def test_every_question_of_a_long_conversation(self):
         """Past the six exchanges that go along word for word, the oldest goes with every question."""
@@ -119,10 +140,25 @@ class WhatWasReadIsHowThePromptBegins(Reads):
         self.goes_on_from(read, await self.turn("What is a T-DNA border?"))
 
     async def test_what_that_is_never_comes_from_the_opening(self):
-        self.convo.messages.append({"role": "user", "content": "Look that up."})
-        self.bridge.lines = [chunk("SEARCH: gel smiling"), chunk("", True, "stop")]
-        await self.brain._search_words(self.convo)
-        self.assertEqual(len(self.sent()), 2)
+        """With nothing said before it, "why does that work" was about the EDTA of the practice."""
+        async def words(said, *before, wrote="SEARCH: why EDTA inhibits nuclease activity"):
+            convo = brain.Conversation()
+            convo.messages = [*({"role": r, "content": c} for r, c in before), {"role": "user", "content": said}]
+            self.bridge.lines = [chunk(wrote), chunk("", True, "stop")]
+            return await self.brain._search_words(convo, unasked=True)
+        self.assertEqual(await words("Why does that work?"), "")
+        self.assertIn(tiiny_brain.NOTHING_BEFORE, self.sent()[-1]["content"])
+        self.assertTrue(await words("Why do we add EDTA to a miniprep buffer?"))
+        self.assertTrue(await words("Why does that work?", ("user", "TE keeps DNA for years."), ("assistant", "It does.")))
+        self.assertIn("TE keeps DNA for years.", self.sent()[-1]["content"])
+
+    async def test_words_for_a_search_are_asked_for_behind_what_was_read(self):
+        """"Why does agarose melt?" took two seconds to "Searching online.": the box read all of it again."""
+        await self.turn("How do tomatoes root?")
+        read = await self.read_ahead()
+        self.bridge.lines = [chunk("SEARCH: why agarose melts"), chunk("", True, "stop")]
+        self.assertEqual(await self.brain._search_words(self.convo.asked({"role": "user", "content": "Why does agarose melt?"}), unasked=True), "why agarose melts")
+        self.goes_on_from(read, self.sent())
 
     async def test_how_they_are_goes_along_only_where_it_matters(self):
         self.convo.wearer = "From their watch: heart rate 91."

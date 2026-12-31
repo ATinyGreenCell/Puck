@@ -59,6 +59,32 @@ class Ligation(unittest.TestCase):
                          {"vector_ng": 50.0, "vector_bp": 5000.0, "insert_bp": 1200.0, "ratio": 3.0})
 
 
+class HowManyAndWhatEachIs(unittest.TestCase):
+    """"Three six-well plates" are a 3 and a 6. Read as one number they were none, and a right sum of them counted as made
+    of nothing they had said (2026-12-31)."""
+
+    def test_each_is_a_number_of_its_own(self):
+        for text, numbers in (("three six-well plates", {3, 6}), ("2 ml in every well of three six-well plates", {2, 3, 6}),
+                              ("two ninety-six well plates", {2, 96}), ("four ten-minute spins", {4, 10}), ("two one-liter bottles", {2, 1})):
+            self.assertEqual(quickparse.numbers_in(text), numbers, text)
+
+    def test_half_a_percent(self):
+        """"Bleach is 5% and I need 200 mls of half a percent" was no dilution, and the model said 1 milliliter."""
+        for text, percent in (("half a percent", 0.5), ("half percent", 0.5), ("half of one percent", 0.5), ("a quarter of a percent", 0.25),
+                              ("a tenth of a percent", 0.1), ("three and a half percent", 3.5), ("two and a half percent", 2.5), ("half of 5% bleach", 5.0)):
+            self.assertEqual({v for v, _ in quickparse.lab_quantities(text)}, {percent}, text)
+        self.assertEqual(quickparse.parse_dilution("bleach is 5% and i need 200 mls of half a percent for surface sterilising. how much bleach"),
+                         {"stock": 5.0, "stock_unit": "%", "final": 0.5, "final_unit": "%", "volume": 200.0, "volume_unit": "mL"})
+
+    def test_what_is_one_number_stays_one(self):
+        for text, number in (("twenty four tubes", 24), ("a ninety-six well plate", 96), ("thirty five minutes", 35), ("two hundred gram bags", 200)):
+            self.assertIn(number, quickparse.numbers_in(text), text)
+
+    def test_the_count_is_no_amount(self):
+        self.assertIn(3, quickparse.bare_numbers("three six-well plates"))
+        self.assertIn(6, quickparse.bare_numbers("6 flasks of 300 milliliters"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

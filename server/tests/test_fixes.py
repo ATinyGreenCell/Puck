@@ -733,6 +733,21 @@ class Mentioned(Folder, quick.Case):
         self.assertFalse(s._mentioned)
         self.assertFalse(fixes.waiting()[0].told)
 
+    async def test_a_simulated_watch_is_told_no_news(self):
+        """Each is told once, and nobody is there to hear it (voice.py asks the Puck that is running, 2026-12-31)."""
+        from test_session import FakeCtx, FakeWS
+        from puck_server.session import Session
+        self.drafted()
+        for device, told in (("sim:00:00:00:01:02", False), (WATCH, True)):
+            s = Session(FakeWS(), FakeCtx(), device, own_key=True)
+            s._last_words = -100.0
+            with mock.patch("puck_server.session.MENTION_AFTER_S", 0):
+                await s._mention_waiting()
+            self.assertEqual(s.task is not None, told, device)
+            if s.task is not None:
+                s.task.cancel()
+            await s.close()
+
 
 @unittest.skipUnless((REPO / "tools").is_dir(), "tools/ isn't here (Puck's box has the server alone)")
 class Pulled(unittest.TestCase):

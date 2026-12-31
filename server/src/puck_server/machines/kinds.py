@@ -18,7 +18,7 @@ from functools import lru_cache
 
 log = logging.getLogger(__name__)
 
-DRIVERS = ("instruments", "nanodrop", "simpliamp", "computers")   # the modules here that drive machines
+DRIVERS = ("instruments", "nanodrop", "simpliamp", "puckos", "computers")   # the modules here that drive machines
 
 # "The second sample" (the group (?P<nth>...) in a form: machines._sample).
 NTH = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth")
@@ -35,10 +35,12 @@ class Kind:
     adapter: object                       # drives it: status(m, secret), and act(m, secret, action) where it can act
     #                                       (and act(..., sample="sample 2") where a form of its own has a `called`)
     names: tuple[str, ...] = ()           # it answers to these too, as the only one of its kind ("the spectrophotometer")
+    parts: tuple[str, ...] = ()           # what of it can be warm: "how hot is the lid?" is about the one machine that has one
+    what: str = ""                        # what it is in plain words, for the model, which hears of "the pcr" (handback.py)
     # What Puck says it can do with one (machines.can_say), after "I can"; and what it says it never does
     reads: str = "check how it is"
     acts: str = ""
-    starts: str = ""                      # (a printer's prints: prints.py)
+    starts: str = ""                      # (a printer's prints: prints.py. The protocols kept on an instrument: runs.py)
     never: str = ""
     # Its acts out loud. forms(name): (pattern, act) pairs, the name in the pattern as it is heard, lower case. bare: the
     # same without any name, for when it is the only one of its kind. A group (?P<called>...) in one is the number or the

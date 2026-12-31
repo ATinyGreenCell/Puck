@@ -124,6 +124,30 @@ class Freezing(Bench):
         self.assertFalse(self.f.can_resume())
         self.no_stop(robot, prusa, resin)
 
+    async def test_a_cycler_is_off_the_red_button_and_a_freeze_never_holds_it(self):
+        """A thermal cycler stays off the emergency stop by choice -- a wifi hiccup mustn't abort a long run. A
+        freeze-all holds the printer but never the cycler, so "Stop Seymour" or its tab still stops it."""
+        prusa = await self.prusa()
+        self.enrol(id="seymour", called="Seymour", kind="puckos", address="192.0.2.51",
+                   scopes=("read", "act", "start"), aliases=())
+        self.assertTrue(self.f.freeze("the watch"))   # everything
+        self.assertTrue(await self.f.settled(2))
+        self.assertTrue(self.f.on and machines.frozen("prusa"), "the printer is held")
+        self.assertFalse(machines.frozen("seymour"), "the cycler is not: it is off the red button")
+        self.assertNotIn("seymour", self.f.items, "a freeze never even reaches for the cycler")
+        self.no_stop(prusa)
+
+    async def test_running_counts_a_cycler_though_it_has_no_freeze_driver(self):
+        """A cycler is off the red button (no halts driver), but a bare "Stop." must still know its run is on, so
+        freeze.running counts it from what the alert watcher last saw it doing (no second line to the instrument)."""
+        self.enrol(id="seymour", called="Seymour", kind="puckos", address="192.0.2.51",
+                   scopes=("read", "act", "start"), aliases=())
+        self.assertEqual(await freeze.running(), [], "nothing seen running yet")
+        alerts.WATCHER.seen["seymour"] = alerts._Seen("printing", "colony-PCR-3")
+        self.assertEqual(await freeze.running(), ["Seymour"])
+        alerts.WATCHER.seen["seymour"] = alerts._Seen("idle")
+        self.assertEqual(await freeze.running(), [], "a finished run isn't still running")
+
     async def test_what_stood_already_is_left_standing_by_a_resume(self):
         robot, prusa, resin = await self.all_three()
         robot.goes("paused")

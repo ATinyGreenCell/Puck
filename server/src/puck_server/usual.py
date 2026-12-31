@@ -283,21 +283,21 @@ def _the_hour(at: time) -> str:
 
 # ---- what they say about it -------------------------------------------------------------------
 
-_LEARNED = (r"(?:what (?:have|did|do) you (?:learn(?:ed|t)?|pick(?:ed)? up)|what(?:'ve| have) you (?:learned|learnt|picked up)|"
+_LEARNED = (r"(?:what (?:have|did|do) you (?:learn(?:ed|t)?|pick(?:ed)? up)|what(?:'?ve| have) you (?:learned|learnt|picked up)|"
             r"(?:have you|did you) (?:learn(?:ed|t)?|pick(?:ed)? up) anything)(?: (?:so far|yet))?"
             r"(?: (?:from|by|about) (?:me|us|my (?:answers|corrections|entries|lab entries|feedback)|(?:how|the way) (?:i|we) (?:work|do things)))?(?: (?:so far|yet))?")
 _AMOUNTS = r"(?:amounts?|strengths?|concentrations?|recipes?|numbers?|values?)"
 _LIST = re.compile(rf"{_LEARNED}|what (?:do|did) (?:i|we) usually (?:use|do|make|weigh)|"
-                   rf"(?:what(?:'s| is| are)|read(?: me)?|tell me|list|show me) (?:my|our) usual(?: {_AMOUNTS})?")
+                   rf"(?:what(?:'?s| is| are)|read(?: me)?|tell me|list|show me) (?:my|our) usual(?: {_AMOUNTS})?")
 _OF_ONE = re.compile(
-    rf"(?:what(?:'s| is)|read(?: me)?|tell me) (?:my|our) usual {_AMOUNTS} (?:for|of) (?P<a>.+)|"
+    rf"(?:what(?:'?s| is)|read(?: me)?|tell me) (?:my|our) usual {_AMOUNTS} (?:for|of) (?P<a>.+)|"
     rf"(?:what|which) {_AMOUNTS} (?:of|for) (?P<b>.+?) do (?:i|we) (?:usually|normally) (?:use|make|take|weigh)|"
     r"how much (?P<c>.+?) do (?:i|we) (?:usually|normally) (?:use|make|take|weigh)|"
     r"how strong do (?:i|we) (?:usually|normally) (?:use|make) (?P<d>.+)|"
-    r"what(?:'s| is) (?:my|our) usual (?P<e>.+)")
+    r"what(?:'?s| is) (?:my|our) usual (?P<e>.+)")
 _NOT_USUAL = re.compile(
     rf"(?:forget|delete|remove|erase|drop) (?:my|our) usual(?: {_AMOUNTS} (?:for|of))? (?P<a>.+)|"
-    r"(?:forget|delete|remove|erase) what you(?:'ve| have)? learn(?:ed|t) about (?P<b>.+)|"
+    r"(?:forget|delete|remove|erase) what you(?:'?ve| have)? learn(?:ed|t) about (?P<b>.+)|"
     r"(?P<c>.+) (?:isn't|is not|aren't|are not) (?:my|our) usual(?: .+)?")
 _ENTRIES = r"(?:(?:my|our|the|any|these|those) )*(?:lab |notebook )?(?:entries|entry|notes?)"
 _NOT = r"(?:stop|quit|no more|don't|do not|please don't|never|you don't have to|you do not have to|you can stop)"

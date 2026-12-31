@@ -42,7 +42,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import beside, lab, meaning, notebook, record, which
-from . import privlog
+from . import privlog, swap
 from .config import DATA_DIR, Settings
 from .lookup import keywords
 from .quickparse import lab_quantities, normalize, numbers_in, trimmed
@@ -725,6 +725,7 @@ def box(settings: Settings, system: str, user: str, schema: dict, most: int = 12
     Ollama's or OpenAI's way (PUCK_MODEL_API, modelapi.py). The nightly memory and the big read ask through here; on an
     OpenAI-style server they had asked Ollama's /api/chat, every night, and learned nothing (an audit, 2026-12-20)."""
     from . import modelapi
+    swap.refuse()   # (waited for long enough, and still lent: another night)
     api = modelapi.API.of(getattr(settings, "model_api", "ollama"), settings.tiiny_url, settings.tiiny_model)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     if api.kind == "ollama":   # what the Tiiny box has always been sent, byte for byte

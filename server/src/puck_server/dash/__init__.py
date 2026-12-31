@@ -32,7 +32,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, todo, usual, watchapp, wishes
+from .. import bugs, changelog, config, cultures, fixes, health, machines, memory, notebook, privlog, recipes, reminders, routines, skills, swap, todo, usual, watchapp, wishes
 from .. import forget as forget_mod
 from .. import red_button
 from ..brain import text_of
@@ -403,7 +403,8 @@ def _brain(ctx) -> dict:
     return {"model": getattr(brain, "model", None) or getattr(settings, "tiiny_model", ""),
             "kind": getattr(settings, "brain", ""), "place": place, "ok": checks.get("brain"),
             "trouble": checks.get("brain_why") or "", "worked_s_ago": _ago(getattr(brain, "last_worked_at", None)),
-            "failed_s_ago": _ago(getattr(brain, "last_failure_at", None)), "crowded_out_by": squatter}
+            "failed_s_ago": _ago(getattr(brain, "last_failure_at", None)), "crowded_out_by": squatter,
+            "lent": checks.get("brain_lent") or ""}
 
 
 def _speech(ctx) -> dict:
@@ -1500,5 +1501,6 @@ async def bench(request, who):
     return {"runs": await asyncio.to_thread(make)}
 
 
-# Instrument readings (readings.py) and the rest: their routes join the ones above when they are imported, here, at the end.
-from . import exchanges, panels, readings, voice  # noqa: E402,F401
+# Instrument readings (readings.py), the Chat tab (chat.py) and the rest: their routes join the ones above when they
+# are imported, here, at the end.
+from . import chat, exchanges, panels, readings, voice  # noqa: E402,F401

@@ -254,7 +254,7 @@ _REMIND = re.compile(
     r"(?P<tell>(?:ping|alert|notify|nudge|tell|warn|buzz) me))\b(?P<rest>.*)$", re.I | re.S)
 _FIRST_THE_TIME = re.compile(r"[\s,]*(?:please |can you |could you |will you )*(?P<me>(?:remind|ping|alert|notify|nudge|tell) me\b.*)$", re.I | re.S)
 _HOW = re.compile(r"[\s,]*(?:please[\s,]+)?(?P<how>to|that|about|of|for)\b[\s,:]*", re.I)
-_I_NEED = re.compile(r"(?:(?:that )?(?:i|we)(?:'ve|\s+have)?\s+(?:(?:still|also|really)\s+)?(?:need|have|want|got|ought)\s+to|"
+_I_NEED = re.compile(r"(?:(?:that )?(?:i|we)(?:'?ve|\s+have)?\s+(?:(?:still|also|really)\s+)?(?:need|have|want|got|ought)\s+to|"
                      r"(?:that )?(?:i|we) (?:must|should))\s+(?=\w)", re.I)
 _POLITE_END = re.compile(r"(?:[\s,.!]+(?:please|puck|thanks|thank you|okay|ok|for me|again|instead|would you|will you))+[\s.!?]*$", re.I)
 # What is only pointed at: "remind me of that tomorrow"
@@ -276,7 +276,7 @@ def parse(text: str):
     also for a length of up to a day, and for one without any time, which are a timer's to set and to ask about
     (commands.py; what it is for: task)."""
     if len(text) > 2000 or "remind" not in (low := text.lower()) and not re.search(
-            r"\b(?:forget|remember|nudge|ping me|alert me|notify me|tell me|warn me|buzz me)\b", low):
+            r"\b(?:forget|remember|nudge|ping me|alert me|notify me|tell me|warn me|buzz me|to (?:nag|poke|prod|bug|pester) me)\b", low):
         return None
     return _parse_list(text) or _parse_cancel(text) or _parse_move(text) or _parse_set(text)
 
@@ -457,6 +457,13 @@ _OF_THE_LIST = frozenset("""what what's which are is there's there the my i i've
     got written down""".split())
 _WHAT_OF = re.compile(rf"{_LEAD}what (?:(?:are|were) you (?:going to|gonna|supposed to)|will you|did i (?:ask|tell) you to|do you have to) "
                       r"remind me (?:of|about|to do)\b[\s?.!]*(?:(?:today|tomorrow|this week|next)[\s?.!]*)?$", re.I)
+# "Did I already ask you to nag me about anything later?": the model said "No, nothing's set.", which it can't see (2026-12-31).
+_NAGS = r"(?:remind|nag|nudge|ping|poke|prod|alert|warn|bug|pester)"
+_IS_THERE_ONE = re.compile(
+    rf"{_LEAD}(?:(?:did|have|had) i (?:already |ever |even )?(?:asked|ask|told|tell|set|got|get) (?:you|puck) (?:up )?to {_NAGS} me|"
+    rf"(?:is there |have you got |do you have )?anything (?:(?:that )?you(?:['\u2019]?re| are) (?:supposed|meant|going|due) to|you (?:have|need|want) to|to) {_NAGS} me|"
+    rf"(?:are|were) you (?:still )?(?:supposed|meant|going|due) to {_NAGS} me)\b(?:[\s,]+(?:of|about|to|that|for|on|later|today|tonight|tomorrow)\b.*)?[\s?.!]*$",
+    re.I | re.S)
 _ENDS_IT = r"(?:cancel|delete|remove|clear|drop|scrap|kill|dismiss|get rid of|call off|take off|turn off|undo|forget(?: about)?)"
 _CANCEL = re.compile(rf"{_LEAD}(?:{_ENDS_IT}|never ?mind)[\s,]+(?P<what>.*\breminders?\b.*?)[\s.!?]*$", re.I | re.S)
 _DONT = re.compile(rf"{_LEAD}(?:(?:you )?(?:don'?t|do not|needn'?t)(?: need to| have to)?|stop|no need to) remind(?:ing)? me"
@@ -477,7 +484,7 @@ _WHAT_WAS_IT = re.compile(rf"{_LEAD}(?:what (?:was|were|is) (?:that|the|my|this)
 def _parse_list(text: str):
     if _WHAT_WAS_IT.match(text):
         return _command("reminder_list", label="told")
-    if _WHAT_OF.match(text):
+    if _WHAT_OF.match(text) or _IS_THERE_ONE.match(text):
         return _command("reminder_list")
     said = [w.replace("\u2019", "'") for w in re.findall(r"[\w'\u2019]+", text.lower())]
     if not ("reminders" in said or "reminder" in said) or len(said) > 16:

@@ -7,6 +7,9 @@ It is one Python module and a pretend machine to test it against. Everything els
 every machine. `server/src/puck_server/machines/skeleton.py` is a complete driver to copy, for a heating block that
 doesn't exist, and its tests hold what this page promises.
 
+**An instrument that runs [PuckOS](puckos/README.md) needs none of this**: it says itself what it is and what can be asked of
+it, and one driver does for all of them.
+
 **What the one who owns the machine brings:** its make and model, a photo of its back, its manual if there is one, and
 what they would like to say to it. The rest is steps 1 to 8.
 
@@ -185,6 +188,8 @@ What a tab never has, whatever the machine: starting a print or a robot's run. T
 
 - `names` are what it answers to besides its own: "the thermocycler", "the PCR machine". Say each to the recognizer once
   and look at what it makes of it (`tools/puck-log`): that spelling belongs there as well.
+- `what` says in a few plain words what it is ("a PCR machine, a thermal cycler"). The model is told of it so, and a
+  question in words nobody thought of ("is the pcr about done?") still finds it (`handback.py`).
 - `forms` are for the few things worth saying with gloves on. What needs three numbers belongs on the tab.
 - What they call what is put in it can be said along: a form with a group `(?P<called>...)`, and the driver's `act` is given
   it as `sample="sample 2"` (the NanoDrop's "measure sample two"). A group `(?P<nth>...)` does the same for "the second
@@ -247,15 +252,15 @@ With somebody beside it, in this order, and no further when one of them isn't as
 - **Serial.** RS-232, and USB sockets with an FTDI, CH340, PL2303 or CDC chip behind them: most small instruments. The
   stick can't set a baud rate yet, which takes USB control transfers that neither `usb.py` nor the stick passes on.
   `stick/MACHINES.md` has what it takes. It is to be done with the first such machine on the bench, not before.
-- **Asked twice, out loud.** "Is the bed clear?" and the yes that has to follow are for a printer's prints alone. An act
-  that can't be taken back is on the tab only, until that question is every machine's.
-- **"It is done."** Puck tells you on your wrist when a print ends or stops. That is `alerts.py`, for printers alone. A
-  machine that runs for hours by itself, as a cycler does, should get the same: its `status()` already has the words for
-  it (`Reading.state`, `job`, `percent`); the alerts' sentences and their list of kinds are what has to be widened.
+- **Asked twice, out loud.** An act that can't be taken back is asked about first if its driver has `asks()`, as `puckos.py`
+  has: it gives the question, and the act that a yes is for. In a driver without one such an act is on the tab only.
+- **"It is done."** Puck tells you on your wrist when a print or a cycler's run ends or stops (`alerts.py`). Another machine
+  that runs for hours by itself gets the same once its kind is in `machines.WATCHED`: its `status()` has the words for it
+  (`Reading.state`, `job`, `percent`).
 - **Guarding, in the stick.** The stick itself looks after one thing, a NanoDrop's lamp. The next machine with something
   as delicate needs the same written as a profile (`stick/MACHINES.md`).
-- **Encrypted connections.** `wire.py` passes bytes as they are. For a machine that speaks TLS only, that is to be put
-  between the two on Puck's side, where the old versions such machines need can be allowed for that one alone.
+- **Encrypted connections** are there since 1.42.0: `wire.connect(..., tls=True)`, for that one machine, with the old versions
+  such machines need. A stick can't send a last word on one (`last`), so it isn't for a machine that has to be made safe.
 
 ## The SimpliAmp's sheet
 

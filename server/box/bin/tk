@@ -1,0 +1,6 @@
+#!/bin/sh
+# The Tiiny box from its own command line, with the settings Puck's bridge has: tk models, tk chat "...", tk unlock.
+# (A big model is better loaded with `swap`: Puck knows of it then, and doesn't put its own back in the middle.)
+PYTHONPATH=/data/puck TIINYKIT_CONFIG=/data/puck/tiinykit.json TIINYKIT_ROUTE_FILE=/data/puck/tk-route.json TIINYKIT_OUTPUT_DIR=/data/puck/tk-out
+export PYTHONPATH TIINYKIT_CONFIG TIINYKIT_ROUTE_FILE TIINYKIT_OUTPUT_DIR
+exec /data/puck/server/.venv/bin/python -P -m tiinykit "$@"

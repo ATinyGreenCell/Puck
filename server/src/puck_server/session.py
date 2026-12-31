@@ -46,8 +46,9 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, freezing, updating, usual, whisper
+from . import bugs, entries, followup, freezing, swap, updating, usual, whisper
 from . import brain as brain_mod
+from . import handback
 from . import forget as forget_mod
 from . import privlog
 from . import personality as personality_mod
@@ -92,7 +93,7 @@ ONE_SHOT = {"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_
             "reminder_set", "reminder_cancel", "reminder_move", "reminder_none", "entry_fix", "entry_right", "entry_later",
             "entry_back", "entry_checks", "usual_forget", "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_none",
             "bug_should", "bug_gone", "machine_status", "machine_all",
-            "machine_act", "machine_can", "machine_resume_go", "machine_kill_go", "stand_down", "stand_up",
+            "machine_act", "machine_can", "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "brain_back", "brain_ask",
             "flashlight", "location", "body"}
 LOCATE_FIRST_S = 0.4    # for where the puck is (kept for hours, so known at once), before the brain reads ahead
 TOOL_WAIT_S = 3.0       # for the puck to answer a tool call (timers): it replies in milliseconds
@@ -188,11 +189,11 @@ COMMAND_SETTLE_S = 0.6
 # Questions back wait too: "Set a timer... for five minutes" was asked "For how long?" over its own answer. And "Let me
 # think..." before the answer to that: Puck's question is still open, and "Take your time." was said over "Ten minutes."
 ASKS_BACK = {"timer_ask", "timer_multi", "todo_ask", "reminder_ask", "reminder_once", "entry_ask", "bug_ask", "protocol_ask", "machine_print",
-             "hold_on"}
+             "machine_run", "hold_on"}
 SIDE_EFFECTS = {*ASKS_BACK, "timer_set", "timer_cancel", "timer_change", "stop", "note", "note_start", "note_end", "note_go_on", "note_add_to",
-                "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_should", "bug_gone", "machine_act", "machine_print_go",
+                "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_should", "bug_gone", "machine_act", *commands.A_START,
                 "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
-                "update_now", "update_later", "remember", "unremember", *commands.POINTS,
+                "update_now", "update_later", "brain_back", "remember", "unremember", *commands.POINTS,
                 "training_start", "record_noise", "todo_add", "todo_done", "todo_remove",
                 "reminder_set", "reminder_cancel", "reminder_move", "reminder_again", "entry_fix", "entry_right", "entry_later",
                 "entry_back", "entry_checks", "usual_forget", "volume", "whisper_on", "whisper_off", "whisper_back", "whisper_louder", "mic_gain", "mic_calibrate", "forget", "forget_last", "screen_brightness", "screen_mode",
@@ -286,11 +287,17 @@ FIX_ONLY_YOURS = "That's for your own watch or puck: I don't take it from here."
 # Starting a print heats a nozzle and a bed and moves the printer: asked for on your own watch or puck only (its own
 # key), not by a Shortcut or anything else holding the shared token -- nor on a guess (meant.py never offers it).
 PRINT_ONLY_YOURS = "Starting a print is for your own watch or puck: I don't take it from here."
+RUN_ONLY_YOURS = "Starting a run is for your own watch or puck: I don't take it from here."   # (machines/runs.py)
 # A printer alert's conversation over the watch's lock screen ("locked" in its listen start): whoever holds the watch
 # then may ask about the printers and pause one, and nothing else -- not the notebook, the memory, starting a print,
 # "say that again" (an answer from before), or the model (the second review of the watch, 2026-12-21). ("Stop" ends a
 # conversation, and stops a print whose file is still going up: so "cancel the print" may as well.)
 LOCKED_SAY = "Unlock your watch for that."
+# What they put on record in their own words: no word of it goes into a web search (remember_command)
+PUT_ON_RECORD = frozenset({"note", "note_add_to", "todo_add", "remember", "routine_teach", "wish_add", "wish_answer", "bug_add",
+                           "bug_should", "reminder_set", "reminder_once", *commands.POINTS})
+# An act of a machine that the model understood they want, and that is done only when they ask for it themselves (handback.py)
+ONLY_OUTRIGHT = "I only do that when you ask for it outright. Say: {words}."
 LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "machine_freeze", "machine_kill", "stop"})
 # Of the ways to end a conversation, those that stop a print on its way to a printer too: not "bye", nor "stop talking"
 STOPS_A_START = re.compile(r"\b(?:stop|cancel)\b(?! (?:listening|talking|whistling))", re.I)
@@ -304,6 +311,7 @@ PRINT_OFFER_S = 90.0
 # when no print was offered at all.
 PRINT_ANSWERED_LATE_S = 600.0
 PRINT_LAPSED = "That offer had lapsed, so I didn't start anything. Ask me to print it again."
+RUN_LAPSED = "That offer had lapsed, so I didn't start anything. Ask me to run it again."
 _PRINT_OFFERS: dict[str, tuple] = {}   # device -> the print offer it heard, open now (Session._meant): the one a yes takes
 
 
@@ -333,7 +341,7 @@ ALERT_HEARS_THEM_OUT_S = 5.0
 BEHIND_AN_ALERT_S = 0.3   # a breath between an alert and what is told behind it
 # Offers that aren't guesses at what was meant (meant.py, a machine's name heard wrong): what Puck asked outright, and
 # the yes to it. The nightly review counts the yeses to its guesses only (review._SAID_YES).
-OFFERED_NOT_GUESSED = frozenset({"machine_print_go", "machine_resume_go", "machine_kill_go", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
+OFFERED_NOT_GUESSED = frozenset({*commands.A_START, "machine_resume_go", "machine_kill_go", "fix_undo", "fix_decline", "skill_approve", "skill_decline",
                                  "unremember", "forget_last", "timer_set", "reminder_set", "reminder_cancel",
                                  "reminder_move"})
 # Answering only the user (voiceprint.py) never covers these: stopping a ringing timer, or anything
@@ -465,26 +473,26 @@ def write_unsaved() -> list[tuple[str, str]]:
 
 # The model can only talk: a sentence claiming it did something is replaced before it's spoken.
 _CLAIM = re.compile(
-    r"\bi(?:'ve| have| just)? (?:set|started|created|scheduled|cancell?ed|stopped|saved|noted|added|logged|"
+    r"\bi(?:'?ve| have| just)? (?:set|started|created|scheduled|cancell?ed|stopped|saved|noted|added|logged|"
     r"recorded|written|turned (?:on|off)|silenced|dismissed|emailed|e-mailed|sent|ordered|deleted|called|"
     r"booked|posted|messaged|texted|printed|uploaded|shared)\b|"
     r"\b(?:timer|alarm|reminder)s? (?:is|are|has been|have been) (?:now )?(?:set|started|cancell?ed|stopped)\b|"
     r"^(?:okay,? |sure,? |done,? |alright,? )?(?:timer|alarm|reminder)s? (?:set|started|cancell?ed)\b|"
-    r"\bi(?:'ll| will) (?:remind|alert|ping|notify|wake) you\b|\bi(?:'ll| will) (?:let you know|tell you) when\b|"
+    r"\bi(?:'?ll| will) (?:remind|alert|ping|notify|wake) you\b|\bi(?:'?ll| will) (?:let you know|tell you) when\b|"
     r"^(?:okay,? |sure,? )?noted\b|"
     r"^(?:okay,? |sure,? |done,? |got it,? )?(?:(?:i'?m )?(?:setting|starting) (?:a|the|your) (?:[\w'-]+ ){0,3}?(?:timer|alarm)|"
-    r"(?:your |the )?(?:timer|alarm)(?:'s| is) (?:now )?(?:running|going|on)\b|(?:reminder|timer|note) (?:created|set|saved)|"
+    r"(?:your |the )?(?:timer|alarm)(?:'?s| is) (?:now )?(?:running|going|on)\b|(?:reminder|timer|note) (?:created|set|saved)|"
     r"(?:that'?s |it'?s )?saved\b|(?:it'?s|that'?s) (?:now )?(?:in your notebook|on your (?:to-?do )?list))|"
-    r"\bi(?:'ve| have|'ll| will)? (?:just )?(?:put|add(?:ed)?|made?|save[d]?|note[d]?) (?:that|it|this|a note)\b.{0,20}\b(?:list|notebook|note)\b|"
-    r"\bi(?:'ll| will| have|'ve)? remember(?:ed)? (?:that|this|it)\b(?! you| we| from)|"
-    r"\bi(?:'ll| will) (?:check back|keep an eye on the time)\b|"
-    r"\bi(?:'ve| have) (?:just )?(?:turned|dimmed|brightened|updated|forgotten|erased|cleared|raised|lowered|muted)\b|"
-    r"\bi(?:'ve| have|'ll| will) (?:just )?ma[dk]e a note\b|^message sent\b|^(?:volume|brightness) is (?:now )?at\b.*\bnow\b|"
+    r"\bi(?:'?ve| have|'ll| will)? (?:just )?(?:put|add(?:ed)?|made?|save[d]?|note[d]?) (?:that|it|this|a note)\b.{0,20}\b(?:list|notebook|note)\b|"
+    r"\bi(?:'?ll| will| have|'ve)? remember(?:ed)? (?:that|this|it)\b(?! you| we| from)|"
+    r"\bi(?:'?ll| will) (?:check back|keep an eye on the time)\b|"
+    r"\bi(?:'?ve| have) (?:just )?(?:turned|dimmed|brightened|updated|forgotten|erased|cleared|raised|lowered|muted)\b|"
+    r"\bi(?:'?ve| have|'ll| will) (?:just )?ma[dk]e a note\b|^message sent\b|^(?:volume|brightness) is (?:now )?at\b.*\bnow\b|"
     r"^(?:okay,? |sure,? |alright,? )?(?:i'?m|i am|i'?ll|i will) (?:slowing down|speeding up|talking (?:slower|faster)|"
     r"speaking (?:slower|faster))\b|^(?:okay|sure|alright),? (?:slowing down|speeding up|talking (?:slower|faster))"
-    r"(?: a (?:bit|little|lot))?[.!]?$|\bi(?:'ve| have)? (?:changed|switched) (?:back )?(?:to )?(?:my|the) (?:\w+ )?(?:voice|speed)\b|"
-    r"\bi(?:'ll| will) (?:speak|talk) (?:more )?(?:slowly|quickly|slower|faster)\b|"
-    r"\b(?:my )?(?:humou?r|honesty)(?: setting)? (?:is )?now (?:at|set)\b|\bi(?:'ve| have)? (?:set|turned) (?:my )?(?:humou?r|honesty)\b", re.I)
+    r"(?: a (?:bit|little|lot))?[.!]?$|\bi(?:'?ve| have)? (?:changed|switched) (?:back )?(?:to )?(?:my|the) (?:\w+ )?(?:voice|speed)\b|"
+    r"\bi(?:'?ll| will) (?:speak|talk) (?:more )?(?:slowly|quickly|slower|faster)\b|"
+    r"\b(?:my )?(?:humou?r|honesty)(?: setting)? (?:is )?now (?:at|set)\b|\bi(?:'?ve| have)? (?:set|turned) (?:my )?(?:humou?r|honesty)\b", re.I)
 _EXPLAINING = re.compile(r"^(?:when|while|once|if|after|before|until|unless)\b|.*\bby saying\b", re.I | re.S)
 # Training recordings whose words don't fit their category are kept but flagged for review.
 _WAKE_LIKE = re.compile(r"\b(?:puck|pock|puk|buck|pack|pug|park|book|poke|pook|puke)\b", re.I)
@@ -572,7 +580,7 @@ def _and(names: list[str]) -> str:
 
 
 _PROMISES_A_ROUTINE = re.compile(r"\b(?:when(?:ever)?|if|each time|every time) you say\s+[\"“'‘]?(?P<words>[^,\"”'’]{1,40}?)"
-                                 r"[\"”'’]?\s*,\s*i(?:'ll| will)\b", re.I)
+                                 r"[\"”'’]?\s*,\s*i(?:'?ll| will)\b", re.I)
 
 
 def _a_routine_it_doesnt_have(words: str) -> bool:
@@ -833,8 +841,13 @@ def _left_undone(parts: list[commands.Command], some_done: bool) -> str:
     if kinds <= {*commands.POINTS} and not some_done:
         return "I haven't kept that: tell me what to keep."   # ("that" is something else by now)
     what = "set the timer" if kinds <= {"timer_set", "timer_ask"} else \
-        "started the print" if kinds == {"machine_print_go"} else "done the rest" if some_done else "done that"
+        "started the print" if kinds == {"machine_print_go"} else "started the run" if kinds == {"machine_run_go"} else "done the rest" if some_done else "done that"
     return f"I haven't {what}: ask me again."
+
+
+def _one_after_the_other(cmds: list[commands.Command]) -> commands.Command | None:
+    """Several, as if they had been asked for in one breath (Command.then); None for none."""
+    return replace(cmds[0], then=_one_after_the_other(cmds[1:])) if cmds else None
 
 
 def _fields(cmd: commands.Command) -> dict:
@@ -883,6 +896,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self.busy = False  # thinking or speaking: mic audio is ignored (no barge-in yet)
         self.task: asyncio.Task | None = None
         self.conversation = ctx.conversation_for(device_id)
+        self.reasons: bool | None = None   # a simulated watch's own say in handback.when_spoken() (app: to time both ways)
         self._next_frame_at: float | None = None
         self._tts_started_at: float | None = None
         self._sounds_since: float | None = None      # when the alert being said began to sound (_say_alert)
@@ -1016,7 +1030,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self.__dict__["_offer_open"] = value
         if not self.own_key:   # (nothing a conversation without its own key says touches a print: PRINT_ONLY_YOURS)
             return
-        if value is not None and value[0].kind == "machine_print_go":
+        if value is not None and value[0].kind in commands.A_START:
             _PRINT_OFFERS[self.device_id] = value
         else:
             _PRINT_OFFERS.pop(self.device_id, None)
@@ -1028,7 +1042,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             asked = getattr(self, name)
             if asked is None or name == "_protocol_suggested" and not self._next_turn(self._protocol_suggested_turn):
                 continue
-            if name == "_meant" and asked[0].kind == "machine_print_go":
+            if name == "_meant" and asked[0].kind in commands.A_START:
                 waits_s = PRINT_OFFER_S
             at = asked if isinstance(asked, float) else next(x for x in asked if isinstance(x, float))
             if now - at < waits_s:
@@ -1051,11 +1065,13 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         """What was asked has just been asked again, to the end (said: the sentences): it waits from now."""
         again = " ".join(said).lower()
         if (offer := self._meant) is not None:
-            printing = offer[0].kind == "machine_print_go"
+            starts = offer[0].kind in commands.A_START
+            its_question = "machine_print_go" if re.search(r"\bbed (?:is )?clear\b", again) else \
+                "machine_run_go" if re.search(r"\bsay yes to start it\b", again) else ""
             # ("Shall I set the first, for 10 minutes?" said no "say yes": said again, the yes to it set no timer)
             if not re.search(r"\b(?:say yes|shall i (?:set|remind))\b", again) or \
-                    printing != bool(re.search(r"\bbed (?:is )?clear\b", again)) or \
-                    printing and _PRINT_OFFERS.get(self.device_id) is not offer:
+                    its_question != (offer[0].kind if starts else "") or \
+                    starts and _PRINT_OFFERS.get(self.device_id) is not offer:
                 # The last answer said again was another one (typed on the phone since), or the watch's other
                 # conversation has answered this one: a yes now isn't to this offer.
                 self._meant = None
@@ -1993,6 +2009,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         """Once a connection, after the first reply: what came of a fix since, a routine or skill of yours that can't
         run any more, and what is waiting that you haven't heard of (the morning after the box drafted something), or was
         found out about a bug you reported, or a wish. A question comes last, and only when nothing else waits for a yes."""
+        if self.device_id.startswith("sim:"):   # (nobody is there to hear it, and each is told once)
+            return
         since = self._last_words
         await asyncio.sleep(MENTION_AFTER_S)
         # (A tap, or a word, since the answer: they are about to say something, and the news began over it. The
@@ -2063,7 +2081,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             return True
         now, offer = time.monotonic(), self._meant   # (and what else a yes may be to, OPEN_QUESTIONS has the rest)
         open_for = ((self._hearing_offer, TODO_ASK_S), (self._protocol_offer, PROTOCOL_OFFER_S),
-                    (offer[1] if offer is not None and offer[0].kind == "machine_print_go" else None, PRINT_ANSWERED_LATE_S))
+                    (offer[1] if offer is not None and offer[0].kind in commands.A_START else None, PRINT_ANSWERED_LATE_S))
         return any(asked is not None and now - asked < for_s for asked, for_s in open_for)
 
     async def _tell_what_was_left(self) -> None:
@@ -2495,7 +2513,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             act, self._act = self._act, None
             if act is not None and act.over:   # (what came of it was being said, and they have heard enough)
                 act = None
-            told = machines_mod.stopping(act) if act is not None and act.m.kind in machines_mod.PRINTERS else None
+            told = machines_mod.stopping(act) if act is not None and act.m.kind in machines_mod.WATCHED else None   # cyclers too
             if act is not None and told is None:
                 act.stop()
             if self._tts_started_at is not None:
@@ -2873,8 +2891,14 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         is speaking now (bodies.prompt_line), and how its wearer seems."""
         body_log = getattr(self.ctx, "body_log", None)
         latest = body_log.recent() if body_log is not None else self.body.readings
-        self.conversation.body = bodies.prompt_line(self.body)
         self.conversation.wearer = bodies.describe_state(latest)
+        if self.body.kind == "phone":
+            # What is typed keeps the beginning of the last spoken one: it stands at the top of the prompt, and the box
+            # would read all of it again. Where it comes from goes into the note in front of it.
+            self.conversation.briefing = handback.briefing(bodies.prompt_line(self.body))
+            return
+        self.conversation.body = bodies.prompt_line(self.body)
+        self.conversation.briefing = handback.briefing() if (handback.when_spoken() if self.reasons is None else self.reasons) else ""
 
     def _asked(self, text: str, say_so: bool = True) -> str:
         """What they said, without what stands in front of it and is no part of the question: our own
@@ -3261,8 +3285,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         # the model reads it, and no word of it words a web search unless they say it aloud ("look that
         # up" after "note that the Rivera isolate JX117..." searched for the isolate: audit, 2026-12-19).
         self._remember_turn(text, said, theirs=bool(kinds & READS_THEIRS),
-                            dictated=dictated or bool(kinds & {"note", "note_add_to", "todo_add", "remember", "routine_teach",
-                                                               "wish_add", "wish_answer", "bug_add", "bug_should", "reminder_set", "reminder_once", *commands.POINTS})
+                            dictated=dictated or bool(kinds & PUT_ON_RECORD)
                             or ("skill" in kinds and self._skill_wrote), quiet=quiet)
 
     async def _recorded(self, sentences: AsyncIterator[str], sink: list[str]) -> AsyncIterator[str]:
@@ -3477,16 +3500,19 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
     def _to_an_answer(self, cmd: commands.Command) -> str:
         """What Puck says to an answer that isn't its offer's yes (label: the act, text: how it was offered): that
         nothing was done, that it waits, or the question once more."""
-        act, printing = cmd.label, cmd.label == "machine_print_go"
+        act, printing, running = cmd.label, cmd.label == "machine_print_go", cmd.label == "machine_run_go"
         if cmd.kind == "offer_declined":
-            return "Okay, I haven't started it." if printing else "Okay, I'll keep it." if act == "unremember" else \
+            return "Okay, I haven't started it." if printing or running else "Okay, I'll keep it." if act == "unremember" else \
                 "Okay, no reminder." if act == "reminder_set" else "Okay, I'll leave it."
         if cmd.kind == "offer_kept":
-            return "Okay. Say yes when the bed is clear." if printing else "Okay. Say yes when you want it."
+            return "Okay. Say yes when the bed is clear." if printing else "Okay. Say yes to start it, once it's in." if running else \
+                "Okay. Say yes when you want it."
         offered = self._meant[0] if self._meant is not None else None
         self._asked_again = (offered, self._asked_again[1] + 1 if self._asked_again[0] is offered else 1)
         if printing:
             return "Is the bed clear? Say yes to start it."
+        if running:   # (the instrument's own question: machines/runs.py)
+            return f"{offered.place if offered is not None and offered.place else 'Is everything in place?'} Say yes to start it."
         if act == "unremember":   # (which fact, if they may not have heard that)
             return (f"Do you mean: {cmd.text.rstrip('.')}? " if offered is not None and offered is self._half_asked
                     else "") + "Say yes, and I'll forget it."
@@ -3635,7 +3661,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
 
     async def guarded_reply(self, text: str, gen: AsyncIterator[str] | None = None) -> AsyncIterator[str]:
         """The model's reply (or `gen`, a lookup's answer), minus any sentence claiming it did
-        something: it can only talk, and a made-up "I've set a timer" would be believed."""
+        something: it can only talk, and a made-up "I've set a timer" would be believed. What it hands back is for Puck to
+        answer (_puck_answers)."""
         convo = self.conversation
         start = len(before := convo.settled())
         asked = text if gen is None else ""   # (an answer read in pages or notes may well say that something is done)
@@ -3644,9 +3671,12 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             asked = brain_mod.text_of(before[-1]["content"])
         gen = gen or self.ctx.brain.reply(convo, text)
         said: list[str] = []
-        fixed = False
+        fixed, handed = False, None
         try:
             async for sentence in gen:
+                if isinstance(sentence, handback.HandedBack):
+                    handed = sentence
+                    break
                 if "[=" in sentence or sums.FAILED in sentence:   # a sum nobody worked out is never read out as such
                     log.warning("a sum reached the voice unworked (%r): not said", sentence[:80])
                     continue
@@ -3664,10 +3694,62 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 await aclose()
+        if handed is not None:
+            async for line in self._puck_answers(handed, text, said):
+                yield line
+            return
         if fixed:  # the history keeps what was said, not the claim
             convo.was_told(text, " ".join(said), start)
         elif said and to_note:
             yield commands.SAY_IT_THEN[to_note]
+
+    async def _puck_answers(self, handed: str, text: str, said: list[str]) -> AsyncIterator[str]:
+        """What they asked is Puck's own to tell or to do, and the model has said in which words (handback.py): it is told
+        now, or offered. What nothing comes of it may put in other words, once, and then it is asked without that way out."""
+        if (over := SAID_IT_ALL.get()) is not None:
+            await over.wait()   # (prepared while they might yet go on: nothing is looked at or offered until they are done)
+        convo = self.conversation
+        their_own = lookup_mod.keywords(f"{text}\n{convo.their_words()}") if convo.shows_pages() else None
+        got = handback.take(handed, None if their_own is None else (lambda town: lookup_mod.keywords(town) <= their_own), asked=text)
+        trace.add("handed_back", words=str(handed), tells=[c.kind for c in got.tells],
+                  offers=got.offer or None, outright=got.outright or None, refused=got.refused or None)
+        if not got and convo.not_taken[0] != text:
+            log.info("nothing comes of %r: asked for other words", str(handed)[:80])
+            convo.not_taken = (text, str(handed))
+            try:
+                async for line in self.guarded_reply(text):
+                    yield line
+            finally:
+                convo.not_taken = ("", "")
+            return
+        briefing, convo.briefing = convo.briefing, ""   # (what it reads out of their notes isn't handed back again)
+        try:
+            if not got:
+                async for line in self.guarded_reply(text):
+                    yield line
+                return
+            cmds = [c for c in (_one_after_the_other(got.tells), commands.Command("meant_offer", text=got.offer) if got.does else None) if c]
+            for cmd in cmds:
+                log.info("command: %s (handed back by the model)", cmd)
+                if cmd.kind == "meant_offer" and got.does.kind == "timer_set" and self.body.model == bodies.CHAT_PAGE:
+                    from .ask import remind_instead
+                    async for line in remind_instead(self, got.does):   # (nothing rings from there)
+                        said.append(line)
+                        yield line
+                    continue
+                if cmd.kind == "meant_offer":
+                    self._offer(got.does, got.offer)
+                async for line in self.carry_out(cmd, text, said):
+                    yield line
+            if got.outright:
+                said.append(ONLY_OUTRIGHT.format(words=got.outright))
+                yield said[-1]
+            if cmds:   # (one exchange, with whatever the model had said in front of it)
+                self.remember_command(cmds[0], text, said, dictated=got.does is not None and got.does.kind in PUT_ON_RECORD)
+            else:
+                self._remember_turn(text, said)
+        finally:
+            convo.briefing = briefing
 
     async def greet(self) -> None:
         """The wake word: a greeting, or, when a timer is done and waiting (the wake word only
@@ -4013,7 +4095,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         if answer:
             # (a print's is the device's: answered only while it is still the very one asked, not once another of the
             # watch's conversations -- the one a reconnect left behind -- or a new pairing has ended or replaced it)
-            printing = offer[0].kind == "machine_print_go"
+            printing = offer[0].kind in commands.A_START   # (or a run)
             still = not printing or _PRINT_OFFERS.get(self.device_id) is offer
             if still and now - offer[1] < (PRINT_OFFER_S if printing else MEANT_OFFER_S):
                 if answer == "yes" and offer[0] is self._half_asked and offer[0].kind in commands._TAKES_A_CLEAR_YES:
@@ -4029,7 +4111,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 return commands.and_then(also, asked)
             if printing and now - offer[1] < PRINT_ANSWERED_LATE_S:
                 # (never the model's: PRINT_ANSWERED_LATE_S)
-                return commands.and_then(also, commands.Command("print_lapsed", text=offer[0].text))
+                return commands.and_then(also, commands.Command("print_lapsed", label=offer[0].kind, text=offer[0].text))
         if commands.is_bed_clear(text) and re.search(r"\bbed\b", text, re.I):   # (no print offered: no model either)
             return commands.Command("print_lapsed")
         if self.conversation.entry_left and self.conversation.last_said.endswith(READ_BACK_REST) \
@@ -5370,7 +5452,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 _, said = await asyncio.to_thread(print_.learn)   # (seconds of work: hearing goes on meanwhile)
                 yield said
         elif cmd.kind == "print_lapsed":
-            yield machines_mod.said_yes_before(cmd.text.partition("@")[0]) or PRINT_LAPSED
+            yield machines_mod.said_yes_before(cmd.text.rpartition("@")[0]) or (RUN_LAPSED if cmd.label == "machine_run_go" else PRINT_LAPSED)
         elif cmd.kind == "meant_offer":
             yield f"Did you mean: {cmd.text}? Say yes, and I will."
         elif cmd.kind in NOT_ITS_YES.values():
@@ -5606,8 +5688,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         elif cmd.kind.startswith("update_"):
             async for line in self._about_the_update(cmd):
                 yield line
-        elif cmd.kind in ("machine_print", "machine_print_go") and not self.own_key:
-            yield PRINT_ONLY_YOURS
+        elif cmd.kind in ("machine_print", "machine_run", *commands.A_START) and not self.own_key:
+            yield RUN_ONLY_YOURS if cmd.kind.startswith("machine_run") else PRINT_ONLY_YOURS
         elif cmd.kind in stop_words.KINDS:   # (the emergency stop: freezing.py)
             async for line in self._about_stopping(cmd):
                 yield line
@@ -5618,6 +5700,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             async for line in machines_mod.speak(cmd, show=self._show_reading, offer=self._offer,   # (machines/)
                                                  doing=self._doing if self.busy else None, heard=self._heard,
                                                  ask_which=self._ask_which):
+                yield line
+        elif cmd.kind in ("brain_back", "brain_ask"):
+            async for line in swap.speak(cmd, on_box=getattr(self.ctx.brain, "on_box", False)):   # (lent to a coding model: swap.py)
                 yield line
         elif cmd.kind.startswith("fix_") or cmd.kind in ("skill_approve", "skill_decline"):
             async for line in self._fixes(cmd):   # (fixes to Puck's own code, and skills drafted from your wishes)

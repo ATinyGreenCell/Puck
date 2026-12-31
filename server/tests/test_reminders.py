@@ -97,6 +97,12 @@ My reminders. -> reminder_list()
 What's a good reminder app? -> None
 How do reminders work? -> None
 What are you going to remind me about? -> reminder_list()
+Did I already ask you to nag me about anything later? -> reminder_list()
+Did I tell you to remind me about the gel? -> reminder_list()
+Is there anything you're supposed to remind me of? -> reminder_list()
+is there anything youre meant to remind me about -> reminder_list()
+Were you going to remind me about something? -> reminder_list()
+Anything you need to remind me about? -> reminder_list()
 Reminder. -> None
 Cancel the reminder about the plates. -> reminder_cancel(label=plates, text=the plates)
 Cancel my reminder to order agar. -> reminder_cancel(label=order agar, text=order agar)

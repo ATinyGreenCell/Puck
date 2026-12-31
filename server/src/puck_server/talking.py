@@ -8,6 +8,8 @@ stops: leaving the stream makes the bridge stop the box (skills._draft.ask_model
 (memory._wait_for_quiet) before it asks again.
 
 Nothing of what is said is in the file: only when it was last touched.
+
+A box lent to somebody's coding model (swap.py) is taken just the same: to the night's jobs that is a conversation, too.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import swap
 from .config import DATA_DIR
 
 PATH = DATA_DIR / "talking"
@@ -63,7 +66,9 @@ def clear(path: Path | None = None) -> None:
 
 
 def now(path: Path | None = None, at: float | None = None) -> bool:
-    """Whether a conversation is open, as far as the server last said."""
+    """Whether a conversation is open, as far as the server last said; or the box is lent."""
+    if path is None and swap.now() is not None:
+        return True
     try:
         touched = (path or PATH).stat().st_mtime
     except OSError:

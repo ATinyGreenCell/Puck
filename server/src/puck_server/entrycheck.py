@@ -620,24 +620,24 @@ def _likely(d: Doubt, there: list[Place], its_volume_fits: bool = False, known=N
 
 _AS_IT_IS = re.compile(
     r"\W*(?:(?:no|nope|nah|yes|yeah|oh|well|actually|um+|uh+|sorry|puck|it's okay|it's fine)\W+)*(?:"
-    r"(?:that'?s|that is|it'?s|it is|they'?re|they are|(?:all of )?(?:it|them|that)(?:'s| is| are)|(?:the )?numbers? (?:is|are)) (?:all )?"
+    r"(?:that'?s|that is|it'?s|it is|they'?re|they are|(?:all of )?(?:it|them|that)(?:'?s| is| are)|(?:the )?numbers? (?:is|are)) (?:all )?"
     r"(?:right|correct|fine|okay|ok|good|true|what i (?:said|meant|did|weighed)|on purpose|intended|as (?:it is|intended))|"
-    r"leave (?:it|that|them)(?: (?:as it is|alone|be|like that))?|(?:none|neither)(?: of (?:them|those))?|nothing(?:'s| is)?(?: (?:off|wrong))?|"
-    r"(?:they|it)(?:'re| are|'s| is) (?:all )?(?:right|correct)|i (?:meant|did) that|on purpose|don'?t change (?:it|that|anything)|keep it|don'?t|"
+    r"leave (?:it|that|them)(?: (?:as it is|alone|be|like that))?|(?:none|neither)(?: of (?:them|those))?|nothing(?:'?s| is)?(?: (?:off|wrong))?|"
+    r"(?:they|it)(?:'?re| are|'s| is) (?:all )?(?:right|correct)|i (?:meant|did) that|on purpose|don'?t change (?:it|that|anything)|keep it|don'?t|"
     r"never ?mind(?: (?:it|that))?|forget (?:it|about it|that)|skip (?:it|that)|drop it|it (?:doesn'?t|does not) matter|no matter|whatever)"
     r"(?:\W+(?:thanks|thank you|puck|please|as it is))*\W*", re.I)
 # To "Did you mean 4.26 grams per liter?", what else is a yes. (With a "no" in front it is what stands there that is right.)
 THATS_IT = re.compile(
     r"\W*(?:(?:yes|yeah|yep|yup|oh|ah|um+|uh+|sure|exactly|indeed|puck|sorry|right|correct|my bad|my mistake|please|okay|ok)\W+)*(?:"
-    r"(?:(?:that|this|it)(?:'s| is| was)|you'?re|you are) (?:right|correct|true|it|the one|what i (?:meant|said|mean|wanted(?: to say)?))|"
+    r"(?:(?:that|this|it)(?:'?s| is| was)|you'?re|you are) (?:right|correct|true|it|the one|what i (?:meant|said|mean|wanted(?: to say)?))|"
     r"right|correct|exactly|indeed|i (?:did|do|meant that)|(?:please )?(?:fix|change|correct|update|do) (?:it|that|this))"
     r"(?:\W+(?:puck|thanks|thank you|yes|yeah|please|sorry|then|i did))*\W*", re.I)
 # ...and what leaves it open: it is marked in the notebook. ("Let me check." is something else: Puck waits.)
 NO_IDEA = re.compile(
     r"\W*(?:(?:um+|uh+|well|hm+|oh|sorry|puck|honestly|actually|no|yeah|okay|ok)\W+)*(?:"
     r"(?:i )?(?:really |honestly )?(?:(?:don'?t|do not|can'?t|cannot|couldn'?t) (?:know|remember|recall|say|tell(?: you)?)|dunno)|no idea|no clue|"
-    r"(?:i'?m |i am )?not (?:really |quite |so )?(?:sure|certain)|(?:i(?:'d|'ll| would| will)? have to|i need to) (?:check|look|see)(?: (?:it|that|this|them))?(?: up)?|"
-    r"(?:i'?ll|i will|let me|we'?ll|i(?:'d|'ll| would| will)? have to|i need to) (?:check|look|see|figure)(?: (?:it|that|this|them))?(?: up| out)? "
+    r"(?:i'?m |i am )?not (?:really |quite |so )?(?:sure|certain)|(?:i(?:'?d|'ll| would| will)? have to|i need to) (?:check|look|see)(?: (?:it|that|this|them))?(?: up)?|"
+    r"(?:i'?ll|i will|let me|we'?ll|i(?:'?d|'ll| would| will)? have to|i need to) (?:check|look|see|figure)(?: (?:it|that|this|them))?(?: up| out)? "
     r"(?:later|tomorrow|afterwards|another time|some other time|when i'?m .{2,30})|"
     r"(?:not now|later|another time|some other time|ask me (?:later|again later|another time|tomorrow))|"
     r"(?:just )?(?:mark|flag|note) (?:it|that|this)(?: (?:as something )?to check| down| for later)?)"
@@ -854,7 +854,7 @@ def later(text: str, listed: dict | None, said_at: datetime) -> list[Later]:
         named = _ahead_in(when, said_at)
         if len(named) != 1 or named[0].at is None or named[0].at <= said_at:
             continue
-        what = re.sub(r"^(?:to|i(?:'ll| will| need to| have to| should)|we(?:'ll| will| need to| have to)|will|need to|have to|and|then)\s+", "", what, flags=re.I)
+        what = re.sub(r"^(?:to|i(?:'?ll| will| need to| have to| should)|we(?:'?ll| will| need to| have to)|will|need to|have to|and|then)\s+", "", what, flags=re.I)
         what = _without_its_time(what, said_at)
         words = which.words(what)
         if len(words) < 2 and (len(what.split()) < 2 or not words - _SAYS_LITTLE) or not words <= which.words(text):
@@ -869,7 +869,7 @@ def later(text: str, listed: dict | None, said_at: datetime) -> list[Later]:
 _SAYS_LITTLE = frozenset(which._bare(w) for w in "check do look see get make go come continue finish start try take use put repeat".split())
 _THEY_WILL = re.compile(
     r"\b(?:[Hh]e|[Ss]he|(?!(?:The|Then|It|They|This|That|These|Those|We|I|You|Tomorrow|Next|On|In|And|But|So)\b)[A-Z][a-z]+)"
-    r"(?:'ll| will|'s going to| is going to| has to| needs to| wants to| said (?:he|she|they)(?:'ll| will|'d| would))(?: [\w']+){0,8}? $")
+    r"(?:'?ll| will|'s going to| is going to| has to| needs to| wants to| said (?:he|she|they)(?:'?ll| will|'d| would))(?: [\w']+){0,8}? $")
 
 
 def _somebody_elses(text: str, what: str) -> bool:

@@ -152,6 +152,13 @@ class Brain(quick.Case):
                              chunk(" see</think>It's fine at room temperature. "), chunk("", True, "stop")]
         self.assertEqual(await self.ask("Can I leave agarose out?"), ["It's fine at room temperature."])
 
+    async def test_an_answer_given_twice_is_said_once(self):
+        """Thinking hard, the model now and then answers, closes its thoughts once more and answers again (2026-12-31)."""
+        self.bridge.lines = [chunk("<think>hmm</think>It's fine at room temperature. "), chunk("</th"), chunk("ink>It's fine "),
+                             chunk("at room temperature."), chunk("", True, "stop")]
+        self.assertEqual(await self.ask("Can I leave agarose out?"), ["It's fine at room temperature."])
+        self.assertEqual(self.convo.messages[-1]["content"], "It's fine at room temperature.")
+
     async def test_an_empty_reply_is_not_silence(self):
         self.bridge.lines = [chunk("", True, "stop")]
         self.assertEqual(await self.ask("Hmm?"), ["Sorry, I didn't catch that. Could you say it again?"])

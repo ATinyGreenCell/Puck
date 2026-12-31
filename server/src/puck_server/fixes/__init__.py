@@ -1170,7 +1170,7 @@ def said_done(fixes: list[Fix]) -> str:
 # "What else is waiting for me?", after the first of three was in: the model said "That's everything" (2026-12-28).
 _ELSE = r"(?: (?:else|more|other|new|still|left))*"
 _WAITING = re.compile(   # (never "what did you fix?", which is what's new; nor "what did you write?", the model's)
-    rf"what{_ELSE}(?:'s| is| are)(?: there)?{_ELSE} (?:waiting|pending|to approve|to decide)(?: for (?:me|you|my (?:yes|ok|okay|approval)))?"
+    rf"what{_ELSE}(?:'?s| is| are)(?: there)?{_ELSE} (?:waiting|pending|to approve|to decide)(?: for (?:me|you|my (?:yes|ok|okay|approval)))?"
     r"|(?:what|anything) (?:did|have) you (?:draft|drafted)(?: anything)?"
     r"(?: (?:overnight|last night|tonight|while i was away))?"
     r"|did you draft anything(?: (?:overnight|last night|tonight))?"
@@ -1179,10 +1179,13 @@ _WAITING = re.compile(   # (never "what did you fix?", which is what's new; nor 
     # "Tell me if there are anything waiting my approval" went to the model, which said "Nothing is waiting for your
     # approval" while a fix was (2026-12-21 10:00): whatever the grammar, waiting, and theirs to approve.
     r"|(?:tell me |let me know )?(?:if |whether )?(?:is |are )?(?:there )?(?:is |are )?(?:(?:anything|something)(?: else)?|any(?: new)? "
-    r"(?:fixes|drafts))(?: that)?(?: is| are)? (?:waiting|pending)(?: on| for)?(?: me| you| my (?:yes|ok|okay|approval|"
+    r"(?:fixes|drafts))(?: that)?(?: is| are)?(?: still)? (?:waiting|pending)(?: on| for)?(?: me| you| my (?:yes|ok|okay|approval|"
     r"go ahead|sign off))?"
     r"|(?:does |do )?(?:anything|something|what)(?: else)? (?:needs?|waits? for|is waiting for) my (?:yes|ok|okay|approval|go ahead)"
-    r"|(?:do i have|have i got|is there) (?:anything|something)(?: else)? (?:for me )?(?:left )?to (?:approve|look at|decide)")
+    r"|(?:do i have|have i got|do you have|have you got|is there|are there) (?:anything|something|things|any fixes)(?: else)?(?: still)? "
+    r"(?:for me )?(?:left )?to (?:approve|look at|decide|ok|okay|sign off(?: on)?)"
+    r"|(?:is there |are there )?(?:anything|something|what)(?: else)?(?: still)? (?:(?:that )?i (?:still )?(?:need|have|ought) to|"
+    r"(?:that )?(?:you|puck) (?:still )?needs? me to|needs me to) (?:approve|decide|ok|okay|sign off(?: on)?)")
 # "Show me the updates.", right after Puck had said that three were waiting on the watch's screen: the model said to ask
 # "what's waiting for me?" (2026-12-28). Said of updates, it may be the watch app's, when no fix is waiting (Session._fixes).
 _THOSE = r"(?:all )?(?:(?:the|my|your|these|those|any) )?(?:(?:new|next|other|latest|waiting|pending|drafted|\d+|two|three) )*"

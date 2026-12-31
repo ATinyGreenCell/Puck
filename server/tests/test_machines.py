@@ -28,7 +28,7 @@ from pathlib import Path
 from unittest import mock
 
 from puck_server import claims, commands, homenet, machines
-from puck_server.machines import Machine, Reading, computers, freeze, instruments
+from puck_server.machines import Machine, Reading, computers, freeze, instruments, stop_words
 
 import quick
 
@@ -207,6 +207,27 @@ class AskedLive(Folder, quick.Case):
         self.enrol(id="branzino", called="Branzino", kind="elegoo", address="192.0.2.7", scopes=("read",),
                    aliases=("the resin printer",))
 
+    def test_a_dropped_apostrophe_still_reaches_the_machine(self):
+        # 2026-12-30, live from the dashboard chat: "Hows the pcr machine" fell through the matcher to the
+        # no-reasoning model, which then searched online. The matcher took "how's" and "how is" but not the
+        # apostrophe-less "hows" -- one missing '?' in the regex. Every way of asking must reach the same place.
+        self.enrol(id="simpliamp", called="the SimpliAmp", kind="simpliamp", address="192.0.2.9", aliases=())
+        cases = {
+            "Hows the pcr machine": ("machine_status", "simpliamp"),        # the exact message that failed
+            "How's the pcr machine?": ("machine_status", "simpliamp"),
+            "How is the pcr machine?": ("machine_status", "simpliamp"),
+            "Hows the thermal cycler": ("machine_status", "simpliamp"),
+            "Whats the cycler doing": ("machine_status", "simpliamp"),
+            "What's the cycler doing?": ("machine_status", "simpliamp"),
+            "Hows Jacques doing": ("machine_status", "jacques"),
+            "Whats the Prusa printing": ("machine_status", "prusa"),
+        }
+        for said, (kind, which) in cases.items():
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertIsNotNone(cmd, f"{said!r} fell through the matcher")
+                self.assertEqual((cmd.kind, cmd.label.lower()), (kind, which), said)
+
     def test_the_status_on_a_machine(self):
         for said, which in [("What's the status on Jacques?", "jacques"), ("What's the status on the Prusa printer?", "prusa"),
                             ("Status of the resin printer.", "branzino"), ("What's going on with Jacques?", "jacques"),
@@ -315,6 +336,53 @@ class Speaking(Folder, quick.Case):
         self.assertIn("which one", out[0])
         out = await self.said("Pause the print.", {"prusalink": idle, "elegoo": idle})
         self.assertEqual(out, ["Nothing is printing, so there's nothing to pause."])
+
+    async def test_how_warm_a_part_of_a_machine_is(self):
+        """"Whats the lid temperature", typed, was looked up online (2026-12-31). Only one machine here has a lid."""
+        about = lambda said: (cmd := commands.parse(said)) and cmd.kind == "machine_status" and (cmd.label.lower(), cmd.text)   # noqa: E731
+        self.enrol()
+        self.assertFalse(about("How hot is the lid right now?"), "none of them has one")
+        self.enrol(id="prusa", called="the Prusa", kind="prusalink")
+        self.enrol(id="cycler", called="the SimpliAmp", kind="simpliamp")
+        for its, *said in ((("cycler", "lid"), "How hot is the lid right now?", "whats the lid temperature", "What's the SimpliAmp's lid at?",
+                            "is the heated lid up to temperature yet", "what temperature's the lid", "how hot is the cycler's lid"),
+                           (("cycler", "block"), "what temp is the block sitting at", "Is the block still cold?", "Has the block cooled down yet?",
+                            "How's the block?", "what is the temperature of the block", "how hot is the pcr block"),
+                           (("prusa", "bed"), "How warm is the bed on the Prusa?", "is the bed still hot", "what's the temperature of the bed"),
+                           (("prusa", "nozzle"), "temp of the nozzle", "Is the nozzle hot?")):
+            for one in said:
+                self.assertEqual(about(one), its, one)
+        for said in ("how hot should the lid be", "what temp should the block be at for Q5", "is the lid closed", "is the heat block hot", "why is the lid heated",
+                     "how hot is the nozzle supposed to be for PETG", "is the ice block cold", "take the lid off", "how hot is the water bath",
+                     "put the tubes on the block", "how's the bed of tomatoes"):
+            self.assertFalse(about(said), said)
+
+        class Warm(FakeAdapter):
+            async def status(self, m, secret):
+                return machines.Reading(["It is idle, the block at 38 degrees."], parts={"lid": "Its lid is at 104 degrees."})
+        self.assertEqual(await self.said("How hot is the lid?", {"simpliamp": Warm()}), ["Its lid is at 104 degrees."])
+        self.assertEqual(await self.said("How hot is the block?", {"simpliamp": Warm()}), ["It is idle, the block at 38 degrees."])
+        self.enrol(id="other", called="the old one", kind="simpliamp")   # (two of them have one: then it takes a name)
+        self.assertEqual((about("How hot is the lid?"), about("How hot is the SimpliAmp's lid?")), (None, ("cycler", "lid")))
+
+    async def test_how_one_is_right_now_in_words_no_command_took(self):
+        """What the model would ask the web for (2026-12-31). PCR is a technique as well as a machine."""
+        for mid, called, kind in (("jacques", "Jacques", "opentrons"), ("prusa", "the Prusa", "prusalink"), ("resin", "Branzino", "elegoo"),
+                                  ("cycler", "the SimpliAmp", "simpliamp"), ("labpc", "labpc", "computer")):
+            self.enrol(id=mid, called=called, kind=kind, aliases=())
+        for said, its in (("pcr thing free?", "the SimpliAmp"), ("is my pcr done yet", "the SimpliAmp"), ("what cycle is the simpliamp up to", "the SimpliAmp"),
+                          ("is the pcr thing still going or has it finished its cycling", "the SimpliAmp"), ("Robot still pipetting??", "Jacques"),
+                          ("jacques done moving those plates yet or what", "Jacques"), ("labpc wont let me ssh in, is it down", "labpc"), ("branzino eta", "Branzino"),
+                          ("branzino?? hows it lookin", "Branzino"), ("how's the prusa coming along", "the Prusa"), ("prusa stuck again?", "the Prusa"), ("is the prusa still on", "the Prusa")):
+            self.assertEqual(machines.how_one_is(said), its, said)
+        for said in ("put branzino on hold a sec, need to top up resin", "is PCR still the best way to genotype these", "is running a PCR at 60 degrees ok",
+                     "Can PCR products be left in the cycler overnight?", "smear instead of a band after pcr, what usually causes that", "how do i know when a pcr is done",
+                     "do i close the lid on the thermocycler before I press start", "is my pcr mix still good after two days in the fridge", "PCR running for 35 cycles or 40, which is better",
+                     "why is the prusa not printing", "what bed temp for PETG on the prusa", "tell me when the prusa is done", "note that the pcr is done", "is the prusa good for PETG",
+                     "how is the SimpliAmp different from the ProFlex", "are jacques and the prusa done", "is the gel done"):
+            self.assertEqual(machines.how_one_is(said), "", said)
+        for said in ("Is the PCR box free?", "How's the labpc box?", "is the pcr thing done"):
+            self.assertEqual(commands.parse(said).kind, "machine_status", said)
 
     async def test_how_are_my_machines_is_one_line_each_and_trouble_is_one_sentence(self):
         self.enrol()
@@ -449,6 +517,32 @@ class HeardWrong(Folder, quick.Case):
         self.assertIsNone(machines.sounds_like("How's the Prussia doing?"))   # (a place a recognizer knows)
         self.assertEqual(machines.sounds_like("How's the Prusah doing?")[0].label, "prusa")
         self.assertEqual(machines.sounds_like("Is the MK 4 printing?")[0].label, "prusa")
+
+    def test_a_long_name_written_as_words_the_recognizer_knows(self):
+        """"How's the SimpliAmp?", said aloud, comes out as "Simply Amp" (2026-12-31): Puck looked in the notes for it."""
+        self.enrol(id="simpliamp", called="the SimpliAmp", kind="simpliamp", aliases=())
+        for said in ("How's the Simply Amp?", "how is the simple amp doing", "Check on the Simpli Amp.", "What's the Simply Amp doing?"):
+            cmd, _ = machines.sounds_like(said) or (None, "")
+            self.assertEqual((getattr(cmd, "kind", None), getattr(cmd, "label", None)), ("machine_status", "simpliamp"), said)
+        for said in ("How's the sample map?", "Is the sample map done?", "How's the simple lamp doing?", "How's the sample amp doing?",
+                     "How are the simply amps doing?", "How's the simple map doing?"):
+            self.assertIsNone(machines.sounds_like(said), said)
+
+    def test_a_stop_reaches_the_machine_whose_name_was_written_in_two_words(self):
+        """It is asked for by name first, and stops what Puck does there. For the machines that move, a stop is done at once."""
+        self.enrol(id="simpliamp", called="the SimpliAmp", kind="simpliamp", aliases=())
+        rightly = commands.parse("Stop the SimpliAmp!")
+        for said in ("Stop the Simply Amp!", "Abort the run on the Simply Amp.", "Simply Amp, stop."):
+            cmd, offer = machines.sounds_like(said) or (None, "")
+            self.assertEqual((getattr(cmd, "kind", None), getattr(cmd, "text", None), getattr(cmd, "label", "").lower(), offer),
+                             (rightly.kind, rightly.text, rightly.label.lower(), "stop the SimpliAmp"), said)
+        self.assertIsNone(machines.sounds_like("Stop the sample map."))
+        self.assertEqual(machines.sounds_like("Stop Jacq!")[0].kind, stop_words.FREEZE)
+
+        async def told():
+            return [line async for line in machines.speak(rightly)]
+        # (it said "I'm not doing anything on the SimpliAmp just now, so there's nothing to stop", while a run may be on)
+        self.assertEqual(asyncio.run(told()), ["I don't stop a run on the SimpliAmp by voice. Stop it in its tab, or on its own screen."])
 
     def test_a_machine_s_id_is_never_matched_by_its_sound(self):
         self.enrol(id="box", called="the box", kind="box", address="", scopes=("read",), aliases=())

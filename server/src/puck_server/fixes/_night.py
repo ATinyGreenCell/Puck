@@ -96,7 +96,7 @@ Answer ONLY with this line, nothing else:
 ADD: <the regular expression, on one line, without quotes>"""
 
 # Never taught by a wording: what is deleted, shared, printed or let into Puck's code by it, and what is said in their own words.
-NOT_TAUGHT = frozenset({"forget", "forget_last", "fix_approve", "skill_approve", "machine_print", "machine_print_go", "stand_up", "voiceprint_only",
+NOT_TAUGHT = frozenset({"forget", "forget_last", "fix_approve", "skill_approve", "machine_print", "machine_print_go", "machine_run", "machine_run_go", "stand_up", "voiceprint_only",
                         "machine_resume", "machine_resume_go", "machine_kill", "machine_kill_go",
                         "bug_none", "bug_should", "meant_offer", "not_done"}) | commands._IN_THEIR_WORDS
 

@@ -9,7 +9,11 @@ asks, answered as the watch is answered.
 One Puck: the same conversation, notebook, memory and record as the watch. Siri reads the answer out, so it is kept
 as short as on the watch. What only a watch or the bench puck can do (its light, its screen, its sensors, its
 microphone) is said so; a timer comes back for the Shortcut to start itself, on the phone or the Apple Watch, which is
-where it rings.
+where it rings. The dashboard's Chat page asks by the same way (dash/chat.py). Nothing rings from there: a timer is
+offered as a reminder on the watch.
+
+A typed question no pattern takes goes to the model behind a note (handback.briefing): what only Puck can tell or do it
+hands back, and what has to be worked out it works out first.
 
 One answer at a time in the one conversation: a typed question waits while a body is answering (and is told "busy"
 after BUSY_WAIT_S), is answered on a copy of the conversation, and is answered at once; the exchange joins the
@@ -42,8 +46,9 @@ import secrets
 import sys
 import time
 import unicodedata
+from datetime import datetime, timedelta
 
-from . import bodies, trace
+from . import bodies, handback, trace
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -79,6 +84,10 @@ NEEDS_A_BODY_SAID = "That one needs your watch or the bench puck in front of you
 BUSY_WAIT_S = 20.0   # a body answering now, or another typed question: waited for this long, then "busy"
 JOIN_CAP_S = 900.0   # a body answering for longer than this (stuck): the typed exchange joins without it ending
 BUSY = "I'm in the middle of another answer. Ask me again in a moment."
+# A timer asked for on the Chat page. The watch rings what it is told of, and it asks for news every five minutes while
+# nothing else is on (machines/alerts.WATCH_IDLE_S), then again at the very minute: what is due sooner might come late.
+NOTHING_RINGS = "Nothing can ring from this page."
+REMINDS_FROM_S = 360
 # What Puck asked a Shortcut ("Say yes, and I'll forget it.", "What should I add?") is answered by its next request, a
 # conversation of its own here: kept by the Shortcut's name, so that no other phone's yes answers it, nor one said at
 # the bench -- and the other way round. (The yes went to the model, which said "Forgotten.", 2026-12-22.) Longer than a
@@ -265,10 +274,11 @@ def _one_at_a_time(ctx) -> asyncio.Lock:
     return lock
 
 
-async def answer(ctx, text: str, name: str, still_there=None) -> dict:
+async def answer(ctx, text: str, name: str, still_there=None, tell=None, page: bool = False) -> dict:
     """The answer to a typed question, as sentences; a timer when one was asked for. Busy when another answer in the
     same conversation went on for longer than BUSY_WAIT_S; Gone when still_there() says the asker has left (a Shortcut
     gives up after Siri's own time limit): then nothing is answered, or nothing joins the conversation.
+    tell(sentence): awaited with each sentence as soon as it is there. page: asked on the Chat page, not by a Shortcut.
 
     The answer comes back at once; the exchange joins the one conversation in the background (_join_later), after any
     answer a body is giving, and the next typed question waits for that."""
@@ -282,10 +292,11 @@ async def answer(ctx, text: str, name: str, still_there=None) -> dict:
         raise Busy(BUSY) from None
     joining = None
     try:
-        said, joining = await _answer(ctx, text, name, still_there or (lambda: True))
+        said, joining = await _answer(ctx, text, name, still_there or (lambda: True), tell, page)
         if joining is not None and not _answering(ctx, joining[0]):
             _join_now(ctx, *joining)   # (nobody answering: in the conversation before the answer goes out)
             joining = None
+            get_ready(ctx, name, page)   # (for what they type next)
         return said
     finally:
         if joining is None:
@@ -294,6 +305,25 @@ async def answer(ctx, text: str, name: str, still_there=None) -> dict:
             task = asyncio.ensure_future(_join_later(ctx, turn, *joining))
             _JOINING.add(task)
             task.add_done_callback(_JOINING.discard)
+
+
+def get_ready(ctx, name: str, page: bool = False) -> None:
+    """They have begun to type, or are reading an answer: the box reads everything that will stand in front of their next
+    question meanwhile (TiinyBrain.get_ready). Nothing of it left to read, the first word comes 2 s sooner. Not while
+    somebody is talking to Puck: it keeps one beginning at a time, and theirs goes first."""
+    from . import talking
+    warm = getattr(ctx, "warm_brain", None)
+    if warm is None or any(not getattr(s, "closed", False) for s in (getattr(ctx, "live_sessions", None) or {}).values()):
+        return
+    talking.touch()   # (as for the question itself: the night's jobs give way)
+    convo = copy.copy(ctx.conversation_for(f"shortcut:{name}"))
+    convo.messages = list(convo.messages)
+    convo.briefing = handback.briefing(bodies.prompt_line(_asking_from(page)))
+    warm(convo)
+
+
+def _asking_from(page: bool) -> bodies.Body:
+    return bodies.Body(kind="phone", model=bodies.CHAT_PAGE if page else "")
 
 
 async def settled() -> None:
@@ -323,7 +353,7 @@ def _keep_asked(s, name: str) -> None:
         _ASKED[name] = (time.monotonic(), {q: getattr(s, q) for q in (*OPEN_QUESTIONS, "_asked_again")})
 
 
-async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple | None]:
+async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool = False) -> tuple[dict, tuple | None]:
     """(what to say, what joins the conversation: None when nothing does)"""
     from . import commands
     from . import session as session_mod
@@ -341,7 +371,7 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
     mine.messages = list(shared.messages)
     before = list(mine.messages)
     s._utterance = text   # (what a command reads as what they said: "clear your memory" too)
-    s.body = bodies.Body(kind="phone")
+    s.body = _asking_from(page)
     s._tell_brain_the_body()
     t = trace.begin(s.device_id, s.session_id)
     # The review makes the day's record of this line (review._TYPED), as of a "heard" one: one Puck, one record.
@@ -355,7 +385,7 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
             s._close_questions()   # (answered now, or they have moved on)
         trace.add("understood", asked=text, command=cmd.kind if cmd else None, route="command" if cmd else "model")
         mixed = any(c.kind not in TIMER_SET for c in commands.parts(cmd)[1:])   # "... and note that the gel started"
-        if cmd is not None and cmd.kind in TIMER_SET and cmd.seconds and not mixed:
+        if cmd is not None and cmd.kind in TIMER_SET and cmd.seconds and not mixed and not page:
             label = cmd.label or ""
             sentences = [_say(f"A {_how_long(cmd)} timer" + (f" for the {label}." if label else "."))]
             if cmd.then is not None:
@@ -369,10 +399,13 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
         sentences, timers = [], []
         several = commands.parts(cmd)
         lines = _each(s, several, timers) if len(several) > 1 else \
+            remind_instead(s, cmd) if page and cmd is not None and cmd.kind in TIMER_SET and cmd.seconds else \
             s.carry_out(cmd, text, []) if cmd is not None else s.guarded_reply(text)
         try:
             async for line in lines:
                 sentences.append(_say(str(line)))
+                if tell is not None:
+                    await tell(sentences[-1])
                 if not still_there():
                     break   # (nobody is waiting for the rest: the box stops writing it)
         finally:
@@ -383,12 +416,33 @@ async def _answer(ctx, text: str, name: str, still_there) -> tuple[dict, tuple |
         if cmd is not None:
             s.remember_command(cmd, text, sentences)
         await s._note_should(about_a_bug, cmd, text)
+        # A typed answer hears no spoken playback, which is what would open an offer (session._unheard): open it now, so
+        # a typed "yes" from the phone takes it -- but not a print or a run, which are only for a watched, spoken reply.
+        if s._unheard is not None and s._unheard[0].kind not in commands.A_START:
+            s._meant, s._unheard = (s._unheard[0], time.monotonic(), s._unheard[1]), None
         _keep_asked(s, name)
         return {"say": " ".join(sentences), "sentences": sentences, **({"timer": timers[0]} if timers else {})}, \
             (shared, before, mine, s)
     finally:
         _SESSION_LOG.info("turn (0.0s speech): typed, %s", "answered")
         t.finish()
+
+
+async def remind_instead(s, cmd):
+    """A timer asked for on a page that nothing rings from: a reminder for when it would be over, which the watch rings."""
+    from . import commands, times
+    now = datetime.now()
+    at = (now + timedelta(seconds=cmd.seconds + 59)).replace(second=0, microsecond=0)   # (never before its time)
+    if REMINDS_FROM_S <= cmd.seconds < 24 * 3600:
+        what = f"that {commands.say_duration(cmd.seconds)} are over" if not cmd.label else \
+            f"to {cmd.label}" if re.search(r"\bremind\b", s._utterance, re.I) else f"about the {cmd.label}"
+        words = f"remind me {'tomorrow ' if at.date() > now.date() else ''}at {times.the_hour(at)} {what}"
+        offer = commands.parse(words)
+        if offer is not None and offer.kind == "reminder_set":
+            s._offer(offer, words)
+            yield f"{NOTHING_RINGS} Shall I remind you {times.aloud(at, now)} instead, on your watch? Say yes, and I will."
+            return
+    yield f"{NOTHING_RINGS} Set that one on your watch."
 
 
 async def _each(s, several: list, timers: list[dict]):
@@ -399,7 +453,13 @@ async def _each(s, several: list, timers: list[dict]):
         if cmd.kind in commands.POINTS and said:   # ("What time is it? Make a note of that.")
             cmd = commands.Command(commands.POINTS[cmd.kind], text=" ".join(said))
         said = []
-        if cmd.kind in TIMER_SET and cmd.seconds:
+        if cmd.kind in TIMER_SET and cmd.seconds and s.body.model == bodies.CHAT_PAGE:
+            if s._unheard is not None:   # (one yes for one of them)
+                yield f"Ask me again for the {_how_long(cmd)} one."
+                continue
+            async for line in remind_instead(s, cmd):
+                yield line
+        elif cmd.kind in TIMER_SET and cmd.seconds:
             if timers:   # (the Shortcut starts one)
                 yield _not_done_yet(cmd)
                 continue

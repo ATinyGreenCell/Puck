@@ -2,6 +2,7 @@
 every question, what comes back when it's needed, dictated entries, and server restarts."""
 
 import json
+import os
 import tempfile
 import time
 import types
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from puck_server import app as app_mod
-from puck_server import brain, commands, dictation
+from puck_server import brain, commands, dictation, handback
 from puck_server.brain import Conversation, pop_speech_chunks
 
 import quick
@@ -164,7 +165,8 @@ class InThePrompt(test_lookup.Lookups):
         self.assertEqual(said, ["You said 5 micrograms of pCAMBIA1301, and I looked it up for you."])
         # it goes in front of the question, never into the system prompt (which stays cacheable)
         self.assertNotIn("pCAMBIA1301", self.prompt(message=0))
-        self.assertIn("They said: I used 5 micrograms of pCAMBIA1301.", self.prompt(message=-2))
+        self.assertIn("They said: I used 5 micrograms of pCAMBIA1301.", self.prompt(message=-3))
+        self.assertIn("since that reminder", self.prompt(message=-2))   # (what they said after it: tiiny_brain._said_so_far)
         self.assertEqual(self.web.asked, [])
 
     async def test_a_range_from_this_morning_is_said_again_and_not_searched_for(self):
@@ -310,6 +312,19 @@ class Restarts(quick.Case):
         again = self.context()
         self.assertIs(again.likely_next(), again.conversation_for("02:00:00:00:00:0a"),
                       "after a restart: the very conversation the watch then gets")
+
+    async def test_it_reads_the_note_ahead_only_where_the_question_will_come_behind_it(self):
+        """The box takes up only a prompt that begins as the one it read. Switched on or off by voice or on the page, the
+        next question's is another one."""
+        ctx = self.context()
+        convo = ctx.conversation_for("dev-b")
+        convo.messages += conversation((TEST_ONE, "Okay.")).messages
+        for switched in ("1", "0", "1"):
+            with mock.patch.dict(os.environ, {handback.SPOKEN_KEY: switched}):
+                self.assertEqual(ctx.likely_next().briefing, handback.briefing() if switched == "1" else "")
+        with mock.patch.dict(os.environ):
+            os.environ.pop(handback.SPOKEN_KEY, None)
+            self.assertEqual(ctx.likely_next().briefing, "", "off unless it is switched on")
 
     async def test_what_a_message_is_marked_as_survives_a_restart(self):
         """A dictated lab entry is in the conversation and is not a question they asked, so it never words a web

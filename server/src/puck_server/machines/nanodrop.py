@@ -1794,7 +1794,7 @@ _MEASURED = _measured()
 
 
 def _forms(name: str) -> list[tuple[str, str]]:
-    n = rf"(?:the |my )?{name}(?:'s|s|')?"
+    n = rf"(?:the |my )?{name}(?:'?s|s|')?"
     on = rf"(?:on|with|using) {n}"
     return [(rf"blank {n}|blank (?:it |the sample |this )?{on}|{n} blank|take a blank {on}", "blank"),
             (rf"measure {n}|{n} measure(?: dna| the sample| ds ?dna)?", "measure"),
@@ -1806,7 +1806,7 @@ def _forms(name: str) -> list[tuple[str, str]]:
 
 
 KINDS = (Kind(
-    "nanodrop", "your NanoDrop", NANODROP,
+    "nanodrop", "your NanoDrop", NANODROP, what="a spectrophotometer",
     names=("nanodrop", "nano drop", "nanodrop spectrophotometer", "spectrophotometer"),
     reads="check that it's plugged in and when it was blanked",
     acts="blank it, and measure DNA, RNA or single-stranded DNA on it",

@@ -53,6 +53,8 @@ class Heard(unittest.TestCase):
             ("What voices do you have?", "voice_list", ""),
             ("What can you currently do?", "abilities", ""),
             ("Tell me what you can do.", "abilities", ""),
+            ("remind me what youre capable of", "abilities", ""),
+            ("Remind me what you can do.", "abilities", ""),
             ("Tell me everything you can do.", "abilities", "more"),
             ("What can you do, with examples?", "abilities", "examples"),
             ("What's your current version?", "about_firmware", ""),

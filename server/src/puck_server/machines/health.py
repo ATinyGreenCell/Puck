@@ -2,9 +2,9 @@
 faults can be seen to trend. Telemetry only -- numbers, firmware and part serials, never anyone's words -- kept per
 machine under <data>/machine-health/<id>.jsonl.
 
-A run of ten or more digits in any stored value is masked (SIMPLIAMP_SERIAL_RE): an instrument's full serial is part of
-the key that lets Puck in, and it turns up inside its hostname and OS build string. Shorter part serials (a board's) are
-kept: they are what maintenance is about, and they are not a credential.
+A run of ten or more digits in any stored value is masked (SIMPLIAMP_SERIAL_RE): an instrument's full serial is
+nobody else's business, and it turns up inside its hostname and OS build string. Shorter part serials (a board's) are
+kept: they are what maintenance is about.
 """
 
 from __future__ import annotations
@@ -27,8 +27,8 @@ def _file(mid: str) -> Path:
 
 def _redact(value):
     """Mask any run of 10+ digits (an instrument serial) wherever it sits, through nested dicts/lists. The whole run is
-    replaced -- no digits kept -- because the serial is part of the key that lets Puck in. Shorter runs (a board's part
-    serial) are left: they are what maintenance is about, and they are not a credential. The serial is only known to
+    replaced, with no digits kept: the serial is to be kept as a password is. Shorter runs (a board's part serial) are
+    left: they are what maintenance is about, and no secret. The serial is only known to
     appear as one contiguous run (in the hostname and OS build string); one split across fields, or stored as a number
     rather than text, would not be caught."""
     if isinstance(value, str):

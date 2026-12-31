@@ -82,6 +82,9 @@ On any machine (`tools/install` writes these to `~/.config/puck/puck.env`):
   isn't a Tailscale funnel on this machine, which Puck finds by itself (see "Away from home"). It is what a paired watch
   is given to call when it isn't at home.
 - `PUCK_UNIFIED`: `1` (the default) is one conversation across the puck and the watch; `0` is one each.
+- `PUCK_REASON_SPOKEN`: `1` has the model reason about what is said out loud too, as it does about what is typed in the
+  dashboard's Chat (`handback.py`): it works things out before it answers, and what is Puck's own to tell or do it hands
+  back in words Puck takes. `0` is the default.
 
 Only the Tiiny box's, written by `tools/box-install`:
 
@@ -97,7 +100,8 @@ Where a file is, if not where it usually is (all of them are for tests, or a mac
 (`data/fixes/`), `PUCK_SKILLS_APPROVED` (`data/skills-approved.json`), `PUCK_VOICE_TUNER` (`voice-tuner/`),
 `PUCK_MODELS_DIR` (`models/`), `PUCK_BENCH_DIR` (the results the dashboard's benchmark page shows) and `PUCK_CONFIG`
 (`~/.config/puck`, for the tools and the sticks' keys). `PUCK_SIM_LATE` makes the simulator (`devsim`) connect that many
-seconds late, as a slow watch does.
+seconds late, as a slow watch does; `PUCK_SIM_REASON` (`1` or `0`) times it with or without the reasoning, whatever
+`PUCK_REASON_SPOKEN` says.
 
 If a speech model fails to load, the server still starts: config checks and updates keep working (so
 a fix can reach the puck), voice connections are refused with 503, and the models are retried every
@@ -148,6 +152,58 @@ then, with the box's own tools, unload every model (they do not fit two at a tim
 Swapping models is not free on the box: loading one can leave the other unable to allocate NPU
 memory ("Container exited before readiness"), which took Puck's brain down for twenty minutes
 during these measurements. Unload everything first, then load the one you want.
+
+### Another model for a while: `swap` (2026-12-31)
+
+To try a coding model on the box, log in there (`ssh -p 3588 tiiny@<the box>`; over Tailscale too) and:
+
+```
+swap                    # what is loaded, what else is on the box, and what would have to go for it
+swap share              # no swap: code with Puck's own brain
+swap qwen3.8            # that one in; part of its name will do
+swap back               # Puck's own again. Or tell Puck: "take your brain back"
+swap qwen3.8 -- CMD     # for as long as CMD runs, a coding tool say
+```
+
+From your own computer it is `tools/puck swap ...`. The model answers at `http://127.0.0.1:11435/v1`, as OpenAI's do, on
+the box, and on any computer with a bridge of its own to it (tiinykit) or a tunnel (`ssh -p 3588 -N -L
+11435:127.0.0.1:11435 tiiny@<the box>`). CMD finds that in `$OPENAI_BASE_URL`, and the model's name in `$SWAP_MODEL`.
+Mistral's Vibe needs these lines in `~/.vibe/config.toml`, the first one at its top (or, where it has a Mistral key, only the
+others and `vibe --model puck`). With `swap share` it found and mended both bugs of a small Python project in 32 seconds:
+
+```
+active_model = "puck"
+[[providers]]
+name = "puck"
+api_base = "http://127.0.0.1:11435/v1"
+api_key_env_var = ""
+[[models]]
+name = "tiiny/Qwen/Qwen4-35B-A3B"
+provider = "puck"
+alias = "puck"
+temperature = 0.2
+```
+
+Loaded by hand over Puck's brain, a model was gone again minutes later: Puck has the box read ahead every five minutes,
+which loads its own, and takes the box back after a question that failed. With `swap` it knows (`data/brain-lent.json`,
+`puck_server/swap.py`): it asks the box for nothing, says so to a question that needs its brain, and goes on with what
+needs none, timers, notes, machines and alerts. The night's work waits. After 30 minutes without a request to the box
+(`--idle MIN`) Puck takes its brain back by itself, and so it does when the connection drops with CMD running.
+
+A model that fits beside Puck's brain is loaded beside it, and Puck keeps its own. By the store's figures Puck's takes
+48% of the NPU's memory, and its voice and ear about 8%, which no list shows: up to 44% fits.
+
+| | in after | writes | Puck meanwhile |
+|---|---|---|---|
+| `swap share` (Qwen4-35B-A3B) | at once | 63 tok/s | answers, and reads nothing ahead |
+| `swap nemotron` (Nemotron-3-Nano-30B-A3B, 38%) | 10 s | 31 tok/s | as ever |
+| `swap qwen3.8` (Qwen3.8-27B, 52%) | 27 s | 25 tok/s | without its brain; back 12 s after you say so |
+
+Sharing is the one to start with: of 58 bugs of Puck's own, Qwen4 mended 40 at the first try (`bench/20261220-puckcoder`),
+and it reads a coding tool's context at about 1,200 tokens a second, where Qwen3.8-27B reads 400. A model keeps the last
+prompt it read and no other, so with sharing a question to Puck in between costs the coding tool that reading once more;
+beside Puck's brain each keeps its own. `tk`, beside `swap`, is the box's own command line: `tk chat "..."` puts a single
+question to whichever model is in.
 
 ### The box reads ahead (2026-12-17)
 
@@ -1211,6 +1267,8 @@ Puck reaches beyond itself only to machines you enrolled, each with what it may 
 | A Prusa | PrusaLink, HTTP Digest as `maker`, the same credentials `prusalink` keeps | state, the job, percent, time left, temperatures | pause the print, let it go on, end it; with the start scope, start a print from its queue |
 | An Elegoo resin printer | its own local protocol (SDCP 3, a websocket on port 3030) | state, layer, time left, its error number | pause the print, let it go on, end it |
 | A NanoDrop ND-1000 | its own USB protocol, through a Puck stick (below), or plugged into the machine Puck runs on | whether it is plugged in, when it was blanked, and how long its lamp has been lit in all | blank it; measure DNA, RNA or single-stranded DNA; check whether it is clean. From its tab on the dashboard also protein, cultures, any wavelengths, a look with the lamp out |
+| An Applied Biosystems SimpliAmp thermal cycler | the line it has for its maker's fleet software, encrypted (port 7443) | what runs and how far it is, the temperatures of block and lid, its boards' own checks | preheat, go on, abort, switch off, and (with the start scope) run a protocol: from its tab |
+| Any instrument that runs PuckOS (`puckos/`) | PuckOS's own line (TCP port 7825), with the key it shows on its screen | what it says of itself: what it is doing, how long that still takes, how warm it is, what ran on it last | what it says can be asked of it: pause, go on, skip a step, stop, hold a temperature; and, with the start scope, a protocol — by voice or from its tab |
 | The reShape incubator | reShape's cloud API, with a key from reShape (the one machine reached over the internet) | the latest imaging job and its analysis | nothing |
 | Your computers | Puck's agent on them, over SSH, with a key that can run the agent and nothing else | uptime, how busy, memory, disks, the graphics card, failed services | nothing |
 | The machine Puck runs on | itself | the same as a computer | nothing |
@@ -1235,7 +1293,9 @@ tab is stopped so. "Stop all the machines" is the emergency stop, just below.
 ### The emergency stop: Freeze, Resume, Kill
 
 **Freeze** has every machine that Puck may act on stand still, at once: nothing is announced, and there is no moment to
-call it off. **Resume** lets go on what it paused, and only that. **Kill** ends the jobs for good. It is a request over the
+call it off. A thermal cycler is the one it leaves running, by choice: a run is hours of heat that a dropped Wi-Fi
+mustn't abort, so a cycler stays off the red button. You stop one with Stop on its tab, which a freeze never gets in the
+way of, or on its own screen, and one that runs PuckOS by its name as well ("Stop Seymour"). **Resume** lets go on what it paused, and only that. **Kill** ends the jobs for good. It is a request over the
 network to each machine's own software, and no switch in the power line: for a fire, or a hand that is caught, pull the plug.
 
 | | Where | Who |
@@ -1262,7 +1322,8 @@ is for others than just before: that finger was on its way to what was there. Ea
 - "Pause the print", "Pause the Prusa": no emergency. It is said first, as every act is, and nothing else is frozen. "Resume the
   Prusa" lets it go on. If everything is frozen meanwhile, "Resume" leaves that print paused (somebody may have a hand in there):
   it goes on when you name it.
-- One calm "Stop." is for Puck itself, as ever. If a machine is running, Puck says so, and that "freeze" stops it.
+- One calm "Stop." is for Puck itself, as ever. If a machine is running, Puck says so, and what stops it: a "freeze", or for a
+  cycler (which a freeze leaves running) its tab or its own screen, or its name if it runs PuckOS.
 
 While Puck talks it hears nothing. Then it is the button.
 
@@ -1352,13 +1413,21 @@ mistakes for a machine can be added. The model is told it can't see your machine
 Puck only looks: at an OT-2's health every six hours (one left alone ten days otherwise loses a folder its health check
 needs), and at the printers.
 
-**Printer alerts.** Puck looks at your printers every 20 s while something prints, every minute otherwise. A print
-that stops for you (the printer needs you at its screen, has an error, was paused or stopped, can't be reached) or
-finishes is said on your watch: at once in a conversation open there, and at the watch's next background check
-otherwise -- it buzzes, comes up, and Puck says it. An answer it comes into is cut short, but not something you are
-telling Puck to do: a note, a timer or the like is heard to its end, done and answered first, which takes some three
-seconds. After five the alert is said all the same (you are still talking, say), and what became of your words comes
-right behind it: "I heard you before the alert. Noted."
+**A protocol on an instrument that runs PuckOS** is started the same way (`machines/runs.py`): "run colony PCR on the
+cycler", "start the cycler with touchdown, called plate 3". Puck says it back with how long it takes, and asks what the
+instrument wants asked: "Is the plate in, and the lid closed? Say yes to start it." That takes the start scope, your own
+watch, and a clear yes within 90 seconds; and it is only started while it is still the protocol that was described: one
+that somebody changes at the instrument meanwhile isn't. "What protocols are on the cycler?" lists them. Stopping a run,
+skipping a step, and going on after a power cut are asked about first too, since none of them can be taken back. A run
+that somebody stopped at its screen is never said to have finished.
+
+**Printer alerts.** (A cycler's runs are watched and told in the same way.) Puck looks at your printers every 20 s while
+something prints, every minute otherwise. A print that stops for you (the printer needs you at its screen, has an error,
+was paused or stopped, can't be reached) or finishes is said on your watch: at once in a conversation open there, and at
+the watch's next background check otherwise -- it buzzes, comes up, and Puck says it. An answer it comes into is cut
+short, but not something you are telling Puck to do: a note, a timer or the like is heard to its end, done and answered
+first, which takes some three seconds. After five the alert is said all the same (you are still talking, say), and what
+became of your words comes right behind it: "I heard you before the alert. Noted."
 
 A pause Puck made is no news, nor is one stop twice, however often the printer asks while you see to it. You are told
 again until you have it, for as long as it is so (that a print finished: for an hour), and after a restart of Puck too:
@@ -2212,7 +2281,8 @@ right. A day, and a time of day beside one (a line of the log, an entry's headin
   which no one else has. Open the dashboard over HTTPS, or by the box's address written out.
 - **A machine's tab** (`machines/panel.py`) works it as your voice does, and is held to the same: only where you gave
   the act scope, never while Puck stands down, and one thing at a time, whoever asks. What is under way can be stopped
-  between two steps. Starting a print or a robot's run is on no tab.
+  between two steps. Starting a print or a robot's run is on no tab; starting a thermal cycler's protocol run is, and it
+  takes the start scope there just as it does by voice (an agent's token needs it too).
 - **Freeze**, the red button at the top of every place on the page, is the emergency stop ("Your machines", above). What came of
   it is in a bar under it, with Resume and Kill, which are held down for a moment.
 - **Live conversations** are Server-Sent Events: six streams open at most, every listener's together. When all six

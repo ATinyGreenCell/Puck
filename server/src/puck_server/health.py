@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 import time
 
+from . import swap
+
 log = logging.getLogger(__name__)
 
 # Signal strength in dBm, as a word. From the Wi-Fi driver's own thresholds: four bars down to
@@ -117,10 +119,13 @@ def _server_faults(server: dict) -> tuple[list[str], list[str]]:
     unknown: list[str] = []
     # Where the brain runs: the Tiiny box, or "the model server" on any other machine (tiiny_brain.where).
     where = server.get("brain_where") if isinstance(server.get("brain_where"), str) else ""
+    lent = str(server.get("brain_lent") or "")
     for what, ok in ((f"my brain on {where or 'the Tiiny box'}", server.get("brain")),
                      ("my speech recognition", server.get("stt")),
                      ("my voice", server.get("tts"))):
-        if ok is False:
+        if lent and what.startswith("my brain"):
+            found.append(f"my brain is {lent}")
+        elif ok is False:
             # Why, where the server knows it: a box whose memory somebody else's model has taken is not the
             # same trouble as a box that is away, and only one of them can be mended from here (boxcheck.py).
             why = str(server.get("brain_why") or "") if what.startswith("my brain") else ""
@@ -211,6 +216,7 @@ def server_checks(ctx) -> dict:
     checks["brain"] = _brain_works(brain)
     checks["brain_why"] = getattr(brain, "brain_fault", "") if checks.get("brain") is False else ""
     checks["brain_where"] = getattr(brain, "where", "") if isinstance(getattr(brain, "where", None), str) else ""
+    checks["brain_lent"] = swap.trouble() if getattr(brain, "on_box", False) else ""   # (swap.py: no fault, and said as what it is)
     checks["stt"] = checks["tts"] = True if getattr(ctx, "voice_ready", None) else None   # (None: they may be on their way)
     if getattr(ctx, "voice_error", None):
         checks["stt"] = checks["tts"] = False

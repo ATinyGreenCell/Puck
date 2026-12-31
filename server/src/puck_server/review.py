@@ -673,7 +673,7 @@ _FAMILIES = [
     ("sound", re.compile(r"\b(?:volume|louder|quieter|softer|mic|mike|microphone)\b", re.I), "sound"),
     ("note", re.compile(r"\b(?:note|notes|notebook|lab entry|write (?:this|that|it) down|jot)\b", re.I), "note"),
     ("to-do", re.compile(r"\b(?:to-?do|todo|task list|my list)\b", re.I), "todo_add"),
-    ("time", re.compile(r"\bwhat(?:'s| is) the time\b|\bwhat time\b|\btime (?:is it )?in\b|\btime ?zone\b", re.I), "time"),
+    ("time", re.compile(r"\bwhat(?:'?s| is) the time\b|\bwhat time\b|\btime (?:is it )?in\b|\btime ?zone\b", re.I), "time"),
     ("battery", re.compile(r"\bbattery\b|\bpower level\b", re.I), "battery"),
 ]
 

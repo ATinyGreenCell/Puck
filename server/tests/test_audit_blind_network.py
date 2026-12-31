@@ -1514,6 +1514,15 @@ class InTheFirstMinuteInACafe(Connections, Network):
         self.assertTrue(await self.goes_on(ws))
         await ws.close()
 
+    async def test_only_a_simulator_says_whether_it_is_reasoned_for(self):
+        """devsim.py times it both ways. A watch gets what is set, whatever it says."""
+        for device, said, reasons in (("sim:devsim", "1", True), ("sim:devsim", "0", False), ("sim:devsim", "yes", None),
+                                      ("sim:devsim", None, None), (self.GUEST, "1", None)):
+            headers = self.bearer(self.ctx.settings.token, device) | ({"Puck-Reason": said} if said else {})
+            ws = await self.lan.session.ws_connect(self.url("/xiaozhi/v1/"), headers=headers)
+            self.assertIs(getattr(app_mod._live_sessions(self.ctx)[device], "reasons", None), reasons, (device, said))
+            await ws.close()
+
     async def test_at_home_a_look_at_the_network_ends_nobodys(self):
         _, ws = await self.open(self.there, self.ctx.settings.token, self.GUEST)
         for router in (HOME_ROUTER, None):   # (its router can't always be told)

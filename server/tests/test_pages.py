@@ -18,7 +18,7 @@ import quick
 from puck_server import cultures, dash, notebook, recipes, todo
 
 # Each place, its heading, and words that only come with what it asked Puck for.
-PLACES = {"overview": ("", "Connected now"), "conversations": ("Conversations", "0 of 0 exchanges"), "notebook": ("Notebook", "Days"),
+PLACES = {"overview": ("", "Connected now"), "chat": ("Chat", "Say hello"), "conversations": ("Conversations", "0 of 0 exchanges"), "notebook": ("Notebook", "Days"),
           "bench": ("Bench", "In culture ("),
           "readings": ("Readings", "Pick a reading"), "memory": ("Memory", "Nothing has been deleted"),
           "settings": ("Settings", "Who can come inThe token"), "machines": ("Machines", "No machines enrolled"),

@@ -45,6 +45,9 @@ async def run(question: str) -> None:
         print("OTA ->", cfg["websocket"]["url"])
         url = cfg["websocket"]["url"].replace(settings.public_host, "127.0.0.1")
         ws_headers = {**headers, "Authorization": f"Bearer {cfg['websocket']['token']}", "Protocol-Version": "1"}
+        # PUCK_SIM_REASON=1 or 0: with or without the note that has the model reason (handback.py), whatever is set
+        if (reason := os.environ.get("PUCK_SIM_REASON")) in ("0", "1"):
+            ws_headers["Puck-Reason"] = reason
         async with http.ws_connect(url, headers=ws_headers) as ws:
             await ws.send_str(json.dumps({"type": "hello", "version": 1, "transport": "websocket",
                                           "audio_params": {"format": "opus", "sample_rate": 16000,

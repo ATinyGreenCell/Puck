@@ -1,6 +1,8 @@
 """The emergency stop: Freeze, Resume, Kill.
 
-**Freeze** has every machine Puck may act on stand still, now. Nothing is announced and there is no moment to call it
+**Freeze** has every machine Puck may act on stand still, now -- every one but a thermal cycler, which is off the red
+button by choice (a run is hours of heat a dropped Wi-Fi mustn't abort): a cycler is never held, and is stopped with Stop on
+its tab instead, or by its name where it runs PuckOS (holds). Nothing is announced and there is no moment to call it
 off: it goes out to all of them at once, also while Puck stands down, and it can be taken back. **Resume** lets go on
 what the freeze paused, and only that: a print that was paused before it stays paused, and so does a machine that wasn't
 known to stand when they decided (`shown`). One that they were told to stop by hand may have a hand in it: that goes on
@@ -53,7 +55,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from ..situation import listed
-from . import PRINTERS, Machine, _write_json, machines_file, read, secret
+from . import CYCLERS, PRINTERS, Machine, _write_json, machines_file, read, secret
 from .halts import BUSY, ENDING, NOTHING, PAUSING, RUNS, STILL, THEIRS, Line, Odd, Seen
 from .kinds import halts_of
 
@@ -190,9 +192,14 @@ class Freezer:
         return f"{self.id}.{self.orders}"
 
     def holds(self, mid: str) -> bool:
-        """Is Puck to do nothing on this machine?"""
+        """Is Puck to do nothing on this machine because of a freeze? One that was frozen is held while it is latched; a
+        freeze-all holds anything else too -- a NanoDrop measurement of Puck's stops as well. A thermal cycler is the one
+        exception: it is off the red button by choice (so a wifi hiccup can't abort a long run), so a freeze never
+        holds it, and Stop on its tab (or "Stop Seymour", with PuckOS) still stops it."""
         it = self.items.get(mid)
-        return it.latched if it is not None else self.all
+        if it is not None:
+            return it.latched
+        return self.all and not any(m.id == mid and m.kind in CYCLERS for m in read())
 
     def would_go(self, only: Iterable[str] = ()) -> list[Held]:
         """What a resume of these, or of everything, lets go on. Not with everything else: one that somebody may have a hand
@@ -1170,17 +1177,30 @@ def _on_its_way(mid: str) -> bool:
 
 
 async def running(within_s: float = 0.6, kinds: frozenset[str] | None = None) -> list[str]:
-    """Which of their machines (or of these kinds of them) are in the middle of a job, by name: each is asked how it is, and
-    told nothing."""
+    """Which of their machines (or of these kinds of them) are in the middle of a job, by name: each with a halts driver is
+    asked how it is, and told nothing. A thermal cycler has no halts driver (it is off the red button), but it runs
+    long jobs all the same: what Puck last saw it doing (the alert watcher, which watches it to tell of the finish) counts
+    it too, so a bare "Stop." knows a run is on."""
+    from . import CYCLERS
+    from .alerts import WATCHER, LOST_AFTER
+
     async def runs(m: Machine) -> bool:
         async with halts_of(m.kind)(m, secret(m.id)) as line:
             return (await line.look()).how in (RUNS, BUSY)
-    asked = {m.called: asyncio.create_task(runs(m)) for m in read()
-             if halts_of(m.kind) is not None and m.may("act") and (kinds is None or m.kind in kinds)}
+    asked, cyclers = {}, []
+    for m in read():
+        if not (m.may("act") and (kinds is None or m.kind in kinds)):
+            continue
+        if halts_of(m.kind) is not None:
+            asked[m.called] = asyncio.create_task(runs(m))
+        elif m.kind in CYCLERS and (s := WATCHER.seen.get(m.id)) is not None and s.state in ("printing", "busy") \
+                and s.misses < LOST_AFTER:
+            cyclers.append(m.called)
     if asked:
         for late in (await asyncio.wait(asked.values(), timeout=within_s))[1]:
             late.cancel()
-    return [called for called, task in asked.items() if task.done() and not task.cancelled() and task.exception() is None and task.result()]
+    return cyclers + [called for called, task in asked.items()
+                      if task.done() and not task.cancelled() and task.exception() is None and task.result()]
 
 
 # ---- in words ----

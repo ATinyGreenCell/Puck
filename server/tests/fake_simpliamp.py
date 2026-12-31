@@ -34,7 +34,8 @@ class FakeSimpliAmp:
     """A TCP server in a thread of its own. secret: the bytes a client must key its challenge HMAC with to get in."""
 
     def __init__(self, serial: str = "27PRETEND01", secret: bytes = b"a-pretend-shared-secret",
-                 grants: str = "Administrator", rate: float = 8.0, block_count: int = 1) -> None:
+                 grants: str = "Administrator", rate: float = 8.0, block_count: int = 1, plain: bool = False) -> None:
+        """plain: without TLS, as it is asked from within the instrument itself (puckos/tests/on_linux.py)."""
         self.serial, self.secret, self.grants, self.rate, self.block_count = serial, secret, grants, rate, block_count
         self.boards = 4                       # diagnostics: 3 zone boards (fw 11) + 1 cover board (fw 6)
         self.faults = 0                       # inject a nonzero fault count to test health
@@ -62,7 +63,8 @@ class FakeSimpliAmp:
         self.hang_up_after: int | None = None  # drop the connection after this many commands
         self.drop_on: str | None = None        # ...or the moment a given command (leaf, lower case) is asked
         self.lock = threading.RLock()
-        self._tls = speaks()
+        self.step_s = 0.03                    # how long it takes for each step that has a time
+        self._tls = None if plain else speaks()
         self.server = socket.create_server(("127.0.0.1", 0))
         self.port = self.server.getsockname()[1]
         self.server.settimeout(0.05)
@@ -140,7 +142,7 @@ class FakeSimpliAmp:
 
     def _begin(self, raw: socket.socket) -> None:
         try:
-            conn = self._tls.wrap_socket(raw, server_side=True)
+            conn = self._tls.wrap_socket(raw, server_side=True) if self._tls else raw
         except OSError:
             return
         self.connections.append(conn)
@@ -490,7 +492,7 @@ class FakeSimpliAmp:
                        for st in stages) or 1.0
         self.run = {"protocol": name, "title": title, "mode": "Run", "stages": stages, "stage": 0, "cycle": 0, "step": 0,
                     "in_step": 0.0, "elapsed": 0.0, "estimate": estimate, "paused": False, "holding": False,
-                    "step_s": 0.03}
+                    "step_s": self.step_s}
 
     # ---- for tests ----
 

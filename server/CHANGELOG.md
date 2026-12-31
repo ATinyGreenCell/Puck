@@ -10,6 +10,70 @@
 
 ---
 
+## [1.46.0] — 2026-12-31
+
+You can lend my brain's place on the box to a coding model, and I know about it. Say "take your brain back" when you're done, or forget about it and I take it back myself.
+
+### Changes
+
+- **A coding model you loaded on the box was gone again minutes later.** I read ahead between conversations, which loads my own brain, and after a question that fails I take the box back. Type `swap` and a model's name there now, and I keep my hands off until `swap back`, or until you tell me to take my brain back. After half an hour without a question to it, it comes back by itself.
+- **Without my brain I go on with everything that needs none.** Timers, notes, your machines and their alerts, and the sums I do myself. Ask me anything else and I say whose turn it is, instead of that I can't reach the box.
+- **No swap at all is often the best one.** `swap share` lets a coding tool use my own brain. I still answer, and only stop reading ahead for myself, which threw out what the box had read of your code. And a model that fits beside my brain goes in beside it.
+- **Ask me how to get a coding model onto me, in any words,** and I tell you. I searched the web for that.
+- **The check of a lab entry could be given up** when my brain was away for long. It waits now.
+- **"Puck version number?" got "I don't know my version number" now and then,** and "do I need a coat for the cycle home" a web search. The first is a question I always know the answer to, and the second gets my own forecast.
+- **"Stop." with a run on your cycler got bad advice.** I told you to say "stop the SimpliAmp", which I don't do by voice. Now I say where it is done: in its tab, or on its own screen.
+
+---
+
+## [1.45.1] — 2026-12-31
+
+Rain is told in the hour it falls in; I was an hour late with it. Where my model would have you pour water into acid, you hear the right way round. And asking how one of your machines is doing reaches the machine in many more wordings, out loud too.
+
+### Changes
+
+- **I told you about rain an hour late.** The forecast stamps its chance of rain, and whether it is snow, with the end of the hour, and I took that for the start: rain "from about 3 PM" came down at two. Today, tonight, another day and the week, all of them were late by that hour. The last hour of a day counted for the day after it, too. Temperatures were never off.
+- **"Does acid go into water or water into acid?" could get "Water into acid, always."** My model knows better, and its first words slipped, out loud as well as typed. Every sentence of it is looked at for that now, and where it has it backwards you hear my own words: "Acid into water, slowly, and never the other way round."
+- **"Is the PCR box free?" got a web search, or "Let me check." and then nothing.** Out loud, only the wordings I know reached the machine. Now many more do: "is my PCR done yet", "robot still pipetting?", "prusa stuck again?". And where my model would tell you that it can't see the machine, I look myself. The lid, the block, the bed and the nozzle need no name, as only one of your machines has each of them. For the lid you get its own temperature, which I never told you so far.
+- **Asked when to leave for a shop that closes at six, I said when you would be there if you left now.** With 40 minutes to go, that is 5:20 and not 5:25. I count back from the end now, and a question that asks when gets a time, where I could answer "you can leave right now". And my calculator no longer puts its own time in the place of one that your numbers make just as well: when the two are at odds, it is all worked out again.
+- **Plain questions about bench work went to the web.** "Can I vortex this?" needs no search, and since I think before I answer, I made one for nearly every third of them. They are answered straight away again. How and why something works, I still look up.
+- **"How's the SimpliAmp?", said out loud, got a look through your notes.** My ears write the name as "Simply Amp", two words they know. I take that for the machine now, for a stop too. And asked to stop a run on it by voice, I say where that is done, where I used to say there was nothing to stop.
+
+---
+
+## [1.45.0] — 2026-12-31
+
+You can text me now, on the dashboard's Chat page, and I think before I answer. Ask as loosely as you like: I work out which of my own abilities you mean, instead of searching the web for it.
+
+### Changes
+
+- **I searched the web for what only I can know.** "Hows the pcr machine", typed, got "Searching online": I knew my own requests by their wording, and anything worded otherwise went to a language model that had no way to tell me it was mine. Now it has one. It sees what I can look up or do, and hands a question of that kind back to me in words I take. What only tells you something I answer straight away; what would change something I offer first, and do after your yes; and what a machine would do on your word alone I still only take from you, so I tell you what to say.
+- **I work things out before I answer, and the first words still come in about a second.** Where there is a sum, a time or a catch in what you type, my model writes one line of working that you don't see, and then the answer. My own calculator goes over that line. A step that doesn't add up is worked out again from the start, an answer that says something else than it came to is asked for again, and what is still off after that I don't say. A clock read wrong I put right myself: 35 cycles of two and a half minutes from ten past two end at 3:37, whatever the model makes of the dial.
+- **A Chat tab in the dashboard.** For when you'd rather not talk, from your phone too: your words and mine in one conversation with what we say out loud, each sentence there as soon as it is written. While you type I read ahead, so that you don't wait for that after you press Send.
+- **The same for what you say out loud, when you want it.** "Reason when you talk, too", in the dashboard's Settings. It is off until you switch it on.
+- **"What did I ask you first?" and "why does agarose melt?" took two or three seconds to the first word, said out loud too.** For questions about our conversation, and for how and why something works, I began my prompt in another way than usual, and the box had all of it to read again. Now it goes on from what it has read, and the first word comes in under a second. "Did I already ask you to nag me about anything?" gets your reminders, where I used to say no without looking.
+- **The weather is mine, however you ask.** "Frost tonight? Seedlings are outside" went to a web search. It is my own forecast that answers now.
+- **"For the notebook, the miniprep came out at 312" is a note.** So far it wasn't one, and I could say "Got it" and write nothing down. "Remind me what you're capable of" gets the list, too.
+- **"Half a percent" is a strength I can count with.** "Bleach is 5%, and I need 200 mls of half a percent" is 20 milliliters of bleach in 180 of water, from my calculator and not from the model's head.
+- **"Is there anything still waiting for my ok?" got a report on my health.** It gets what is waiting for you, however you put it.
+- **A missing apostrophe no longer changes what you asked.** "Hows", "whats" and a phone's curly apostrophe are read as what they are, for every machine and every request.
+- **Your cycler keeps a record of every run.** Its temperatures, block by block, and where it was in the protocol, every time I look while it runs, and a summary at the end: how far the zones were apart, how hot the lid got, how it ended. They are in `machine-health/runs` in my data folder. Your instrument's serial is masked in them, and `PUCK_RUN_LOG=0` switches them off.
+
+---
+
+## [1.44.0] — 2026-12-30
+
+A lab instrument can now run an operating system of its own, called PuckOS: its screens in Puck's look, drawn on its own touchscreen, and Puck driving it the way it drives a printer. It is open, it is one small program, and you can try it in a browser before it goes near a machine. This first one is built for the SimpliAmp thermal cycler, and it hasn't been on an instrument yet.
+
+### Changes
+
+- **A new kind of machine to enrol: one that runs PuckOS.** PuckOS (in `puckos/`) is an instrument's own program -- its touchscreen, its run, its safety guard -- written once and the same for the instrument, a browser and a bridge board. Puck reaches it over a line of its own, with a key the instrument shows on its screen; then "how's the cycler?", "run colony PCR on the cycler", "pause it", "stop it" and the rest work as they do for any machine, by voice, on the watch and on the dashboard, where it gets a tab in Puck's look. The instrument itself says what it is and what may be asked of it, so Puck needs to know nothing about it in advance.
+- **Starting a protocol on it is held to the same rule as starting a print.** It needs the start scope, your own watch, the instrument's own question ("Is the plate in, and the lid closed?") and a clear yes to exactly that, within 90 seconds, and only while it is still the protocol that was described. Stopping a run, skipping a step and carrying on after a power cut are each asked about first, since none can be taken back. A run that was stopped at the instrument is never announced as finished, and its runs are watched and buzzed to your wrist the way a printer's are.
+- **Two ways it drives a block, and neither is new firmware yet.** Through the controller an instrument came with -- for the SimpliAmp, by writing the protocol in that controller's own language and never anything that writes firmware, settings or files -- or, later, by PuckOS's own run engine, which is built and tested against a reckoned block but has not heated a real one. Nothing has run on an instrument; the way onto one, a rung at a time, is in [puckos/README.md](../puckos/README.md) and [MAKE-IT-YOURS.md](../MAKE-IT-YOURS.md).
+- **Nothing about your running Puck changed.** This release adds PuckOS and the driver for it; your machines, your watch and the dashboard work exactly as before.
+
+---
+
 ## [1.43.3] — 2026-12-29
 
 A new guide in the repository, *Make it yours*, on how an instrument whose maker has stopped supporting it can come fully under your own control, with a small bridge board and a capable model. This release adds the document and changes no code.
@@ -40,7 +104,7 @@ An adversarial hardening pass on how I drive your PCR cycler: I turn away a prot
 - **Nothing the cycler reflects back can turn into a command I didn't mean.** The one piece of text it hands me -- a run's own title -- is scrubbed before I send it, and no command's arguments may carry a line break or a tag. So even an instrument answering strangely can't make me send anything outside my fixed allow-list; a test now tries exactly that and checks it's refused.
 - **I read the cycler's run state more carefully.** I now treat a broader set of its "idle" and "finished" words as not-running (its own greeting says "READy"), so an idle or finished machine is never mistaken for one with a run going -- and the safeguards that hold me back mid-run never fire when nothing is running.
 - **A finished run reads by the name you gave it.** When your watch says a run is done it now says "colony PCR 3," not "colony_PCR_3": the underscores the machine keeps in place of the spaces you type are read back as spaces, the way a print's name already is.
-- **Your instrument's serial stays out of my maintenance records even when it has letters in it.** The serial is part of the key that lets me in, so I mask it; I now mask it wherever it sits in the cycler's hostname or OS-build string, not only when it's a long run of digits.
+- **Your instrument's serial stays out of my maintenance records even when it has letters in it.** I keep it as I would a password; I now mask it wherever it sits in the cycler's hostname or OS-build string, not only when it's a long run of digits.
 
 ---
 

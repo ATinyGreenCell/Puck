@@ -438,7 +438,10 @@ class Asked(Puck):
 
     def test_what_is_asked_for_and_what_isnt(self):
         for said in ("What else is waiting for me?", "Anything else waiting?", "Is there anything else to approve?", "Show me the fixes.",
-                     "Let me see the fixes.", "Are there any more fixes?", "How many fixes are waiting?", "What's left to approve?"):
+                     "Let me see the fixes.", "Are there any more fixes?", "How many fixes are waiting?", "What's left to approve?",
+                     # (the first of these got a report of Puck's health, 2026-12-31)
+                     "is there anything still waiting for my ok", "Do you have anything for me to approve?", "Is there something I need to okay?",
+                     "Is there anything you need me to sign off?", "Anything I still have to sign off on?"):
             self.assertEqual((kind(said), commands.parse(said).text), ("fix_list", ""), said)
         for said in ("Show me the updates.", "Can you show me the updates?", "What updates are there?", "Let me see the updates."):
             self.assertEqual((kind(said), commands.parse(said).text), ("fix_list", "updates"), said)
@@ -446,6 +449,8 @@ class Asked(Puck):
                      "What fixes the pH of the gel?", "Is there anything else?", "What's waiting on the box?", "Show me the draft of the paper."):
             self.assertNotEqual(kind(said), "fix_list", said)
         self.assertEqual(kind("Any updates?"), "about_firmware")
+        for said in ("Is anything not okay?", "Is everything ok?", "Is there anything wrong?", "Are all your sensors working?"):
+            self.assertEqual(kind(said), "health", said)
 
 
 class HeardOf(Puck):

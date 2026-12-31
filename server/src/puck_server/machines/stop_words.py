@@ -99,13 +99,13 @@ _KILL_PRINT = re.compile(rf"{_END} {_THE_PRINT}(?: for good)?{_NOW}|{_END} (?:th
                          rf"stop {_THE_PRINT} for good{_NOW}")
 # Asked about it: "Did everything stop?" "What's frozen?" ("Is Jacques paused?": machines._status_forms)
 _STILL = r"(?:frozen|paused|stopped|held|still|standing(?: still)?)(?: now)?"
-_ASKS_ALL = re.compile(rf"(?:what|which(?: of (?:them|my machines|the machines))?|which machines?)(?:'s| is| are) (?:still )?(?:frozen|paused|held)(?: now| right now)?|"
+_ASKS_ALL = re.compile(rf"(?:what|which(?: of (?:them|my machines|the machines))?|which machines?)(?:'?s| is| are) (?:still )?(?:frozen|paused|held)(?: now| right now)?|"
                        rf"(?:is|are) (?:anything|everything|(?:any|all) of (?:them|it|my machines|the machines)|(?:all )?(?:the|my) (?:machines|printers|robots)) (?:still )?{_STILL}|"
                        rf"(?:did|has|have) (?:everything|(?:all )?(?:the|my) (?:machines|printers|robots)) (?:really )?(?:stop(?:ped)?|paused?|fr[eo]eze|frozen)")
 _ASKS_IT = re.compile(rf"(?:is it|are they) (?:all )?(?:still )?{_STILL}|(?:did (?:it|they)|has it|have they) (?:all )?(?:really )?(?:stop(?:ped)?|paused?|fr[eo]eze|frozen)(?: moving)?|"
                       r"what (?:did you|have you) (?:freeze|frozen|stop|stopped|pause|paused)|did you (?:freeze|stop|pause) (?:it|them|everything|the machines)")
 # Said of what has just been frozen, and of nothing else then: asked about like any resume, so one too many does nothing
-_TAKEN_BACK = re.compile(r"(?:it(?:'s| was)|that(?:'s| was)|just|sorry,?)? ?(?:a )?false alarm|(?:it|that) was (?:an accident|a mistake|"
+_TAKEN_BACK = re.compile(r"(?:it(?:'?s| was)|that(?:'?s| was)|just|sorry,?)? ?(?:a )?false alarm|(?:it|that) was (?:an accident|a mistake|"
                          r"by (?:accident|mistake))|i didn't mean (?:that|to(?: do that)?|it)|never ?mind|"
                          r"(?:continue|carry on|go on|keep going|go ahead)")
 _WORTH_A_LOOK = re.compile(r"stop|halt|freez|froze|held|still|paus|kill|cancel|abort|\bend\b|terminat|resum|emergency|shut|let |carry on|"
@@ -128,7 +128,7 @@ _STOP_IT = re.compile(rf"{_CRY}(?:stop|halt) (?:it|him|her|them|that|this|(?:the
                       rf"{_CRY}(?:stop|halt) (?:right (?:now|there|away)|now|immediately|at once|this instant)(?: (?:now|please|puck))*|"
                       r"(?:(?:no[ ,]+){2,}|(?:oh[ ,]+)?(?:my god|god|jesus|christ|shit|fuck)[ ,]+(?:no[ ,]+)*|oh[ ,]+no[ ,]+|i said[ ,]+|(?:everybody|everyone)[ ,]+)"
                       r"(?:please[ ,]+)?stop(?:[ ,]+(?:now|it|please))*|"
-                      rf"{_CRY}stop what(?:ever)? (?:you|he|she|it|they)(?:'re|'s| are| is) doing(?: right now| now)?|"
+                      rf"{_CRY}stop what(?:ever)? (?:you|he|she|it|they)(?:'?re|'s| are| is) doing(?: right now| now)?|"
                       rf"{_CRY}make (?:it|him|her|them|that) (?:all )?stop(?: now| please)*|"
                       rf"{_CRY}(?:(?:don't|do not) move|(?:stand|hold) still)(?:[ ,]+(?:it|now|please|don't move))*")
 # A single "Stop!", beside words that say what is wrong with a machine (_about_a_machine): "Jacques is crashing, stop!"
@@ -140,28 +140,28 @@ _HURTS = (rf"{_HAND}(?: (?:is|are|got|gets|was)|'s)? "
           r"(?:still )?(?:stuck|caught|trapped|pinched|jammed|crushed|(?:in|under) (?:there|the (?:way|robot|machine|printer|arm|deck|gantry)))")
 _IT_HURTS = re.compile(rf"\b(?:{_HURTS})\b")
 # ...and who does it: "He's got my hand!", "Jacques is on my finger!", "It hit me!" (and not "It hit me that I forgot the tips.")
-_HAS_ME = (rf"(?:(?:(?:'s| has)?(?: just)?(?: got| caught| grabbed| trapped| pinned)|(?: has| hit| crushed| pinched)|"
-           rf"(?:'s| is)(?: (?:just|now|still))* (?:crushing|squeezing|pinching|pulling|holding|hitting|on(?: top of)?)) {_HAND}|"
+_HAS_ME = (rf"(?:(?:(?:'?s| has)?(?: just)?(?: got| caught| grabbed| trapped| pinned)|(?: has| hit| crushed| pinched)|"
+           rf"(?:'?s| is)(?: (?:just|now|still))* (?:crushing|squeezing|pinching|pulling|holding|hitting|on(?: top of)?)) {_HAND}|"
            r"(?: just)? hit me(?! that| why| how| what| when))")
-_IN_IT = r"i(?:'m| am) (?:stuck|caught|trapped) (?:in|under|between|on) (?:the |that |this )?(?:robot|machine|printer|arm|deck|gantry|bed)"
+_IN_IT = r"i(?:'?m| am) (?:stuck|caught|trapped) (?:in|under|between|on) (?:the |that |this )?(?:robot|machine|printer|arm|deck|gantry|bed)"
 _CRASH = re.compile(r"\b(?:crash(?:ing|ed|es)?|collid(?:ing|ed|es)|hit(?:s|ting) (?:the|a|an|my|something|itself|everything)|(?:on|catching) fire|"
                     r"smoking|burning(?! through))\b")
 # Nobody has said "stop" at all: "Jacques is crashing!", "The printer is on fire!", "My hand is stuck!"
-_GOES_WRONG = (r"(?:'s| is|'re| are)(?: (?:just|now|totally|about to|going to|gonna))* (?:crash(?:ing)?|collid(?:e|ing)|"
+_GOES_WRONG = (r"(?:'?s| is|'re| are)(?: (?:just|now|totally|about to|going to|gonna))* (?:crash(?:ing)?|collid(?:e|ing)|"
                r"hit(?:ting)? (?:the|a|an|my|something|itself|everything)|(?:on|catching|catch) fire|smoking|burning(?! through)|"
                r"grinding|out of control|going (?:crazy|nuts|haywire|berserk)|making (?:a|an|this|that) (?:terrible|horrible|awful|loud|bad|nasty) (?:noise|sound))\b")
 # (not of "the pipette": there is one in everybody's hand that does)
-_LEAKS = r"(?:'s| is)(?: (?:just|now))* leaking\b"
+_LEAKS = r"(?:'?s| is)(?: (?:just|now))* leaking\b"
 _ROBOT_WRONG = re.compile(rf"{_CRY}(?:(?:the |that |this )?(?:robot|(?:robot(?:'s)? )?arm|gantry|pipette)(?P<rest>{_GOES_WRONG}.*)|"
-                          r"(?:he|she)(?:'s| is)(?: (?:just|now|about to|going to|gonna))* (?:crash(?:ing)?|collid(?:e|ing)|hit(?:ting)? the "
+                          r"(?:he|she)(?:'?s| is)(?: (?:just|now|about to|going to|gonna))* (?:crash(?:ing)?|collid(?:e|ing)|hit(?:ting)? the "
                           r"(?:(?:tip ?)?rack|deck|plate|labware|tips?|tubes?|wall|side|trash))\b(?P<his>.*))")
 _PRINTER_WRONG = re.compile(rf"{_CRY}(?:the |that |this )?(?:3d |three d )?(?:printer|print ?head|nozzle|extruder|vat|resin (?:vat|tank))(?P<rest>(?:{_GOES_WRONG}|{_LEAKS}).*)")
 _HAND_WRONG = re.compile(rf"{_CRY}(?:{_HURTS}|(?:he|she|it|that thing|(?:the |that |this )?(?:robot|(?:robot(?:'s)? )?arm|gantry|printer|machine|bed)){_HAS_ME}|{_IN_IT})\b(?P<rest>.*)")
 # "There's smoke coming from the printer!"
-_SMOKES = re.compile(rf"{_CRY}(?:there(?:'s| is)|i (?:can )?(?:see|smell)) (?:some |a lot of )?(?:smoke|fire|flames?)(?: (?:coming|pouring))?"
+_SMOKES = re.compile(rf"{_CRY}(?:there(?:'?s| is)|i (?:can )?(?:see|smell)) (?:some |a lot of )?(?:smoke|fire|flames?)(?: (?:coming|pouring))?"
                      r" (?:from|out of|in|on|inside|under|behind) (?P<where>.+)")
 # "It's still moving!", "Why isn't he stopping?", as Puck has just stopped it
-_STILL_MOVES = (r"(?:(?:'s| is|'re| are) (?:still (?:moving|going|running|printing)|not (?:stopping|standing still))|(?: is| are)n't stopping|"
+_STILL_MOVES = (r"(?:(?:'?s| is|'re| are) (?:still (?:moving|going|running|printing)|not (?:stopping|standing still))|(?: is| are)n't stopping|"
                 r"(?: has| have)n't stopped|(?: did| does| do)n't stop| won't stop)")
 _IT_STILL_MOVES = re.compile(rf"{_CRY}(?:but )?(?:(?:it|he|she|they|that thing|(?:the |that )?(?:robot|arm|printer|print|machine|machines|gantry)){_STILL_MOVES}|"
                              rf"why (?:is|are|does|do|did|has|have)n't (?:it|he|she|they) (?:stop(?:ping|ped)?|standing still)){_NOW}")
@@ -193,7 +193,7 @@ _NEEDS_TROUBLE = re.compile(rf"(?:freeze|kill|cancel|end|terminate|abort) {_THEM
 
 def _one_forms(name: str, kind: str) -> dict[str, str]:
     """The three of them about one machine, by its name."""
-    n = rf"(?:the |my )?{name}{_KIND_WORD}(?:'s|')?"
+    n = rf"(?:the |my )?{name}{_KIND_WORD}(?:'?s|')?"
     of_it = rf"(?: (?:the |his |her |its )?{_WORK})?"
     stop = r"(?:stop|halt|freeze)" if kind in PRINTERS else _STOP   # ("pause the Prusa": an act of Puck's own, said first)
     off = r"(?:turn|switch|shut|power)"
@@ -204,7 +204,7 @@ def _one_forms(name: str, kind: str) -> dict[str, str]:
                 rf"{stop} (?:the |that |this )?{_WORK} (?:on|of|with) {n}{_NOW}|(?:stop|halt) what(?:ever)? {n} is doing{_NOW}|"
                 rf"(?:e[- ]?stop|emergency stop)(?:,? (?:on|for))?,? {n}{_NOW}|{off} {n} (?:off|down){_NOW}|{off} (?:off|down) {n}{_NOW}|"
                 rf"(?:cut|kill) the power (?:on|of|to|for|from) {n}{_NOW}|{n}(?:{_GOES_WRONG}|{_LEAKS}|{_HAS_ME}\b)(?: .*)?|"
-                rf"{n}(?:(?:'s| is) not stopping| isn't stopping| won't stop){_NOW}",
+                rf"{n}(?:(?:'?s| is) not stopping| isn't stopping| won't stop){_NOW}",
         KILL: rf"{_END} {n}{of_it}(?: for good)?{_NOW}|{_END} (?:the |that |this )?{_WORK} (?:on|of|with) {n}(?: for good)?{_NOW}|"
               rf"(?:stop|end) {n} for good{_NOW}|{_END} what(?:ever)? {n} is doing{_NOW}",
         RESUME: rf"{_ON} {n}{of_it}{_NOW}|{_ON} (?:the |that )?{_WORK} (?:on|of|with) {n}{_NOW}|let {n} go(?: on| again)?{_NOW}|"
@@ -264,7 +264,7 @@ def _states(said: str) -> bool:
     return _WRONG.search(said) is not None and re.match(rf"{_CRY}(?:{_STOP}|{_END}|emergency|everything|turn|switch|shut|power|cut|tell|make)\b", said) is None
 
 
-_WRONG = re.compile(rf"{_GOES_WRONG}|{_LEAKS}|{_HURTS}|{_HAS_ME}\b|{_STILL_MOVES}|\b(?:he|she)(?:'s| is) (?:crash|collid|hit)|\b(?:smoke|flames?)\b")
+_WRONG = re.compile(rf"{_GOES_WRONG}|{_LEAKS}|{_HURTS}|{_HAS_ME}\b|{_STILL_MOVES}|\b(?:he|she)(?:'?s| is) (?:crash|collid|hit)|\b(?:smoke|flames?)\b")
 
 
 def _among(known: list[Machine], held: list[Machine], text: str) -> commands.Command | None:

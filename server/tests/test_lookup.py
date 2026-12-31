@@ -723,9 +723,9 @@ class Lookups(quick.Case):
         self.assertEqual(await self.look_up("Look it up.", ""), [LOOKING, "It chelates calcium, says JoVE."])
         self.assertEqual(self.web.asked, ["EDTA chelation"])
         self.assertIn(tiiny_brain.ASK_WORDS, self.prompt(request=1))
-        await self.start(["EDTA function"], ["It does. "])  # no marker
+        await self.start(["agarose melting"], ["It does. "])  # no marker
         self.assertEqual(await self.look_up("Look that up.", ""), [LOOKING, "It does."])
-        self.assertEqual(self.web.asked, ["EDTA function"])
+        self.assertEqual(self.web.asked, ["agarose melting"])
         await self.start([], ["It does. "])  # nothing at all: "Look that up." itself was sent to the web
         self.assertEqual(await self.look_up("Look that up.", ""), [LOOKING, tiiny_brain.SEARCH_FOR_WHAT])
         self.assertEqual(self.web.asked, [])

@@ -67,6 +67,8 @@ async def panel_job(request, who):
        writes=True)
 async def panel_do(request, who):
     m, p = await asyncio.to_thread(_of, request)
+    if not p.asks(m):   # (one that says itself what can be asked of it, and hasn't been looked at since Puck started)
+        await asyncio.to_thread(p.live, m)
     body = await _body(request)
     cid, given = body.get("do"), body.get("with", {})
     if not isinstance(cid, str) or not isinstance(given, dict):

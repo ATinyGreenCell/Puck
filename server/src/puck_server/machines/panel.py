@@ -51,6 +51,7 @@ log = logging.getLogger(__name__)
 
 TEXT_MOST = 60          # a name, a buffer
 NUMBERS_MOST = 8        # wavelengths typed into one box
+CHOICES_SAID = 12       # of what there is to choose from, when what was given is none of it
 LONGEST_S = 24 * 3600.0
 
 
@@ -93,6 +94,7 @@ class Control:
     main: bool = False                    # one of the few it is there for: a big button
     sure: str = ""                        # it asks twice: what the button says the second time
     press: str = ""                       # on its button, where that isn't its label: "Look", for "Look, lamp out"
+    starts: bool = False                  # it starts a protocol run: needs the start scope, as by voice
 
 
 @dataclass
@@ -109,7 +111,7 @@ class Live:
 
 
 class Panel:
-    controls: tuple[Control, ...] = ()
+    controls: tuple[Control, ...] = ()    # (one whose machines each have their own says so in asks and control: puckos.py)
     longest_s: float = 60.0               # one of its acts, at the most: an agent that waits for it waits this long
 
     def live(self, m: Machine) -> Live:
@@ -118,8 +120,12 @@ class Panel:
     def do(self, m: Machine, key: dict, control: str, values: dict, job: "Job") -> Reading:
         raise NotImplementedError
 
-    def control(self, cid: str) -> Control | None:
-        return next((c for c in self.controls if c.id == cid), None)
+    def asks(self, m: Machine) -> tuple[Control, ...]:
+        """What can be asked of this one, for its tab. At once, never waiting for it: this is asked on the event loop."""
+        return self.controls
+
+    def control(self, m: Machine, cid: str) -> Control | None:
+        return next((c for c in self.asks(m) if c.id == cid), None)
 
 
 # ---- what is asked, checked ----
@@ -146,7 +152,8 @@ def settled(f: Field, given):
     """One value, checked against its field. Raises Bad."""
     if f.type == "choice":
         if given not in [c.id for c in f.choices]:
-            raise Bad(f"{f.label}: one of {', '.join(c.id for c in f.choices)}")
+            some = ", ".join(c.id for c in f.choices[:CHOICES_SAID])
+            raise Bad(f"{f.label}: one of {some}{f' and {len(f.choices) - CHOICES_SAID} more' if len(f.choices) > CHOICES_SAID else ''}")
         return given
     if f.type == "switch":
         if not isinstance(given, bool):
@@ -403,10 +410,13 @@ _going: set[asyncio.Task] = set()   # (held here: Python may drop a task nobody 
 
 def start(m: Machine, panel: Panel, cid: str, given: dict | None, sure: bool = False, by: str = "the dashboard") -> Job:
     """Has it done, in a thread of its own, and gives the job at once. On the event loop. Raises Refused or Bad."""
-    control = panel.control(cid)
+    control = panel.control(m, cid)
     if control is None:
-        raise Bad(f"there is no {str(cid)[:40]!r} on {m.called}: {', '.join(c.id for c in panel.controls)}")
+        raise Bad(f"there is no {str(cid)[:40]!r} on {m.called}: {', '.join(c.id for c in panel.asks(m)) or 'nothing can be asked of it now'}")
     values = settle(control, given)
+    if control.starts and not m.may("start"):   # starting a run is held to the start scope here as by voice
+        raise Refused(f"Puck may not start a run on {m.called} from here. You can let it: tools/puck machines scopes "
+                      f"{m.id} read,act,start")
     if words := why_not(m):
         raise Refused(words)
     if control.sure and not sure:
@@ -460,7 +470,7 @@ def described(m: Machine, panel: Panel) -> dict:
                 out.pop(flag)
         return out
     return {"controls": [{"id": c.id, "label": c.label, "about": c.about, "main": c.main, "sure": c.sure, "press": c.press,
-                          "fields": [one(f) for f in c.fields]} for c in panel.controls],
+                          "fields": [one(f) for f in c.fields]} for c in panel.asks(m)],
             "longest_s": panel.longest_s}
 
 

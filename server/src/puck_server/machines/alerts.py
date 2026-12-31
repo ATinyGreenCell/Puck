@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import CYCLERS, PRINTERS, WATCHED, Machine, Reading, _write_json, machines_file, read, status
+from . import runlog
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ class _Seen:
     misses: int = 0
     lost: float = 0.0          # time.time() when it couldn't be reached any more
     started: float = 0.0       # time.monotonic() when Puck started the print on it (Watcher.started)
+    hot: str = ""              # a cycler that can't switch its heating off: the "pull its plug" sentence
 
 
 class Watcher:
@@ -238,12 +240,20 @@ class Watcher:
                 # is on, with or without its name (started).
                 state = "idle"
             job = r.job or (before.job if before is not None and state != "idle" else "")
-            now = _Seen(state, job, r.percent if r.percent is not None else (before.percent if before else None))
+            hot = r.trouble if m.kind == "puckos" else ""   # a cycler that can't switch its heating off (puckos._reading)
+            now = _Seen(state, job, r.percent if r.percent is not None else (before.percent if before else None), hot=hot)
             self.seen[mid] = now
             self.known[mid] = state in ON, time.time()
             # It answers again: "I can't reach it" isn't news any more for whoever hasn't heard it -- it was given
             # to the watch at its next check, buzzing over a print going on as before (the review, 2026-12-21).
             self._drop(mid, "lost")
+            if hot:   # it can't switch its heating off: the real "pull its plug" sentence, whatever its state (not
+                # "plate 3 stopped at 40 percent" or silence), kept alive and said until it says so no longer.
+                new += self._lasts(mid, "error") if before is not None and before.hot else \
+                    self._begins(mid, "error", hot, f"{AGO}: {hot}", job)
+                continue
+            if before is not None and before.hot:   # it can switch off again now: "pull its plug" is no longer true
+                self._drop(mid, "error")
             if state in ("printing", "busy"):   # carrying on: what wasn't said yet is no longer true
                 self._drop(mid, *STANDS)
                 if job:   # (one Puck wasn't sure had started, did)
@@ -280,6 +290,15 @@ class Watcher:
         # done kept the watch asking every 20 s, all night -- the review, 2026-12-21. Back, it is looked at again.)
         self.busy = any(s.state in ON and s.misses < LOST_AFTER for s in self.seen.values())
         self.printing = any(s.state in ("printing", "busy") and s.misses < LOST_AFTER for s in self.seen.values())
+        # A health record of each cycler run, written as the run goes (runlog.py). Additive: it reads the same readings
+        # the alerts do and changes no alert, no watcher state and not the cadence. A reading Puck couldn't get (None or
+        # not ok) or one an act of Puck's holds (acting) is skipped, as it is above -- a run is never finished on a look
+        # that couldn't see it. Off with PUCK_RUN_LOG=0.
+        if runlog.on():
+            for mid, (m, r) in readings.items():
+                if m.kind in CYCLERS and r is not None and r.ok and not r.acting:
+                    runlog.RUNS.observe(mid, m.said, bool(r.printing), r.job or "",
+                                        (r.detail or {}).get("telemetry"))
         return new
 
     def _begins(self, machine: str, kind: str, text: str, past: str, job: str) -> list[Alert]:
@@ -532,6 +551,8 @@ def _said(m: Machine, state: str, now: _Seen, before: _Seen, past: bool = False)
         return f"{who}'s {v.noun}{', ' + job + ',' if job else ''} was stopped{_at(before)}."
     if state == "finished":
         return f"{who} finished {what}." if job else f"{who} finished its {v.noun}."
+    if state == "idle" and m.kind == "puckos":   # (it says itself how a run ended; it said nothing, so Puck doesn't guess
+        return f"{who} isn't running {what} any more, and I can't say how it ended."   # a finish it can't vouch for)
     if state == "idle" and v.finishes:   # a cycler's run ends by finishing (the whole point of watching it)
         return f"{who} finished the {v.noun}{_of(job)}." if job else f"{who} finished its {v.noun}."
     if state == "idle":
@@ -676,25 +697,33 @@ async def watch_forever(ctx) -> None:
     global _LOOP
     _LOOP = asyncio.get_running_loop()   # (a driver posts WATCHER changes here from its own thread: on_loop)
     home, told = None, time.monotonic()   # (told: when it could last be told)
-    while True:
-        try:
-            if enabled():
-                if not homenet.always():
-                    home = home or homenet.Home()
-                # (off the event loop: what network this is is read from the system)
-                at_home = homenet.always() or await asyncio.to_thread(lambda: home.at_home(homenet.current()))
-                if at_home or home.told:
-                    told = time.monotonic()
-                if at_home:
-                    await look_once(ctx)
-                elif home.told or time.monotonic() - told >= LOST_PACE_S:
+    try:
+        while True:
+            try:
+                if enabled():
+                    if not homenet.always():
+                        home = home or homenet.Home()
+                    # (off the event loop: what network this is is read from the system)
+                    at_home = homenet.always() or await asyncio.to_thread(lambda: home.at_home(homenet.current()))
+                    if at_home or home.told:
+                        told = time.monotonic()
+                    if at_home:
+                        await look_once(ctx)
+                    elif home.told or time.monotonic() - told >= LOST_PACE_S:
+                        WATCHER.forget()
+                        await keep()
+                else:
                     WATCHER.forget()
                     await keep()
-            else:
-                WATCHER.forget()
-                await keep()
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 -- never a reason to stop watching
-            log.exception("couldn't look at the printers")
-        await asyncio.sleep(WATCH_BUSY_S if WATCHER.busy else SERVER_IDLE_S)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 -- never a reason to stop watching
+                log.exception("couldn't look at the printers")
+            await asyncio.sleep(WATCH_BUSY_S if WATCHER.busy else SERVER_IDLE_S)
+    finally:
+        # The loop is stopping (Puck is shutting down): write a summary for any cycler run still being recorded. Its CSV
+        # is whole regardless -- every row was flushed as it went -- so this only adds the digest it would otherwise lack.
+        try:
+            runlog.RUNS.finalize_all()
+        except Exception:  # noqa: BLE001 -- shutting down is never the moment to raise
+            log.exception("couldn't finish the cycler run logs at shutdown")

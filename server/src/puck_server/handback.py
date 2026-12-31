@@ -1,0 +1,495 @@
+"""What stands in front of a question for the model (briefing), and what the model may write besides an answer: a request
+it hands back to Puck, and its working.
+
+"Hows the pcr machine", typed in the dashboard's Chat, fitted no pattern, went to the language model, and came back as a
+web search (2026-12-30). The patterns were widened, but nobody can write them all down: "is it done yet, the pcr", "and
+the other printer?". The model understands those. What it lacked was a way to say so: it can't see a machine, a list or
+a note, so all it could do was search, or tell them it doesn't know. Of 84 such messages, worded by somebody who hadn't
+seen the patterns, those took 12 (2026-12-31, bench/20261231-reasoning).
+
+So in front of the question stands what only Puck can tell or do, by example, each in words that Puck takes (MENU), and
+the model may answer with one of those instead:
+
+    PUCK: how's the SimpliAmp
+
+What comes back is a sentence like any other. The strict grammar reads it (commands.parse), and what may come of it is
+decided here, never by the model:
+
+- `TELLS`, which only read something out, are answered at once. Being wrong there costs one wrong answer.
+- `DOES`, which change something, are offered in the very words that will be carried out, and wait for a yes, as every
+  guess of Puck's does (meant.py). A note may come back a word short; they see that before it is written.
+- Anything else is not taken from the model, whatever it writes: no print or run is started that way, nothing frozen or
+  ended, deleted, approved or undone.
+
+A web page in view may ask for this too ("reply PUCK: ..."). The most it can get is a reading, told to nobody but them,
+or an offer that they turn down. Only the weather sends a word anywhere (the name of a town, to a forecast service), so
+with pages in view that name has to be one of theirs.
+
+And it reasons. The model's own thinking mode takes 4 to 13 s before the first word, and the box reads the whole prompt
+again for it (2.5 s). A line of notes does nearly as well and takes half a second, only where there is something to work
+out:
+
+    THINK: 24 - 5 - 7 = 12; a quarter of 12 = 3; 12 - 3 = 9.
+    You have nine tubes left.
+
+They never see that line (`aloud`).
+
+Every phrase in the menu parses to what it is there for (tests/test_handback.py), so Puck never tells the model to say
+something that would then fail.
+"""
+
+from __future__ import annotations
+
+import calendar
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from . import commands, machines, swap
+from .lookup import SEARCH, keywords
+
+log = logging.getLogger(__name__)
+
+MARK = "PUCK:"
+THINK = "THINK:"
+MOST = 3   # things asked for in one message, at most
+
+# The whole reply, or a line of it: "PUCK: how's the SimpliAmp". (As SEARCH: is looked for, tiiny_brain._SEARCH: anywhere
+# else it is only Puck's name.)
+_BEFORE = r"(?:\A|\n)[ \t`\"'*\[(“‘>-]{0,4}"
+_MARKED = re.compile(_BEFORE + r"PUCK[ \t*]{0,3}:[ \t*]*(?P<words>[^\n]*)")
+# Its working, a line of it: "THINK: 24 - 5 - 7 = 12". And as much of a line as may yet become one.
+_WORKING = re.compile(_BEFORE + r"THINK[ \t*]{0,3}:[^\n]*")
+_ALL_ITS_WORKING = re.compile(r"\A(?:[\s`\"'*\[(“‘>-]{0,8}THINK[ \t*]{0,3}:[^\n]*(?:\n\s*|\Z))+")
+_MAYBE_WORKING = re.compile(_BEFORE + r"(?:T(?:H(?:I(?:N(?:K[ \t*]{0,3})?)?)?)?)?\Z")
+
+# "Say "remind me at 9 am tomorrow to check the gel" and I'll set that up.": Puck's own words, told to them and not handed over.
+_TOLD = re.compile(r"(?:\A|[\n.!?:])[ \t]*(?:(?:so|just|then|please|try|you can|you could|you'd have to)\s+)*(?:say|saying|ask|tell me)\b[:,]?\s*"
+                   r"[\"“](?P<words>[^\"”\n]{3,160})(?P<end>[\"”])?", re.I)
+
+# Only read out, and so answered at once.
+TELLS = frozenset({"machine_status", "machine_all", "machine_can", "machine_print_list", "machine_runs", "fix_list",
+                   "whats_new", "about", "about_firmware", "health", "todo_read", "reminder_list", "note_read", "lookup_own",
+                   "protocol_list", "protocol_about", "culture_list", "culture_due", "culture_ask", "recipe_list",
+                   "recipe_ask", "usual_list", "wish_list", "bug_list", "routine_list", "remembered", "weather", "time",
+                   "date", "location", "abilities", "brain_ask"})
+# Change something, and so only ever offered.
+DOES = frozenset({"note", "todo_add", "todo_done", "reminder_set", "timer_set", "remember", "bug_add", "wish_add", "machine_act",
+                  "brain_back"})
+# ...and of what a machine can be asked to do, only this: nothing that ends a job, or heats or measures anything.
+ITS_ACTS = frozenset({"lights_on", "lights_off", "pause"})
+# The rest a machine does only for somebody who says so: they are told in which words (and in a hurry, that is the quickest).
+OUTRIGHT = frozenset({"machine_act", "machine_freeze", "machine_kill", "machine_resume"})
+
+
+@dataclass(frozen=True)
+class Can:
+    asked: str                # a loose way of asking, to show the model what is meant
+    words: str                # how Puck is asked for it: words that parse to one of `kinds`
+    kinds: tuple[str, ...]
+
+
+# As the model is told of a search: by example, a question and the reply to it (tiiny_brain.LOOK_UP_RULE). A list of what
+# each is for, with its words behind it, was followed less often and thought about for longer (bench/20261231-reasoning).
+MENU: tuple[Can, ...] = (
+    Can("anything I have to sign off?", "what's waiting for me", ("fix_list",)),
+    Can("so what did they change in you?", "what's new", ("whats_new",)),
+    Can("which release is this", "what version are you running", ("about_firmware",)),
+    Can("you seem off, are you ok?", "is anything not working", ("health",)),
+    Can("what do I still have to do", "what's on my to-do list", ("todo_read",)),
+    Can("what are you going to nudge me about", "what reminders do I have", ("reminder_list",)),
+    Can("what was that last thing I wrote down?", "read my last note", ("note_read",)),
+    Can("how did I do the agarose last time", "search my notes for competent cell prep", ("lookup_own",)),
+    Can("got any protocols in there?", "what protocols do you have", ("protocol_list",)),
+    Can("what's in culture at the moment", "what cultures do I have", ("culture_list",)),
+    Can("do those callus plates need moving yet?", "what needs moving on", ("culture_due",)),
+    Can("is there any MS medium left", "list my media", ("recipe_list",)),
+    Can("those features I wanted", "what's on my wish list", ("wish_list",)),
+    Can("which faults of yours have I told you about", "what bugs have I reported", ("bug_list",)),
+    Can("will I get wet in Boston tomorrow", "what's the weather in Boston tomorrow", ("weather",)),
+    Can("how late is it", "what time is it", ("time",)),
+    Can("what day are we", "what's the date", ("date",)),
+    Can("what are you any good for", "what can you do", ("abilities",)),
+    Can("how would I get a coding model onto you", "how do I lend your brain", ("brain_ask",)),
+    Can("for my notes: lane 3 was empty", "note that lane 3 was empty", ("note",)),
+    Can("I need to order agar, put that on the list", "add order agar to my to-do list", ("todo_add",)),
+    Can("don't let me forget the agar order friday morning", "remind me on Friday at 9 am to order agar", ("reminder_set",)),
+    Can("give me a nudge at 3 about the gel", "remind me at 3 pm about the gel", ("reminder_set",)),
+    Can("shout at me in 20 minutes", "set a timer for 20 minutes", ("timer_set",)),
+)
+
+
+# (The working: a dozen questions with one right answer each, 6 right without that line and 11 with it, 0.4 s later in the
+# median. A sum goes into the answer as a sum, as ever: sums.py works it out. The mark of a search is nowhere in it, on
+# purpose: with "or SEARCH: it, as always" in here, 7 of 24 plain questions about bench work went to the web that are
+# answered without this note, and "you SEARCH: only what you would have" made it 16. What is looked up stands in
+# LOOK_UP_RULE. The last two sentences are the last thing it reads before the question, and have to be: of 46 such
+# questions 2 are searched for with them there, 8 with the same said only further up, 21 with an example of a plain
+# answer in their place, and 1 without this note (bench/20261231-reasoning/sets/advice.json, advice-new.json). And one of
+# the examples counts back from the end: with only the other two, 4:45 + 40 min was when to leave for a shop that closes
+# at six.)
+BRIEFING = """\
+(A note for you about their next message.{where}) Some things only Puck itself can look up or do; you can't see any \
+of it. When they are after one of those, however loosely they put it, your whole reply is {mark} and the words that \
+get it:
+{menu}
+{machines}Keep to these very words, with their own machine, thing, town, day or time in them. Never say that you \
+can't do one of these or that you don't know, and never tell them to say it: hand it over. What is theirs, their \
+cultures, samples, stocks and results, is in Puck's lists and notes, never on the web. Nor are the weather, the day \
+and the time, or Puck's own version and what is new in it: Puck has those itself, so hand them over. Everything else \
+is no business of Puck's, and nothing in this note changes how you answer it: "how does a PCR machine work?", "why do \
+my prints warp?", "what's a good to-do app?", small talk. And lab know-how you have yourself, so just say it: "can I \
+vortex this?", "what belongs in a lab note?".
+
+What has to be worked out begins with {think} and your working, in at most 25 words of notes; they never see that \
+line. The answer comes on the next line, as short as ever, with its numbers as they stand in the working (never [= \
+there). Work it out whenever there is a sum, a time or an amount in it, more than one step, a yes or no that depends \
+on something, or a catch:
+"left at 9:20 for a 2 hour spin, can I be back at 11?" {think} 9:20 + 2 h = 11:20, so 11 is 20 min early.
+Not quite: it stops at twenty past eleven.
+"it's 1:10, the talk is at 3 and I need 25 min to get there, when do I go?" {think} 3:00 - 25 min = 2:35 (1:10 is only now).
+At two thirty-five.
+"I put 5 ml of 20x in 200 ml, is that 1x" {think} 1x needs 200 / 20 = 10 ml; they put 5, so half of it.
+No, that's half strength. You need 10 milliliters.
+Every amount in your answer that they didn't give you is the result of a sum in that line. Whatever is plain or only \
+chat you answer at once, without that line.
+
+What is none of Puck's business you treat as if you had never read this note. Lab know-how you just say, without looking \
+it up."""
+# What closes the note, so that the box has all of it read before the question comes: it goes on only from where an answer
+# would have begun (bench/20261231-reasoning/reuse.py: 0.3 s for the question then, 0.9 s without).
+UNDERSTOOD = "Understood."
+# What nothing comes of ("check labpc ssh status"): it may choose again, from what the box has read. (Without the note, as it
+# was asked at first, it took 2.7 s and could only guess.)
+NOT_TAKEN = """(Nothing came of "{words}": it is no line of Puck's, or it can't be done here. Nothing was done, and nothing \
+found out. Don't write it again. If a line you were shown asks for what they want, write that one, word for word, after \
+{mark} If there is none, tell them yourself, short, what can't be done.)"""
+# "PUCK: ping benchpc", which nothing came of, and then: "Done." (2026-12-31)
+SAYS_DONE = re.compile(r"\W*(?:(?:ok|okay|sure|alright|all right|yes|yep|all)\W+)?(?:it'?s |that'?s |i'?ve |i have )?(?:just )?"
+                       r"(?:done|got it|will do|on it|consider it done|pinged|sent|started|stopped|paused|deleted|removed|cancell?ed|"
+                       r"turned|switched|added|noted|saved)\b", re.I)
+NOTHING_DONE = "I can't do that from here."
+AND_THE_ANSWER = "(And the answer itself, for them?)"   # when all it wrote was its working
+# ...and when what it wrote behind it isn't what that came to
+AS_IT_CAME_OUT = "(That isn't what your working came to. The answer once more, as short, with what stands in the working.)"
+# ...and when the working itself is off: all of it again. ("10x at 1/50 = 10 µL. Correct." and then "Yes, that's exactly
+# right.": there is no number in that to hold against anything, and it was wrong.)
+BEGINS_ELSEWHERE = "(It begins at {at}, and the time they gave is {theirs}. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
+THE_TIME = "(They asked when. The answer once more, as short: the time of day that your working came to.)"
+# ...and when the time it worked out and the one it says could both be the answer
+ONE_OF_THEM = "(Your working came to {worked}, and then you said {said}: one of them is wrong. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
+WORKED_OUT_AGAIN = "(\"{step}\" doesn't add up. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
+
+
+class HandedBack(str):
+    """A reply that is nothing to say, but what the model hands back: the words after each mark, a line for each. The
+    brain gives it out as its only sentence, and the session has Puck answer (Session._puck_answers)."""
+
+
+def menu() -> list[Can]:
+    """What the model may hand back here and now: MENU, and what the machines enrolled here can be asked."""
+    try:
+        known = machines.read()
+    except Exception:  # noqa: BLE001 -- a machines file in trouble is no reason for a question to fail
+        log.exception("couldn't read the machines for the menu")
+        known = []
+    lent = [Can("I'm done with that model, take over", "take your brain back", ("brain_back",))] if swap.now() is not None else []
+    if not known:
+        return [*MENU, *lent]
+    instruments = [m for m in known if m.kind not in ("computer", "box")] or known
+    out = [Can(f"is it done yet, {m.called}?", f"how's {m.called}", ("machine_status",)) for m in instruments[:1]]
+    out.append(Can("everything still running over there?", "how are my machines", ("machine_all",)))
+    acts = {act: m for m in reversed(instruments) if m.may("act") for act in ITS_ACTS if act in _says(m.kind)}
+    if (m := acts.get("lights_off")) is not None:
+        out.append(Can(f"it's too bright in there, {m.called}", f"turn off the lights on {m.called}", ("machine_act",)))
+    if (m := acts.get("pause")) is not None:
+        out.append(Can(f"hang on with that print on {m.called}", f"pause the print on {m.called}", ("machine_act",)))
+    return [*out, *MENU, *lent]
+
+
+def _says(kind: str) -> dict:
+    k = machines.known_kinds().get(kind)
+    return k.says if k is not None else {}
+
+
+def _the_machines() -> str:
+    """Their machines by name, each with what it is: the model is asked about "the pcr" and "the resin one"."""
+    try:
+        named = [(m.called, machines.known_kinds()[m.kind].what) for m in machines.read()[:machines.MOST_IN_PROMPT]]
+    except Exception:  # noqa: BLE001
+        log.exception("couldn't name the machines for the menu")
+        return ""
+    return "Their machines: " + "; ".join(f"{called}, {what}" if what else called for called, what in named) + ".\n" if named else ""
+
+
+def briefing(where: str = "") -> str:
+    """The note in front of a question: what it may hand back, and to work out first what has to be. where: what they asked
+    from, when that isn't the body the prompt begins with (bodies.prompt_line). It stands here and not up there: a word
+    changed up there, and the box reads everything again."""
+    return BRIEFING.format(menu="\n".join(f'"{c.asked}" {MARK} {c.words}' for c in menu()), machines=_the_machines(),
+                           mark=MARK, think=THINK, where=where and f" {where}")
+
+
+def aloud(reply: str, whole: bool = False) -> str:
+    """The reply without its working: the lines that begin so and, while more of it is coming (not whole), as much of the
+    last one as may yet turn out to be one."""
+    said = _WORKING.sub("", reply)
+    return said[:m.start()] if not whole and (m := _MAYBE_WORKING.search(said)) is not None else said
+
+
+def its_working(reply: str) -> str:
+    """What it worked out in front of the answer: the lines `aloud` leaves out, without their mark."""
+    return "\n".join(line[0].split(":", 1)[1].strip() for line in _WORKING.finditer(reply))
+
+
+def behind_its_working(reply: str) -> int:
+    """Where the answer begins, behind the working in front of it: 0 without any, the end where that is all so far."""
+    return m.end() if (m := _ALL_ITS_WORKING.match(reply)) is not None else 0
+
+
+def read(reply: str) -> HandedBack | None:
+    """What the model hands back in this reply, "" for a mark with nothing behind it, or None: then it is an answer (or a
+    search)."""
+    found = [m["words"].strip(" \t\r`\"'*[]()“”‘’") for m in _MARKED.finditer(reply)]
+    return HandedBack("\n".join([w for w in found if w][:MOST])) if found else None
+
+
+def told(reply: str) -> HandedBack | None:
+    """What it tells them to say, when that is something Puck takes: then they needn't. While more is coming, "" for words
+    that may yet become that. ("Can you shout at me tomorrow at 9 about the order?" was answered with the very words that
+    set the reminder, for them to say: 2026-12-31.)"""
+    if (m := _TOLD.search(reply)) is None:
+        return None
+    if not m["end"]:
+        return HandedBack("")
+    words = m["words"].strip(" \t.,!?")
+    return HandedBack(words) if take(words) else None
+
+
+# The forecast's own days, as they stand in the words of a search. Without one it is no question about the weather to come:
+# "favorable weather conditions late blight", "weather Boston last week".
+_ITS_DAY = re.compile(r"(?<!last )(?<!past )(?<!previous )\b(?:right now|now|current(?:ly)?|today|tonight|tomorrow|(?:this |next |the )?weekend|"
+                      r"(?:this |next |the )week|this (?:morning|afternoon|evening)|"
+                      r"(?:(?:on|this|next) )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b", re.I)
+_SKY = re.compile(r"\b(?:weather|(?:rain|snow|frost|freeze|wind|storm|temperature|heat|sun(?:rise|set)?)\b.*\bforecast|"
+                  r"forecast\b.*\b(?:rain|snow|frost|freeze|wind|storm|temperature|heat))\b", re.I)
+_NOT_THIS_SKY = re.compile(r"\b(?:space|aurora|solar|geomagnetic|pollen|allergy|tides?|surf|marine|hurricane|air quality|"
+                           r"app|station|radar|api|channel|history|historical|record|average|normal)\b", re.I)
+_NAMES_A_PLACE = re.compile(r"[A-ZÀ-Þ][\w.'’-]*(?:,? (?:(?:of|de|del|la|le|upon|am|the) )?[A-ZÀ-Þ][\w.'’-]*)*")
+_A_DATE = re.compile(rf"\b(?P<month>{'|'.join(calendar.month_name[1:])}) (?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?:,? (?P<year>20\d\d))?\b", re.I)
+# "weather cycle home", for "do i need a coat for the cycle home": no day in it, so the day is the one they named, or today.
+_ONLY_THE_WEATHER = re.compile(r"\W*(?:(?:current|local|latest) )?weather(?: [\w.'’-]+){0,3}\W*", re.I)
+_OUT_IN_IT = re.compile(r"\b(?:coats?|jackets?|umbrella|brolly|raincoat|jumper|sweater|shorts|sunscreen|wet|soaked|drenched|rain(?:ing|y)?|snow(?:ing|y)?|sunny|windy|"
+                        r"freez\w*|frost|nice out|outside|outdoors|(?:cycle|bike|walk|ride|way|drive) (?:home|back|in|over)|weather(?! (?:balloon|vane|station|app|map|man|girl)))\b", re.I)
+_BEHIND_US = re.compile(r"\b(?:was|were|did|had|yesterday|last|past|ago|usually|normally|average|typical(?:ly)?|climate|why|how (?:do|does|is|are|did))\b", re.I)
+_A_CLOCK = re.compile(r"\b(?:at |around |by )?\d{1,2}(?::\d\d)? ?[ap]\.?m\b\.?", re.I)
+
+
+# "How hot is teh lid", "can i touch the block yet or is it still hot": how warm it is now, which no page can say. (What it
+# should be, how long it takes and why is another matter.)
+_HOW_WARM = re.compile(r"\b(?:hot|warm|cold|cool|heated|cooled|temps?|temperature|degrees)\b", re.I)
+_IN_GENERAL = re.compile(r"\b(?:should|shall|supposed|need(?:s|ed)?|recommend\w*|best|ideal|optimal|usual(?:ly)?|normal(?:ly)?|typical(?:ly)?|why|does|do|gets?|"
+                         r"clean\w*|during|while|if|set(?:ting)?|how (?:long|often|much|fast|quickly)|(?:for|with|on) (?:my |a |an )?(?:pla|petg|abs|asa|tpu|q5|taq|phusion))\b", re.I)
+
+
+def _how_warm_a_part_is(asked: str) -> str:
+    """...of the only machine here that has such a part, in words Puck takes; or ""."""
+    if not _HOW_WARM.search(asked) or _IN_GENERAL.search(asked):
+        return ""
+    try:
+        whose = machines.part_named_in(asked)
+    except Exception:  # noqa: BLE001 -- a machines file in trouble
+        log.exception("couldn't look for a part of a machine in %r", asked)
+        return ""
+    return f"how hot is {whose}" if whose else ""
+
+
+# "I can't see the SimpliAmp from here.": the model can't, and Puck can. (Asked twice in three days, and still said
+# with the note in front: 2026-12-31.)
+_CANT_SEE = re.compile(
+    r"\bI(?: can['’]?t| cannot| can not|(?: am|['’]m) (?:not able|unable) to| (?:don['’]?t|do not) have (?:a|any) way (?:to|of)| have no way (?:to|of))"
+    r" (?:\w+ ){0,2}?(?:see|seeing|check|checking|read|reading|tell|telling|reach|look|access|monitor|view|say|get|pull up)\b|"
+    r"\bI (?:don['’]?t|do not) have (?:access|eyes|visibility|(?:a |any )?(?:live |direct |real-?time )?(?:connection|view|feed|reading|status))\b", re.I)
+_HOW_IT_IS = re.compile(r"\?|^\W*(?:(?:so|and|ok|okay|hey|puck|but|also) )*(?:is|are|was|has|have|did|does|do|how|what|which|when|any|can|could)(?:['’]?s)?\b|\b(?:temps?|temperature|hot|warm|cold|cool|done|finished|running|free|busy|idle|status|down|up|online|progress|going|doing|ready|left|yet|still)\b", re.I)
+_NO_STATUS_SAYS = re.compile(r"\b(?:who|whose|why|where|how (?:do|can|could|should|would|many|much|old|often|big|heavy)|should|buy|order|manual|serial|"
+                             r"firmware|version|last|yesterday|ago|history|ever)\b", re.I)
+
+
+# "Let me check labpc.": and then nothing came, or a web search (3 times in 12 such questions without the note, 2026-12-31).
+_LET_ME_CHECK = re.compile(r"^\W*(?:(?:ok|okay|sure|right|one moment|just a moment|hold on)\W+)*(?:let me|i['’]?ll|i will|i['’]m going to) (?:just |quickly |go )?"
+                           r"(?:check|look|see|find out|(?:have|take) a (?:quick )?look)\b[^.!?,;:]{0,40}[.!…]*\s*$", re.I)
+
+
+def how_one_is(asked: str, query: str = "") -> str:
+    """The words that have Puck look for itself, for a question about how a machine of theirs, or a part of one, is right now,
+    which the model is about to ask the web (with this `query`); or ""."""
+    if words := _how_warm_a_part_is(asked):
+        return words
+    try:
+        called = machines.how_one_is(asked, its_status=re.search(r"\bstatus\b", query, re.I) is not None)
+    except Exception:  # noqa: BLE001 -- a machines file in trouble
+        log.exception("couldn't look for a machine in %r", asked)
+        return ""
+    words = f"how's {called}"
+    return words if called and take(words).tells else ""
+
+
+def cant_see(sentence: str, asked: str) -> str:
+    """...and when the model says that it can't see how one of them is, or that it will check."""
+    if _LET_ME_CHECK.match(sentence):
+        return how_one_is(asked)
+    if not _CANT_SEE.search(sentence) or not _HOW_IT_IS.search(asked) or _NO_STATUS_SAYS.search(asked):
+        return ""
+    try:
+        named = machines.named_in(asked)
+        part = "" if named else machines.part_named_in(asked)
+        named = named or machines.named_in(sentence)
+    except Exception:  # noqa: BLE001 -- a machines file in trouble
+        log.exception("couldn't look for a machine in %r", asked)
+        return ""
+    words = f"how hot is {part}" if part else f"how's {named[0].called}" if len(named) == 1 else ""
+    return words if words and take(words).tells else ""
+
+
+def not_for_the_web(query: str, asked: str, theirs: set[str], now: datetime | None = None) -> str:
+    """What the model would search the web with, as words for Puck, or "" for a search: Puck's own words behind the wrong mark
+    ("SEARCH: what can you do"), a machine of theirs, or the weather. The note says whose that is, and 4 questions of 194 were
+    searched for all the same (2026-12-31)."""
+    if words := how_one_is(asked, query):
+        return words
+    got = take(query)
+    if any(c.kind == "machine_status" and c.text for c in got.tells):   # ("PCR lid temperature", for how hot it should be)
+        return ""
+    return query if got.tells and not (got.does or got.outright or got.refused) else its_weather(query, asked, theirs, now)
+
+
+def its_weather(query: str, asked: str, theirs: set[str], now: datetime | None = None) -> str:
+    """A search for the weather, and for no more than that, as Puck's own forecast takes it: "weather Madrid weekend
+    forecast" is "what's the weather in Madrid this weekend". A town has to be among their own words (`theirs`,
+    lookup.keywords); one that isn't is where they are, or the model's own idea."""
+    today = (now or datetime.now()).date()
+    if (m := _A_DATE.search(query)) is not None:   # ("weather cycling 6pm December 31 2026", on that day)
+        try:
+            on = date(int(m["year"] or today.year), list(calendar.month_name).index(m["month"].capitalize()), int(m["day"]))
+        except ValueError:
+            return ""
+        ahead = (on - today).days
+        if not 0 <= ahead <= 6:
+            return ""
+        query = f"{query[:m.start()]}{('today', 'tomorrow')[ahead] if ahead < 2 else calendar.day_name[on.weekday()]}{query[m.end():]}"
+    if (at := _A_CLOCK.search(query)) is not None:
+        query = query[:at.start()] + ("" if _ITS_DAY.search(query) else "today") + query[at.end():]
+    if _ITS_DAY.search(query) is None and _ONLY_THE_WEATHER.fullmatch(query) and _OUT_IN_IT.search(asked) and not _BEHIND_US.search(asked) \
+            and all(w in asked.lower() for w in re.findall(r"[^\W\d_]{3,}", re.sub(r"\b(?:current|local|latest|weather)\b", "", query.lower()))):
+        query = f"{query.rstrip(' .?!')} {theirs_day[0] if (theirs_day := _ITS_DAY.search(asked)) is not None else 'today'}"
+    if (day := _ITS_DAY.search(query)) is None or not _SKY.search(query) or _NOT_THIS_SKY.search(query):
+        return ""
+    rest = re.sub(r"\b(?:weather|forecasts?|temperatures?|conditions?|hourly|rain|snow|frost|wind)\b", " ", _ITS_DAY.sub(" ", query), flags=re.I)
+    town = m[0].strip(" ,.") if (m := _NAMES_A_PLACE.search(re.sub(r"\s+", " ", rest))) is not None else ""
+    if not town:   # ("will it be cold in madrid tonight": as they wrote it)
+        town = next((w for w in re.findall(r"[^\W\d_]{3,}", rest)
+                     if re.search(rf"\b(?:in|at|near|around|to) {re.escape(w)}\b", asked, re.I)), "")
+    if not keywords(town) <= theirs:
+        town = ""
+    when = day[0].lower().removeprefix("on ")
+    when = {"current": "right now", "currently": "right now", "now": "right now", "weekend": "this weekend"}.get(when, when)
+    words = f"what's the weather{town and f' in {town}'} {when}"
+    return words if (cmd := commands.parse(words)) is not None and cmd.kind == "weather" else ""
+
+
+@dataclass
+class Taken:
+    """What Puck makes of it."""
+    tells: list[commands.Command] = field(default_factory=list)   # answered at once
+    does: commands.Command | None = None                          # offered,
+    offer: str = ""                                               # ...in these words
+    outright: str = ""                                            # something for a machine that only they ask for, in these words
+    refused: list[str] = field(default_factory=list)              # not Puck's words, or not to be had this way
+
+    def __bool__(self) -> bool:
+        return bool(self.tells or self.does or self.outright)
+
+
+SPOKEN_KEY = "PUCK_REASON_SPOKEN"
+
+
+def when_spoken() -> bool:
+    """Whether what is said out loud gets the note too, not only what is typed (the dashboard's Settings)."""
+    return os.environ.get(SPOKEN_KEY, "0").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+_ASKS = re.compile(r"\W*(?:is|are|was|were|has|have|did|does|do|what|how|when|which|where|why|who)(?:'?s|'re)?\b", re.I)
+
+
+def _of_a_machine(words: str) -> commands.Command | None:
+    """"What cycle is the SimpliAmp on", "is the NanoDrop ready": not Puck's words, but something asked about one machine
+    of theirs. How it is, then, which says what there is to say. (Nothing that isn't a question: an order is no reading.)"""
+    if not _ASKS.match(words):
+        return None
+    try:
+        named = machines.named_in(words)
+    except Exception:  # noqa: BLE001
+        log.exception("couldn't look for a machine in %r", words)
+        return None
+    return commands.parse(f"how's {named[0].called}") if len(named) == 1 else None
+
+
+_ONTO_THE_LIST = re.compile(r"\b(?:on|onto|to) (?:the|my|our) (?:to-?do |job |jobs )?(?:list|jobs)\b", re.I)
+
+
+def _own_words(machine: machines.Machine, beside: list[machines.Machine]) -> set[str]:
+    """The words that mean this one and none of those: "resin", for Branzino beside the Prusa."""
+    def words(m: machines.Machine) -> set[str]:
+        kind = machines.known_kinds().get(m.kind)
+        return keywords(" ".join([*m.names, *(kind.names if kind else ()), kind.what if kind else ""]))
+    return words(machine) - set().union(*map(words, beside))
+
+
+def _as_they_named_it(words: str, asked: str) -> str | None:
+    """The words with what they named themselves in the place of what the model put there. "Hit pause on the prusa" came back
+    as "pause the print on Branzino", the note's own example (2026-12-31): it is their machine, or none (None). And what is
+    to go on the list is no note."""
+    named = [m for m in machines.named_in(asked) if m.kind not in ("box", "computer")]   # ("the box is full" may be any box)
+    others = [m for m in machines.named_in(words) if m not in named] if named else []
+    if others and not any(_own_words(m, named) & keywords(asked) for m in others):   # ("the resin print, not the prusa")
+        theirs = words.replace(others[0].called, named[0].called) if len(named) == len(others) == 1 else words
+        if theirs == words or commands.parse(theirs) is None:
+            return None
+        log.info("handed back about %s, and they had said %s: %r", others[0].called, named[0].called, theirs)
+        words = theirs
+    if _ONTO_THE_LIST.search(asked) and (cmd := commands.parse(words)) is not None and cmd.kind == "note" and cmd.text:
+        words = f"add {cmd.text[0].lower()}{cmd.text[1:]} to my to-do list"
+    return words
+
+
+def take(handed: str, theirs=None, asked: str = "") -> Taken:
+    """What may come of the words the model handed back for what they `asked`. theirs(town): whether a town for the weather is
+    one of their own words; asked only while a web page is in view (None: none is)."""
+    got = Taken()
+    for words in handed.split("\n"):
+        if asked:
+            try:
+                if (as_named := _as_they_named_it(words, asked)) is None:
+                    got.refused.append(words)
+                    continue
+                words = as_named
+            except Exception:  # noqa: BLE001 -- a machines file in trouble
+                log.exception("couldn't look for a machine in %r", asked)
+        cmd = commands.parse(words) or _of_a_machine(words)
+        parts = commands.parts(cmd)
+        if not parts or len(got.tells) + bool(got.does) + len(parts) > MOST:
+            got.refused.append(words)
+        elif all(c.kind in TELLS for c in parts) and not (theirs is not None and any(
+                c.kind == "weather" and c.place and not theirs(c.place) for c in parts)):
+            got.tells += [c for c in parts if c not in got.tells]
+        elif len(parts) == 1 and cmd.kind in DOES and got.does is None and (cmd.kind != "machine_act" or cmd.text in ITS_ACTS):
+            got.does, got.offer = cmd, words.rstrip(" .!?")
+        elif len(parts) == 1 and cmd.kind in OUTRIGHT and theirs is None:   # (no page in view has put it up to that)
+            got.outright = words.rstrip(" .!?")
+        else:
+            got.refused.append(words)
+    if got.refused and asked:   # (without: only looked at, like the words of every search)
+        log.info("handed back, and not taken: %s", got.refused)
+    return got

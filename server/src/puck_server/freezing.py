@@ -176,13 +176,24 @@ class Freezing:
 
     async def _after_a_stop(self) -> str:
         """"Stop." is Puck's own, and it is what is shouted at a machine too. With nothing that rang, and nothing of
-        Puck's to stop: is one of their machines still running? Then "Okay." would be the wrong thing to hear."""
+        Puck's to stop: is one of their machines still running? Then "Okay." would be the wrong thing to hear. A cycler
+        is off the red button, so a freeze won't stop it: "say stop Seymour", where that is done by voice, and else where
+        it is done. (With a run on the SimpliAmp, Puck said to say "stop the SimpliAmp", and then that it doesn't do that by
+        voice: a review, 2026-12-31.)"""
         if A_STOP_ALONE.fullmatch(self._utterance.strip()) is None:
             return ""
         runs = await freeze.running()
         if not runs:
             return ""
-        return f"{situation.listed(runs)} {'is' if len(runs) == 1 else 'are'} still running. If you meant that, say freeze."
+        cyclers = [m for m in machines_mod.read() if m.kind in machines_mod.CYCLERS and m.called in runs]
+        by_hand = [m.called for m in cyclers if not machines_mod.stops_by_voice(m)]
+        how = ["say freeze"] if len(cyclers) < len(runs) else []
+        how += [f"say stop {m.called}" for m in cyclers if m.called not in by_hand]
+        if by_hand:
+            how.append(f"stop {'it' if len(runs) == 1 else situation.listed(by_hand)} " + (
+                "in its tab, or on its own screen" if len(by_hand) == 1 else "in their tabs, or on their own screens"))
+        said = f"{situation.listed(runs)} {'is' if len(runs) == 1 else 'are'} still running. If you meant that, {situation.listed(how)}."
+        return said[0].upper() + said[1:]
 
     # ---- the watch that is listening ----
 

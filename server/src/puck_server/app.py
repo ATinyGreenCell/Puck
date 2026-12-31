@@ -27,8 +27,8 @@ from . import announce
 from . import ask as ask_mod
 from . import away as away_mod
 from . import forget as forget_mod
-from . import talking
-from . import bodies, changelog, commands, devicelog, dictation, entries, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
+from . import swap, talking
+from . import bodies, changelog, commands, devicelog, dictation, entries, handback, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, red_button, skills, watchapp
 from .machines import freeze, stop_words
 from .machines import panel as machine_panel
@@ -873,9 +873,9 @@ class Context:
                 if not d.startswith("sim:") and c.idle_seconds() < CONVERSATION_TTL_S}
         if not mine:
             return None
-        if UNIFIED and UNIFIED_KEY in mine:
-            return mine[UNIFIED_KEY]
-        return min(mine.values(), key=lambda c: c.idle_seconds())
+        convo = mine[UNIFIED_KEY] if UNIFIED and UNIFIED_KEY in mine else min(mine.values(), key=lambda c: c.idle_seconds())
+        convo.briefing = handback.briefing() if handback.when_spoken() else ""   # (as for what is spoken: Session._tell_brain_the_body)
+        return convo
 
     def warm_brain(self, convo: Conversation | None = None) -> None:
         """Fire-and-forget: the brain reads what their next question's prompt will begin with, before it comes."""
@@ -2490,6 +2490,8 @@ async def voice_channel(request: web.Request) -> web.WebSocketResponse:
                                          via=_forwarded_for(request) if links is not None else "",
                                          own_key=own_key and proved)
         session.tried = tried
+        if device.startswith("sim:") and (reason := request.headers.get("Puck-Reason")) in ("0", "1"):
+            session.reasons = reason == "1"   # (devsim.py: both ways timed, whatever the watch is set to)
     except BaseException:   # (or the room it was counted in would stay taken)
         _open_channels(ctx).discard(ws)
         _channel_info(ctx).pop(ws, None)
@@ -2600,11 +2602,19 @@ async def _say_when_talking(ctx) -> None:
 
 
 async def _keep_read(ctx) -> None:
-    """While nobody is talking, the box keeps the beginning of the next conversation read (TiinyBrain.keep_read)."""
+    """While nobody is talking, the box keeps the beginning of the next conversation read (TiinyBrain.keep_read). And a
+    loan of Puck's brain that nobody uses any more ends (swap.tend)."""
     keep = getattr(getattr(ctx, "brain", None), "keep_read", None)
     while keep is not None:
         await asyncio.sleep(KEEP_READ_EVERY_S)
-        if _live_sessions(ctx) or talking.now():
+        try:
+            await swap.tend()
+            if (loan := swap.now()) is not None and loan.quiet:
+                ctx.brain.nothing_read()
+                continue
+        except Exception:  # noqa: BLE001 -- (it is ended by hand, then)
+            log.exception("couldn't see whether my brain is still needed elsewhere")
+        if _live_sessions(ctx) or talking.now(talking.PATH):   # (a conversation: a model beside Puck's own is none)
             continue
         try:
             keep(ctx.likely_next())

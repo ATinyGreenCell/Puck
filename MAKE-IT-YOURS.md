@@ -51,7 +51,7 @@ From there you can go as far as you want: from reading and driving the instrumen
 
 **3. Understand how it lets you in, and keep your key to yourself.** Most instruments won't hand control to anyone on the wire. Some want a password; many use a challenge-and-response handshake, where the instrument sends a random number and you reply with a value computed from a shared secret, proving you know the secret without ever sending it. Find out what your instrument expects, and what the secret is for your unit, from its manual, its built-in help, its service notes, or careful observation. Two rules protect you:
    - **The secret is a credential, not code.** It usually depends on the individual unit, often tied to its serial number. Treat it like any password: keep it in one place, outside your source, and never commit it to a repository or paste it into a shared document or a log. Puck keeps each instrument's secret in a single file on its box. Nothing in this project, not the driver, not the tests, not this page, contains one.
-   - **Don't republish the maker's scheme.** Authenticating to your own instrument is one thing. Handing the world a manufacturer's keys or handshake is another, and it is where interoperability starts to look like something a court might treat differently. Keep your findings to what runs your own machine.
+   - **Don't republish the maker's scheme.** Authenticating to your own instrument is one thing. Handing the world a manufacturer's keys, or how they are made, is another, and it is where interoperability starts to look like something a court might treat differently. Keep your findings to what runs your own machine.
 
 **4. Put it behind an allow-list.** Write the driver so that only a fixed, named set of commands can reach the instrument. The dangerous ones (writing firmware, flashing a board, rebooting, overwriting the filesystem) are refused before a byte leaves, by construction rather than by remembering to be careful. Puck's driver works this way: a frozen set of allowed commands, and a test that names each forbidden one and checks the gate turns it away.
 
@@ -64,8 +64,8 @@ From there you can go as far as you want: from reading and driving the instrumen
 **8. Make the software yours (advanced, and only after a mirror).** If the instrument's brain is a small computer, and many are, often an embedded-Linux board, you can go past driving it and replace the program it runs with your own. This is modification of your own equipment, for interoperability and continued use; do it only on an instrument you own, and only where that is lawful for you. Go a rung at a time, safest first, and never skip the mirror:
    1. **Mirror** (step 5). Hold the original, so every step below is reversible.
    2. **Read the image offline.** Learn how it boots, what launches the screen, and how the brain talks to the parts that move and heat.
-   3. **Write your own frontend:** a new touchscreen app or dashboard that launches the way the original did and talks to the existing low-level controller. Nothing dangerous changes here, and this is where *yours* becomes visible.
-   4. **Write your own control software** on the instrument's own operating system. Still reversible from the mirror.
+   3. **Write your own frontend:** a new touchscreen app or dashboard that launches the way the original did and talks to the existing low-level controller. Nothing dangerous changes here, and this is where *yours* becomes visible. **[PuckOS](puckos/README.md)** is one to begin with: an instrument's own program, for a thermal cycler first, that you can try in a browser before it goes anywhere near a machine.
+   4. **Write your own control software** on the instrument's own operating system. Still reversible from the mirror. (PuckOS has a run engine and a guard of its own for this rung. Neither has heated a real block yet.)
    5. **Reflash a subordinate board** only if you must change low-level behaviour, and only where that board has a recoverable bootloader. This board moves and heats; read Safety first.
    6. **Replace the main brain's operating system last, and never blind.** A bad write here can stop the instrument coming back on the network, after which only physical access (a recovery port, a serial console, a re-imaged card) will bring it home. Don't do this one remotely, or without a tested way back.
 
@@ -95,7 +95,7 @@ Puck drives a real one, and it follows the method above exactly:
 - a read-only mirror tool can pull a full image of the cycler before any deeper work, held privately;
 - Puck watches a run and buzzes your watch when it finishes, the same way it watches the printers.
 
-The cycler's brain turns out to be a small embedded-Linux board whose software is a filesystem of named parts, the touchscreen app among them. That is what makes the ladder real for this machine: a frontend of our own, and then control software of our own, are within reach. The lowest-level firmware is reachable too, but it is the last rung, done with a physical way back and never over the wire.
+The cycler's brain turns out to be a small embedded-Linux board whose software is a filesystem of named parts, the touchscreen app among them. That is what makes the ladder real for this machine: a frontend of our own, and then control software of our own, are within reach. The frontend is written, as [PuckOS](puckos/README.md), and runs on a simulated block and beside a stand-in for the cycler's controller. It has not run on the instrument itself yet: the mirror comes first. The lowest-level firmware is reachable too, but it is the last rung, done with a physical way back and never over the wire.
 
 ## What we don't publish
 

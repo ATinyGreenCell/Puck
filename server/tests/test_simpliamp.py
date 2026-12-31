@@ -309,6 +309,15 @@ class FromPuck(quick.Case):
         self.assertIn("lid", r.lines[0].lower())
         self.assertTrue(any("lid" in w.lower() for w, _ in simpliamp.PANEL.live(self.m).chips))
 
+    async def test_how_warm_the_lid_is(self):
+        """For somebody who asks about the lid: how it is only says it of the block."""
+        self.block.cover.update(on=True, target=105.0, t=90.0)
+        self.assertRegex((await self.status()).parts["lid"], r"^The cycler's lid is at \d\d+ degrees, set to 105\.$")   # (it warms as it would)
+        self.block.cover.update(on=False, target=25.0, t=31.0)
+        r = await self.status()
+        self.assertRegex(r.parts["lid"], r"^The cycler's lid is at [23]\d degrees, and its heating is off\.$")
+        self.assertEqual(len(r.lines), 1, "and nobody else is told")
+
     async def test_status_reports_run_state_for_the_alert_watcher(self):
         r = await self.status()                       # idle
         self.assertEqual((r.state, r.printing, r.job, r.acting), ("idle", False, "", False))
@@ -487,6 +496,21 @@ class Shorthand(unittest.TestCase):
     def test_conflicting_cycle_counts_in_one_stage_are_refused(self):
         with self.assertRaises(ValueError):
             simpliamp._compile("95x30/15s, 60x10/30s", 105)   # two different counts in one stage
+
+
+class StartScope(unittest.TestCase):
+    """Starting a protocol run from the tab is held to the start scope, as it is by voice -- read+act alone (an
+    agent's token, or a person Puck may act for but not start runs) can't start one."""
+
+    def test_the_run_control_is_marked_as_a_start(self):
+        self.assertTrue(next(c for c in simpliamp.PANEL.controls if c.id == "run").starts)
+        for cid in ("preheat", "off", "abort", "continue", "diagnostics", "selftest"):
+            self.assertFalse(next(c for c in simpliamp.PANEL.controls if c.id == cid).starts, cid)
+
+    def test_starting_a_run_from_the_tab_without_the_start_scope_is_refused(self):
+        m = Machine(id="pcr", called="the cycler", kind="simpliamp", address="192.0.2.50", scopes=("read", "act"))
+        with self.assertRaisesRegex(panel.Refused, "may not start a run"):
+            panel.start(m, simpliamp.PANEL, "run", {"title": "p", "stages": "95x1/30s"})
 
 
 if __name__ == "__main__":

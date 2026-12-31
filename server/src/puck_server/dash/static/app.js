@@ -75,14 +75,16 @@ const chip = (words, kind = '') => h('span', { class: `chip ${kind}` }, words);
 
 // ── talking to Puck ──
 class Refused extends Error { constructor(status, message, data) { super(message); this.status = status; this.data = data || {}; } }
-async function call(method, path, body, within) {
+async function call(method, path, body, within, told) {
   const init = { method, credentials: 'same-origin', headers: {} };
   if (within) init.signal = AbortSignal.timeout(within);
   if (method !== 'GET') { init.headers['X-Puck'] = '1'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
   let r;
   try { r = await fetch(path, init); } catch (e) { throw new Refused(0, "Puck isn't answering: is the box on?"); }
   let data = null;
-  try { data = await r.json(); } catch (e) { data = null; }
+  const byTheLine = told && (r.headers.get('Content-Type') || '').startsWith('application/x-ndjson');
+  try { data = await (byTheLine ? asItComes(r.body, told) : r.json()); } catch (e) { data = null; }
+  if (byTheLine && !data) throw new Refused(0, "Puck's answer broke off: ask again?");
   // (`tailscale serve` is there when Puck isn't, and answers for it: a 502 with nothing in it, which Puck never said)
   if (!data && r.status >= 502 && r.status <= 504) throw new Refused(0, "Puck isn't answering: is it restarting?");
   if (r.status === 401 && path !== '/api/v1/login') { signedOut(); throw new Refused(401, 'sign in'); }
@@ -90,7 +92,22 @@ async function call(method, path, body, within) {
   return data;
 }
 const get = (path) => call('GET', path);
-const post = (path, body) => call('POST', path, body);
+const post = (path, body, told) => call('POST', path, body, 0, told);
+// An answer while it is being written (dash/chat.py): a line of JSON for each sentence, given to told(), and then all of
+// it, which is what comes back; null when it ended before that.
+async function asItComes(body, told) {
+  const words = new TextDecoder(), from = body.getReader();
+  let rest = '', whole = null;
+  for (;;) {
+    const { done, value } = await from.read();
+    rest += done ? '' : words.decode(value, { stream: true });
+    for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) {
+      const line = JSON.parse(rest.slice(0, i));
+      if (typeof line.sentence === 'string') told(line.sentence); else whole = line;
+    }
+    if (done) return whole;
+  }
+}
 
 // ── every touch answers at once: the button glows and a few dots fly ──
 function sparks(x, y, colour = '') {
@@ -513,7 +530,7 @@ function markdown(text) {
 }
 
 // ── the frame and the way around ──
-const PLACES = [['overview', 'Overview'], ['conversations', 'Conversations'], ['notebook', 'Notebook'], ['bench', 'Bench'], ['readings', 'Readings'], ['memory', 'Memory'], ['settings', 'Settings'],
+const PLACES = [['overview', 'Overview'], ['chat', 'Chat'], ['conversations', 'Conversations'], ['notebook', 'Notebook'], ['bench', 'Bench'], ['readings', 'Readings'], ['memory', 'Memory'], ['settings', 'Settings'],
   ['voice', 'Voice'], ['machines', 'Machines'], ['puck', "Puck's own"], ['todo', 'To-do'], ['logs', 'Log'], ['nightly', 'Nightly']];
 let stopView = null, signed = null, waitingFixes = 0;
 const app = document.getElementById('app');
@@ -549,7 +566,7 @@ function frame(here) {
 }
 
 async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } leave(); }
-const leave = () => { drafts.clear(); bench.clear(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
+const leave = () => { drafts.clear(); bench.clear(); looks.clear(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
 function signedOut() {   // (by Puck, a sign-in that ran out: what was being written is there again after the next one)
   signed = false;
   clearTimeout(red.timer); red.told = null; red.words = '';
@@ -647,11 +664,11 @@ function overview(main) {
     // (without its speech models nobody can talk to it: that comes before anything else)
     const [colour, words] = sp.ready === false ? (sp.trouble ? ['255,77,94', "Puck can't hear or speak"] : ['255,181,71', 'Puck is starting']) :
       frozen() ? ['255,77,94', redSays()] :
-      b.ok === false ? ['255,77,94', "Puck can't think right now"] : s.standing_down ? ['255,181,71', 'Puck is standing down'] : ['94,242,214', 'Puck is well'];
+      b.lent ? ['255,181,71', "Puck's brain is lent"] : b.ok === false ? ['255,77,94', "Puck can't think right now"] : s.standing_down ? ['255,181,71', 'Puck is standing down'] : ['94,242,214', 'Puck is well'];
     cloud.colour(colour); head.textContent = words;
     said.textContent = `${puck.version ? `version ${puck.version}` : 'version unknown'} · up ${span(puck.up_s)} · ${s.bodies.filter((x) => !x.sim).length ? 'talking with you' : 'nobody connected'}`;
     fill(chips, 
-      chip(b.ok === false ? 'brain unreachable' : `brain: ${short(b.model)}`, b.ok === false ? 'bad' : ''),
+      b.lent ? chip('brain lent', 'warn') : chip(b.ok === false ? 'brain unreachable' : `brain: ${short(b.model)}`, b.ok === false ? 'bad' : ''),
       chip(sp.ready ? `hears with ${sp.hears_with || '?'}` : 'not hearing', sp.ready ? (sp.hearing_trouble ? 'warn' : '') : 'bad'),
       chip(sp.voice_on ? `voice on the ${sp.voice_on}` : 'no voice', sp.voice_on ? '' : 'warn'),
       frozen() ? chip(redSays() === 'Your machines are frozen' ? 'machines frozen' : 'freeze is on', 'bad') : chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
@@ -661,7 +678,7 @@ function overview(main) {
       'model', b.model || '—', 'where', b.place || '—', 'last answered', b.worked_s_ago === null ? 'not yet' : `${span(b.worked_s_ago)} ago`,
       'last trouble', b.failed_s_ago === null ? 'none' : `${span(b.failed_s_ago)} ago`,
       b.crowded_out_by ? 'crowded out by' : null, b.crowded_out_by || null),
-      b.trouble ? h('p', { class: 'amber small', text: b.trouble }) : null);
+      b.lent || b.trouble ? h('p', { class: 'amber small', text: b.lent ? `Puck's brain is ${b.lent}.` : b.trouble }) : null);
     fill(slots.speech, h('h2', { text: 'Hearing and voice' }), kv(
       'ready', sp.ready ? 'yes' : 'no', 'hears with', sp.hears_with || '—', 'speaks as', sp.voice || '—', 'voice runs on', sp.voice_on || '—'),
       sp.trouble ? h('p', { class: 'amber small', text: sp.trouble }) : null,
@@ -1172,6 +1189,8 @@ const bench = new Map();   // "machine control" -> {setting: value}, as they wer
 // machine -> {job, control, given}: what was last asked of it from here. (Not in its view: one left while a sample was
 // measured had the next sample kept under the same name.)
 const askedOf = new Map();
+const MANY = 12;             // with more to choose from than this it is a list to look through, not a row of pills
+const looks = new Map();   // "machine control setting" -> {find, top}: what such a list was narrowed to, and how far down it was
 const usedUp = (words) => {   // a name that ends in a number goes on to the next; any other has been used
   const m = /^(|.*[^\d.:/])(\d+)$/.exec(words.trim());
   return m ? m[1] + String(Number(m[2]) + 1).padStart(m[2].length, '0') : '';
@@ -1215,10 +1234,50 @@ function machineView(main, [id = '']) {
   };
   const given = (c) => { const v = valuesOf(c); return Object.fromEntries(c.fields.filter((f) => !f.hidden && applies(c, f, v)).map((f) => [f.id, v[f.id]])); };
 
+  function oneOfMany(c, f, values, set) {   // (the protocols an instrument keeps, say: a few hundred of them)
+    const key = `${id} ${c.id} ${f.id}`;
+    if (!looks.has(key)) looks.set(key, { find: '', top: 0 });
+    const was = looks.get(key), none = h('p', { class: 'small dim', text: 'None of them has that in its name.' });
+    const box = h('input', { type: 'text', placeholder: `Find one of these ${f.choices.length}`, 'aria-label': `Find: ${f.label}`, maxlength: 60, autocomplete: 'off', spellcheck: 'false', 'data-draft': `find ${key}` });
+    const picks = f.choices.map((x) => h('button', { class: 'pick', type: 'button', role: 'radio', 'data-choice': x.id, onclick: () => { set(x.id); light(); } },
+      h('span', { text: x.label }), x.about ? h('span', { class: 'tiny dim', text: x.about }) : null));
+    const row = h('div', { class: 'picks', role: 'radiogroup', 'aria-label': f.label }, picks, none);
+    const light = () => {   // (the Tab key stops at the list once, not at each of them)
+      for (const b of picks) { const on = b.dataset.choice === values[f.id]; b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); }
+      const seen = picks.filter((b) => !b.hidden), here = seen.find((b) => b.classList.contains('on')) || seen[0];
+      for (const b of picks) b.setAttribute('tabindex', b === here ? '0' : '-1');
+    };
+    let found = [];
+    const narrow = () => {   // the chosen one is always there to be seen: it is what will be started
+      const words = was.find.toLowerCase().split(/\s+/).filter(Boolean);
+      found = picks.filter((b, i) => words.every((w) => `${f.choices[i].label} ${f.choices[i].about || ''}`.toLowerCase().includes(w)));
+      for (const b of picks) b.hidden = !found.includes(b) && b.dataset.choice !== values[f.id];
+      none.hidden = found.length > 0;
+      light();
+    };
+    box.value = was.find;
+    box.addEventListener('input', () => { was.find = box.value; row.scrollTop = was.top = 0; narrow(); });
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && found.length === 1) { set(found[0].dataset.choice); narrow(); }
+      if (e.key === 'ArrowDown' && found.length) { e.preventDefault(); found[0].focus(); }
+    });
+    row.addEventListener('keydown', (e) => {
+      const seen = picks.filter((b) => !b.hidden), from = seen.indexOf(document.activeElement), to = { ArrowDown: from + 1, ArrowUp: from - 1, Home: 0, End: seen.length - 1 }[e.key];
+      if (to === undefined || from < 0) return;
+      e.preventDefault();
+      const next = seen[Math.max(0, Math.min(seen.length - 1, to))];
+      set(next.dataset.choice); light(); next.focus();
+    });
+    row.addEventListener('scroll', () => { was.top = row.scrollTop; });
+    narrow();
+    setTimeout(() => { row.scrollTop = was.top; });   // (once it is on the page: before that it has no height)
+    return [box, row];
+  }
   function setting(c, f, values, changed) {   // one of a control's settings, and where its value is put when it is used up
     const set = (v) => { values[f.id] = v; changed(); };
     let put = () => {}, own;
-    if (f.type === 'choice') {
+    if (f.type === 'choice' && f.choices.length > MANY) own = oneOfMany(c, f, values, set);
+    else if (f.type === 'choice') {
       const about = h('div', { class: 'tiny faint about' });
       const row = h('div', { class: 'pills', role: 'radiogroup', 'aria-label': f.label }, f.choices.map((x) => h('button', {
         class: 'btn small', type: 'button', role: 'radio', 'data-choice': x.id, onclick: () => { set(x.id); light(); } }, x.label)));
@@ -1256,7 +1315,10 @@ function machineView(main, [id = '']) {
       return { its: its.map((x) => x.el), button, why };
     };
     const main = controls.filter((c) => c.main), rest = controls.filter((c) => !c.main);
-    fill(asks, main.map((c) => { const p = one(c); return h('section', { class: 'card' }, h('h2', { text: c.label }), p.its, p.button, p.why, h('p', { class: 'tiny faint', text: c.about })); }));
+    fill(asks, main.map((c) => {   // (a button alone says what it is: "Pause", and under it "Pause")
+      const p = one(c), title = p.its.length || (c.press && c.press !== c.label) ? h('h2', { text: c.label }) : null;
+      return h('section', { class: 'card' }, title, p.its, p.button, p.why, h('p', { class: 'tiny faint', text: c.about }));
+    }));
     fill(others, rest.length ? h('h2', { text: main.length ? 'What else it can do' : 'What it can do' }) : null, rest.map((c) => {
       const p = one(c);
       return h('div', { class: 'row' }, h('div', { class: 'grow' }, h('div', { text: c.label }), h('div', { class: 'tiny faint', text: c.about }), p.its, p.why), p.button);
@@ -2018,6 +2080,98 @@ function benchView(main) {
   load();
 }
 
-const VIEWS = { overview, conversations: conversationsView, notebook: notebookView, bench: benchView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
+// ── the Chat tab: text Puck when you would rather not talk, in the one conversation the watch shares ──
+// It posts to /api/v1/chat (ask.py's own path, behind the dashboard's door) and shows each sentence of the reply as it is
+// written; recent history on open is the one live conversation, read from /api/v1/conversations. One continuous
+// conversation, voice and text.
+function chatView(main) {
+  const thread = h('div', { class: 'thread' });
+  const box = writing(h('textarea', { rows: '1', placeholder: 'Text Puck…', 'aria-label': 'your message', enterkeyhint: 'send' }), 'chat');
+  const send = h('button', { class: 'btn send', type: 'button' }, 'Send');
+  main.append(h('h1', { text: 'Chat' }), h('div', { class: 'chat' }, thread, h('div', { class: 'ask' }, h('div', { class: 'grow' }, box), send)));
+  let busy = false;
+  const nearBottom = () => thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 48;
+  const toBottom = (force) => { if (force || nearBottom()) requestAnimationFrame(() => { thread.scrollTop = thread.scrollHeight; }); };
+  const grow = () => { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight || 46, Math.round((window.innerHeight || 600) * 0.4)) + 'px'; };
+
+  function bubble(role, text, who) {
+    const ph = thread.querySelector('.empty'); if (ph) ph.remove();
+    const b = h('div', { class: `bubble ${role}` }, who ? h('span', { class: 'who', text: who }) : null, h('span', { class: 'said', text }));
+    thread.append(b);
+    return b;
+  }
+  const words = (got) => (got.sentences && got.sentences.length ? got.sentences.join(' ') : got.say) || '…';
+  function reply(got, b) {   // (b: the bubble its first sentences are in already)
+    if (b) { b.querySelector('.said').textContent = words(got); b.classList.remove('writing'); } else b = bubble('puck', words(got), 'Puck');
+    // anything else a watch would get (a card, say): named, never dropped on the floor and never crashing the page
+    for (const [k, v] of Object.entries(got)) {
+      if (!['say', 'sentences', 'busy'].includes(k) && v && typeof v === 'object') b.append(h('div', { class: 'tiny faint', text: `(${k} — on your watch)` }));
+    }
+  }
+  // While they type, Puck's brain reads everything but the question, so that the answer begins about two seconds sooner.
+  // (Read once it stays read for a while; after an answer it reads on by itself, ask.py.)
+  let readyAt = 0;
+  const ready = () => {
+    if (busy || Date.now() - readyAt < 10000) return;
+    readyAt = Date.now();
+    post('/api/v1/chat/ready', {}).catch(() => {});   // (only sooner: without it the answer comes all the same)
+  };
+
+  async function sendIt() {
+    if (busy) return;
+    const typed = box.value, text = typed.trim();
+    if (!text) return box.focus();
+    busy = true; send.disabled = true; send.classList.add('busy');
+    const you = bubble('you', text, 'You'); toBottom(true);
+    const think = h('div', { class: 'bubble puck thinking', 'aria-label': 'Puck is thinking' }, h('i'), h('i'), h('i'));
+    thread.append(think); toBottom(true);
+    let b = null;
+    const told = (sentence) => {   // the first takes the place of the dots, the next go behind it
+      if (b) b.querySelector('.said').textContent += ` ${sentence}`;
+      else { think.remove(); b = bubble('puck', sentence, 'Puck'); b.classList.add('writing'); }
+      toBottom();
+    };
+    try {
+      const got = await post('/api/v1/chat', { text, stream: true }, told);
+      think.remove(); reply(got, b); toBottom(true);
+      readyAt = Date.now();
+      sent('chat', typed); grow();   // (the box is empty again, only now it has gone through)
+    } catch (e) {
+      think.remove(); you.remove(); if (b) b.remove();  // (it didn't go through: not left standing as said, and the words stay to try again)
+      if (e.status === 401) return;  // (signed out: signedOut() takes the page over)
+      toast(e.data && e.data.busy ? e.data.say : e.message, 'amber');
+      box.focus();
+    } finally {
+      busy = false; send.disabled = false; send.classList.remove('busy');
+    }
+  }
+  send.addEventListener('click', sendIt);
+  box.addEventListener('input', () => { grow(); if (box.value.trim()) ready(); });
+  box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
+  ready();
+
+  // The one live conversation (voice and text), to show on open: the non-sim one, the unified "puck" for choice.
+  const pickShared = (list) => {
+    const real = (list || []).filter((c) => !c.sim && (c.latest || []).length);
+    return real.find((c) => c.key === 'puck') || real.sort((a, b) => (a.idle_s ?? 1e9) - (b.idle_s ?? 1e9))[0] || null;
+  };
+  const greeting = 'Say hello — it is the same Puck you talk to on your watch.';
+  const seed = (msgs) => {
+    if (thread.querySelector('.bubble')) return;   // (the user already started: never wipe what they said)
+    clear(thread);
+    if (!msgs.length) thread.append(h('p', { class: 'empty', text: greeting }));
+    else for (const m of msgs) bubble(m.role === 'user' ? 'you' : 'puck', m.text, m.role === 'user' ? 'You' : 'Puck');
+    toBottom(true); grow();
+  };
+  (async () => {
+    try {
+      const shared = pickShared((await get('/api/v1/conversations')).conversations);
+      seed(shared ? shared.latest.filter((m) => m.role === 'user' || m.role === 'assistant') : []);
+    } catch (e) { seed([]); }   // (history is a nicety — an empty thread still chats)
+  })();
+  requestAnimationFrame(() => box.focus());
+}
+
+const VIEWS = { overview, chat: chatView, conversations: conversationsView, notebook: notebookView, bench: benchView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,
   machines: machinesView, machine: machineView, puck: puckView, todo: todoView, logs: logsView, nightly: nightlyView };
 route();

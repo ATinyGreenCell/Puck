@@ -242,7 +242,7 @@ def _forms(name: str) -> list[tuple[str, str]]:
 
 
 KINDS = (Kind(
-    "pretend-block", "your pretend heating block", SKELETON, names=("heating block", "heat block"),
+    "pretend-block", "your pretend heating block", SKELETON, what="a heating block", names=("heating block", "heat block"),
     reads="check how warm it is", acts="switch it off", never="I don't heat it unless you ask on its tab.",
     forms=_forms, its_words=r"\boff\b", says={"off": ("Switching {} off.", "switch {} off")},
     address=f"HOST on the home network, or stick:NAME where its Ethernet cable goes into a stick (port {PORT} is assumed)",

@@ -257,6 +257,12 @@ TUNABLES: tuple[Tunable, ...] = (
     Tunable("PUCK_MEMORY_RING", "Memory ring on the puck", "switch", "1", "restart",
             "The ring around the puck's screen that fills as its memory of the conversation does.",
             on="The puck shows the ring.", off="The puck's screen has no ring."),
+    Tunable("PUCK_REASON_SPOKEN", "Reason when you talk, too", "switch", "0", "now",
+            "What you type on the Chat page is always reasoned about: Puck hands itself what only it can look up, however "
+            "you word it, and works out what has to be worked out before it answers. This does the same for what you say "
+            "to the watch and the bench puck, where every half second is one you wait for.",
+            on="What you say is reasoned about too, from the next question on.",
+            off="What you say is answered straight away, as it always was."),
     Tunable("PUCK_DRAFT_THINK", "Think before drafting skills", "switch", "1", "night",
             "Whether the box's model thinks first when it drafts a skill from your wish list at night: slower, "
             "and better drafts.",

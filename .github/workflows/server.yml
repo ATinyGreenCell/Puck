@@ -1,14 +1,14 @@
 name: server
 
-# Puck's server tests, on every change to the server, the voice tuner (the dashboard's Voice tab serves it), the tools or
-# the stick.
+# Puck's server tests, on every change to the server, the voice tuner (the dashboard's Voice tab serves it), the tools, the
+# stick or PuckOS (its driver is tried on the real program, built for it).
 # Without the speech models (not in this repository) the tests that need them skip, and say so.
 on:
   push:
     branches: [main]   # (not again for a release's tag, which GitHub looks at no paths for)
-    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', 'puckos/**', '.github/workflows/server.yml']
   pull_request:
-    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'voice-tuner/**', 'tools/**', 'stick/**', 'puckos/**', '.github/workflows/server.yml']
   workflow_dispatch:
 
 permissions:

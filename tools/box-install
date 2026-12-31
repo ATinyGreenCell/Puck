@@ -62,6 +62,10 @@ copy "$here/server/pyproject.toml" "$here/server/uv.lock" "$here/server/README.m
 { git -C "$here" rev-parse --short=10 HEAD 2>/dev/null || echo unknown
   git -C "$here" diff --quiet HEAD -- server/src 2>/dev/null || echo dirty; } | tr '\n' ' ' | ssh_box 'cat > /data/puck/server/COMMIT'
 [ -d "$TIINYKIT" ] && copy --delete "$TIINYKIT/" "$BOX:/data/puck/tiinykit/"
+# `swap` (another model on the box for a while: puck_server/swap.py) and `tk`, for whoever logs in there. ~/.local/bin is
+# where its shell looks once the folder is there.
+copy "$here/server/box/bin/swap" "$here/server/box/bin/tk" "$BOX:/data/puck/bin/"
+ssh_box 'mkdir -p ~/.local/bin && ln -sfn /data/puck/bin/swap ~/.local/bin/swap && ln -sfn /data/puck/bin/tk ~/.local/bin/tk'
 
 echo "== models (only what the box uses: no Cohere, which wants a graphics card)"
 (cd "$here/server/models" && copy --relative asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8 kokoro-v1.0.int8.onnx \

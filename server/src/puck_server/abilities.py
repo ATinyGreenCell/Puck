@@ -75,10 +75,12 @@ ABILITIES: tuple[Ability, ...] = (
             watch="fix my own code overnight when I didn't understand you, for you to approve on this watch, and "
                   "undo a fix in one step", group="self"),
     Ability("check on your machines -- the OT-2, the printers, the incubator, your computers -- switch the OT-2's "
-            "lights, pause a print, and start one waiting in a printer's queue once you say the bed is clear; stand "
+            "lights, pause a print or a run, start a print once you say the bed is clear, or a protocol kept on an instrument "
+            "that runs PuckOS once the plate is in; stand "
             "down, and I act on none of them",
             "how are my machines", ("machine_all", "machine_status", "machine_act", "machine_can", "machine_print",
-                                    "machine_print_go", "machine_print_list", "stand_down", "stand_up"),
+                                    "machine_print_go", "machine_print_list", "machine_run", "machine_run_go", "machine_runs",
+                                    "stand_down", "stand_up"),
             group="finding"),
     Ability("freeze your machines the moment you say so, then let them go on, or end what they're doing for good",
             "freeze everything", ("machine_freeze", "machine_resume", "machine_kill", "machine_resume_go", "machine_kill_go"),
@@ -142,6 +144,8 @@ ABILITIES: tuple[Ability, ...] = (
     Ability("update my watch app by myself, when you wake me or when you aren't using me",
             "update yourself", ("update_now", "update_later"),
             watch="update myself, when you wake me or when you aren't using me", group="self"),
+    Ability("lend my brain's place on the box to another model you want to try, one for coding say, and take it back after",
+            "take your brain back", ("brain_back", "brain_ask"), group="self"),
     Ability("delete what you just said for good, from everywhere I keep it, and check that nothing of it is left",
             "forget what I just said",
             ("forget_last",), group="self"),

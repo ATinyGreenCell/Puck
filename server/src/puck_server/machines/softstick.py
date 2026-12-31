@@ -178,7 +178,10 @@ class Reached:
                     return {"ok": False, "error": "refused", "why": why}
                 if len(last) > LAST_MAX:
                     return {"ok": False, "error": "refused", "why": f"a last word has {LAST_MAX} bytes at most"}
-                return self._opened(host, int(req["port"]), timeout_s, last)
+                port = int(req["port"])
+                if not 0 < port < 65536:   # (99999 went to 34463: what looks an address up cuts it to sixteen bits)
+                    return {"ok": False, "error": "refused", "why": "no such port"}
+                return self._opened(host, port, timeout_s, last)
             sock = int(req["sock"])
             at = self.open.get(sock)
             if at is None:

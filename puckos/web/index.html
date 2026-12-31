@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PuckOS on a SimpliAmp</title>
+<meta name="description" content="A thermal cycler's touchscreen in the browser: PuckOS on a simulated SimpliAmp block.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600&display=swap">
+<style>
+*{box-sizing:border-box;min-width:0}
+:root{--teal:#5ef2d6;--mint:#8df2cf;--amber:#ffb547;--red:#ff4d5e;--text:#f1fffb;--dim:#9db0aa}
+html{color-scheme:dark}
+body{margin:0;color-scheme:dark;background:#000 radial-gradient(rgba(94,242,214,.075) 1px,transparent 1.3px) 0 0/22px 22px;color:var(--text);
+  font:16px/1.5 Fredoka,ui-rounded,"Varela Round",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1180px;margin:0 auto;padding:clamp(14px,2.4vw,30px) max(16px,2.5vw) 48px}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px;margin-bottom:16px}
+h1{font-size:clamp(28px,4vw,40px);line-height:1.05;font-weight:600;margin:0}
+header p{margin:0;color:var(--dim)}
+h2{font-size:19px;font-weight:600;margin:0 0 10px;color:var(--mint)}
+.bench{display:grid;grid-template-columns:minmax(0,800px) minmax(296px,1fr);gap:26px;align-items:start}
+/* the instrument's front: a dark frame that catches the light at its upper edge */
+.front{border-radius:30px;padding:clamp(10px,2.6vw,26px);background:linear-gradient(#2b3331,#141a19 30%,#0d1211);
+  box-shadow:inset 0 1px 0 #55625e,inset 0 -2px 0 #050707,0 18px 50px rgba(94,242,214,.07)}
+.glass{position:relative;border-radius:10px;overflow:hidden;background:#000;box-shadow:0 0 0 2px #050707,0 0 0 3px #2b3331}
+canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;touch-action:none;cursor:pointer;-webkit-user-select:none;user-select:none}
+canvas:focus-visible{outline:2px solid var(--teal);outline-offset:3px}
+.glass .dark{position:absolute;inset:0;display:grid;place-content:center;gap:6px;text-align:center;background:#000;color:var(--dim);padding:20px}
+.glass .dark b{color:var(--text);font-size:20px}
+.dark[hidden]{display:none}
+aside section+section{margin-top:22px}
+.keys{display:flex;flex-wrap:wrap;gap:8px}
+button{font:inherit;color:var(--teal);min-height:44px;padding:8px 16px;border-radius:999px;border:1px solid rgba(94,242,214,.42);background:rgba(94,242,214,.06);cursor:pointer}
+button:hover{background:rgba(94,242,214,.14)}
+button:active{background:rgba(94,242,214,.3)}
+button[aria-pressed=true]{background:rgba(94,242,214,.24);color:var(--text)}
+button.amber{color:var(--amber);border-color:rgba(255,181,71,.5);background:rgba(255,181,71,.07)}
+button.amber[aria-pressed=true]{background:rgba(255,181,71,.28);color:var(--text)}
+button:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.note{color:var(--dim);font-size:15px;margin:10px 0 0}
+.below{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:26px 40px;margin-top:34px}
+.below p{margin:0 0 10px;max-width:62ch}
+.below ul{margin:0;padding-left:1.15em}
+.below li{margin-bottom:7px}
+@media(max-width:960px){.bench{grid-template-columns:minmax(0,1fr)}aside{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:20px}aside section+section{margin-top:0}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>PuckOS on a SimpliAmp</h1><p>Touch the screen. The block behind it is simulated.</p></header>
+<div class="bench">
+  <div class="front"><div class="glass">
+    <canvas id="screen" width="800" height="600" tabindex="0" aria-label="The instrument's touchscreen"></canvas>
+    <div class="dark" id="dark"><b id="dark-title">Starting</b><span id="dark-words">It takes a moment.</span></div>
+  </div></div>
+  <aside>
+    <section><h2>Time</h2>
+      <div class="keys" id="speeds"><button id="x1" data-x="1">As it is</button><button id="x10" data-x="10">10 times</button><button id="x60" data-x="60">60 times</button></div>
+      <p class="note">At 60 times, a PCR of an hour and a quarter takes a minute and a quarter.</p></section>
+    <section><h2>Pull the plug</h2>
+      <div class="keys"><button id="short">For 3 minutes</button><button id="long">For 5 hours</button></div>
+      <p class="note">Try it in the middle of a run. Closing this page is a power cut, too.</p></section>
+    <section><h2>Break something</h2>
+      <div class="keys" id="breaks"><button class="amber" id="loose" data-b="2">A loose sensor</button><button class="amber" id="dead" data-b="3">A dead heater</button><button class="amber" id="stuck" data-b="4">A heater stuck on</button><button id="mend" data-b="0">Mend it</button></div>
+      <p class="note">It switches itself off and says what is wrong. A dead heater shows when it is asked to heat.</p></section>
+  </aside>
+</div>
+<div class="below">
+  <section><h2>What this is</h2>
+    <p>The same program that is meant for the instrument, built for a browser: its screens, its run engine, its safety guard and its memory for power cuts. Only the block, the lid and the room are made up.</p>
+    <p>It isn't connected to a real SimpliAmp, and it has not run on one yet.</p></section>
+  <section><h2>Worth trying</h2>
+    <ul><li>Start Colony PCR at 60 times, and pull the plug.</li>
+    <li>Three annealing temperatures: each third of the block holds its own.</li>
+    <li>Change a protocol: touch a step in the drawing, then what you want to change.</li>
+    <li>A name can be typed on your keyboard, or scanned: a barcode reader works like one.</li></ul></section>
+  <section><h2>Kept in this browser</h2>
+    <p>Protocols, runs and settings stay here for your next visit, on this device only.</p>
+    <button id="over">Start from nothing</button><p class="note" id="over-words" role="status"></p></section>
+</div>
+<p class="note">PuckOS is open source and independent. SimpliAmp is a trademark of its maker, who has nothing to do with this page.</p>
+</main>
+<script>
+{
+const $ = (id) => document.getElementById(id), KEY = 'puckos-files-1';
+const screen = $('screen'), pen = screen.getContext('2d', { alpha: false }), dark = $('dark');
+let os, mem, speed = 1, last = 0, written = -1, off = false, sound = null;
+
+const store = { get() { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { return {}; } },
+                set(v) { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch { /* it works without, too */ } },
+                clear() { try { localStorage.removeItem(KEY); } catch { /* the same */ } } };
+const wall = () => { const d = new Date(); return d.getTime() / 1000 - d.getTimezoneOffset() * 60; };
+const bytes = (at, n) => new Uint8Array(mem.buffer, at, n);
+const read = (at) => { const all = new Uint8Array(mem.buffer, at); return new TextDecoder().decode(all.subarray(0, all.indexOf(0))); };
+function write(words) { const b = new TextEncoder().encode(words); const to = bytes(os.web_room(), b.length + 1); to.set(b); to[b.length] = 0; return b.length; }
+
+function restore(files) {
+  for (const [name, text] of Object.entries(files)) {
+    if (typeof text !== 'string') continue;
+    const n = write(name), b = new TextEncoder().encode(text);
+    if (n + b.length + 2 > 19000) continue;
+    bytes(os.web_room() + n + 1, b.length).set(b);
+    os.web_put(b.length);
+  }
+}
+function keep() {                      // whenever it has written something: the way it would be on its disk
+  if (os.web_written() === written) return;
+  written = os.web_written();
+  const files = {};
+  for (let i = 0; i < os.web_files(); i++) { const name = read(os.web_file_name(i)); if (name) files[name] = read(os.web_file_data(i)); }
+  store.set({ files, clock: os.web_clock(), wall: wall() });
+}
+
+function show(n) {
+  const rects = new Int16Array(mem.buffer, os.web_rects(), n * 4), image = new ImageData(new Uint8ClampedArray(mem.buffer, os.web_shown(), 800 * 600 * 4), 800, 600);
+  for (let i = 0; i < n; i++) { const [x, y, w, h] = rects.subarray(i * 4, i * 4 + 4); pen.putImageData(image, 0, 0, x, y, w, h); }
+}
+
+const TUNES = { 1: [[1500, 0, .018]], 2: [[784, 0, .16], [988, .17, .16], [1175, .34, .3]], 3: [[880, 0, .12], [880, .2, .12]], 4: [[620, 0, .22], [470, .24, .22], [620, .5, .22], [470, .74, .3]] };
+function hear() {
+  const s = os.web_sound(), kind = s >> 2;
+  if (!kind || !sound || sound.state !== 'running') return;
+  for (const [pitch, at, long] of TUNES[kind] || []) {
+    const o = sound.createOscillator(), g = sound.createGain(), t = sound.currentTime + at, loud = (kind === 1 ? .02 : .07) * (s & 3) / 2;
+    o.frequency.value = pitch; o.type = kind === 4 ? 'triangle' : 'sine';
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(loud, t + .008); g.gain.exponentialRampToValueAtTime(.0001, t + long);
+    o.connect(g).connect(sound.destination); o.start(t); o.stop(t + long + .02);
+  }
+}
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((t - last) / 1000, 6 * 3600);        // (a page in the background stands still, and catches up)
+  last = t;
+  if (off || dt <= 0) return;
+  show(os.web_frame(Math.min(dt, .1), dt * speed));
+  screen.style.opacity = os.web_light();
+  hear(); keep();
+}
+
+function cut(seconds, words) {
+  if (off) return;
+  off = true; keep();
+  const clock = os.web_clock();
+  $('dark-title').textContent = 'No power'; $('dark-words').textContent = words; dark.hidden = false;
+  os.web_dark(seconds);
+  setTimeout(() => { os.web_power(clock + seconds); dark.hidden = true; off = false; written = -1; }, 1600);
+}
+
+const at = (e) => { const r = screen.getBoundingClientRect(); return [(e.clientX - r.left) * 800 / r.width, (e.clientY - r.top) * 600 / r.height]; };
+screen.addEventListener('pointerdown', (e) => {
+  if (off || !os) return;
+  e.preventDefault(); screen.setPointerCapture(e.pointerId); screen.focus({ preventScroll: true });
+  sound ??= new (window.AudioContext || window.webkitAudioContext)();
+  sound.resume().catch(() => {});
+  os.web_touch(1, ...at(e));
+});
+screen.addEventListener('pointermove', (e) => { if (os && screen.hasPointerCapture(e.pointerId)) os.web_touch(1, ...at(e)); });
+for (const end of ['pointerup', 'pointercancel']) screen.addEventListener(end, () => os?.web_touch(0, 0, 0));
+screen.addEventListener('keydown', (e) => {
+  if (off || !os || e.ctrlKey || e.metaKey || e.altKey || !([...e.key].length === 1 || ['Enter', 'Backspace', 'Escape'].includes(e.key))) return;
+  e.preventDefault(); write(e.key); os.web_key();
+});
+
+function pressed(box, one) { for (const b of box.querySelectorAll('button')) b.setAttribute('aria-pressed', b === one); }
+$('speeds').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) { speed = +b.dataset.x; pressed($('speeds'), b); } });
+$('breaks').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b || !os) return; os.web_break(+b.dataset.b, 1); pressed($('breaks'), +b.dataset.b ? b : null); });
+$('short').addEventListener('click', () => cut(180, 'It is back in a moment. On its clock, 3 minutes go by.'));
+$('long').addEventListener('click', () => cut(5 * 3600, 'It is back in a moment. On its clock, 5 hours go by.'));
+let sure = 0;
+$('over').addEventListener('click', () => {
+  if (Date.now() - sure > 4000) { sure = Date.now(); $('over').textContent = 'Really? Press again'; setTimeout(() => { $('over').textContent = 'Start from nothing'; }, 4000); return; }
+  store.clear(); os.web_begin(); os.web_break(0, 0); os.web_dark(7200); os.web_power(wall()); written = -1;
+  $('over-words').textContent = 'It is as new.';
+});
+pressed($('speeds'), $('x1'));
+
+(async () => {
+  try {
+    const got = await fetch('puckos.wasm');
+    if (!got.ok) throw new Error(`${got.status}`);
+    os = (await WebAssembly.instantiate(await got.arrayBuffer(), {})).instance.exports;
+    mem = os.memory; os._initialize?.(); os.web_begin();
+    const kept = store.get();
+    if (kept.files) restore(kept.files);
+    // the clock on it runs faster than ours when time does: it never goes back, or no one could say how long the power was out
+    const ahead = kept.clock ? Math.max(0, kept.clock - kept.wall) : 0;
+    os.web_power(wall() + ahead);
+    dark.hidden = true;
+    requestAnimationFrame((t) => { last = t; frame(t); });
+  } catch (e) {
+    $('dark-title').textContent = 'It could not start';
+    $('dark-words').textContent = `The program didn't load (${e.message}). From a file, open this page through a web server.`;
+  }
+})();
+}
+</script>
+</body>
+</html>

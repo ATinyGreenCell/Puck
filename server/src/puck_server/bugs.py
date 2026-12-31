@@ -289,7 +289,7 @@ def find(which: str, among: list[Bug]) -> Bug | None:
 # ---- what is said ----
 
 _LEAD = r"\W*(?:(?:hey|hi|ok(?:ay)?|so|well|puck|and|oh|um+|uh+|actually|also)[\s,]+)*"
-_ASKS = (r"(?:(?:(?:can|could|would|will) you|please|i(?:'d| would) like (?:you )?to|i (?:want|need|have)(?: you)? to|let(?:'s| me)|"
+_ASKS = (r"(?:(?:(?:can|could|would|will) you|please|i(?:'?d| would) like (?:you )?to|i (?:want|need|have)(?: you)? to|let(?:'?s| me)|"
          r"go ahead and|just)\s+)*")
 _WRITES = (r"(?:report|file|log|save|make|take(?: down)?|write(?: down| up)?|add|note(?: down)?|record|submit|create|open|"
            r"put (?:down|in)|leave|send(?: in)?|register|track|raise|start)(?: me)?")
@@ -299,7 +299,7 @@ _IN_PUCK = (r"(?:\s+(?:in|with|about|for|on)\s+(?:yourself|you|puck|the (?:app|w
             r"your(?:self| (?:code|software|app|system|programming))))?")
 # What stands between "a bug" and what it was. A colon, or a word that leads in; the recognizer drops colons, so also nothing,
 # where what follows begins as a report does.
-_THEN = (r"(?:\s*[:,;.\u2013\u2014-]+\s*(?:(?:it(?:'s| is)|that|which is)\s+(?=that|when|you|i\b|the|it|there))?|"
+_THEN = (r"(?:\s*[:,;.\u2013\u2014-]+\s*(?:(?:it(?:'?s| is)|that|which is)\s+(?=that|when|you|i\b|the|it|there))?|"
          r"\s+(?:saying|says?|which says|that says|stating|telling \w+|describing|to say|called)\s+(?:that\s+)?|"
          r"\s+(?:that|where|because|about(?: how)?|regarding|concerning|for(?: when)?|with)\s+|"
          r"\s+(?=(?:when|whenever|if|you|you're|your|i|i'm|the|it|it's|there|there's|my|puck|no|nothing|on|after|every|sometimes)\b))")
@@ -308,8 +308,8 @@ _REPORT = re.compile(rf"{_LEAD}{_ASKS}{_WRITES}\s+{_A}{_BUG}{_IN_PUCK}{_THEN}{_W
 _HEADED = re.compile(rf"{_LEAD}{_A}(?:bug[\s-]?report|(?:new |another )bug){_IN_PUCK}{_THEN}{_WHAT}|{_LEAD}bug\s*[:\u2013\u2014-]+\s*(?P<what2>\S.*?)[\s.!]*",
                      re.I | re.S)
 # "There's a bug in ..." may be about a plant, or a tube: only of Puck itself, or behind a colon
-_THERE_IS = (r"(?:there(?:'s| is| was)|(?:i|we)(?:'ve| have)?(?: just)? (?:found|noticed|hit|spotted|seen|saw|got|have)|"
-             r"you(?:'ve| have)(?: got)?|here(?:'s| is))")
+_THERE_IS = (r"(?:there(?:'?s| is| was)|(?:i|we)(?:'?ve| have)?(?: just)? (?:found|noticed|hit|spotted|seen|saw|got|have)|"
+             r"you(?:'?ve| have)(?: got)?|here(?:'?s| is))")
 _THERE = re.compile(rf"{_LEAD}{_THERE_IS}\s+{_A}{_BUG}(?:(?:\s+(?:in|with)\s+(?:yourself|you|puck|the (?:app|watch app|software|code|server))\b|"
                     rf"\s*:|\s+to report\s*[:,.])\s*(?:[:,;.\u2013\u2014-]+\s*|(?:where|when|that|because)\s+)?{_WHAT})", re.I | re.S)
 _OF_YOURS = re.compile(rf"{_LEAD}{_THERE_IS}\s+{_A}{_BUG}\s+(?:in|with)\s+(?P<your>your\s+(?!self\b)\S.*?)[\s.!]*", re.I | re.S)
@@ -318,34 +318,34 @@ _ONTO = re.compile(rf"{_LEAD}{_ASKS}(?:add|put|write|note)\s+{_WHAT}\s+(?:to|on(
 _THAT = r"(?:that|this|it|that one|what (?:just )?happened|what you (?:just )?(?:did|said|answered)|the last (?:one|thing|answer|reply))"
 _POINTS = re.compile(
     rf"{_LEAD}(?:(?:i think|i guess|pretty sure|sorry|no|nope|hm+|wow)[\s,]+)*(?:"
-    rf"(?:that|this|it)(?:'s| is| was| must be| must have been| looks like| seems like| has to be)\s+"
+    rf"(?:that|this|it)(?:'?s| is| was| must be| must have been| looks like| seems like| has to be)\s+"
     rf"(?:(?:definitely|clearly|just|probably|obviously|for sure|also)\s+)*{_A}{_BUG}{_IN_PUCK}|"
     rf"{_ASKS}{_WRITES}\s+{_THAT}\s+(?:as|for|like|under|down as)\s+{_A}{_BUG}|"
     rf"{_ASKS}(?:flag|report)\s+(?:that|this|the last (?:one|answer|reply)|that one)(?:\s+(?:as|for)\s+{_A}{_BUG})?|"
     rf"{_ASKS}(?:add|put|write|note)\s+{_THAT}\s+(?:to|on(?:to)?|in(?:to)?|down on)\s+(?:the|your|my)\s+(?:list of bugs|bug[\s-]?(?:list|reports?)|bugs(?: list)?)|"
-    rf"that(?:'s| is) one for (?:the|your) bug[\s-]?list)"
+    rf"that(?:'?s| is) one for (?:the|your) bug[\s-]?list)"
     rf"(?:[\s.!?]*|\s*[,.;:\u2013\u2014-]+\s*(?:please|thanks|thank you|puck)[\s.!?]*|\s*(?:[,.;:\u2013\u2014-]+|\bbecause\b|\band\b)\s*(?P<rest>\S.*?)[\s.!]*)", re.I | re.S)
 _ASK = re.compile(rf"{_LEAD}(?:{_ASKS}{_WRITES}\s+{_A}{_BUG}{_IN_PUCK}|{_THERE_IS}\s+{_A}{_BUG}(?:\s+to report|\s+for you|\s+to (?:tell|log)\b.*)?|"
-                  rf"(?:new |another )?bug[\s-]?report|i(?:'m| am)\s+(?:reporting|filing|logging)\s+{_A}{_BUG}{_IN_PUCK})[\s.!?]*", re.I | re.S)
+                  rf"(?:new |another )?bug[\s-]?report|i(?:'?m| am)\s+(?:reporting|filing|logging)\s+{_A}{_BUG}{_IN_PUCK})[\s.!?]*", re.I | re.S)
 # "Can you fix the bug where you read the wrong step?": one to report. "Fix that bug.": it is looked at at night, as the list says
 _FIX_IT = re.compile(rf"{_LEAD}{_ASKS}(?:fix|solve|sort out|look (?:at|into)|work on|take care of|deal with)\s+(?:the|that|this|my|your|those|these|all the)\s+"
                      rf"(?:[\w'-]+\s+){{0,3}}?bugs?(?:\s+(?:where|that|in which|with|when)\s+{_WHAT}|[\s.!?]*)", re.I | re.S)
 _LIST = re.compile(
-    r"(?:what(?:'s| is| else is)? (?:on|in) (?:the|your|my) (?:bug ?(?:list|reports?)|list of bugs|bugs list)|"
-    r"(?:read|say|show|list|give|go through|go over)(?: me)?(?: out)? (?:all )?(?:the|your|my|any)? ?(?:open |known |reported )?(?:bug ?(?:list|reports)|list of bugs|bugs)(?: out)?(?: (?:i|we)(?:'ve| have)? reported| on (?:the|your|my) list)?|"
+    r"(?:what(?:'?s| is| else is)? (?:on|in) (?:the|your|my) (?:bug ?(?:list|reports?)|list of bugs|bugs list)|"
+    r"(?:read|say|show|list|give|go through|go over)(?: me)?(?: out)? (?:all )?(?:the|your|my|any)? ?(?:open |known |reported )?(?:bug ?(?:list|reports)|list of bugs|bugs)(?: out)?(?: (?:i|we)(?:'?ve| have)? reported| on (?:the|your|my) list)?|"
     r"(?:what|which|how many|are there any|any|do you have any|have you got any|do we have any) (?:open |known |new )?bugs(?: (?:are|do)?(?: there| you have| i have| we have| open| left| still open| on (?:the|your|my) (?:bug )?list| waiting| known))?(?: (?:right )?now)?|"
     r"(?:what|which|how many) (?:open |known )?bugs (?:have i|did i|have we|did we) report(?:ed)?|"
     r"(?:the |your |my )?(?:bug list|list of bugs)|"
-    r"(?:what|anything)(?: has)? (?:happened|came|come|became|become) (?:to|of|with) (?:the|my|that|those) (?:last )?bugs?(?: reports?)?(?: (?:i|we)(?:'ve| have)? reported)?|"
-    r"(?:any|is there any) (?:news|progress|update) (?:on|about|with) (?:the|my|that|those) bugs?(?: reports?)?(?: (?:i|we)(?:'ve| have)? reported)?|"
-    r"(?:did you|have you|were you able to|could you|are you done|did we) (?:fix(?:ed|ing)?|look(?:ed)?(?: at| into)|get to|work(?:ed)? on|solved?) (?:the|my|that|those|any|all the) (?:last )?bugs?(?: reports?)?(?: (?:i|we)(?:'ve| have)? (?:reported|told you about))?(?: yet| already| last night| overnight)?|"
+    r"(?:what|anything)(?: has)? (?:happened|came|come|became|become) (?:to|of|with) (?:the|my|that|those) (?:last )?bugs?(?: reports?)?(?: (?:i|we)(?:'?ve| have)? reported)?|"
+    r"(?:any|is there any) (?:news|progress|update) (?:on|about|with) (?:the|my|that|those) bugs?(?: reports?)?(?: (?:i|we)(?:'?ve| have)? reported)?|"
+    r"(?:did you|have you|were you able to|could you|are you done|did we) (?:fix(?:ed|ing)?|look(?:ed)?(?: at| into)|get to|work(?:ed)? on|solved?) (?:the|my|that|those|any|all the) (?:last )?bugs?(?: reports?)?(?: (?:i|we)(?:'?ve| have)? (?:reported|told you about))?(?: yet| already| last night| overnight)?|"
     r"what did you (?:do about|find out about|find about|find on) (?:the|my|that|those) bugs?(?: reports?)?)")
 _GONE = re.compile(
     r"(?:take|remove|delete|cross|strike|scratch|drop|clear) (?P<a>.+?) (?:off|from|out of) (?:the|your|my) (?:bug ?list|list of bugs|bugs|bug reports)|"
     r"(?:forget|remove|delete|drop|never mind|scrap|cancel|scratch|undo|withdraw|ignore)(?: about)?(?: the| my| that| this)? ?(?P<b>[a-z0-9' -]{0,60}?) ?bug(?: report)?(?: (?:about|with|for|where|regarding|that) (?P<d>[a-z0-9' -]{1,80}))?|"
     r"(?:take|cross|strike|scratch|remove|delete) (?:the |my |that )?(?P<c>[a-z0-9' -]{0,60}?) ?bug(?: report)? (?:off|from) (?:the|your) list")
 _IS_FIXED = re.compile(
-    r"(?:the |that |this |your )?(?P<a>[a-z0-9' -]{0,60}?) ?bug(?: (?P<c>about [a-z0-9' -]{1,60}?))?(?:'s| is| has been| seems| looks)(?: all| now)? (?:fixed|gone|solved|sorted|done|okay|ok|resolved)(?: out)?(?: now| already| again)?|"
+    r"(?:the |that |this |your )?(?P<a>[a-z0-9' -]{0,60}?) ?bug(?: (?P<c>about [a-z0-9' -]{1,60}?))?(?:'?s| is| has been| seems| looks)(?: all| now)? (?:fixed|gone|solved|sorted|done|okay|ok|resolved)(?: out)?(?: now| already| again)?|"
     r"(?:mark|tick|check|cross)(?: off)? (?:the |that |this )?(?P<b>[a-z0-9' -]{0,60}?) ?bug(?: off)?(?: (?:as )?(?:fixed|done|solved|resolved|off))?|"
     r"close (?:the |that |this )?(?P<d>[a-z0-9' -]{0,60}?) ?bug(?: report)?")
 _THAT_ONE = {"", "that", "this", "it", "the", "one"}
@@ -409,7 +409,7 @@ def parse(text: str) -> commands.Command | None:
     return None
 
 
-_HAD_TO = re.compile(r"(?:you|it|puck) (?:should(?:'ve| have)?|were supposed to|was supposed to|ought to(?: have)?|had to|could have)(?: have)?\s+", re.I)
+_HAD_TO = re.compile(r"(?:you|it|puck) (?:should(?:'?ve| have)?|were supposed to|was supposed to|ought to(?: have)?|had to|could have)(?: have)?\s+", re.I)
 _WANTED = re.compile(r"i (?:asked|said|wanted|meant|told you|was asking|was trying)\b", re.I)
 
 
@@ -420,7 +420,7 @@ def _should(rest: str) -> str:
 
 _IS_IT = r"(?:is|are|was|were|do|does|did|can|could|would|will|should|has|have)"
 # ("When I say next, it goes back two steps." is an answer. So is what only sounds like a question at its end.)
-_QUESTION = re.compile(rf"\W*(?:(?:what|when|where|who|which|why|how)(?:'s|'re|'d|\s+(?:\w+\s+)?{_IS_IT})\b|"
+_QUESTION = re.compile(rf"\W*(?:(?:what|when|where|who|which|why|how)(?:'?s|'re|'d|\s+(?:\w+\s+)?{_IS_IT})\b|"
                        rf"{_IS_IT}(?:n't)?\s+(?:you|it|the|i|we|that|this|there|my|your|they)\b)", re.I)
 _NOTHING = re.compile(r"\W*(?:(?:no|nope|nah|nothing|none|never ?mind|skip(?: it| that)?|forget it|that'?s (?:all|it)|i (?:don'?t|do not) know|not sure|no idea|"
                       r"doesn'?t matter|don'?t worry|ask me (?:again )?(?:later|tomorrow|(?:an|some ?)other time)|(?:an|some ?)other time|(?:just )?(?:leave|fix|look at) (?:it|that)|okay|ok|all good|later|not now|good|thanks|thank you)\b[\s,.!]*)+", re.I)

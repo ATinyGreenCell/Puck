@@ -19,7 +19,7 @@ _HERE = r"(?: from here| here| from (?:my |the |your )?(?:watch|wrist|phone|puck
 WHERE = (
     rf"where {_ARE_YOU} (?:running|hosted|running from|running on)(?: from| on)?",
     rf"where (?:do|does) {_YOU} run(?: from)?",
-    r"where(?:'s| is) (?:your|puck'?s) (?:brain|mind|server|computer)",
+    r"where(?:'?s| is) (?:your|puck'?s) (?:brain|mind|server|computer)",
     rf"(?:what|which) (?:machine|computer|box|server|device) {_ARE_YOU} (?:running |living )?on",
     rf"(?:are you|is puck) (?:running |living )?on (?:the |my |your )?(?:tiiny|tiny|tinny)(?: box)?",
 )
@@ -38,13 +38,13 @@ LIMITS = (
     r"what(?: are|'re) your (?:limits|limitations)(?: here)?",
     rf"what (?:can'?t|cannot) {_YOU} (?:reach|access){_HERE}",
     r"what (?:don'?t|do not) you have access to",
-    r"what(?:'s| is) out of (?:your )?reach",
+    r"what(?:'?s| is) out of (?:your )?reach",
 )
 NPU = (
-    rf"what(?:'s| is| are) (?:running |loaded )?(?:on|in) (?:your|the|my) (?:box'?s |tiiny'?s |tiny'?s )?{_NPU}",
+    rf"what(?:'?s| is| are) (?:running |loaded )?(?:on|in) (?:your|the|my) (?:box'?s |tiiny'?s |tiny'?s )?{_NPU}",
     rf"what (?:are you|is puck|do you) (?:running|run|using|use) on (?:your|the|my) (?:box'?s )?{_NPU}",
     rf"what of you (?:runs|is) on (?:your|the) (?:box'?s )?{_NPU}",
-    r"what(?:'s| is) (?:loaded|running) on (?:the|your|my) (?:tiiny |tiny )?box",
+    r"what(?:'?s| is) (?:loaded|running) on (?:the|your|my) (?:tiiny |tiny )?box",
     rf"(?:do|does) {_YOU} (?:run|use) (?:the|your) {_NPU}",
 )
 

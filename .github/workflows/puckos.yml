@@ -1,0 +1,33 @@
+name: puckos
+
+# PuckOS's own tests, on every change to it: its parts with every check the compiler has, and the whole program, on a pretend
+# block and beside a pretend cycler's controller. (Puck's driver for it is tried on that same program, by the server's tests.)
+on:
+  push:
+    branches: [main]
+    paths: ['puckos/**', 'server/tests/fake_simpliamp.py', '.github/workflows/puckos.yml']
+  pull_request:
+    paths: ['puckos/**', 'server/tests/fake_simpliamp.py', '.github/workflows/puckos.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: puckos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: PuckOS's tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: puckos
+    steps:
+      - uses: actions/checkout@v7
+      - name: Its parts
+        run: ./build.sh test
+      - name: The whole program
+        run: ./build.sh linux && python3 tests/on_linux.py
