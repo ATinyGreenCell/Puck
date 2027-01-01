@@ -44,6 +44,7 @@ import calendar
 import logging
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -220,6 +221,9 @@ def menu() -> list[Can]:
     instruments = [m for m in known if m.kind not in ("computer", "box")] or known
     out = [Can(f"is it done yet, {m.called}?", f"how's {m.called}", ("machine_status",)) for m in instruments[:1]]
     out.append(Can("everything still running over there?", "how are my machines", ("machine_all",)))
+    if instruments[0].kind not in ("computer", "box"):   # ("what can we do with the new nanodrop driver" went to the web, 2026-12-31)
+        out.append(Can(f"so what's that driver we wrote for {instruments[-1].called} good for?",
+                       f"what can you do with {instruments[-1].called}", ("machine_can",)))
     acts = {act: m for m in reversed(instruments) if m.may("act") for act in ITS_ACTS if act in _says(m.kind)}
     if (m := acts.get("lights_off")) is not None:
         out.append(Can(f"it's too bright in there, {m.called}", f"turn off the lights on {m.called}", ("machine_act",)))
@@ -240,7 +244,11 @@ def _the_machines() -> str:
     except Exception:  # noqa: BLE001
         log.exception("couldn't name the machines for the menu")
         return ""
-    return "Their machines: " + "; ".join(f"{called}, {what}" if what else called for called, what in named) + ".\n" if named else ""
+    if not named:
+        return ""
+    return ("Their machines: " + "; ".join(f"{called}, {what}" if what else called for called, what in named) + ". What drives "
+            "them was written here, with Puck, and is on no web page: \"the driver we made for it\", \"no, ours\" and \"which of it can "
+            "you work\" ask what Puck can do with that machine, the one you were on.\n")
 
 
 def _the_projects() -> str:
@@ -480,31 +488,43 @@ def _own_words(machine: machines.Machine, beside: list[machines.Machine]) -> set
     return words(machine) - set().union(*map(words, beside))
 
 
-def _as_they_named_it(words: str, asked: str) -> str | None:
+# "Which bits of it do you control", with Branzino just spoken of, came back as "what can you do with the SimpliAmp".
+_POINTS_BACK = re.compile(r"\b(?:it|its|it'?s|this|that|that'?s|ours|(?:the|our|your|my|this|that) (?:new )?(?:driver|integration|code|hook-?up|"
+                          r"connection|machine|instrument))\b", re.I)
+
+
+def _instruments_in(text: str) -> list[machines.Machine]:
+    return [m for m in machines.named_in(text) if m.kind not in ("box", "computer")]   # ("the box is full" may be any box)
+
+
+def _as_they_named_it(words: str, asked: str, before: Sequence[str] = ()) -> str | None:
     """The words with what they named themselves in the place of what the model put there. "Hit pause on the prusa" came back
-    as "pause the print on Branzino", the note's own example (2026-12-31): it is their machine, or none (None). And what is
-    to go on the list is no note."""
-    named = [m for m in machines.named_in(asked) if m.kind not in ("box", "computer")]   # ("the box is full" may be any box)
-    others = [m for m in machines.named_in(words) if m not in named] if named else []
-    if others and not any(_own_words(m, named) & keywords(asked) for m in others):   # ("the resin print, not the prusa")
-        theirs = words.replace(others[0].called, named[0].called) if len(named) == len(others) == 1 else words
+    as "pause the print on Branzino", the note's own example (2026-12-31): it is their machine, or none (None). With none
+    named, "it" is the one that was spoken of last (`before`: what was said, the newest last). And what is to go on the list
+    is no note."""
+    named = _instruments_in(asked)
+    meant = named or (next(filter(None, map(_instruments_in, reversed(before))), []) if _POINTS_BACK.search(asked) else [])
+    others = [m for m in machines.named_in(words) if m not in meant] if meant else []
+    said = {w[:5] for w in keywords(asked)}   # ("is that print done" is about a printer)
+    if others and not any({w[:5] for w in _own_words(m, meant)} & said for m in others):   # ("the resin print, not the prusa")
+        theirs = words.replace(others[0].called, meant[0].called) if len(meant) == len(others) == 1 else words
         if theirs == words or commands.parse(theirs) is None:
-            return None
-        log.info("handed back about %s, and they had said %s: %r", others[0].called, named[0].called, theirs)
+            return None if named else words   # (what "it" is may be read in two ways)
+        log.info("handed back about %s, and they had said %s: %r", others[0].called, meant[0].called, theirs)
         words = theirs
     if _ONTO_THE_LIST.search(asked) and (cmd := commands.parse(words)) is not None and cmd.kind == "note" and cmd.text:
         words = f"add {cmd.text[0].lower()}{cmd.text[1:]} to my to-do list"
     return words
 
 
-def take(handed: str, theirs=None, asked: str = "") -> Taken:
-    """What may come of the words the model handed back for what they `asked`. theirs(town): whether a town for the weather is
+def take(handed: str, theirs=None, asked: str = "", before: Sequence[str] = ()) -> Taken:
+    """What may come of the words the model handed back for what they `asked`, after what was said `before` it. theirs(town): whether a town for the weather is
     one of their own words; asked only while a web page is in view (None: none is)."""
     got = Taken()
     for words in handed.split("\n"):
         if asked:
             try:
-                if (as_named := _as_they_named_it(words, asked)) is None:
+                if (as_named := _as_they_named_it(words, asked, before)) is None:
                     got.refused.append(words)
                     continue
                 words = as_named

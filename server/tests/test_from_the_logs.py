@@ -245,6 +245,8 @@ class Updates(quick.Case):
         from puck_server.app import Context
         ctx = types.SimpleNamespace(watch_apps={"w": bodies.WATCH_APP}, devices={}, watches=watchapp.Watches())
         self.assertEqual(Context.describe_firmware(ctx, "w"), f"I'm Puck 9.1.0, and your watch app is version {bodies.WATCH_APP}.")
+        # (typed on the dashboard, with "I can't tell which build this puck runs: it hasn't checked in with me yet.", 2026-12-31)
+        self.assertEqual(Context.describe_firmware(ctx, "shortcut:the dashboard"), "I'm Puck 9.1.0.")
         ctx.watch_apps["w"] = "1.6.22"
         self.assertEqual(Context.describe_firmware(ctx, "w"), "I'm Puck 9.1.0, and your watch app is version 1.6.22. "
                                                               f"A newer one, {bodies.WATCH_APP}, is out.")

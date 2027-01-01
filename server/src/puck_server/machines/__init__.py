@@ -404,11 +404,15 @@ def _part_asked_about(said: str, known: list["Machine"]) -> commands.Command | N
     return None
 
 
-def _can_forms(name: str) -> list[str]:
+def _can_forms(name: str, kind: str = "") -> list[str]:
     """Asked what Puck can do with a machine: "Do you have control of my OpenTrons?" got the model's "No, I don't have
     control of your Opentrons" (2026-12-21), which it can't know either way."""
     n = rf"(?:the |my )?{name}{_KIND_WORD}"
-    return [rf"(?:do you have|have you got) (?:control|access|a connection) (?:of|over|to|with) {n}",
+    # What drives an instrument is Puck's own too: "What can we do with the new nanodrop driver?" was looked up online, and what
+    # came was Thermo's software (2026-12-31). A computer is none: what one can do with the box, or on a laptop, is anybody's guess.
+    ours = [] if kind in ("box", "computer") else _driver_forms(name)
+    return [*ours,
+            rf"(?:do you have|have you got) (?:control|access|a connection) (?:of|over|to|with) {n}",
             rf"(?:can|could) you (?:control|operate|run|reach|see|talk to|access|use|check) {n}",
             # ("can you" is taken off by the time it gets here: skills.plain. Said bare, "control the OT-2" gets the same
             # answer, which only says what Puck can do with it.)
@@ -416,6 +420,30 @@ def _can_forms(name: str) -> list[str]:
             rf"do you (?:control|operate|run|see) {n}",
             rf"are you (?:connected|hooked up|linked) (?:to|with) {n}",
             rf"what (?:can|could) you do (?:with|on|to|for) {n}"]
+
+
+_DRIVER = r"(?:driver|integration|hook[ -]?up|connection)"
+_OURS = r"(?:my|our|your|puck'?s)"
+_ANY_CODE = rf"(?:{_DRIVER}|support|code|software)"   # ("the NanoDrop software" may be its maker's: these only as ours)
+
+
+def _driver_forms(name: str) -> list[str]:
+    """...as "we" or "I", and as what was written for it: "our NanoDrop driver", "the driver we wrote for the NanoDrop"."""
+    n = rf"(?:(?:the|my|our|your) )?{name}{_KIND_WORD}"
+    wrote = r"(?:that |which )?(?:we|i|you)(?:'?ve| have)? (?:just |recently )?(?:wrote|written|made|built|did)"
+    made = (rf"(?:(?:(?:the|this|that) )?(?:new )?{name}{_KIND_WORD}(?:'?s)? {_DRIVER}|"
+            rf"{_OURS} (?:(?:new|own|latest) )*{name}{_KIND_WORD}(?:'?s)? {_ANY_CODE}|"
+            rf"(?:(?:the|this|that|{_OURS}) )?(?:new )?{_ANY_CODE} {wrote} (?:for|to) {n}|"
+            rf"(?:(?:the|this|that|{_OURS}) )?(?:new )?{_DRIVER} (?:for|to|of|with) {n})")
+    does = r"(?:do|offer|handle|manage|add|give (?:me|us)|let (?:me|us|you) do)"
+    return [rf"what (?:all )?(?:can|could) (?:we|i) (?:now |actually )?do (?:now )?(?:with|on) {n}(?: now)?",
+            rf"what (?:all )?(?:can|could) (?:you|we|i) (?:now |actually )?do (?:now )?with {made}(?: now)?",
+            rf"what (?:all )?(?:does|can|could|will) {made} (?:actually )?{does}(?: now)?",
+            # (and told to say it: "remind me what the driver we wrote for the cycler lets me do")
+            rf"(?:(?:remind|show) me )?what (?:all )?(?:you|we|i) (?:can|could) (?:now |actually )?do (?:now )?(?:with|on) (?:{n}|{made})(?: now)?",
+            rf"(?:(?:remind|show) me )?what (?:all )?{made} (?:can |could )?(?:actually )?(?:{does}|does|offers|handles|covers?|adds|gives (?:me|us)|lets (?:me|us|you) do)",
+            rf"what(?:'?s| is) {made} (?:good )?for", rf"(?:(?:tell me|what do you know) )?about {made}",
+            rf"(?:no,? )?(?:(?:i|we) (?:mean|meant) )?{made}"]   # ("No, I mean the driver we wrote for the NanoDrop")
 
 
 def _names_for(machine: "Machine", known: list["Machine"]) -> tuple[str, ...]:
@@ -576,7 +604,7 @@ def parse(text: str) -> commands.Command | None:
                                                 text=hit.groupdict().get("what") or "")
             if any(_compiled(p).fullmatch(said) for p in _status_forms(esc, machine.kind)):
                 return commands.Command("machine_status", label=machine.id)
-            if any(_compiled(p).fullmatch(said) for p in _can_forms(esc)):
+            if any(_compiled(p).fullmatch(said) for p in _can_forms(esc, machine.kind)):
                 return commands.Command("machine_can", label=machine.id)
     return None
 
@@ -822,7 +850,7 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
             hit = _slotted(pattern).fullmatch(said)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
                 found.setdefault(m.id, (commands.Command("machine_status", label=m.id), f"how {m.called} is"))
-        for pattern in _can_forms(_MARK):
+        for pattern in _can_forms(_MARK, m.kind):
             hit = _slotted(pattern).fullmatch(said)
             if hit is not None and _sounds_like(*_slot(hit), m=m):
                 found.setdefault(m.id, (commands.Command("machine_can", label=m.id), f"what I can do with {m.called}"))
@@ -1122,6 +1150,8 @@ async def speak(cmd: commands.Command, show=None, offer=None, doing=None, heard=
             yield f"I can't do that on {m.called}."   # (as the nightly review knows a wish: review._CANT)
         for k in chosen[:MOST_TOLD]:
             yield can_say(k)
+        if m is not None and not cmd.text and m.may("act") and (more := known_kinds()[m.kind].more):
+            yield more   # (asked about this one: how it is used, and what else it does)
         if len(chosen) > MOST_TOLD:
             yield f"And {len(chosen) - MOST_TOLD} more: ask me about each by name."
         if standing_down() and any(k.may("act") for k in chosen):
@@ -1210,7 +1240,9 @@ def can_say(m: Machine) -> str:
     if starts:
         can += f", and {k.starts}"
     never = "" if starts else k.never
-    return f"{m.called[0].upper()}{m.called[1:]} is {k.said}: I can {can}." + (f" {never}" if never else "")
+    bare = [re.sub(r"^(?:the|my|your) ", "", words.lower()) for words in (m.called, k.said)]
+    which = f"With {m.called} I can" if bare[0] == bare[1] else f"{m.called[0].upper()}{m.called[1:]} is {k.said}: I can"
+    return f"{which} {can}." + (f" {never}" if never else "")   # (never "The NanoDrop is your NanoDrop")
 
 
 class Act:

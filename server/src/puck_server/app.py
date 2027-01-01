@@ -696,6 +696,8 @@ class Context:
         watch app's alone, which says little of what Puck can do (2026-12-20)."""
         release = changelog.latest()
         mine = f"I'm Puck {release.version}" if release is not None else "I'm Puck"
+        if device.startswith("shortcut:"):   # (typed, on the dashboard say: "I can't tell which build this puck runs", 2026-12-31)
+            return f"{mine}."
         if device in self.watch_apps:
             app = self.watch_apps[device]
             newer, why = watchapp.update_for(self.watches.get(device))

@@ -1809,7 +1809,9 @@ KINDS = (Kind(
     "nanodrop", "your NanoDrop", NANODROP, what="a spectrophotometer",
     names=("nanodrop", "nano drop", "nanodrop spectrophotometer", "spectrophotometer"),
     reads="check that it's plugged in and when it was blanked",
-    acts="blank it, and measure DNA, RNA or single-stranded DNA on it",
+    acts="blank it, measure DNA, RNA or single-stranded DNA on it, and check whether it's clean",
+    more="Say \"blank\" with your buffer on it, then \"measure DNA\" with the sample. Protein, cells and whole spectra are on its tab of the dashboard, "
+         "and every reading is kept with its curve.",
     forms=_forms, its_words=r"\bblank|\bmeasur",
     # (without a name: a NanoDrop, its arm down on the sample, both hands busy)
     bare=((r"blank|blank it|take a blank|blank (?:the )?nano ?drop", "blank"),

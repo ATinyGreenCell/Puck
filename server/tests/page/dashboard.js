@@ -27,7 +27,8 @@ const location = {
     hash = to; setImmediate(() => win.fire(new Ev('hashchange')));
   },
 };
-const history = { replaceState: (_state, _title, to) => { hash = String(to).slice(String(to).indexOf('#')); visited.push(hash); } };   // (and says nothing)
+const put = (_state, _title, to) => { hash = String(to).slice(String(to).indexOf('#')); visited.push(hash); };   // (and says nothing)
+const history = { replaceState: put, pushState: put };
 doc.follow = (href) => { location.hash = href; };
 
 // ── the network, which a scenario may slow down, cut, or watch ──
@@ -100,11 +101,12 @@ Object.assign(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2, all: [] });
 
 const copied = [];   // what was put on the clipboard
 let hurry = 1;       // (how much faster the page's own waits of a second and more go by)
+let wide = false;    // (a phone, unless a scenario says page.widen())
 const browser = {
   navigator: { clipboard: { writeText: async (words) => { copied.push(words); } } },
   document: doc, Node, Element, location, history, fetch: pageFetch, EventSource, TextDecoder, URLSearchParams,
   console, setTimeout: (f, ms, ...a) => setTimeout(f, ms >= 1000 ? ms / hurry : ms, ...a), clearTimeout, setInterval, clearInterval, devicePixelRatio: 1, AbortSignal, crypto: globalThis.crypto,
-  matchMedia: () => ({ matches: true }), requestAnimationFrame: () => 0,   // (reduced motion, and nothing is drawn)
+  matchMedia: (q) => ({ matches: !(wide && /max-width/.test(q)) }), requestAnimationFrame: () => 0,   // (reduced motion, and nothing is drawn)
   addEventListener: (t, f) => win.addEventListener(t, f), removeEventListener: (t, f) => win.removeEventListener(t, f),
 };
 browser.window = browser;
@@ -117,6 +119,8 @@ const page = {
   text: (el = main()) => (el ? el.textContent : ''),
   toast: () => (doc.querySelector('.toast') || { textContent: '' }).textContent,
   at: () => hash,
+  widen: () => { wide = true; },
+  brought: () => doc.brought.map((el) => el.textContent),   // what was brought into view, one after the other: its words
   go: async (to) => { location.hash = to; await sleep(30); },
   button: (words, inside = doc) => inside.querySelectorAll('button').find((b) => b.textContent.trim() === words),
   type: (box, words) => { box.focus(); box.value = words; box.dispatchEvent(new Ev('input')); },

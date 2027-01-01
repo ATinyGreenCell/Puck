@@ -42,6 +42,7 @@ class Kind:
     acts: str = ""
     starts: str = ""                      # (a printer's prints: prints.py. The protocols kept on an instrument: runs.py)
     never: str = ""
+    more: str = ""                        # ...and a sentence or two when it is asked about by itself: how it is used, what else
     # Its acts out loud. forms(name): (pattern, act) pairs, the name in the pattern as it is heard, lower case. bare: the
     # same without any name, for when it is the only one of its kind. A group (?P<called>...) in one is the number or the
     # letter of the sample, and (?P<nth>...) which one it is (NTH, "12th"). says: what is said before an act is done, and how it

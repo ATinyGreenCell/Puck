@@ -3724,7 +3724,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             await over.wait()   # (prepared while they might yet go on: nothing is looked at or offered until they are done)
         convo = self.conversation
         their_own = lookup_mod.keywords(f"{text}\n{convo.their_words()}") if convo.shows_pages() else None
-        got = handback.take(handed, None if their_own is None else (lambda town: lookup_mod.keywords(town) <= their_own), asked=text)
+        before = [brain_mod.text_of(m["content"]) for m in convo.messages[-7:]]   # (the last three exchanges, and maybe this question)
+        got = handback.take(handed, None if their_own is None else (lambda town: lookup_mod.keywords(town) <= their_own), asked=text,
+                            before=before[:-1] if before and before[-1] == text else before)
         if got.does is not None and got.does.kind == "whisper_off" and self._once_more(text):
             got.tells, got.does, got.offer = [*got.tells, got.does], None, ""
         trace.add("handed_back", words=str(handed), tells=[c.kind for c in got.tells],

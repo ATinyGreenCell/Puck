@@ -605,9 +605,22 @@ window.addEventListener('hashchange', route);
 // Going where the address already is changes nothing in a browser, and a click on it did nothing: on an entry a search
 // found of the day that is open, on the reading that was open before a Qubit's were taken in (2026-12-22).
 const goTo = (to) => { if (location.hash === to) route(); else location.hash = to; };
+// What is picked from a list beside it (the notebook's days, the night's reports, the readings) opens without the page being
+// drawn again: that put it back at its top, and on a phone, where it opens below the list, a day that was touched seemed to
+// do nothing at all, however often (the user's recording, 2026-12-31). There it is brought into view as well.
+const nowAt = (to) => { if (location.hash !== to) history.pushState(null, '', to); };
+const onAPhone = () => matchMedia('(max-width: 760px)').matches;
+const calmly = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+const bringUp = (el) => { if (el && onAPhone()) el.scrollIntoView({ block: 'start', behavior: calmly() }); };
+// ...and what a link asked for (an entry that was found, the day of a reading), once it is there.
+let followed = '';
+const arrived = (el) => { if (followed === location.hash) bringUp(el); followed = ''; };
+const markHere = (list, key) => { for (const row of list.querySelectorAll('[data-pick]')) row.classList.toggle('here', row.dataset.pick === key); };
 document.addEventListener('click', (e) => {
   const link = e.target.closest('a[href^="#"]');
-  if (link && link.getAttribute('href') === location.hash && !e.ctrlKey && !e.metaKey && !e.shiftKey) route();
+  if (!link || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  followed = link.getAttribute('href');
+  if (followed === location.hash) route();
 });
 
 function card(title, ...kids) { return h('section', { class: 'card' }, title ? h('h2', { text: title }) : null, ...kids); }
@@ -742,12 +755,13 @@ function byPuck(p) {
 const entryWords = (e) => [e.puck ? byPuck(e.puck) : null, h('div', { class: 'pre', text: own(e) })];
 function notebookView(main, [asked]) {
   let day = asked, left = false;
-  const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack' });
+  const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack result' });
   const search = h('input', { type: 'search', placeholder: 'Find in the notebook', 'aria-label': 'find in the notebook' });
+  const hits = h('div', { class: 'small hits' });   // (on a phone what is found stands below everything else: how many, and the way there)
   const box = writing(h('textarea', { placeholder: 'A new entry, now (as "note that ..." does)', 'aria-label': 'new entry' }), 'entry');
   const add = h('button', { class: 'btn', type: 'button' }, 'Note it');
   addTo(main, h('h1', { text: 'Notebook' }), h('div', { class: 'cols' },
-    h('div', { class: 'stack' }, card(null, search), card('Days', list)),
+    h('div', { class: 'stack' }, card(null, search, hits), card('Days', list)),
     h('div', { class: 'stack' }, card('New entry', box, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow small dim', text: 'Goes into today, with the time.' }), add)), pane)));
   add.addEventListener('click', async () => {
     const typed = box.value, text = typed.trim(); if (!text) return box.focus();
@@ -755,26 +769,39 @@ function notebookView(main, [asked]) {
     if (!r) return;
     sent('entry', typed);
     if (left) return;
-    if (r.day === day) showDay(day);
-    else if (!$('[data-draft]', pane)) return goTo(`#/notebook/${r.day}`);   // (an entry being changed stays where it is)
-    loadDays();
+    if (r.day !== day && $('[data-draft]', pane)) return loadDays();   // (an entry being changed stays where it is)
+    day = r.day; nowAt(`#/notebook/${day}`);
+    await loadDays();
+    const entries = await showDay(day);   // (and on a phone it is brought into view: the last one of its day, which may be a long one)
+    if (entries && !left && onAPhone()) entries[entries.length - 1].scrollIntoView({ block: 'nearest', behavior: calmly() });
   });
   let found = 0;
-  search.addEventListener('input', () => {
+  const look = async () => {   // (true once what was found is there)
+    const q = search.value.trim(); clear(hits); if (!q) { if (day) showDay(day); else clear(pane); return false; }
+    try {
+      const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`), n = `${r.found.length}${r.found.length >= 100 ? '+' : ''}`;
+      if (search.value.trim() !== q) return false;   // (typed on since: a shorter word finds more, and its answer came after the one asked for last)
+      fill(pane, card(`Found ${n}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
+        h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), entryWords(f))) :
+        h('p', { class: 'empty', text: 'Nothing has those words.' })));
+      if (onAPhone()) fill(hits, r.found.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => bringUp(pane) }, `${n} found: show`) : h('span', { class: 'dim', text: 'Nothing has those words.' }));
+    } catch (e) { fail(pane, e); }
+    return true;
+  };
+  search.addEventListener('input', () => { clearTimeout(found); found = setTimeout(look, 250); });
+  search.addEventListener('keydown', async (e) => {
+    if (e.key !== 'Enter' || !search.value.trim()) return;
     clearTimeout(found);
-    found = setTimeout(async () => {
-      const q = search.value.trim(); if (!q) return day ? showDay(day) : clear(pane);
-      try {
-        const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`);
-        if (search.value.trim() !== q) return;   // (typed on since: a shorter word finds more, and its answer came after the one asked for last)
-        fill(pane, card(`Found ${r.found.length}${r.found.length >= 100 ? '+' : ''}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
-          h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), entryWords(f))) :
-          h('p', { class: 'empty', text: 'Nothing has those words.' })));
-      } catch (e) { fail(pane, e); }
-    }, 250);
+    if (await look() && !left && onAPhone()) { search.blur(); bringUp(pane); }   // (the keyboard goes as well)
   });
-  const dayRow = (d) => h('div', { class: `row dot${d.day === day ? ' here' : ''}`, tabindex: '0',
-    onclick: () => goTo(`#/notebook/${d.day}`), onkeydown: (e) => { if (e.key === 'Enter') goTo(`#/notebook/${d.day}`); } },
+  async function pick(d) {
+    clearTimeout(found); search.value = ''; clear(hits);
+    day = d; nowAt(`#/notebook/${d}`); markHere(list, d);
+    await showDay(d);
+    if (d === day && !left) bringUp(pane);
+  }
+  const dayRow = (d) => h('div', { class: `row dot${d.day === day ? ' here' : ''}`, tabindex: '0', 'data-pick': d.day,
+    onclick: () => pick(d.day), onkeydown: (e) => { if (e.key === 'Enter') pick(d.day); } },
     h('div', { class: 'grow' }, d.day, h('div', { class: 'tiny dim', text: `${d.entries} entr${d.entries === 1 ? 'y' : 'ies'}${d.history ? ` · ${d.history} earlier version${d.history > 1 ? 's' : ''}` : ''}` })));
   async function loadDays(all = false) {
     try {
@@ -802,16 +829,19 @@ function notebookView(main, [asked]) {
     }
     return [by, alone];
   }
-  async function showDay(d) {
+  async function showDay(d) {   // (gives back its entries, as they stand on the page)
     try {
-      const r = await get(`/api/v1/notebook/day/${d}`), [by, alone] = changing(d, r.entries);
+      const r = await get(`/api/v1/notebook/day/${d}`);
+      if (d !== day) return null;   // (another day was picked meanwhile: this one's words don't take its place)
+      const [by, alone] = changing(d, r.entries);
       const entries = card(dayName(d), alone.map((key) => homeless(key, `The entry of ${drafts.get(key).heading} you were changing isn't there any more. What you wrote:`,
         'Note it', '/api/v1/notebook/entries', 'Noted, as a new entry of today.', () => { showDay(d); loadDays(); })),
       r.entries.length ? r.entries.map((e) => entryView(d, e, by.get(e))) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
       const history = h('details', {}, h('summary', { text: 'Earlier versions' }));
       history.addEventListener('toggle', () => { if (history.open) showHistory(d, history); });
       redrawn(() => fill(pane, entries, card(null, history)));
-    } catch (e) { if ($('[data-draft]', pane)) toast(e.message, 'amber'); else fail(pane, e); }
+      return r.entries.length ? entries.querySelectorAll('.entry') : null;
+    } catch (e) { if (d !== day) return null; if ($('[data-draft]', pane)) toast(e.message, 'amber'); else fail(pane, e); return null; }
   }
   // New words for an entry of theirs. Puck's lines on top stay (the file has them in one); and where Puck put them there
   // just now, while the words were being changed here, that is no other change.
@@ -877,8 +907,7 @@ function notebookView(main, [asked]) {
         sure("Delete all of this day's", 'Sure? None can come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { all: true }), 'Deleted for good.')) { showHistory(d, into); loadDays(); } })));
     } catch (e) { fail(into, e); }
   }
-  loadDays();
-  if (day) showDay(day);
+  Promise.all([loadDays(), day ? showDay(day) : null]).then(() => { if (!left) arrived(pane); });   // (both: the days stand above it on a phone)
   return () => { left = true; };
 }
 
@@ -1618,13 +1647,19 @@ function logsView(main) {
 // ── nightly ──
 function nightlyView(main, [day]) {
   const list = h('div', { class: 'days' }), pane = card(null), bench = card('Benchmark: Puck drafting its own fixes');
+  pane.classList.add('result');
   main.append(h('h1', { text: 'Nightly' }), h('div', { class: 'cols' }, h('div', { class: 'stack' }, card('Reports', list)), h('div', { class: 'stack' }, pane, bench)));
-  get('/api/v1/reports').then(async (r) => {
-    const pick = day || r.days[0];
-    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === pick ? ' here' : ''}`, tabindex: '0', onclick: () => goTo(`#/nightly/${d}`) }, h('div', { class: 'grow', text: d }))) :
+  async function show() {
+    const d = day;
+    try { const rep = await get(`/api/v1/reports/${d}`); if (d === day) fill(pane, h('h2', { text: `What Puck got wrong · ${d}` }), markdown(rep.markdown)); } catch (e) { if (d === day) fail(pane, e); }
+  }
+  const pick = async (d) => { day = d; nowAt(`#/nightly/${d}`); markHere(list, d); await show(); if (d === day) bringUp(pane); };
+  get('/api/v1/reports').then((r) => {
+    day = day || r.days[0];
+    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === day ? ' here' : ''}`, tabindex: '0', 'data-pick': d,
+      onclick: () => pick(d), onkeydown: (e) => { if (e.key === 'Enter') pick(d); } }, h('div', { class: 'grow', text: d }))) :
       h('p', { class: 'empty', text: 'No reports yet.' }));
-    if (pick) { try { const rep = await get(`/api/v1/reports/${pick}`); fill(pane, h('h2', { text: `What Puck got wrong · ${pick}` }), markdown(rep.markdown)); } catch (e) { fail(pane, e); } }
-    else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
+    if (day) show().then(() => arrived(pane)); else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
   }).catch((e) => fail(list, e));
   get('/api/v1/bench').then((r) => fill(bench, h('h2', { text: 'Benchmark: Puck drafting its own fixes' }), r.runs.length ? r.runs.map((run) => h('div', { class: 'stack' },
     h('h3', { text: `${run.run}: ${run.fixed} of ${run.tasks} fixed` }), dots(run.tasks ? run.fixed / run.tasks : 0, 30),
@@ -1735,6 +1770,7 @@ async function tableText(file) {
 
 function readingsView(main, [machine, day, stem]) {
   const list = h('div', { class: 'days readings' }), chartCard = card(null), info = card(null);
+  chartCard.classList.add('result');
   // The Qubit has no network: its readings come off its USB drive (Data, then the USB icon) as a CSV, taken in here.
   const file = h('input', { type: 'file', accept: '.csv,text/csv', 'aria-label': "the Qubit's CSV" });
   const takeIn = h('button', { class: 'btn small', type: 'button' }, 'Take them in');
@@ -1788,7 +1824,8 @@ function readingsView(main, [machine, day, stem]) {
       const add = here || qubit || (got.get(picked) && got.get(picked).instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
         onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id); } }, inCmp ? '−' : '+');
       const [value, unit] = cameTo(r);
-      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0', onclick: () => goTo(`#/readings/${r.id}`) },
+      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0',
+        onclick: () => pick(r.id), onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) pick(r.id); } },
         h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${unit ? ` ${unit}` : ''} ${kindOf(r)}` })),
           h('div', { class: 'tiny dim', text: (qubit ? [r.time.slice(0, 5), 'Qubit', r.sample || null] :
             [r.time.slice(0, 5), r.sample || null, r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
@@ -1796,10 +1833,17 @@ function readingsView(main, [machine, day, stem]) {
     }
     fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure", or use its tab here.' }));
   }
+  async function pick(id) {
+    picked = id; compare = []; nowAt(`#/readings/${id}`);
+    drawList(); await showPicked();
+    if (id === picked) bringUp(chartCard);
+  }
   async function showPicked() {
     if (!picked) { fill(chartCard, h('p', { class: 'empty', text: 'Pick a reading.' })); clear(info); return; }
+    const id = picked;
     try {
       await Promise.all([picked, ...compare].map(one));
+      if (id !== picked) return;   // (another one was picked meanwhile, and is on its way)
       const r = got.get(picked), sm = r.summary || {};
       if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
       fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip', style: { '--c': `rgb(${s.rgb})` } },
@@ -1841,7 +1885,7 @@ function readingsView(main, [machine, day, stem]) {
   get('/api/v1/readings').then((r) => {
     all = r.readings;
     if (!picked && all.length) { picked = all[0].id; }
-    drawList(); showPicked();
+    drawList(); showPicked().then(() => arrived(chartCard));
   }).catch((e) => fail(list, e));
   let resized = 0;
   const onResize = () => { clearTimeout(resized); resized = setTimeout(draw, 120); };

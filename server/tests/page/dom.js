@@ -131,9 +131,10 @@ class Element extends Node {
   matches(selector) { return matches(this, selector); }
   closest(selector) { for (let n = this; n instanceof Element; n = n.parentNode) if (matches(n, selector)) return n; return null; }
   focus() { if (this.isConnected) doc.activeElement = this; }
+  blur() { if (doc.activeElement === this) doc.activeElement = doc.body; }
   select() {}
   setPointerCapture() {}
-  scrollIntoView() {}
+  scrollIntoView() { doc.brought.push(this); }
   click() {   // (a link that isn't stopped is followed: to a place on this page, that is all it does)
     if (this.disabled) return;
     const go = this.dispatchEvent(new Ev('click', { clientX: 1, clientY: 1 })), link = this.closest('a[href^="#"]');
@@ -179,7 +180,7 @@ class Element extends Node {
 const page = new Element('html');
 const doc = new Target();
 Object.assign(doc, {
-  documentElement: page, body: new Element('body'), activeElement: null, visibilityState: 'visible',
+  documentElement: page, body: new Element('body'), activeElement: null, visibilityState: 'visible', brought: [],
   createElement: (tag) => new Element(tag), createTextNode: (words) => new Text(String(words)),
   getElementById: (id) => page.querySelector(`#${id}`),
   querySelector: (s) => page.querySelector(s), querySelectorAll: (s) => page.querySelectorAll(s),

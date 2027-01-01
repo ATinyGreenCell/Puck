@@ -202,8 +202,11 @@ A model that fits beside Puck's brain is loaded beside it, and Puck keeps its ow
 | `swap nemotron` (Nemotron-3-Nano-30B-A3B, 38%) | 10 s | 31 tok/s | as ever |
 | `swap qwen3.8` (Qwen3.8-27B, 52%) | 27 s | 25 tok/s | without its brain; back 12 s after you say so |
 
-Sharing is the one to start with: of 58 bugs of Puck's own, Qwen4 mended 40 at the first try (`bench/20261220-puckcoder`),
-and it reads a coding tool's context at about 1,200 tokens a second, where Qwen3.8-27B reads 400. A model keeps the last
+Sharing is the one to start with: nothing has to be loaded, and it reads a coding tool's context at about 1,200 tokens a
+second, where Qwen3.8-27B reads 400. How well it writes code: of 58 bugs of Puck's own it mended 19 at the first try, and
+over 23 more it was still thinking when its 4,000 tokens ran out (`bench/20261220-puckcoder`). Until 1.47.1 it said 40 here:
+that run's tests had looked at the installed Puck, where the bugs were mended already, and not at the copy with the bug in it.
+No other model has been tried on them. A model keeps the last
 prompt it read and no other, so with sharing a question to Puck in between costs the coding tool that reading once more;
 beside Puck's brain each keeps its own. `tk`, beside `swap`, is the box's own command line: `tk chat "..."` puts a single
 question to whichever model is in.

@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -247,6 +248,20 @@ class AskedLive(Folder, quick.Case):
                 cmd = commands.parse(said)
                 self.assertEqual((cmd.kind, cmd.label.lower()), ("machine_can", which))
         self.assertEqual(commands.parse("What machines do you have?").kind, "machine_can")
+        # "What can we do with the new nanodrop driver?" was looked up online (2026-12-31 22:36)
+        for said, which in [("What can we do with the new Prusa driver?", "prusa"), ("No, I mean the driver we wrote for the Prusa", "prusa"),
+                            ("What can I do with Jacques now?", "jacques"), ("What does our OT-2 integration do?", "jacques"),
+                            ("What's the resin printer driver good for?", "branzino"), ("Tell me about the code you wrote for Jacques", "jacques"),
+                            ("What does our Prusa software do?", "prusa"), ("Remind me what the driver we wrote for the Prusa lets me do", "prusa"),
+                            ("Tell me what you can do with the resin printer", "branzino")]:
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertEqual((cmd.kind, cmd.label.lower()), ("machine_can", which))
+        for said in ("What does the Prusa software do?", "Where do I get the Prusa driver?", "What can we do about the Prusa?",
+                     "Is there a Windows driver for the Prusa?", "How do I update the Prusa driver?", "What can I do with the gel?",
+                     "What can we do with the box?", "Which stepper driver is in the Prusa?", "What's the Prusa good for?"):
+            with self.subTest(said):
+                self.assertNotEqual(getattr(commands.parse(said), "kind", None), "machine_can")
         self.assertNotEqual(getattr(commands.parse("Do you have control of the experiment?"), "kind", None), "machine_can")
 
     def test_the_names_the_scientist_uses(self):
@@ -273,6 +288,16 @@ class AskedLive(Folder, quick.Case):
                                 "I don't start prints."], "read only: no pause")
         said = [line async for line in machines.speak(commands.parse("What machines do you have?"))]
         self.assertEqual(len(said), 3)
+        # (the NanoDrop: "is your NanoDrop" twice over, and half of what it can do was left out, 2026-12-31)
+        self.enrol(id="nano", called="the NanoDrop", kind="nanodrop", address="192.0.2.9", aliases=(), scopes=("read", "act"))
+        said = [line async for line in machines.speak(commands.parse("What can we do with the new nanodrop driver?"))]
+        self.assertEqual(len(said), 2)
+        self.assertTrue(said[0].startswith("With the NanoDrop I can check that it's plugged in"), said[0])
+        self.assertIn("whether it's clean", said[0])
+        self.assertIn("Protein, cells and whole spectra are on its tab", said[1])
+        for words in re.findall('"(.+?)"', said[1]):
+            self.assertEqual(getattr(commands.parse(words), "kind", None), "machine_act", f"it tells them to say {words!r}")
+        self.assertEqual(len([line async for line in machines.speak(commands.parse("What machines do you have?"))]), 4, "no more than a line each")
         machines.stand_down(True)
         said = [line async for line in machines.speak(commands.parse("Can you control the OT-2?"))]
         self.assertIn("standing down", said[-1])

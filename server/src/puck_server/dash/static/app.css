@@ -176,7 +176,9 @@ label.field { display: block; font-size: 13px; color: var(--dim); margin: 10px 0
 .days .row { cursor: pointer; padding: 8px 6px; border-radius: 12px; border-bottom: 0; }
 .days .row:hover { background: rgba(94, 242, 214, .06); }
 .days .row.here { background: rgba(94, 242, 214, .13); }
-.entry { padding: 12px 0; border-bottom: 1px dashed rgba(94, 242, 214, .12); }
+@media (pointer: coarse) { .days .row { user-select: none; touch-action: manipulation; } }   /* (a finger that stayed a moment picked out its words instead) */
+.hits:not(:empty) { margin-top: 8px; }
+.entry { padding: 12px 0; border-bottom: 1px dashed rgba(94, 242, 214, .12); scroll-margin: 122px 0 84px; }   /* (clear of the tabs, and of a toast) */
 .entry:last-child { border-bottom: 0; }
 .entry .when { color: var(--amber); font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .bypuck { margin: 4px 0 10px; padding: 6px 0 6px 14px; border-left: 2px dotted var(--teal); }

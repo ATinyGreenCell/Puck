@@ -10,6 +10,20 @@
 
 ---
 
+## [1.47.1] — 2026-12-31
+
+Ask me what we can do with one of your machines, or with the driver we wrote for it, and I tell you, where I used to look it up online. And on a phone, a day you touch in the notebook opens where you can see it.
+
+### Fixes
+
+- **"What can we do with the new NanoDrop driver?" was looked up online, and so was "no, I mean the driver we wrote for it".** What came was the maker's software. What drives your machines is my own code, so I answer that myself now, however you put it. "It" is the machine we were just talking about.
+- **The NanoDrop can do more than I said.** I check whether it's clean as well, and protein, cells and whole spectra are on its tab in the dashboard. Asked what I can do with it, I say so, and how to begin.
+- **On a phone, touching a day in the notebook seemed to do nothing.** It opened far below the list, out of sight, while the page jumped back to its top. Now it comes into view, and so does a note you have just written, what you search for, and what a link leads to. The nightly reports and the readings had the same fault.
+- **"What version are you running?", typed in the dashboard, got "I can't tell which build this puck runs" behind the answer.** No puck is asking there. It is only the answer now.
+- **Of 58 old bugs of mine, my brain mends 19 at the first try, and not 40.** The tests of that night had run on the wrong copy of me, one without the bugs. The README said 40, and says 19 now.
+
+---
+
 ## [1.47.0] — 2026-12-31
 
 I know your own projects and builds on my box. Put the word build in front of a command there, and ask me how it went, why it failed, or to tell you when it's done. And I come back from whispering to my normal voice, however you ask for it.

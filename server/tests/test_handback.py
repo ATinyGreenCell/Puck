@@ -234,6 +234,27 @@ class AsTheyNamedIt(unittest.TestCase):
             self.assertEqual((got.tells, got.offer, got.outright, got.refused), ([], "", "", [handed]), asked)
         self.assertEqual([c.kind for c in handback.take("how are my machines", asked="are jacques and the prusa done").tells], ["machine_all"])
 
+    def test_it_is_the_one_they_were_on(self):
+        """"Cool. and which bits of it do you control", with Branzino printing, came back as "what can you do with the
+        SimpliAmp", the note's example."""
+        resin = ("is the resin printer printing", "Branzino is printing, 40 percent done.")
+        cycler = ("how's the pcr", "The SimpliAmp is idle.")
+        for before, asked, handed, want in (
+                (resin, "cool. and which bits of it do you control", "what can you do with the SimpliAmp", ("machine_can", "resin")),
+                ((*cycler, *resin), "what does our driver cover", "what can you do with the SimpliAmp", ("machine_can", "resin")),
+                ((*resin, "thanks", "You're welcome."), "is it done yet", "how's the SimpliAmp", ("machine_status", "resin")),
+                (cycler, "is that print done", "how's the Prusa", ("machine_status", "prusa")),       # (a print: no cycler's)
+                (cycler, "anybody printing", "how's the Prusa", ("machine_status", "prusa")),         # (nothing points back)
+                (cycler, "and what does it do on the prusa", "what can you do with the Prusa", ("machine_can", "prusa")),
+                (("are jacques and the prusa done", "Both are."), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "cycler")),
+                ((), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "cycler"))):
+            with self.subTest(asked, before=before):
+                got = handback.take(handed, asked=asked, before=before)
+                self.assertEqual([(c.kind, machines.find(c.label).id) for c in got.tells], [want])
+        self.assertEqual(handback.take("pause the print on Branzino", asked="pause it", before=("how's the prusa", "Halfway.")).offer, "pause the print on the Prusa")
+        self.assertEqual(handback.take("pause the print on Branzino", asked="pause that", before=cycler).offer, "pause the print on Branzino",
+                         "the cycler has no print to pause: it stays what the model made of it, and is asked about by name")
+
     def test_what_goes_on_the_list_is_no_note(self):
         self.assertEqual(handback.take("note that autoclave the forceps", asked="autoclave the forceps needs to go on the list at some point").offer,
                          "add autoclave the forceps to my to-do list")
@@ -488,6 +509,13 @@ class Typed(quick.Case):
         enrol(self, *LAB, ("resin", "Branzino", "elegoo"))
         said = await self.ask(self.ctx(handback.HandedBack("pause the print on Branzino")), "hit pause on the prusa, filaments tangled")
         self.assertEqual(said, "Did you mean: pause the print on the Prusa? Say yes, and I will.")
+
+    async def test_the_driver_they_wrote_for_it(self):
+        """The end of a conversation (2026-12-31 22:36): twice to the web, for what stands in Puck's own code."""
+        ctx = self.ctx(handback.HandedBack("what can you do with the SimpliAmp"))
+        self.assertEqual(await self.ask(ctx, "What can we do with the new nanodrop driver?"), "<machine_can nano>")
+        self.assertEqual(ctx.brain.briefed, [], "Puck knows that sentence, and asks no model")
+        self.assertEqual((await self.ask(ctx, "No i mean the driver we wrote for it recently")).lower(), "<machine_can nano>")
 
     async def test_a_timer_is_a_reminder_from_there(self):
         """"I can't set timers or reminders. Say "remind me in 20 minutes" to set one.", it said."""
