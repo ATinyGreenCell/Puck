@@ -2759,9 +2759,13 @@ def receipt(gone: list[Exchange], removed: Removed, f: Plain, found: list[Found]
 
 def write_receipt(r: dict) -> Path:
     RECEIPTS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    p = RECEIPTS_DIR / f"{datetime.now():%Y-%m-%dT%H%M%S}-{secrets.token_hex(2)}.json"
-    _replace_text(p, json.dumps(r, indent=1))
-    return p
+    while True:
+        p = RECEIPTS_DIR / f"{datetime.now():%Y-%m-%dT%H%M%S}-{secrets.token_hex(2)}.json"
+        try:
+            _replace_text(p, json.dumps(r, indent=1))
+            return p
+        except FileExistsError:   # (another one of this very second: it was all deleted, and then "forget that" ended in an error)
+            continue
 
 
 def _replace_text(p: Path, text: str) -> None:
@@ -2920,7 +2924,7 @@ def _spoken(r: dict, stays: bool) -> str:
 BRAIN = {   # what Puck heard, worked out and learned; the rest of the data folder is settings, pairings, the keys of the
             # receipts and tombstones (no words in them), and notes on their way to the notebook
     "data": ["log", "rich", "record", "audio", "memory", "training", "wake-checks", "voices/others", "snapshots",
-             "review-flags", "entry-checks.json",
+             "review-flags", "entry-checks.json", "builds",
              "body", "logs", "asr", "archive", "conversations.json", "protocol-runs.json", "voiceprint.json",
              "voiceprint_history.jsonl", "voiceprint.learned-*.json", "server.log"],
     "notebook": ["memory.md", "memory-map.md", "usual.md", cultures.FILE_NAME, recipes.FILE_NAME,

@@ -10,6 +10,31 @@
 
 ---
 
+## [1.47.0] — 2026-12-31
+
+I know your own projects and builds on my box. Put the word build in front of a command there, and ask me how it went, why it failed, or to tell you when it's done. And I come back from whispering to my normal voice, however you ask for it.
+
+### Changes
+
+- **"How did the build go?" was a question I couldn't answer.** Log in to my box, type `build make test`, or whatever you build with, and it runs as ever. I know whether it still runs and how far it is, whether it went through, and where it went wrong.
+- **"Why did it fail?" gets the reason and the line to look at.** My own model reads what the build wrote and your file around the error. Nothing of it goes online.
+- **You don't have to sit and watch it.** Say "tell me when the build is done", or "remind me when the build is done to flash the board", and you hear of both. And one that ran for minutes, or that your connection took with it when it dropped, I tell you about by myself, in a gap in our conversation or on your watch. You can switch that off in the dashboard's settings.
+- **The word build in front changes next to nothing else.** Colours, passwords, Ctrl-C, Ctrl-Z, a server that a script leaves running, and the exit code are what they are without it. Four rare things aren't, and the README names them. For a long one there is `build --stay make`, which goes on when your connection drops.
+- **"Where did I leave off with the scale driver?"** I look into your projects folder on the box: the last build, the last commit, the newest file, and what is still open on your list. I only read there, and can't change anything.
+
+### Fixes
+
+- **"Normal voice mode" didn't end my whispering, and I even said that it was on.** I knew "normal voice", and not with "mode" behind it. So my model answered, and that can't change my voice. Now nearly any plain words for it do, also behind something else: "stop whispering", "talk like a normal person", "we're out of the library, you can talk again". Where I'm not sure, I ask whether I should stop whispering: say yes, or just ask me once more.
+- **And there is a way out without a word.** Type "normal voice" in the dashboard's Chat tab, and I stop whispering on every device. "How do I get your voice back?" gets the words for it, and so does the first "louder" while I whisper.
+- **While a build kept every core of my box busy, each of my answers came about 0.4 seconds later.** Logins there get the smaller share of the processor now, and only while I want it too: it is about half of that. The README says how to take it back.
+- **"Remind me on the 31st at three to call Mira", said on the 31st in the evening, was set for the 7th.** An hour that is over on the day you name isn't one a week later: I ask you when.
+- **On a phone in another time zone, a measurement of just now was "in 3 h".** That was on the NanoDrop's page. The others had it right already.
+- **"Remind me, what's the date?" was answered, and then I asked "In how long?"** It is a question now, and no reminder.
+- **"I'll stay quiet unless something goes wrong", I said, and couldn't have kept it.** Asked for something I can't promise, in words I hadn't taken, I say that I haven't set anything up.
+- **A web search could lose the very words you had asked about.** With "protein-folding" somewhere in your notes, "how does a protein fold" was looked up as "how does work". What is only in your notes still stays at home.
+
+---
+
 ## [1.46.0] — 2026-12-31
 
 You can lend my brain's place on the box to a coding model, and I know about it. Say "take your brain back" when you're done, or forget about it and I take it back myself.

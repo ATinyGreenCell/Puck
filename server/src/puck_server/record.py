@@ -81,14 +81,15 @@ def looks(file: Path, st: os.stat_result | None = None) -> tuple:
     return (*seen, next(_like_nothing)) if abs(time.time_ns() - st.st_mtime_ns) < JUST_NOW_NS else seen
 
 
-def write_private(to: Path, text: str, mode: int = 0o600) -> None:
-    """The whole file or the old one, never half; on disk before the name changes."""
+def write_private(to: Path, text: str, mode: int = 0o600, on_disk: bool = True) -> None:
+    """The whole file or the old one, never half; on disk before the name changes. (on_disk=False: whenever the system writes it.)"""
     fd, tmp = tempfile.mkstemp(prefix=f".{to.name}.", dir=to.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            if on_disk:
+                os.fsync(f.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, to)
     except BaseException:

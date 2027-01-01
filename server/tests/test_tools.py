@@ -230,6 +230,55 @@ case $last in *.sha256) sha256sum "$GOOD";; *) while [ "$1" != -o ]; do shift; d
                         self.assertEqual((here / "version").exists(), now == "new")
                         self.assertEqual([p.name for p in here.glob(".new*")], [])
 
+    def test_a_command_of_their_own_stays(self):
+        """`build` is a name others have as well: whoever had one in ~/.local/bin would have had Puck's from then on."""
+        if not (TOOLS / "box-install").exists():
+            self.skipTest("the box's own installers aren't in every copy of Puck")
+        text = (TOOLS / "box-install").read_text()
+        step = text[text.index("ssh_box 'mkdir -p ~/.local/bin /data/puck/projects"):text.index('echo "== models')]
+        root, home = Path(tempfile.mkdtemp(prefix="puck-box-")), self.tmp / "home of theirs"   # (/data/puck there: no space in it)
+        self.addCleanup(shutil.rmtree, root, True)
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "build").write_text("#!/bin/sh\necho mine\n")
+        (home / ".local" / "bin" / "tk").symlink_to("/nowhere/tk")
+        script = 'set -e\nssh_box() { ' + SHELL + ' -c "$*"; }\n' + step.replace("/data/puck", str(root))
+        for time in ("first", "second"):
+            with self.subTest(time):
+                got = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env=self.env(HOME=str(home)))
+                self.assertEqual(got.returncode, 0, got.stderr)
+                at = home / ".local" / "bin"
+                self.assertEqual((at / "swap").readlink(), root / "bin" / "swap")
+                self.assertEqual(((at / "build").read_text(), (at / "tk").readlink()), ("#!/bin/sh\necho mine\n", Path("/nowhere/tk")))
+                self.assertEqual(got.stdout.count(" is one of your own and stays"), 2, got.stdout)
+                self.assertEqual((home / "projects").readlink(), root / "projects")
+
+    def test_a_login_gets_the_smaller_share_of_the_processor_unless_somebody_set_it(self):
+        if not (TOOLS / "box-install").exists():
+            self.skipTest("the box's own installers aren't in every copy of Puck")
+        text = (TOOLS / "box-install").read_text()
+        step = text[text.index('if [ "$(systemctl show user.slice'):text.index("systemctl restart puck-tailscaled.service")]
+        (self.shims / "systemctl").write_text('''#!/bin/sh
+case "$1" in
+show) cat "$SHARE";;
+set-property) [ -z "$BROKEN" ] || exit 1; echo "$2 $3" >> "$CALLS"; echo "${3#CPUWeight=}" > "$SHARE";;
+*) exit 9;;
+esac
+''')
+        (self.shims / "systemctl").chmod(0o755)
+        share = self.tmp / "share"
+
+        def install(**env):
+            got = subprocess.run([SHELL, "-c", "set -e\n" + step + "echo went on\n"], capture_output=True, text=True, timeout=30, env=self.env(SHARE=str(share), **env))
+            self.assertIn("went on", got.stdout, got.stderr)
+            return got.stderr
+        for was, then, set_ in (("[not set]", "20", "user.slice CPUWeight=20\n"), ("20", "20", ""), ("100", "100", ""), ("", "", "")):   # (100: taken back by hand)
+            with self.subTest(was):
+                self.calls.write_text("")
+                share.write_text(was + "\n")
+                self.assertEqual((install(), share.read_text(), self.calls.read_text()), ("", then + "\n", set_))
+        share.write_text("[not set]\n")
+        self.assertIn("equal share", install(BROKEN="1"))
+
     def test_the_box_gets_a_pdf_reader(self):
         """Its system has none: since the move there no paper Puck fetched could be read (2026-12-22)."""
         if not (TOOLS / "box-install").exists():

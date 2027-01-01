@@ -63,6 +63,7 @@ def _n(words: str) -> int:
 class _Day(NamedTuple):
     day: date
     part: str = ""
+    dated: bool = False   # said as a date ("the 31st", "New Year's Eve"), and not as a day of the week
 
 
 class _Part(NamedTuple):
@@ -159,7 +160,7 @@ def _weekend(m: re.Match, now: datetime) -> "_Day | _Nobody":
 
 def _end_of(m: re.Match, now: datetime) -> "_Day | _Nobody":
     if m["what"].lower() == "month":
-        return _Day(date(now.year, now.month, monthrange(now.year, now.month)[1]))
+        return _Day(date(now.year, now.month, monthrange(now.year, now.month)[1]), dated=True)
     return _Day(now.date() + timedelta(days=4 - now.weekday())) if now.weekday() < 4 else _NOBODY_KNOWS
 
 
@@ -175,10 +176,10 @@ def _of_the_month(m: re.Match, now: datetime) -> "_Day | _Nobody | None":
             year = int(m["year"])
         elif (month, n) < (now.month, now.day):
             year += 1
-        return _Day(date(year, month, n)) if 1 <= n <= monthrange(year, month)[1] else None
+        return _Day(date(year, month, n), dated=True) if 1 <= n <= monthrange(year, month)[1] else None
     for _ in range(3):   # (the 31st: of the next month that has one)
         if 1 <= n <= monthrange(year, month)[1] and date(year, month, n) >= now.date():
-            return _Day(date(year, month, n))
+            return _Day(date(year, month, n), dated=True)
         year, month = (year + 1, 1) if month == 12 else (year, month + 1)
     return None
 
@@ -191,7 +192,7 @@ def _in_figures(m: re.Match, now: datetime) -> _Day | None:
     if not 1 <= month <= 12:
         return None
     year = now.year + ((month, n) < (now.month, now.day))
-    return _Day(date(year, month, n)) if 1 <= n <= monthrange(year, month)[1] else None
+    return _Day(date(year, month, n), dated=True) if 1 <= n <= monthrange(year, month)[1] else None
 
 
 _FEASTS = {"christmas eve": (12, 24), "christmas day": (12, 25), "christmas": (12, 25), "boxing day": (12, 26),
@@ -202,7 +203,7 @@ def _feast(m: re.Match, now: datetime) -> "_Day | _Nobody":
     if (m["how"] or "").lower().startswith(("before", "after")):
         return _NOBODY_KNOWS
     month, n = _FEASTS[m["name"].lower().replace("\u2019", "'")]
-    return _Day(date(now.year + ((month, n) < (now.month, now.day)), month, n))
+    return _Day(date(now.year + ((month, n) < (now.month, now.day)), month, n), dated=True)
 
 
 def _o_clock(m: re.Match, now: datetime) -> _Clock | None:
@@ -427,8 +428,9 @@ def _hours(clock: _Clock, of: str, a_day_ahead: bool) -> list[tuple[int, int]]:
 
 
 def _by_its_name(day: _Day, now: datetime) -> bool:
-    """Is that today only because today is a Thursday, and they said "Thursday"?"""
-    return day.day == now.date() and day.part == ""
+    """Is that today only because today is a Thursday, and they said "Thursday"? (Not "on the 31st": what is over on that day isn't
+    a week later, as "on December 31st at 11 PM" was, said two minutes to midnight, 2026-12-31.)"""
+    return day.day == now.date() and day.part == "" and not day.dated
 
 
 def _ahead(at: datetime, now: datetime, day: "_Day | None") -> tuple[datetime | None, str, bool]:

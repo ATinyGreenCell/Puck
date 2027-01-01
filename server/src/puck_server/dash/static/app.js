@@ -1433,7 +1433,7 @@ function machineView(main, [id = '']) {
       const [value, unit] = cameTo(r);
       return h('div', { class: `row dot${r.notes.length ? ' warn' : ''}` }, h('div', { class: 'grow' },
         h('div', {}, h('a', { class: 'plain', href: `#/readings/${r.id}` }, h('b', { text: value }), h('span', { class: 'small dim', text: `${unit ? ` ${unit}` : ''} ${kindOf(r)}` })), r.sample ? ` ${r.sample}` : ''),
-        aged(h('div', { class: 'tiny dim' }), () => [when(`${r.day}T${r.time}`), r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.notes[0] || null].filter(Boolean).join(' · '))),
+        aged(h('div', { class: 'tiny dim' }), () => [r.measured ? when(r.measured) : r.day, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.notes[0] || null].filter(Boolean).join(' · '))),
         namer(r, () => redrawn(drawKept)));
     }));
   }

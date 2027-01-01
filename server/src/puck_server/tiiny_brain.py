@@ -23,7 +23,7 @@ import aiohttp
 from aiohttp.http_exceptions import LineTooLong
 
 from . import beside, boxcheck, modelapi, commands, convert, density, elements, handback, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, safety, sums, weighing, working, trace
-from . import swap, talking
+from . import projects, swap, talking
 from .brain import Conversation, pop_speech_chunks, text_of, without_theirs
 from .personality import DEFAULT_MANNER
 from .config import Settings
@@ -2062,13 +2062,15 @@ class TiinyBrain:
 
     def _for_the_web(self, convo: Conversation, query: str, question: dict) -> str:
         """The model's search words, without any that it has only from what is nobody else's: the bench file,
-        what Puck remembers, what it read out of their notes, the town, the wearer. Every search it words goes
+        what Puck remembers, what it read out of their notes, the town, the wearer, what their projects are called,
+        and what Puck told them of a build or reminded them of by itself. Every search it words goes
         through here. (Ten seconds after "clear memory", asked how long plasmolysis takes, it sent the species
         out of the bench file along, 2026-12-14.) Their own words in this conversation may go."""
         said = " ".join([convo.their_words(), text_of(question.get("content")), *convo.told_from_the_web()])
         town = re.search(r"in or near ([^(]+)", getattr(convo, "where", ""))
         town = town[1] if town and not _ABOUT_HERE.search(f"{query} {text_of(question.get('content'))}") else ""
-        private = "\n".join([lab.read(), *(f.text for f in memory.read()), getattr(convo, "wearer", ""), town])
+        private = "\n".join([lab.read(), *(f.text for f in memory.read()), getattr(convo, "wearer", ""), town,
+                             projects.names_for_home(), *getattr(convo, "told_theirs", ())])
         bare = without_theirs(convo.keep_notes_home(query), private, said)
         if bare != query:
             log.info("what is theirs stays out of the search: %r", bare)

@@ -146,6 +146,8 @@ ABILITIES: tuple[Ability, ...] = (
             watch="update myself, when you wake me or when you aren't using me", group="self"),
     Ability("lend my brain's place on the box to another model you want to try, one for coding say, and take it back after",
             "take your brain back", ("brain_back", "brain_ask"), group="self"),
+    Ability("know how your own builds and tests went, why one failed, and where you left off in a project",
+            "how did the build go", ("build_ask", "build_why", "build_tell", "project_list", "project_ask"), group="finding"),
     Ability("delete what you just said for good, from everywhere I keep it, and check that nothing of it is left",
             "forget what I just said",
             ("forget_last",), group="self"),
@@ -158,7 +160,7 @@ OVERVIEW: dict[str, tuple[str, str]] = {   # group: (said on the bench, said on 
     "bench": ("At the bench, I set timers, walk you through protocols, do lab maths, and keep your notebook, your "
               "to-do list and the routines you teach me.",) * 2,
     "finding": ("I remember your work, search your notes and the web, think problems through, find papers, and "
-                "check on your machines.",) * 2,
+                "check on your machines and your builds.",) * 2,
     "sensing": ("I tell you the time and the weather, and how loud the room is.",
                 "I tell you the time and the weather, measure the room and your shaker, and read your heart rate."),
     "self": ("And I look after myself: my voice and my screen, what changed in me, a wish list of new skills, the bugs "

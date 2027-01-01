@@ -62,10 +62,19 @@ copy "$here/server/pyproject.toml" "$here/server/uv.lock" "$here/server/README.m
 { git -C "$here" rev-parse --short=10 HEAD 2>/dev/null || echo unknown
   git -C "$here" diff --quiet HEAD -- server/src 2>/dev/null || echo dirty; } | tr '\n' ' ' | ssh_box 'cat > /data/puck/server/COMMIT'
 [ -d "$TIINYKIT" ] && copy --delete "$TIINYKIT/" "$BOX:/data/puck/tiinykit/"
-# `swap` (another model on the box for a while: puck_server/swap.py) and `tk`, for whoever logs in there. ~/.local/bin is
-# where its shell looks once the folder is there.
-copy "$here/server/box/bin/swap" "$here/server/box/bin/tk" "$BOX:/data/puck/bin/"
-ssh_box 'mkdir -p ~/.local/bin && ln -sfn /data/puck/bin/swap ~/.local/bin/swap && ln -sfn /data/puck/bin/tk ~/.local/bin/tk'
+# `swap` (another model on the box for a while: puck_server/swap.py), `build` (a command whose end Puck knows of:
+# puck_server/build.py) and `tk`, for whoever logs in there. ~/.local/bin is where its shell looks once the folder is there.
+# (A command of their own by one of these names stays theirs.) And a folder for projects, which Puck knows of and only reads
+# in; ~/projects leads there, unless there is one already.
+copy "$here/server/box/bin/swap" "$here/server/box/bin/build" "$here/server/box/bin/tk" "$BOX:/data/puck/bin/"
+ssh_box 'mkdir -p ~/.local/bin /data/puck/projects
+    for c in swap build tk; do
+        at=~/.local/bin/$c
+        if [ "$(readlink "$at")" = /data/puck/bin/$c ]; then :
+        elif [ -e "$at" ] || [ -L "$at" ]; then echo "   $at is one of your own and stays: Puck has /data/puck/bin/$c"
+        else ln -s /data/puck/bin/$c "$at"; fi
+    done
+    [ -e ~/projects ] || [ -L ~/projects ] || ln -s /data/puck/projects ~/projects'
 
 echo "== models (only what the box uses: no Cohere, which wants a graphics card)"
 (cd "$here/server/models" && copy --relative asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8 kokoro-v1.0.int8.onnx \
@@ -222,12 +231,22 @@ systemctl enable -q puck-tailscaled.service puck-bridge.service puck.service puc
 systemctl start puck-review.timer puck-memory.timer puck-voice.timer puck-wishes.timer puck-fixes.timer
 systemctl mask -q gdm.service
 usermod -aG systemd-journal tiiny
+# What somebody runs in a login there (a build on all twelve cores) made each of Puck's answers a third to half a second later: logins and
+# everything else on the box had the processor in equal shares. Now theirs is a fifth of the rest's, and only while both want it: with Puck
+# idle a build has all of it. Only where nobody has set it: after "systemctl set-property user.slice CPUWeight=100" it stays at that.
+if [ "$(systemctl show user.slice -p CPUWeight --value 2>/dev/null)" = "[not set]" ]; then
+    systemctl set-property user.slice CPUWeight=20 || echo "logins keep an equal share of the processor" >&2
+fi
 systemctl restart puck-tailscaled.service puck-bridge.service puck.service
 ROOT
 
 # The dashboard, over HTTPS for the tailnet only (Funnel can't take port 8444): its own listener, 127.0.0.1:8445.
-ssh_box '/data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock serve --bg --https=8444 \
-    http://127.0.0.1:8445 >/dev/null 2>&1' || echo "the dashboard isn't on the tailnet yet: sign Tailscale in, then run this again"
+# (It was started again a moment ago, and takes a few seconds until it can be told anything.)
+ssh_box 'for i in 1 2 3 4 5 6 7 8 9 10; do
+        /data/puck-root/tailscale/tailscale --socket=/run/puck-tailscale/tailscaled.sock serve --bg --https=8444 \
+            http://127.0.0.1:8445 >/dev/null 2>&1 && exit 0
+        sleep 1
+    done; exit 1' || echo "the dashboard isn't on the tailnet yet: sign Tailscale in, then run this again"
 echo "== started"
 sleep 30
 ssh_box 'cd /data/puck/server && .venv/bin/python -m puck_server.privlog --since 60 2>/dev/null | grep -E "ready|ERROR|Traceback" | cut -c1-120

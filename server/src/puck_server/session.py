@@ -46,7 +46,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, freezing, swap, updating, usual, whisper
+from . import bugs, entries, followup, freezing, projects, swap, updating, usual, whisper
 from . import brain as brain_mod
 from . import handback
 from . import forget as forget_mod
@@ -93,7 +93,7 @@ ONE_SHOT = {"timer_set", "timer_cancel", "timer_change", "timer_extend", "timer_
             "reminder_set", "reminder_cancel", "reminder_move", "reminder_none", "entry_fix", "entry_right", "entry_later",
             "entry_back", "entry_checks", "usual_forget", "routine_teach", "routine_forget", "wish_add", "wish_answer", "wish_forget", "bug_add", "bug_none",
             "bug_should", "bug_gone", "machine_status", "machine_all",
-            "machine_act", "machine_can", "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "brain_back", "brain_ask",
+            "machine_act", "machine_can", "machine_resume_go", "machine_kill_go", "stand_down", "stand_up", "brain_back", "brain_ask", "build_tell",
             "flashlight", "location", "body"}
 LOCATE_FIRST_S = 0.4    # for where the puck is (kept for hours, so known at once), before the brain reads ahead
 TOOL_WAIT_S = 3.0       # for the puck to answer a tool call (timers): it replies in milliseconds
@@ -238,6 +238,7 @@ READS_THEIRS = {"culture_ask", "culture_moved", "culture_list", "culture_due", "
                 "protocol_list", "protocol_start", "protocol_stop", "protocol_timer",   # (its title, a step's words)
                 "reminder_set", "reminder_ask", "reminder_once", "reminder_list", "reminder_cancel", "reminder_move", "reminder_again",
                 "entry_fix", "entry_right", "entry_later", "entry_ask", "entry_back", "usual_list", "usual_forget",
+                "build_ask", "build_why", "build_tell", "project_list", "project_ask",   # (their projects' names, and what is in them)
                 "body", "fix_list", "skill_approve", "skill_decline"}
 PROTOCOL_OFFER_S = 45.0   # after "say start when you want the timer", a bare "start" is that timer
 ANSWER_WITHIN_S = 90.0    # on the watch, a bare "yes" this long after Puck last spoke answers it
@@ -405,7 +406,7 @@ READ_BACK_GOES_ON_S = 300.0   # ...and "go on" this soon after is the rest of it
 READ_BACK_REST_WORDS = 400
 # What they may ask of again with "What about now?", this soon after and with nothing said in between
 READINGS = frozenset({"speech_level", "noise", "sensor", "instrument", "body", "battery", "wifi", "health", "machine_status",
-                      "machine_all", "volume_ask"})
+                      "machine_all", "volume_ask", "build_ask"})
 READING_AGAIN_S = 180.0
 LIGHT_FOR_S = 3600.0      # so long "the lights" are the ones Puck switched last...
 LIGHT_BY_IT_S = 120.0     # ...and "it" or "them", said next
@@ -478,7 +479,8 @@ _CLAIM = re.compile(
     r"booked|posted|messaged|texted|printed|uploaded|shared)\b|"
     r"\b(?:timer|alarm|reminder)s? (?:is|are|has been|have been) (?:now )?(?:set|started|cancell?ed|stopped)\b|"
     r"^(?:okay,? |sure,? |done,? |alright,? )?(?:timer|alarm|reminder)s? (?:set|started|cancell?ed)\b|"
-    r"\bi(?:'?ll| will) (?:remind|alert|ping|notify|wake) you\b|\bi(?:'?ll| will) (?:let you know|tell you) when\b|"
+    r"\bi(?:'?ll| will) (?:remind|alert|ping|notify|wake) you\b|\bi(?:'?ll| will) (?:let you know (?:when|once|if|as soon as)|tell you (?:when|as soon as|once (?!more\b|again\b)))\b|"
+    r"\bi(?:'?ll| will) (?:(?:stay|keep|be) (?:quiet|silent)\b.{0,30}\bunless (?!you\b)|only (?:bother|disturb|interrupt|ping|buzz|tell) you (?:if|when|once|unless)\b)|"
     r"^(?:okay,? |sure,? )?noted\b|"
     r"^(?:okay,? |sure,? |done,? |got it,? )?(?:(?:i'?m )?(?:setting|starting) (?:a|the|your) (?:[\w'-]+ ){0,3}?(?:timer|alarm)|"
     r"(?:your |the )?(?:timer|alarm)(?:'?s| is) (?:now )?(?:running|going|on)\b|(?:reminder|timer|note) (?:created|set|saved)|"
@@ -856,7 +858,7 @@ def _fields(cmd: commands.Command) -> dict:
 
 
 class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.AboutWishes, whisper.AboutWhispering,
-              freezing.Freezing, updating.Updating):
+              freezing.Freezing, updating.Updating, projects.AboutProjects):
     def __init__(self, ws: web.WebSocketResponse, ctx, device_id: str, host: str | None = None,
                  links=None, via: str = "", own_key: bool = False) -> None:
         self.ws = ws
@@ -1761,11 +1763,16 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self._for_an_alert = True
         # (as alert(): what is said now answers no question from before it)
         self._close_questions()
-        kept_back = [a for a in alerted if a.kind == alerts.REMINDER and self._locked]
+        kept_back = [a for a in alerted if a.kind in alerts.IN_A_GAP and self._locked]
         lines = [a.said() for a in alerted if a not in kept_back]
-        if kept_back:
+        if any(a.kind == alerts.REMINDER for a in kept_back):
             lines.append("You have a reminder. Unlock your watch, and ask me what it was.")
-        reminded, heard = [a for a in alerted if a.kind == alerts.REMINDER and a not in kept_back], []
+        elif kept_back:
+            lines.append("One of your builds has ended. Unlock your watch, and ask me how it went.")
+        reminded, heard = [a for a in alerted if a.kind in alerts.IN_A_GAP and a not in kept_back], []
+        self.conversation.told_theirs.extend(a.said() for a in reminded)
+        for a in (a for a in reminded if a.kind == alerts.BUILD):
+            self.told_of_a_build(a.job)
         for a in reminded:   # (not said beside this too: reminders.tend)
             a.telling.add(self.device_id)
         self.start(self._say_alerts_first(lines, heard))   # (in flight, as alert(): a tap stops it)
@@ -3119,7 +3126,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 self._to_do, self._begun = commands.parts(cmd), False
                 prepared = Prepared(self.ctx, self.carry_out(cmd, text, said))
                 skill = self._skill_of(cmd)
-                if cmd.kind in ("lookup_own", "think", "repeat", "forget", "whats_new") or \
+                if cmd.kind in ("lookup_own", "think", "repeat", "forget", "whats_new", "build_why") or \
                         (skill is not None and "brain" in skill.needs):
                     self._read_ahead_after(prepared)   # (no other uses the brain)
                 n, cut = await self._play_out(prepared, turn, first=by_half)
@@ -3447,7 +3454,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self._new_place = changelog.HEADLINES if len(release.headlines) > changelog.HEADLINES else None
 
     async def _from_the_notes(self, system: str, question: str, most: int) -> list[str]:
-        """The model's answer from Puck's own notes, in sentences to say; [] when there is no answer to be had."""
+        """The model's answer from Puck's own notes, or from what a build of theirs wrote, in sentences to say; [] when there
+        is no answer to be had."""
         one_off = getattr(getattr(self.ctx, "brain", None), "one_off", None)
         if one_off is None:
             return []
@@ -3456,7 +3464,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 -- the notes summed up are a nicety: without them, they are read out
-            log.warning("couldn't sum up the release notes: %s: %s", type(e).__name__, e)
+            log.warning("couldn't have it summed up: %s: %s", type(e).__name__, e)
             return []
         answer = re.sub(r"[*#`_]+", "", answer or "").strip()
         out, rest = brain_mod.pop_sentences(answer + " ")
@@ -3625,6 +3633,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         asked, last, at = self._last_exchange(text)
         if not memory.says_what_is_right(text, asked, last) or len(text.split()) < 4:
             return ""
+        if self._whispers() and self._asked_back_lately():
+            return ""   # ("I said, the whisper thing, off.", to "Did you mean: stop whispering?": nothing to know for good)
         try:
             kept = memory.add(f"{memory.PUT_RIGHT} {text}", words=[last[:200], text], when=[at, memory.now()],
                               told=True)
@@ -3680,6 +3690,10 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 if "[=" in sentence or sums.FAILED in sentence:   # a sum nobody worked out is never read out as such
                     log.warning("a sum reached the voice unworked (%r): not said", sentence[:80])
                     continue
+                if self._whispers() and whisper.says_its_voice_is_back(sentence, asked):
+                    log.warning("the model says that I don't whisper (%r): taken as what they want", sentence[:80])
+                    handed = handback.HandedBack(whisper.STOP)
+                    break
                 fix = _claim_fix(sentence, asked)
                 if fix is None:
                     said.append(sentence)
@@ -3711,6 +3725,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         convo = self.conversation
         their_own = lookup_mod.keywords(f"{text}\n{convo.their_words()}") if convo.shows_pages() else None
         got = handback.take(handed, None if their_own is None else (lambda town: lookup_mod.keywords(town) <= their_own), asked=text)
+        if got.does is not None and got.does.kind == "whisper_off" and self._once_more(text):
+            got.tells, got.does, got.offer = [*got.tells, got.does], None, ""
         trace.add("handed_back", words=str(handed), tells=[c.kind for c in got.tells],
                   offers=got.offer or None, outright=got.outright or None, refused=got.refused or None)
         if not got and convo.not_taken[0] != text:
@@ -4029,7 +4045,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             stops = cmd is None or cmd.kind in ("timer_ask", "stop") or commands.stops_no_print(cmd)
             return commands.Command("stop") if stops else cmd
         if (answer := self._how_long(text) or self._to_an_entry(text) or self._to_a_reminder(text) or self._to_a_bug(text) or
-                self._to_a_wish(text)) is not None:
+                self._to_a_wish(text) or self._to_a_build(text)) is not None:
             return answer
         if self._todo_ask is not None and now - self._todo_ask < TODO_ASK_S:
             cmd = commands.parse(text)
@@ -4107,6 +4123,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 if answer == "unsure" and self._asked_again[0] is offer[0] \
                         and self._asked_again[1] >= ASKED_AGAIN_AT_MOST:
                     answer = "no"
+                if answer == "no" and offer[0].kind == "whisper_off":
+                    self._asked_back = None   # (so it goes on whispering, and the next time it is asked again)
                 asked = commands.Command(NOT_ITS_YES[answer], label=offer[0].kind, text=offer[2])
                 return commands.and_then(also, asked)
             if printing and now - offer[1] < PRINT_ANSWERED_LATE_S:
@@ -5703,6 +5721,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 yield line
         elif cmd.kind in ("brain_back", "brain_ask"):
             async for line in swap.speak(cmd, on_box=getattr(self.ctx.brain, "on_box", False)):   # (lent to a coding model: swap.py)
+                yield line
+        elif cmd.kind.startswith(("build_", "project_")):
+            async for line in self._projects(cmd):   # (their own code: projects.py)
                 yield line
         elif cmd.kind.startswith("fix_") or cmd.kind in ("skill_approve", "skill_decline"):
             async for line in self._fixes(cmd):   # (fixes to Puck's own code, and skills drafted from your wishes)

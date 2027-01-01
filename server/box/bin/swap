@@ -1,5 +1,9 @@
-#!/bin/sh
+#!/data/puck/server/.venv/bin/python -I
 # Another model on the box for a while, and Puck's own brain back after: swap --help (server/src/puck_server/swap.py).
-# Typed in any folder. (-P: a json.py in that one is no module of ours.)
-set -a; . /data/puck/puck.env; set +a
-exec /data/puck/server/.venv/bin/python -P -m puck_server.swap "$@"
+# Typed in any folder. (-I, and no shell before it: see build, beside this.)
+from puck_server import environment
+
+environment.ours()
+from puck_server.swap import typed  # noqa: E402
+
+typed()

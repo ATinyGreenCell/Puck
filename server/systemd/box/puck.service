@@ -28,6 +28,8 @@ UMask=0077
 # Nothing Puck hears or says goes to swap: swap may not be encrypted (the box's isn't), and a deleted word
 # could outlive its deletion there. (Measured on the box, 2026-12-20: 571 MB of Puck's memory was in swap.)
 MemorySwapMax=0
+# Their own projects are read, for what they ask about them, and never written (puck_server/projects.py).
+ReadOnlyPaths=-/data/puck/projects
 CPUAffinity=@FAST_CPUS@
 
 [Install]

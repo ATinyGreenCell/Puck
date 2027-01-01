@@ -282,7 +282,8 @@ class Reminding:
         if not self.listening or self._no_time_for_news(alerts_too=True) or \
                 waited < (IN_A_GAP_S if self._turn_no or self._for_an_alert else FIRST_THING_S):
             return False
-        log.info("a reminder, in the conversation that is open")
+        log.info("a reminder, or a build, in the conversation that is open")
+        self.conversation.told_theirs.extend(lines)
         heard: list[str] = []
         self.start(self._say_alert(lines, heard))
         if told is not None:

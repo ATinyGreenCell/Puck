@@ -85,6 +85,9 @@ On any machine (`tools/install` writes these to `~/.config/puck/puck.env`):
 - `PUCK_REASON_SPOKEN`: `1` has the model reason about what is said out loud too, as it does about what is typed in the
   dashboard's Chat (`handback.py`): it works things out before it answers, and what is Puck's own to tell or do it hands
   back in words Puck takes. `0` is the default.
+- `PUCK_PROJECTS`: the folder your own projects are in, which Puck answers questions about and only ever reads
+  (`projects/` beside `server/` by default: `/data/puck/projects` on the box). `PUCK_BUILD_ALERTS`: `1` (the default)
+  tells you by itself when a build that ran for minutes has ended (see "Your own projects, and `build`").
 
 Only the Tiiny box's, written by `tools/box-install`:
 
@@ -204,6 +207,74 @@ and it reads a coding tool's context at about 1,200 tokens a second, where Qwen3
 prompt it read and no other, so with sharing a question to Puck in between costs the coding tool that reading once more;
 beside Puck's brain each keeps its own. `tk`, beside `swap`, is the box's own command line: `tk chat "..."` puts a single
 question to whichever model is in.
+
+### Your own projects, and `build` (2026-12-31)
+
+Keep your code on the box in `~/projects` (that is `/data/puck/projects`), and put `build` in front of what builds or tests
+it. The command runs as ever, in colour, in your terminal, and Puck knows how it went. (Nothing on the box is backed up: keep a
+second copy of your code on another computer, or in a repository online.)
+
+```
+build make test           # any command. In quotes what the shell would take apart: build "make && ./try"
+build                     # what runs now, and how the last ones ended
+build --log               # the end of what the last one wrote
+build --stop              # ends the one that runs, and what it has started
+build --tell make         # Puck tells you when it has ended, however short it was (--quiet: never)
+build --stay make         # goes on when your connection is gone. Without that it ends with it, as any command, and Puck tells you
+```
+
+(Do several run, `--stop` and `--log` want to know which: a project's name or part of it, the number that `build` shows with
+it, or `.` for the folder you are in.) Everything else is as without it: Ctrl-Z, `fg` and `&`, a password that is asked for, a
+server that a script leaves running, `build make | less`, the exit code, and what a Ctrl-C ends. Four things are not: a pager that
+is itself what you run gets no keys (`build more FILE`, and `less` where it is as old as the box's), a shell started with it
+(`build bash`) has no jobs of its own, what `timeout` runs can't ask you anything (with `timeout` in front it can: `timeout 60 build
+make`), and of what `sudo` runs at a terminal Puck only learns how it ended. It is `puck_server/build.py`, with `scribe.py` for what
+the command writes, and what it is held to is in `tests/test_builds.py`.
+
+Then ask Puck, out loud or in the dashboard's Chat:
+
+| you say | Puck looks at |
+|---|---|
+| "How did the build go?", "Did the tests pass?", "How far along is the build?" | the last build, or the one that runs, with its progress |
+| "Why did it fail?" | what it wrote, and the lines of your file around the first error, read by Puck's own model |
+| "Tell me when the build is done." | tells you once it is |
+| "What projects do I have?", "How are my builds?" | the folders in `~/projects`, and the last build in each |
+| "Where did I leave off with the scale driver?" | its last build, last commit and newest file, and what is open on its list |
+| "What's left to do in the scale driver?" | the open boxes (`- [ ] ...`) in its TODO, PLAN, NOTES or README file |
+
+When your connection drops, the command ends with it, as any would, and Puck tells you so. With `build --stay` it goes on, and you
+hear how it ended. (And with your laptop only asleep it goes on, and what it wrote meanwhile is on the screen when that wakes.)
+Puck also tells you by itself of one that you started, that took two minutes or more, and at whose terminal nobody had typed for a
+while: in the conversation that is open, when there is a gap, or on your watch, which asks once a minute while such a one runs
+(`PUCK_BUILD_ALERTS`, a switch in the dashboard's settings). One that a coding tool runs, it only tells you of when you have asked.
+
+Those are examples: it goes by what the question is about, not by these words. A name may be cut short ("the driver build"), and
+right after an answer "Why?" and "Is it done yet?" are enough.
+
+"Remind me when the build is done to flash the board." Puck keeps what is to be done, and says it with the news.
+
+None of it goes online: these questions never become a web search, and only the box's own model reads what a build wrote. (With
+`PUCK_BRAIN=claude`, which nothing here needs, what Puck said about a build goes to that model with the rest of the
+conversation, as everything said does.) Puck can't change anything in `~/projects` either: its service has that folder read-only.
+The last 50 builds are kept, and 50 more that took ten seconds or longer, each a small file in Puck's data folder (`data/builds`,
+`puck_server/builds.py`) with the end of what it wrote; one that still runs is never dropped.
+
+A build may take every core: whenever Puck needs the processor too, logins on the box get a fifth of the weight that Puck and the
+rest of the box have (`CPUWeight=20` for `user.slice`, set by `tools/box-install` where nobody has set one). With all twelve
+cores busy an answer came 0.4 s later than else, and comes 0.2 s later with it. To take that back, for good: `sudo systemctl set-property user.slice CPUWeight=100`.
+
+To code there with Mistral's Vibe and Puck's own model, put Vibe on the box, with the lines from above in
+`~/.vibe/config.toml`, and have it use `build` as well:
+
+```
+cd /data/puck && UV_TOOL_DIR=$PWD/tools UV_TOOL_BIN_DIR=$PWD/bin UV_CACHE_DIR=$PWD/.uv-cache \
+  UV_PYTHON_INSTALL_DIR=$PWD/python bin/uv tool install mistral-vibe && ln -s $PWD/bin/vibe ~/.local/bin/
+echo 'Put `build` in front of every command that builds or tests: `build make test`. It changes nothing about it.' >> ~/.vibe/AGENTS.md
+cd ~/projects/scale-driver && swap share -- vibe
+```
+
+On any other machine Puck runs on: `server/.venv/bin/python -P -m puck_server.build make test`, with `PUCK_PROJECTS`
+saying where your projects are.
 
 ### The box reads ahead (2026-12-17)
 
@@ -1782,6 +1853,14 @@ sentence, noticed or not (not in a lab entry, where nothing may be written down 
 
 It stays on until you end it, through restarts too, and is kept for each device (`data/whisper.json`: whether it is on,
 how loud, when it was last used). After four hours without a question Puck says that it is still whispering.
+
+Ending it takes no particular words. "Normal voice mode", "stop whispering", "talk like a normal person" and "we're out of
+the library, you can talk again" all do, also behind something else ("log that the gel ran too long, and go back to your
+normal voice"). Anything less plain ("enough with the secret agent act") goes to the model, and with "Reason when you
+talk, too" on, Puck asks back: "Did you mean: stop whispering? Say yes, and I will." A yes ends it, and so does asking a
+second time in words about its voice. "How do I get your voice back?" gets the words, and so does the first "louder" in a
+conversation. Typed, on the dashboard's Chat page or by a Shortcut, "normal voice" ends it on every device that whispers.
+With a condition ("once I'm home, normal voice") nothing ends, as Puck can't tell when that is.
 
 There is no second voice behind it. `whisper.py` takes the tone out of whatever voice Puck has and leaves the shape of
 the mouth, 24 ms at a time, so what is voiced ahead stays of use and a voice of your own whispers too. On the watch it is

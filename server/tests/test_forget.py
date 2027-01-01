@@ -964,6 +964,13 @@ class OneByItsId(World):
 # ── the receipt ──
 
 class Receipts(World):
+    def test_two_of_one_second_by_the_same_name(self):
+        """Everything was deleted, and "forget that" ended in an error: four characters out of a hat had come up twice."""
+        with mock.patch.object(forget.secrets, "token_hex", side_effect=["aaaa", "aaaa", "aaaa", "bbbb"]):
+            one, two = forget.write_receipt({"n": 1}), forget.write_receipt({"n": 2})
+        self.assertNotEqual(one, two)
+        self.assertEqual([json.loads(p.read_text())["n"] for p in (one, two)], [1, 2])
+
     def test_its_hashes_are_keyed_with_a_key_it_does_not_hold(self):
         r = forget.forget([self.a()])
         fp = json.loads(Path(r["file"]).read_text())["fingerprints"]

@@ -450,6 +450,20 @@ class InAConversation(Talk):
         self.assertIn("I can't ring at a time of day, but I can remind you then", await self.say("Wake me up at 6."))
 
 
+class NoReminder(unittest.TestCase):
+    def test_what_is_only_a_question(self):
+        """"Remind me, what's the date?" was told the date, and then asked "In how long?" (2026-12-31)."""
+        for said, kinds in (("Remind me, what's the date?", ["date"]), ("Remind me: what time is it in Tokyo?", ["time"]),
+                            ("Hey Puck, remind me, what's on my to-do list?", ["todo_read"]), ("Remind me, how long do I spin plasmids?", []),
+                            ("Remind me, how's the weather tomorrow?", ["weather"]), ("Remind me, is there anything waiting for me?", ["fix_list"]),
+                            ("Remind me, order agar.", ["timer_ask"]), ("Remind me, tomorrow, to call Jen.", ["reminder_set"]),
+                            ("Remind me: when it's nine, call Mira.", ["timer_ask"]), ("Remind me, when did I feed the cells?", ["lookup_own"]),
+                            ("Remind me, when the gel is done, to stain it.", None)):
+            got = [c.kind for c in commands.parts(commands.parse(said))]
+            self.assertEqual(got, got if kinds is None else kinds, said)
+            self.assertNotIn("not_done", got, said)
+
+
 class Told(Talk):
     async def due(self, what="order agar", ago=timedelta(seconds=5)):
         r, _ = reminders.add(what, datetime.now() - ago)
@@ -530,6 +544,7 @@ class Told(Talk):
             try:
                 for _ in range(400):
                     await asyncio.sleep(0.01)
+                    quick.real_sleep(0.001)   # (it is due by the real clock, which these waits skip past)
                     if self.w.give("test"):
                         break
                 else:

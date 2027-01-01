@@ -229,6 +229,12 @@ TUNABLES: tuple[Tunable, ...] = (
             off="Puck says nothing unasked about the printers.",
             when="at once; your watch learns of it when it next asks, within half an hour or so, or right after you "
                  "talk to Puck on it"),
+    Tunable("PUCK_BUILD_ALERTS", "Tell me when a long build is done", "switch", "1", "now",
+            "Of a build or a test run that you started with `build` in front, that took two minutes or more and whose end you "
+            "may not have seen, Puck tells you when it has ended: in the conversation that is open, or on your watch, which "
+            "asks once a minute while one runs. One you asked about (\"tell me when the build is done\") it tells you of either way.",
+            on="Puck tells you when a build that ran for minutes has ended.",
+            off="Puck tells you only of builds you have asked about."),
     Tunable("PUCK_LOOKUPS", "Look things up online", "switch", "1", "restart",
             "Searching the web when Puck doesn't know something (only the search words are sent), the weather, "
             "where it is from its internet address, and finding papers.",

@@ -98,7 +98,7 @@ class InThePrompt(unittest.TestCase):
         lab.path().unlink()
         lab._cached = None
         brain = tiiny_brain.TiinyBrain(types.SimpleNamespace(tiiny_url="", tiiny_model=""), object())
-        self.assertTrue(brain.system.rstrip().endswith("2026."), brain.system[-60:])
+        self.assertRegex(brain.system.rstrip()[-60:], r"Today is \w+day, \w+ \d{1,2}, 20\d\d\.$")   # (not "2026.": it is another year one day)
         self.assertNotIn(lab.HEADING, brain.system)
 
 

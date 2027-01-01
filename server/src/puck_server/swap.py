@@ -43,6 +43,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .config import DATA_DIR, SERVER_ROOT, Settings
+from .environment import theirs
 from .record import write_private
 
 log = logging.getLogger(__name__)
@@ -586,15 +587,6 @@ def _signals():
             signal.signal(sig, handler)
 
 
-def _their_own() -> dict[str, str]:
-    """The environment without what Puck's settings file put into it (box/bin/swap): a coding tool has no use for those."""
-    try:
-        ours = set(re.findall(r"^\s*(?:export\s+)?(\w+)=", (SERVER_ROOT.parent / "puck.env").read_text(encoding="utf-8"), re.M))
-    except (OSError, ValueError):
-        ours = set()
-    return {k: v for k, v in os.environ.items() if k not in ours}
-
-
 def _run(command: list[str], env: dict) -> int:
     """What they code with, in this terminal. A Ctrl-C there is for it (it stops the model's answer, in most), not for us."""
     signal.signal(signal.SIGINT, lambda *_: None)   # (not SIG_IGN, which it would inherit)
@@ -652,7 +644,7 @@ def _do(args, command: list[str], own: str, kit) -> int:
             _tell("swap back when you're done, or tell Puck \"take your brain back\"." +
                   (f" After {loan.idle_min:g} minutes without a question to it, that happens by itself." if loan.idle_min else ""))
             return 0
-        return _run(command, {**_their_own(), "OPENAI_BASE_URL": f"{_bridge()}/v1", "OPENAI_API_BASE": f"{_bridge()}/v1",
+        return _run(command, {**theirs(), "OPENAI_BASE_URL": f"{_bridge()}/v1", "OPENAI_API_BASE": f"{_bridge()}/v1",
                               "OPENAI_API_KEY": "puck", "SWAP_MODEL": name})
     except KeyboardInterrupt:
         return 130
@@ -673,6 +665,11 @@ def _tell_how(loan: Loan, name: str, took: float) -> None:
     _tell(f"\n  address   {_bridge()}/v1   (as OpenAI's; any key will do)\n  model     {name}\n")
 
 
-if __name__ == "__main__":
+def typed() -> None:
+    """`swap`, as it was typed (box/bin/swap)."""
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
     sys.exit(main())
+
+
+if __name__ == "__main__":
+    typed()

@@ -2361,7 +2361,7 @@ class InAnotherTimeZone(Deleting):
                         self.assertEqual(datetime.fromisoformat(at).utcoffset(), here.utcoffset())
         self.assertEqual({p.removeprefix("/api/v1").replace(reading, "ID").replace(day, "DAY") for p in some}, {
             "/status", "/storage", "/nightly", "/notebook/days", "/notebook/day/DAY/history", "/receipts", "/machines",
-            "/conversations/turns", "/readings/ID", "/fixes", "/skills"})
+            "/conversations/turns", "/readings", "/readings/ID", "/fixes", "/skills"})
 
     async def test_but_the_files_keep_theirs_and_a_day_stays_a_day(self):
         await self.change_an_entry_and_delete_a_fact()

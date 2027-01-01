@@ -21,7 +21,7 @@ from aiohttp.test_utils import TestServer
 import quick
 from test_brain import FakeBridge, chunk
 
-from puck_server import boxcheck, commands, health, memory, situation, swap, talking, tiiny_brain
+from puck_server import boxcheck, commands, config, health, memory, situation, swap, talking, tiiny_brain
 from puck_server.brain import Conversation
 
 OWN, CODER, SMALL, EAR = "Qwen/Qwen4-35B-A3B", "Qwen/Qwen3.8-27B", "nvidia/Nemotron-3-Nano-30B-A3B", "Qwen/Qwen3-ASR-1.7B"
@@ -557,13 +557,6 @@ class Typed(Case):
         self.assertEqual((code, seen.read_text()), (3, "http://127.0.0.1:11435/v1 tiiny/Qwen/Qwen3.8-27B"), "its own answer is handed on")
         self.assertEqual((sorted(self.kit.loaded), swap.now()), (sorted((OWN, EAR)), None))
         self.assertIn("Puck has its brain back", said)
-
-    def test_puck_s_own_settings_are_not_handed_on(self):
-        (Path(swap.FILE).parent / "puck.env").write_text("PUCK_PORT=8000\nexport PUCK_AWAY_HOST=there.example\n# HOME=\n")
-        with mock.patch.object(swap, "SERVER_ROOT", Path(swap.FILE).parent / "server"), \
-                mock.patch.dict(os.environ, {"PUCK_PORT": "8000", "PUCK_AWAY_HOST": "there.example", "EDITOR": "vi"}):
-            env = swap._their_own()
-        self.assertEqual(({"PUCK_PORT", "PUCK_AWAY_HOST"} & set(env), env["EDITOR"], "HOME" in env), (set(), "vi", True))
 
     def test_one_that_is_not_there(self):
         code, said = self.typed("qwen3.8", "--", "no-such-coder")

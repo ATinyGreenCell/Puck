@@ -49,10 +49,13 @@ def _number(v) -> float | None:
 
 def _brief(machine: str, day: str, stem: str, s: dict) -> dict:
     m = STEM.fullmatch(stem)
+    # (the moment, beside the day and the time that are shown: a page opened in another time zone took those for its own, and a
+    # reading of just now was "in 5 h" there, 2026-12-31)
+    measured = look.in_full(f"{day}T{m[1]}:{m[2]}:{m[3]}") if m else ""
     if s.get("instrument") == "qubit":
         flag = str(s.get("flag") or "")
         return {"id": f"{machine}/{day}/{stem}", "machine": machine, "instrument": "qubit", "day": day,
-                "time": f"{m[1]}:{m[2]}:{m[3]}" if m else "", "kind": str(s.get("assay") or "Qubit")[:40],
+                "time": f"{m[1]}:{m[2]}:{m[3]}" if m else "", "measured": measured, "kind": str(s.get("assay") or "Qubit")[:40],
                 "sample": str(s.get("sample") or "")[:40], "ng_ul": s.get("ng_ul"), "r280": None, "r230": None,
                 "a260_10mm": None, "read_at": "", "notes": [flag] if flag else [], "corrected": None,
                 "tube": s.get("tube") if isinstance(s.get("tube"), dict) else None,
@@ -60,7 +63,7 @@ def _brief(machine: str, day: str, stem: str, s: dict) -> dict:
     read_at = s.get("read_at") or (f"{s['path_mm']:g} mm" if isinstance(s.get("path_mm"), (int, float)) else "")
     at = s.get("at_10mm") if isinstance(s.get("at_10mm"), dict) else {}
     return {"id": f"{machine}/{day}/{stem}", "machine": machine, "instrument": "nanodrop", "day": day,
-            "time": f"{m[1]}:{m[2]}:{m[3]}" if m else "", "kind": s.get("kind") or (m[4] if m else ""),
+            "time": f"{m[1]}:{m[2]}:{m[3]}" if m else "", "measured": measured, "kind": s.get("kind") or (m[4] if m else ""),
             "sample": str(s.get("sample") or "")[:panel.TEXT_MOST], "buffer": str(s.get("buffer") or "")[:panel.TEXT_MOST],
             # (a protein's, a culture's: its own number and unit. A full spectrum has none, but what it was read at)
             "label": str(s.get("label") or "")[:60], "value": _number(s.get("value")), "unit": str(s.get("unit") or "")[:20],

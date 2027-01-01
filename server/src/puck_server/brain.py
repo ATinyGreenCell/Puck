@@ -2,10 +2,11 @@
 
 import copy
 import logging
+import os
 import re
 import time
 import weakref
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -246,6 +247,11 @@ def _flat(text: str) -> list[str]:
     return re.sub(r"[^a-z0-9\s]+", "", text.lower()).split()
 
 
+def _said_so(word: str, said: set[str]) -> bool:
+    """Is it one of these words, in whatever form? ("folding", of somebody who said "fold")"""
+    return any(w == s or len(os.path.commonprefix((w, s))) >= max(4, min(len(w), len(s)) - 1) for w in keywords(word) for s in said)
+
+
 def _pairs(flat: list[str]) -> set[str]:
     return {a + b for a, b in zip(flat, flat[1:])}
 
@@ -256,7 +262,8 @@ def without_theirs(query: str, theirs: str, said: str) -> str:
     file that says orchid, AB1234 and pXy-LucZ3 (an audit, 2026-12-22). What they `said` themselves in this
     conversation may go."""
     flat, known = _flat(theirs), _flat(said)
-    known_stems, known = _stems(keywords(said)), {*known, *_pairs(known)}
+    their_own = keywords(said)
+    known_stems, known = _stems(their_own), {*known, *_pairs(known)}
     private = _stems(keywords(theirs)) - known_stems
     names = set(flat) - known
     either = (names | _pairs(flat)) - known   # "AB 1234", as it may stand in the notes
@@ -274,7 +281,10 @@ def without_theirs(query: str, theirs: str, said: str) -> str:
     out = {i for i, word in enumerate(words) if is_theirs(word)}
     for i, pair in enumerate("".join(_flat(a + b)) for a, b in zip(words, words[1:])):
         if pair in names:
-            out |= {i, i + 1}
+            # (Not of two words that they said, in whatever form: "how does a protein fold", with a project called protein-folding,
+            # was searched for as "how does work", 2026-12-31.)
+            if not all(_said_so(w, their_own) for w in words[i:i + 2]):
+                out |= {i, i + 1}
         elif pair in either and out & {i, i + 1}:   # the "LM" of "AB 1234" goes with it, being too short to tell
             out |= {j for j in (i, i + 1) if not keywords(words[j])}
     return " ".join(w for i, w in enumerate(words) if i not in out) if out else query
@@ -319,6 +329,8 @@ class Conversation:
         # is answered: in no exchange, but what "what was that?" is about (Session._speak_up). And its question before
         # it deletes something they said for good.
         self.unasked = ""
+        # ...and what it said so out of their own things (a reminder, how a build ended): no search engine hears it
+        self.told_theirs: deque[str] = deque(maxlen=20)
         self.other_papers: tuple[str, list] = ("", [])   # what was asked for, and the papers left for "another one"
         # Of a long lab entry read back, the sentences still to come ("go on"). And the reading they asked for last, with
         # when: "What about now?" is that one again (Session._that_again)

@@ -85,6 +85,13 @@ later today -> unsure
 today at 6 -> Thu 2026-12-24 18:00
 today at 5 -> past
 today at 5 PM -> past
+on December 24th at 5 PM -> past
+on the 24th at three -> past
+on 12/24 at noon -> past
+Christmas Eve at 4 PM -> past
+on December 24th at 8 PM -> Thu 2026-12-24 20:00
+on the 24th at seven -> Thu 2026-12-24 19:00
+on December 23rd at 5 PM -> Thu 2027-12-23 17:00
 in the morning -> Fri 2026-12-25 09:00
 first thing in the morning -> Fri 2026-12-25 09:00
 first thing tomorrow -> Fri 2026-12-25 09:00
@@ -216,6 +223,19 @@ class Phrases(unittest.TestCase):
                      "It's about a third of the plate.", "Sunday's plates are contaminated.", "Mark the first lane."):
             with self.subTest(text):
                 self.assertEqual([w for w in times.every(text, TUESDAY) if w.at], [])
+
+
+class TheLastOfTheMonth(unittest.TestCase):
+    """An hour that is over on the day they name is not one a week later, as it was until 2026-12-31: only a weekday comes round so soon."""
+
+    def test_late_on_new_years_eve(self):
+        late = datetime(2026, 12, 31, 23, 58)
+        for phrase, want in (("on December 31st at 11 PM", "past"), ("on the 31st at 3 PM", "past"), ("New Year's Eve at ten", "past"), ("at the end of the month at noon", "past"),
+                             ("on Thursday at 11 PM", "2027-01-07 23:00"), ("on the 1st at 10 AM", "2027-01-01 10:00"), ("New Year's Day at noon", "2027-01-01 12:00"),
+                             ("on January 2nd at noon", "2027-01-02 12:00"), ("tomorrow at nine", "2027-01-01 09:00"), ("in an hour", "2027-01-01 00:58")):
+            with self.subTest(phrase):
+                (when,) = times.every(phrase, late)
+                self.assertEqual(f"{when.at:%Y-%m-%d %H:%M}" if when.at else when.why, want)
 
 
 class SaidBack(unittest.TestCase):

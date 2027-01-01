@@ -28,7 +28,7 @@ from . import ask as ask_mod
 from . import away as away_mod
 from . import forget as forget_mod
 from . import swap, talking
-from . import bodies, changelog, commands, devicelog, dictation, entries, handback, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
+from . import bodies, changelog, commands, devicelog, dictation, entries, handback, lab, location, meaning, meant, memory, notebook, own, papers, personality, power, privlog, projects, protocols, record, reminders, trace, voiceprint, voices, wakecheck, weather
 from . import dash, fixes, machines, red_button, skills, watchapp
 from .machines import freeze, stop_words
 from .machines import panel as machine_panel
@@ -1445,7 +1445,7 @@ async def ota(request: web.Request) -> web.Response:
         if names := isinstance(had, list):
             still = alerts_mod.WATCHER.has(device, had)
             reply["alerts_still"] = still if on else [a.id for a in alerts_mod.WATCHER.alerts
-                                                      if a.id in still and a.kind == alerts_mod.REMINDER]
+                                                      if a.id in still and a.kind in alerts_mod.IN_A_GAP]
         # (no more than the watch keeps of one answer: the rest were marked as had, and never heard -- the review)
         talking = (getattr(ctx, "live_sessions", None) or {}).get(device)
         talking = talking is not None and not talking.closed and getattr(talking, "own_key", False)
@@ -2640,7 +2640,7 @@ forget_mod.AFTER_DELETING.append(reminders.CHANGED.set)   # (a factory reset tak
 async def _reminders_later(ctx, taken_up: asyncio.Event) -> None:
     """The reminders (reminders.tend), once it is known which of them a watch has had already."""
     await taken_up.wait()
-    await reminders.tend(ctx)
+    await asyncio.gather(reminders.tend(ctx), projects.tend(ctx))   # (and what has ended of their builds)
 
 
 async def _confirm_fix_later() -> None:

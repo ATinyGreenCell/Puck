@@ -37,6 +37,9 @@ Reminders (reminders.py, 2026-12-24) go the same way to your watch, as alerts of
 the first device that has it, and no other; it waits until it has been said aloud, on that watch and in the next
 conversation (REMIND_KEEP_S); in a conversation it waits for a gap, and breaks into nothing (Session.remind); and its
 words stay in the list it is on: none are written down here, nor in the journal.
+
+A build of theirs that has ended (projects.py, 2026-12-31), kind "build", goes that way too (IN_A_GAP): news for an hour,
+as a print's, and none of the printers' business: neither their switch nor being away from home has a say in it.
 """
 
 from __future__ import annotations
@@ -80,7 +83,8 @@ EXPECT_S = 120.0         # a state Puck caused itself (its own pause) isn't news
 FRESH_S = 900.0          # after a restart, the printers are held against the last look before it, if it is no older
 KEPT_EVERY_S = 60.0      # ...and is written down this often while a print is on
 ON_KEY = "PUCK_PRINTER_ALERTS"
-REMINDER = "reminder"
+REMINDER, BUILD = "reminder", "build"
+IN_A_GAP = (REMINDER, BUILD)   # can wait: for a gap in a conversation, and told once, to the first device that has it
 REMIND_KEEP_S = 24 * 3600.0   # a reminder a watch has, and that nobody has heard said, waits there this long
 REMIND_NEAR_S = 20 * 60.0     # this long before the next one, the watch asks once a minute: of its slower asking (no alarm
 #                               of its own wakes it then: PuckService) one turn surely falls in here
@@ -101,7 +105,7 @@ class Alert:
     id: int
     at: float                  # time.time()
     machine: str
-    kind: str                  # attention | error | paused | stopped | done | ended | lost | asked | test | reminder | freeze
+    kind: str                  # attention | error | paused | stopped | done | ended | lost | asked | test | reminder | freeze | build
     text: str
     given: set[str] = field(default_factory=set)   # the devices it went to: they may ask to hear it (by_ids)
     past: str = ""             # said later than SAID_AS_NEWS_S: with AGO where how long ago goes ("" adds it in front)
@@ -109,19 +113,25 @@ class Alert:
     had: set[str] = field(default_factory=set)     # the devices that have it: not given to them again
     telling: set[str] = field(default_factory=set)    # ...it is being said on now (tell_open)
     tried: dict[str, int] = field(default_factory=dict)   # ...and where it was said to nobody: how often
-    job: str = ""              # the print it is about; a reminder's key (reminders.Reminder.key)
+    job: str = ""              # the print it is about; a reminder's key (reminders.Reminder.key); a build's id
     so: float = 0.0            # one that LASTS: when it was last seen to be so; 0 for what is over
     again: float = 0.0         # ...and when it came back, if it did (_begins)
-    due: float = 0.0           # a reminder: when it was for
+    due: float = 0.0           # a reminder: when it was for; a build: when it ended
+    asked: bool = False        # a build: they asked to be told of it, so it waits as long as a reminder does
 
     def holds(self, now: float) -> bool:
-        """Is it still to be given to whoever hasn't had it? (A reminder: still to be said?)"""
+        """Is it still to be given to whoever hasn't had it? (A reminder, a build: still to be said?)"""
         if self.kind == REMINDER:
             return not self.over and bool(self.text) and (not self.had or now - self.at < REMIND_KEEP_S)
+        if self.kind == BUILD:   # ("Tell me when it's done", of one that ended at midnight, was forgotten by one)
+            return not self.over and bool(self.text) and now - self.at < (REMIND_KEEP_S if self.asked else NEWS_KEEP_S)
         return not self.over and (self.so > 0 or now - self.at < NEWS_KEEP_S)
 
     def public(self) -> dict:
-        return {"id": self.id, "at": int(self.at), "machine": self.machine, "kind": self.kind, "text": self.text}
+        # (The watch app to date knows a reminder, and takes everything else for a printer that needs them: an alarm. "title"
+        # is for one that asks what it is.)
+        its = {"kind": REMINDER, "title": "Build"} if self.kind == BUILD else {"kind": self.kind}
+        return {"id": self.id, "at": int(self.at), "machine": self.machine, "text": self.text, **its}
 
     def said(self, now: float | None = None) -> str:
         """As it is said now: as news when it is, and "Six minutes ago, the Prusa needed you: ..." once it isn't -- an
@@ -167,6 +177,7 @@ class Watcher:
         self.busy = False          # a print was on at the last look
         self.printing = False      # ...and going: printing, or busy (not paused, nor waiting at its screen)
         self.starting = False      # Puck has just started, and hasn't looked yet: is it still so? (take_up)
+        self.building = False      # something runs that they are to be told of once it has ended (projects.tend)
         self.looked = 0.0          # time.time() of the last look
         self._written = ("[[], {}, []]", 0.0)   # what was last kept for a restart, and when (keep): nothing yet
         # Unique across restarts: the watch keeps alerts it hasn't said by id, so one made soon after a restart
@@ -343,7 +354,7 @@ class Watcher:
         self.seen.clear()
         self.busy = self.printing = self.starting = False
         for a in list(self.alerts):
-            if a.kind != REMINDER:
+            if a.kind not in IN_A_GAP:
                 self._over(a)
 
     def _drop(self, machine: str, *kinds: str, job: str | None = None) -> None:
@@ -387,21 +398,29 @@ class Watcher:
         return {a.job for a in self.alerts if a.kind == REMINDER and a.had}
 
     def unheard(self) -> list[Alert]:
-        """The reminders that nobody has heard said, nor hears now."""
+        """The reminders, and what has ended of their builds, that nobody has heard said, nor hears now."""
         now = time.time()
-        return [a for a in self.alerts if a.kind == REMINDER and a.holds(now) and not a.telling]
+        return [a for a in self.alerts if a.kind in IN_A_GAP and a.holds(now) and not a.telling]
+
+    def heard(self, kind: str) -> set[str]:
+        """What some device has had of this kind, by what it is about (job)."""
+        return {a.job for a in self.alerts if a.kind == kind and a.had}
+
+    def take_back(self, a: Alert) -> None:
+        """They know already: it is given to nobody any more."""
+        self._over(a)
 
     def _pace_of_reminders(self) -> int:
-        """When a watch should ask again for the sake of the reminders alone, in seconds: 0 when none waits."""
+        """When a watch should ask again for the sake of the reminders and the builds alone, in seconds: 0 when none waits."""
         from .. import reminders
         now = time.time()
-        if any(a.kind == REMINDER and not a.had and a.holds(now) for a in self.alerts):
+        if any(a.kind in IN_A_GAP and not a.had and a.holds(now) for a in self.alerts):
             return int(WATCH_BUSY_S)
         if (ahead := reminders.next_due()) is None:
-            return 0
+            return int(WATCH_WAITING_S) if self.building else 0
         if ahead <= WATCH_WAITING_S:   # (at its very minute, then: a watch keeps to a pace like that)
             return max(10, math.ceil(ahead) + 2)
-        return int(WATCH_WAITING_S if ahead <= REMIND_NEAR_S else WATCH_IDLE_S)
+        return int(WATCH_WAITING_S if ahead <= REMIND_NEAR_S or self.building else WATCH_IDLE_S)
 
     # ---- who has heard what ----
 
@@ -410,7 +429,7 @@ class Watcher:
         the printers. A reminder that any device has is that one's.)"""
         now = time.time()
         return [a for a in self.alerts if device not in a.had and a.holds(now) and
-                (not a.had if a.kind == REMINDER else not self.starting)]
+                (not a.had if a.kind in IN_A_GAP else not self.starting)]
 
     def pending(self, device: str) -> list[Alert]:
         """...and isn't being told at this moment."""
@@ -423,7 +442,7 @@ class Watcher:
         whether this answer reaches it or not: it buzzes for whatever it gets. talking: a conversation is open with it,
         where a reminder is said when there is a gap (tell_open): the watch would break into it. printers: False with
         the printers' alerts off (enabled)."""
-        got = [a for a in self.pending(device) if (not talking if a.kind == REMINDER else printers)][:most]
+        got = [a for a in self.pending(device) if (not talking if a.kind in IN_A_GAP else printers)][:most]
         for a in got:
             a.given.add(device)
             if not names:
@@ -444,7 +463,7 @@ class Watcher:
             if had:
                 a.given.add(device)
                 a.had.add(device)
-                a.over = a.over or a.kind == REMINDER   # (said: it waits nowhere any more)
+                a.over = a.over or a.kind in IN_A_GAP   # (said: it waits nowhere any more)
 
     def by_ids(self, device: str, ids, any_age: bool = False) -> list[Alert]:
         """The alerts a watch asks to hear, by id: only ones given to it, and still so, or not older than KEEP_S (a
@@ -481,9 +500,10 @@ class Watcher:
                 # (Paused by Puck, which was restarted before it looked again: its own pause was an alarm.)
                 "expected": {mid: [state, int(until + to_wall_clock)] for mid, (state, until) in self.expected.items()
                              if until > time.monotonic()},
-                # (a reminder without its words: they are in its list, and remind takes them from there)
+                # (a reminder without its words: they are in its list, and remind takes them from there. Nor those of a build:
+                # projects.tend)
                 "alerts": [{"id": a.id, "at": a.at, "machine": a.machine, "kind": a.kind,
-                            "text": "" if a.kind == REMINDER else a.text, "past": "" if a.kind == REMINDER else a.past,
+                            "text": "" if a.kind in IN_A_GAP else a.text, "past": "" if a.kind in IN_A_GAP else a.past,
                             "job": a.job, "over": a.over, "so": a.so, "again": a.again,
                             "given": sorted(a.given), "had": sorted(a.had)} for a in self.alerts]}
 
@@ -628,7 +648,7 @@ async def tell_open(ctx, reminders: bool = False) -> None:
     for device, session in list((getattr(ctx, "live_sessions", None) or {}).items()):
         if not getattr(session, "own_key", False) or getattr(session, "closed", False):
             continue
-        waiting = WATCHER.unheard() if reminders else [a for a in WATCHER.pending(device) if a.kind != REMINDER]
+        waiting = WATCHER.unheard() if reminders else [a for a in WATCHER.pending(device) if a.kind not in IN_A_GAP]
         got = [a for a in waiting if a.tried.get(device, 0) < TELL_TRIES]
         if not got:
             continue
@@ -638,8 +658,10 @@ async def tell_open(ctx, reminders: bool = False) -> None:
             say = session.remind if reminders else session.alert
             said = await say([a.said() for a in got], functools.partial(WATCHER.told, device, got))
         except Exception:  # noqa: BLE001 -- the watch asks again, and is told what it missed
-            log.exception("couldn't say %s in the conversation open with %s", "a reminder" if reminders else "a printer alert", device)
+            log.exception("couldn't say %s in the conversation open with %s", "a reminder or a build" if reminders else "a printer alert", device)
             said = False
+        if said and (of := [a.job for a in got if a.kind == BUILD]) and hasattr(session, "told_of_a_build"):
+            session.told_of_a_build(of[-1])   # ("Why?", they may say to it)
         for a in got:   # (not said: handed back, and no try -- Session.alert)
             if said:
                 a.tried[device] = a.tried.get(device, 0) + 1

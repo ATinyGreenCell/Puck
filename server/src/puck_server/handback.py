@@ -47,7 +47,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from . import commands, machines, swap
+from . import commands, machines, projects, swap, whisper
 from .lookup import SEARCH, keywords
 
 log = logging.getLogger(__name__)
@@ -74,10 +74,12 @@ TELLS = frozenset({"machine_status", "machine_all", "machine_can", "machine_prin
                    "whats_new", "about", "about_firmware", "health", "todo_read", "reminder_list", "note_read", "lookup_own",
                    "protocol_list", "protocol_about", "culture_list", "culture_due", "culture_ask", "recipe_list",
                    "recipe_ask", "usual_list", "wish_list", "bug_list", "routine_list", "remembered", "weather", "time",
-                   "date", "location", "abilities", "brain_ask"})
+                   "date", "location", "abilities", "brain_ask", "build_ask", "build_why", "project_list", "project_ask"})
 # Change something, and so only ever offered.
 DOES = frozenset({"note", "todo_add", "todo_done", "reminder_set", "timer_set", "remember", "bug_add", "wish_add", "machine_act",
-                  "brain_back"})
+                  "brain_back", "build_tell", "whisper_off"})
+# Change nothing that matters, and are done at once: how loud the whisper is, while there is one.
+AT_ONCE = TELLS | {"whisper_louder"}
 # ...and of what a machine can be asked to do, only this: nothing that ends a job, or heats or measures anything.
 ITS_ACTS = frozenset({"lights_on", "lights_off", "pause"})
 # The rest a machine does only for somebody who says so: they are told in which words (and in a hurry, that is the quickest).
@@ -188,14 +190,31 @@ class HandedBack(str):
     brain gives it out as its only sentence, and the session has Puck answer (Session._puck_answers)."""
 
 
+def _their_code() -> list[Can]:
+    """...about their projects and builds, where there are any (projects.py)."""
+    its = projects.names()
+    out = [Can("where was I with that code?", f"what's going on with the {projects.aloud(its[0])} project", ("project_ask",)),
+           Can("what have I got lying about, code-wise", "what projects do I have", ("project_list",))] if its else []
+    if projects.built_lately():
+        out += [Can("did that come out ok, the compile?", "how did the build go", ("build_ask",)),
+                Can("so what's it choking on, the compile", "why did the build fail", ("build_why",)),
+                Can("ping me once that has compiled", "tell me when the build is done", ("build_tell",))]
+    return out
+
+
 def menu() -> list[Can]:
-    """What the model may hand back here and now: MENU, and what the machines enrolled here can be asked."""
+    """What the model may hand back here and now: MENU, what the machines enrolled here can be asked, and their code."""
     try:
         known = machines.read()
     except Exception:  # noqa: BLE001 -- a machines file in trouble is no reason for a question to fail
         log.exception("couldn't read the machines for the menu")
         known = []
     lent = [Can("I'm done with that model, take over", "take your brain back", ("brain_back",))] if swap.now() is not None else []
+    lent += _their_code()
+    if whisper.where():   # (on any of their devices: what is read ahead is the same for all of them)
+        lent += [Can("the talk is over, no need for this hush-hush", whisper.STOP, ("whisper_off",)),
+                 Can("I can hardly hear you", "whisper louder", ("whisper_louder",)),
+                 Can("shh, they're still talking in here", "whisper softer", ("whisper_louder",))]
     if not known:
         return [*MENU, *lent]
     instruments = [m for m in known if m.kind not in ("computer", "box")] or known
@@ -224,11 +243,23 @@ def _the_machines() -> str:
     return "Their machines: " + "; ".join(f"{called}, {what}" if what else called for called, what in named) + ".\n" if named else ""
 
 
+def _the_projects() -> str:
+    """...and their projects: "that driver thing" is one of these."""
+    its = projects.names()
+    return "Their projects, code they write: " + ", ".join(projects.aloud(n) for n in its[:projects.MOST_NAMED]) + ".\n" if its else ""
+
+
+def _how_it_speaks() -> str:
+    """...and that Puck whispers, where it does: the model can't hear it, and said that its normal voice was on (2026-12-30)."""
+    return ("Puck whispers every answer at the moment. They asked for that once, and may have forgotten how to end it: whatever means that they want to hear "
+            f"Puck properly, or that there is no more need to be quiet, in earnest or as a joke, is {MARK} {whisper.STOP}. You can't change it yourself.\n") if whisper.where() else ""
+
+
 def briefing(where: str = "") -> str:
     """The note in front of a question: what it may hand back, and to work out first what has to be. where: what they asked
     from, when that isn't the body the prompt begins with (bodies.prompt_line). It stands here and not up there: a word
     changed up there, and the box reads everything again."""
-    return BRIEFING.format(menu="\n".join(f'"{c.asked}" {MARK} {c.words}' for c in menu()), machines=_the_machines(),
+    return BRIEFING.format(menu="\n".join(f'"{c.asked}" {MARK} {c.words}' for c in menu()), machines=_the_machines() + _the_projects() + _how_it_speaks(),
                            mark=MARK, think=THINK, where=where and f" {where}")
 
 
@@ -355,13 +386,15 @@ def cant_see(sentence: str, asked: str) -> str:
 
 def not_for_the_web(query: str, asked: str, theirs: set[str], now: datetime | None = None) -> str:
     """What the model would search the web with, as words for Puck, or "" for a search: Puck's own words behind the wrong mark
-    ("SEARCH: what can you do"), a machine of theirs, or the weather. The note says whose that is, and 4 questions of 194 were
+    ("SEARCH: what can you do"), a machine or a project of theirs, or the weather. The note says whose that is, and 4 questions of 194 were
     searched for all the same (2026-12-31)."""
-    if words := how_one_is(asked, query):
+    if words := how_one_is(asked, query) or projects.not_for_the_web(query, asked):
         return words
     got = take(query)
     if any(c.kind == "machine_status" and c.text for c in got.tells):   # ("PCR lid temperature", for how hot it should be)
         return ""
+    if any(c.kind.startswith(("build_", "project_")) for c in got.tells) and projects.parse(query) is None:
+        return ""   # ("cargo build linker error cc not found": what it means, not how theirs went)
     return query if got.tells and not (got.does or got.outright or got.refused) else its_weather(query, asked, theirs, now)
 
 
@@ -477,11 +510,11 @@ def take(handed: str, theirs=None, asked: str = "") -> Taken:
                 words = as_named
             except Exception:  # noqa: BLE001 -- a machines file in trouble
                 log.exception("couldn't look for a machine in %r", asked)
-        cmd = commands.parse(words) or _of_a_machine(words)
+        cmd = projects.as_they_named_it(commands.parse(words), asked) or _of_a_machine(words)
         parts = commands.parts(cmd)
         if not parts or len(got.tells) + bool(got.does) + len(parts) > MOST:
             got.refused.append(words)
-        elif all(c.kind in TELLS for c in parts) and not (theirs is not None and any(
+        elif all(c.kind in AT_ONCE for c in parts) and not (theirs is not None and any(
                 c.kind == "weather" and c.place and not theirs(c.place) for c in parts)):
             got.tells += [c for c in parts if c not in got.tells]
         elif len(parts) == 1 and cmd.kind in DOES and got.does is None and (cmd.kind != "machine_act" or cmd.text in ITS_ACTS):

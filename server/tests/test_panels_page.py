@@ -365,6 +365,16 @@ class AnyTab(Tab):
         """, at="#/machine/nanodrop", begins=begins)
         self.assertEqual(out, [])
 
+    async def test_a_reading_of_just_now_is_that_in_any_time_zone(self):
+        """On a phone in another time zone than the box it was "in 5 h"."""
+        at = time.localtime()
+        self.keep(time.strftime("%H%M%S-dsdna", at), {"kind": "dsdna", "ng_ul": 50.0, "r280": 1.8, "r230": 2.0}, day=time.strftime("%Y-%m-%d", at))
+        self.patch(self.slow, "live", lambda m: panel.Live(readings=True))
+        for tz in ("Asia/Tokyo", "America/Los_Angeles"):   # (one of them, at least, isn't where this runs)
+            with self.subTest(tz):
+                said = await self.page("return (await page.until(() => page.$('.row.dot'))).textContent;", at="#/machine/nanodrop", tz=tz)
+                self.assertIn("just now · 260/280", said)
+
     async def test_left_open_it_goes_on_saying_how_long_ago(self):
         """"Just now", an hour later."""
         job = panel.begin(panel.Job("nanodrop", "wait", "Wait", {}, "voice"))

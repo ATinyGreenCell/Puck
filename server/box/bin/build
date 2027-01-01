@@ -1,0 +1,15 @@
+#!/data/puck/server/.venv/bin/python -I
+# Runs a command as ever, and Puck knows how it went: build --help (server/src/puck_server/build.py).
+# Typed in any folder. (-I: neither a json.py in that one is a module of ours, nor what their PYTHONPATH leads to. And no shell
+# before it: that would change the environment of what is run, see environment.py.)
+import signal
+
+if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:   # (a Ctrl-C while this loads ends it, as it ends any command)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+from puck_server import environment  # noqa: E402
+
+environment.ours()
+from puck_server.build import typed  # noqa: E402
+
+typed()

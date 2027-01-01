@@ -16,7 +16,7 @@ import quick
 from test_session import FakeCtx, FakeWS
 from test_working import InAnAnswer as _InAnAnswer
 
-from puck_server import ask, bodies, commands, handback, machines
+from puck_server import ask, bodies, commands, handback, machines, whisper
 from puck_server import session as session_mod
 from puck_server.brain import Conversation
 from puck_server.lookup import Page, keywords
@@ -65,6 +65,55 @@ class TheNote(unittest.TestCase):
         enrol(self, ("x", "the Thing", "box"))
         with mock.patch.object(machines, "known_kinds", return_value={"box": mock.Mock(what="", says={})}):
             self.assertIn("Their machines: the Thing.", handback.briefing())
+
+
+class WhileItWhispers(quick.Case):
+    """The model can't hear it: it said that its normal voice was on, in a whisper (2026-12-30)."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(whisper, "PATH", Path(tmp.name) / "whisper.json")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_note_says_so_and_how_it_ends(self):
+        self.assertNotIn("whisper", handback.briefing().lower())
+        whisper.keep("watch", on=True)
+        note = handback.briefing()
+        self.assertIn("Puck whispers every answer at the moment.", note)
+        self.assertIn("PUCK: stop whispering", note)
+        for can in handback.menu():
+            self.assertEqual({c.kind for c in commands.parts(commands.parse(can.words))}, set(can.kinds), can.words)
+        self.assertEqual((handback.take("stop whispering").does.kind, handback.take("stop whispering").tells), ("whisper_off", []))
+        self.assertEqual([c.kind for c in handback.take("whisper louder").tells], ["whisper_louder"])
+        whisper.keep("watch", on=False)
+        self.assertNotIn("whisper", handback.briefing().lower())
+
+    async def test_typed_it_ends_on_every_device(self):
+        """Where nothing can be misheard. It was refused: "That one needs your watch"."""
+        for text in ("Normal voice", "stop whispering", "normal voice mode", "you can talk normally again"):
+            for device in ("watch", "bench"):
+                whisper.keep(device, on=True)
+            whisper.keep("other", on=False)
+            got = await ask.answer(FakeCtx(), text, "the dashboard", page=True)
+            await ask.settled()
+            self.assertEqual(got["say"], "Okay, I'll speak in my normal voice again, on your watch too.", text)
+            self.assertEqual(whisper.where(), [], text)
+        whisper.keep("watch", on=True)
+        ctx = FakeCtx()
+        self.assertEqual((await ask.answer(ctx, "are you whispering?", "the dashboard", page=True))["say"], "Yes, whisper mode is on. Say normal voice to end it.")
+        self.assertEqual((await ask.answer(ctx, "set a timer for 5 minutes and normal voice", "the dashboard", page=True))["say"].count("normal voice again"), 1)
+        self.assertEqual(whisper.where(), [])
+        await ask.settled()
+
+    async def test_typed_with_nothing_whispering_it_is_what_it_was(self):
+        self.assertEqual((await ask.answer(FakeCtx(), "stop whispering", "the dashboard", page=True))["say"], "I'm not whispering anywhere.")
+        ctx = FakeCtx(replies=("About what?",))
+        self.assertEqual((await ask.answer(ctx, "talk normally about it", "the dashboard", page=True))["say"], "About what?")
+        self.assertEqual((await ask.answer(ctx, "whisper mode", "the dashboard", page=True))["say"], ask.NEEDS_A_BODY_SAID)
+        await ask.settled()
 
 
 class WhatIsHidden(unittest.TestCase):

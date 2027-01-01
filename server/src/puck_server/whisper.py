@@ -40,6 +40,13 @@ some whispers: the difference between the two last lines above. In whisper mode 
 What is kept, by device, in data/whisper.json: whether it is on, how loud, when it was last used. It stays on until it is
 told to stop, also through a restart: forgotten, it would speak up at just the wrong moment. It says that it is still on
 instead, after a longer while.
+
+**The way out of it.** "Normal voice mode.", twice, got "Normal voice mode is on." from the model, whispered, and it went on
+whispering for a day (2026-12-30). So there are four now, each for what the one before it misses. The words, in any order
+(commands.out_loud). The model, which is told how to hand it over while Puck whispers (handback.menu): that is asked back
+first, since a voice in a library is worse than a question, and done when they plainly ask for it again. What the model says of
+its own voice, which is never true (`says_its_voice_is_back`): taken as what they asked for. And typed, in the dashboard's
+Chat or by a Shortcut, where nothing can be misheard: that ends it on every one of their devices.
 """
 
 import asyncio
@@ -67,6 +74,8 @@ AT = {"watch": -50.0}           # dBFS, what a whisper is sent at (measured thro
 AT_ELSEWHERE = -36.0            # (nothing evens it out there: 14 dB below the voice, which has -22)
 STEP_DB, LOUDEST, SOFTEST = 5.0, 3, -2   # "louder" and "quieter" while whispering: so much, and so many times at most
 STILL_ON_AFTER_S = 4 * 3600     # not used for so long: it says that it is still whispering
+ASKED_TWICE_S = 180.0           # "Did you mean: stop whispering?", and so soon after it the same again: done
+STOP = "stop whispering"        # Puck's own words for it, in which the model hands it over and it is offered
 HINTS = 3                       # it says how to end it the first few times it is switched on
 
 
@@ -489,6 +498,44 @@ def on(device: str) -> bool:
     return kept(device).get("on") is True
 
 
+def where() -> list[str]:
+    """The devices on which it is on."""
+    return [device for device, of_it in _all().items() if isinstance(of_it, dict) and of_it.get("on") is True]
+
+
+# "Normal voice mode is on.", "I'll speak normally from now on.", "I've stopped whispering.": the model says so, and can't do it. (Not "Speak
+# normally and slowly.", to somebody with a talk to give, or "Normal volume is 50 microliters.")
+_OF_ITSELF = re.compile(
+    r"^\W*(?:(?:okay|ok|sure|alright|all right|done|got it|yes|yep|right|great|good|there|of course|no problem|understood|thanks|sorry)\W+)*(?:and |so |now )?"
+    r"(?:i|i'?m|i'?ll|i'?ve|my|we'?re|back|switching|switched|going|returning|returned|using|speaking|talking|this is|here'?s|voice|(?:the )?(?:normal|regular|usual|full) (?:voice|speech|mode)|"
+    r"(?:the )?whisper(?:ing)?|no (?:more|longer)|not|stopp(?:ed|ing))\b", re.I)
+_ITS_VOICE_IS_BACK = re.compile(
+    r"\bvoice(?:'?s| is| has)? (?:now )?(?:back|on|restored|returned|normal|reset|changed|switched)\b|\b(?:back|returned|reset|switched|changed) to normal\b|"
+    r"\b(?:normal|regular|usual|full|default|real|speaking|standard|own) (?:speaking |talking )?(?:voice|speech)\b|"
+    r"\b(?:i'?m|i'?ll|i am|i will|my)\b[^.?!]{0,40}\b(?:normal|regular|usual|full) (?:volume|tone|mode)\b|\b(?:normal|regular) mode (?:is )?(?:now )?(?:back )?(?:on|active|activated|enabled|restored)\b|"
+    r"\b(?:speak|talk|answer|respond)(?:ing)?\b[^.?!]{0,24}\b(?:normally|out loud|aloud|regularly|as usual|up)\b|"
+    r"\b(?:no longer|not|stop(?:ped)?|done|quit|without) whispering\b|\bno more whisper(?:s|ing)?\b|"
+    r"\bwhisper(?:ing)?(?: mode)?(?:'?s| is| has been)? (?:now )?(?:off|over|ended|disabled|deactivated|turned off|switched off)\b", re.I)
+# Nor is it true that nobody can: "I can't change my voice.", "Just say change your voice and a name."
+_IT_COULD_NOT = re.compile(
+    r"\b(?:can'?t|cannot|can not|unable to|don'?t have a way to|no way to) (?:change|adjust|raise|control|alter|switch) (?:my|the|its) (?:voice|volume|tone)\b|\bchange (?:your|my) voice\b", re.I)
+_ONLY_HOW_TO = re.compile(r"\?\W*$|\b(?:say|says|saying)\b.{0,12}\b(?:normal voice|stop whispering|whisper mode)\b|\b(?:if|when|until|unless|once|want|haven'?t)\b", re.I)
+_A_QUESTION = re.compile(r"^\W*(?:(?:so|and|but|ok|okay|hey|puck|um|uh)\W+)*(?:what|which|who|whose|where|when|how|why|is|are|was|were|do|does|did|has|have)\b", re.I)
+
+
+def says_its_voice_is_back(sentence: str, asked: str) -> bool:
+    """Does the model say here that Puck speaks normally, or will, or never could, to somebody who wanted something? (Not to "What's your
+    normal voice?", and not "say normal voice to end it".)"""
+    sentence = sentence.replace("\u2019", "'")
+    return bool(asked) and not _A_QUESTION.match(asked) and not _ONLY_HOW_TO.search(sentence) and (
+        _IT_COULD_NOT.search(sentence) is not None or _OF_ITSELF.match(sentence) is not None and _ITS_VOICE_IS_BACK.search(sentence) is not None)
+
+
+# Asked for a second time, in words that are at least about it. "Shh, I'm still in the seminar.", twice, had it speak up there.
+_ABOUT_IT = re.compile(r"\b(?:voice|whisper\w*|hear|loud(?:er|ly)?|aloud|speak\w*|talk\w*|normal(?:ly)?)\b", re.I)
+_OR_THE_OTHER_WAY = re.compile(r"\b(?:sh+|hush|quiet\w*|soft\w*|still|keep|stay|don'?t|do not|not|never|no|later|when|once|after|until|if|like|love|great|nice|good)\b", re.I)
+
+
 def answers_back(device: str) -> bool:
     """Is a whisper answered in one, with whisper mode off?"""
     return kept(device).get("back") is not False
@@ -525,6 +572,8 @@ class AboutWhispering:
     _carry_whispered = False     # the first half of a question that went on was
     _ear_as_ever = False         # the closer ear is off: _recording()
     _still_on = False            # whisper mode is on from another time, and they haven't been told
+    _asked_back: float | None = None   # when they were asked whether they mean that it is to stop
+    _told_the_way_out = False    # "Speak up." got a louder whisper, and how to have its voice: once in a conversation
 
     def _whispers(self) -> bool:
         """Is what Puck says now to be whispered?"""
@@ -612,19 +661,45 @@ class AboutWhispering:
     def _about_whispering(self, text: str) -> commands.Command | None:
         """What is about whispering only here and now. "Normal voice", while it whispers: otherwise it is about which voice
         Puck has, or how fast it speaks. "Quiet mode", on the watch: that has no quieter screen, as the puck does."""
-        lately, quiet = self._lately or self._whispers(), self._on_watch() and QUIET_MODE.search(text) is not None
+        typed = self._typed() and bool(where())   # (on a device of theirs it does)
+        lately, quiet = self._lately or self._whispers() or typed, self._on_watch() and QUIET_MODE.search(text) is not None
         if not lately and not quiet:
             return None
 
         def means(said: str, alone: bool = False) -> commands.Command | None:
             if quiet and QUIET_MODE.search(said) and (cmd := commands.parse_one(said)) is not None and cmd.kind == "screen_style":
                 return commands.Command("whisper_on")
-            if not lately or not commands.out_loud(said, alone) or not self._whispers() and ITS_OWN.search(said):
+            if (self._whispers() or typed) and commands.how_to_end_it(said):
+                return commands.Command("whisper_ask", label="how")
+            if alone and (self._whispers() or typed) and commands.out_loud_later(said):
+                return commands.Command("whisper_ask", label="later")
+            if not lately or not commands.out_loud(said, alone) or not (self._whispers() or typed) and ITS_OWN.search(said):
                 return None
             cmd = commands.parse_one(said)   # ("Back to normal.": the colours of its screen as well)
+            if cmd is not None and cmd.kind == "screen_style" and not self._on_watch() and not typed:
+                return None   # (the puck on the bench has a quiet screen)
             return commands.Command("whisper_off", then=cmd if cmd is not None and cmd.kind == "screen_mode" else None)
         cmd = means(text, alone=True) or commands.in_one_breath(text, means=means)
-        return cmd if cmd is not None and any(c.kind.startswith("whisper_") for c in commands.parts(cmd)) else None
+        if cmd is None or not any(c.kind.startswith("whisper_") for c in commands.parts(cmd)):
+            if not lately or (rest := commands.beside_its_voice(text)) is None or means(rest) is not None:
+                return None
+            cmd = commands.and_then(commands.Command("whisper_off"), also) if (also := commands.parse(rest)) is not None else \
+                commands.Command("whisper_off", then=None if commands.remarks(rest) else commands.Command("not_done", text=commands.LEFT_OUT))
+        # ("Read back my last note, and do it in your normal voice.": in that, then)
+        its_voice = [c for c in commands.parts(cmd) if c.kind == "whisper_off"]
+        return commands.all_of([*its_voice, *(c for c in commands.parts(cmd) if c.kind != "whisper_off")]) if its_voice else cmd
+
+    def _typed(self) -> bool:
+        return getattr(getattr(self, "body", None), "kind", "") == "phone"
+
+    def _asked_back_lately(self) -> bool:
+        return self._asked_back is not None and time.monotonic() - self._asked_back < ASKED_TWICE_S
+
+    def _once_more(self, asked: str) -> bool:
+        """They are about to be asked whether Puck is to stop whispering. Were they a moment ago, and want the same again? Then it is
+        done: nobody has to find the right words."""
+        again, self._asked_back = self._asked_back_lately(), time.monotonic()
+        return again and _ABOUT_IT.search(asked) is not None and _OR_THE_OTHER_WAY.search(asked) is None
 
     def _still_whispering(self) -> str:
         """For the news after the first answer, or "" when it isn't any."""
@@ -650,6 +725,7 @@ class AboutWhispering:
         told = told if isinstance(told, int) else 0
         await asyncio.to_thread(keep, self.device_id, on=True, used=time.time(), told=told + 1)
         self._listen_as_set()
+        self._tell_brain_the_body()   # (now: the next answer is prepared while they pause, before their turn begins, and the model didn't know)
         yield "Okay, I'm whispering."
         if told < HINTS:
             yield "You can whisper too. Say normal voice when I can talk again."
@@ -657,12 +733,21 @@ class AboutWhispering:
             yield "Say normal voice when I can talk again."
 
     async def _whisper_off(self, cmd: commands.Command) -> AsyncIterator[str]:
+        self._asked_back = None
+        if self._typed():   # (the Chat page has no voice, and what they want is that of their watch)
+            devices = where()
+            for device in devices:
+                await asyncio.to_thread(keep, device, on=False)
+            self._tell_brain_the_body()
+            yield "Okay, I'll speak in my normal voice again, on your watch too." if devices else "I'm not whispering anywhere."
+            return
         if not self._whispers() and (not self._lately or self._aloud_all_the_same):
             yield "I'm not whispering. This is my normal voice."
             return
         if on(self.device_id):
             await asyncio.to_thread(keep, self.device_id, on=False)
             self._listen_as_set()
+            self._tell_brain_the_body()
         self._aloud_all_the_same = True   # (also if they whispered this: they said so)
         yield "Okay, this is my normal voice again."
 
@@ -679,11 +764,15 @@ class AboutWhispering:
 
     async def _whisper_ask(self, cmd: commands.Command) -> AsyncIterator[str]:
         about = cmd.label.lower()
-        if about == "what":
+        if about == "how" and (self._whispers() or self._typed() and where()):
+            yield "Say normal voice, and I stop whispering."
+        elif about == "later" and (self._whispers() or self._typed() and where()):
+            yield "Tell me then: say normal voice, and I stop whispering."
+        elif about in ("what", "how"):
             yield "Say whisper mode, and I whisper until you say normal voice."
             yield ("I also listen closer, so you can whisper to me. If I don't notice that you've finished, tap."
                    if self._on_watch() else "I also listen closer, so you can whisper to me.")
-        elif on(self.device_id):
+        elif on(self.device_id) or self._typed() and where():
             yield "Because whisper mode is on. Say normal voice to end it." if about == "why" else \
                 "Yes, whisper mode is on. Say normal voice to end it."
         elif self._whispers():
@@ -705,4 +794,5 @@ class AboutWhispering:
                 "I can't whisper any softer."
             return
         await asyncio.to_thread(keep, self.device_id, step=new)
-        yield "A bit louder." if by > 0 else "A bit softer."
+        told, self._told_the_way_out = self._told_the_way_out, self._told_the_way_out or by > 0
+        yield "A bit softer." if by < 0 else "A bit louder." if told else "A bit louder. For my full voice, say normal voice."

@@ -10,6 +10,8 @@ from puck_server import commands
 
 LEARNED = [
     # (said, kind) -- one line a fix: written by Puck, approved by you
+    ('how noisy is it in this room', 'noise', 'how loud is it in here'),   # fix 20261231-1929-1
+    ('what voices are installed', 'voice_list', 'what voices do you have'),   # fix 20261231-1925-1
     ("what's my wish list again", 'wish_list', "what's on my wish list"),   # fix 20261229-1921-1
     ('what do I have waiting for me', 'fix_list', "what's waiting for me"),   # fix 20261229-1917-1
     ('set blackout mode', 'screen_mode', 'blackout mode'),   # fix 20261228-2046-1
