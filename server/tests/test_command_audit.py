@@ -198,6 +198,22 @@ class TwoThingsInOneBreath(unittest.TestCase):
                 ("set a timer for 5 minutes and put it on the list", [("timer_set", "")]), ("put gloves on the list", [])):
             self.assertEqual(self.orders(said), want, said)
 
+    def test_a_list_that_isnt_pucks_beside_an_order(self):
+        """"Add ethanol to my shopping list and set a timer": the timer was set, and the ethanol was gone without a word. (By itself it is the model's, which
+        offers the to-do list.)"""
+        left = ("not_done", commands.LEFT_OUT)
+        for said, want in (
+                ("Add ethanol to my shopping list and set a timer for five minutes.", [("timer_set", ""), left]),
+                ("Set a timer for five minutes and add ethanol to my shopping list.", [("timer_set", ""), left]),
+                ("put milk on the grocery list and turn on the flashlight", [("flashlight", "white"), left]),
+                ("Write filter tips on our order list. What time is it?", [("time", ""), left]),
+                ("add ethanol to my shopping list", []),
+                # (Puck's own, and what isn't said to it)
+                ("Add ethanol to my list and set a timer for five minutes.", [("todo_add", "ethanol"), ("timer_set", "")]),
+                ("Put the plate on the list of things to throw away and set a timer for five minutes.", [("timer_set", "")]),
+                ("Add 50 microliters of buffer and set a timer for five minutes.", [("timer_set", "")])):
+            self.assertEqual(self.orders(said), want, said)
+
     def test_enough_of_a_mode(self):
         """"That's enough, whisper mode." began it: only the second half was read."""
         for said in ("That's enough, whisper mode.", "Turn this off, whisper mode.", "Whisper mode, that's enough.", "Enough with the whispering.", "I'm done with whisper mode."):

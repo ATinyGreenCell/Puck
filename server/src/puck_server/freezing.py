@@ -137,22 +137,34 @@ class Freezing:
 
         def whose(cmd: commands.Command | None) -> set[str]:
             return {i for c in stops(cmd) for i in stop_words.ids(c) or ("all",)}
-        whole, meant = commands.parse(text, left=False), stop_words.put_right(text)
-        if whose(whole) != whose(stop):   # ("Stop Bronzino and note that the vat is empty.", and "Emergency! Stop Jacques!", where the cry stopped the others as well)
+        whole, meant = commands.parse(text, left=False), stop_words.who_is_he(stop_words.put_right(text))
+        if whose(whole) != whose(stop) or meant != text and any(c.kind == "not_done" for c in commands.parts(whole)):   # ("Stop Bronzino and note that the vat is empty.", and "Emergency! Stop Jacques!", where the cry stopped the others as well)
             tries = [(t, commands.parse(t, left=False)) for t in dict.fromkeys((meant, stop_words.orders_of(meant))) if t != text]
             less = [t for t in tries if whose(t[1]) == whose(stop)] or [t for t in tries if stops(t[1]) and not {*stop_words.ids(stop)} <= whose(whole)]
             text, whole = less[0] if less else (text, whole)
         if not stops(whole) and (both := stop_words.apart(meant)) is not None:
             text = both[1]   # ("What time is it stop Jacques", "Stop the gel timer and the Prusa.")
             whole = commands.parse(text, left=False)
+        if not stop.label and any((c.kind, c.text) == ("machine_act", "pause") for c in commands.parts(whole)):
+            others, whole = [c for c in commands.parts(whole) if (c.kind, c.text) != ("machine_act", "pause")], None
+            for c in others:
+                whole = commands.and_then(whole, c)   # ("Pause the print, my hand is in there!": everything stands still, the print as well)
         its = stops(whole)
-        cmd = whole if its else stop
+        # ("The Prusa is stringing, stop it! What time is it?": the timer, the note and the question went without a word)
+        its_own = any(c.kind == "stop" or c.kind == "note" and re.search(r"\bstop\b", c.text, re.I) is not None for c in commands.parts(whole))
+        if any(c.kind == "machine_resume" for c in commands.parts(whole)) and not its:
+            whole = commands.Command("not_done", text=commands.LEFT_OUT)   # ("It's leaking, stop it! Oh, and resume the Prusa.": not in one breath)
+        cmd = whole if its else stop if whole is None or its_own else commands.and_then(stop, whole)
         # ("Stop Jacques and stop the Prusa!" is one stop, and answered as one)
         if len(its) == len(commands.parts(whole)) > 1 and {c.kind for c in its} == {stop.kind} and \
                 (not stop.label or all(c.label and set(stop_words.ids(c)) <= set(stop_words.ids(stop)) for c in its)):
             cmd = stop
         elif its and all(c.label for c in its) and not (stop.label and set(stop_words.ids(stop)) <= {i for c in its for i in stop_words.ids(c)}):
-            cmd = commands.and_then(stop, whole)   # (what was heard is done, whatever the rest was taken for: a review, 2027-01-01)
+            # (what was heard is done, whatever the rest was taken for: a review, 2027-01-01. And none of them is stopped twice: "Stop Jacques, look at the Prusa, it's smoking!")
+            cmd = stop
+            for c in commands.parts(whole):
+                if not (c.kind == stop.kind and {*stop_words.ids(c)} <= {*stop_words.ids(stop)}):
+                    cmd = commands.and_then(cmd, replace(c, then=None))
         cmd = commands.with_what_is_left(text, cmd)
         return commands.and_then(cmd, commands.Command("stop")) if self._alarm_session or self._ringing_at_wake else cmd
 

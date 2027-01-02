@@ -559,6 +559,16 @@ def why_not_now(m: Machine) -> str:
 def parse(text: str) -> commands.Command | None:
     """A sentence about your machines, or None. With none enrolled, only "how are my machines?" and "stand down"
     (which says there is nothing to act on) are taken."""
+    if (cmd := _parse(text)) is not None:
+        return cmd
+    def of_these(front: str) -> commands.Command | None:
+        cmd = _parse(front)
+        return cmd if cmd is not None and (cmd.kind in (stop_words.FREEZE, stop_words.KILL) or cmd.kind == "machine_act" and cmd.text in ("pause", "cancel")) else None
+    return stop_words.from_now_on(text or "", of_these)   # ("Pause the print while I change the filament.")
+
+
+def _parse(text: str) -> commands.Command | None:
+    """(parse, for these very words)"""
     from . import runs
     from ..routines import _INSIDE
     if _INSIDE.get():   # (a routine's step is never a machine's: acting on one isn't something a routine may do)

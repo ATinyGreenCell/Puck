@@ -797,12 +797,14 @@ _AND = re.compile(r"\s*;\s*|,?\s+and (?:then )?", re.I)
 def _one_by_one(words: str) -> list[str]:
     """"Remind me at two about the gel; add agarose to my to-do list": each by itself, where not all of it is answered at once. Only
     one thing is offered at a time, so nothing came of such a line, or the first of it and no word of the second (the real model, 2027-01-01)."""
-    both = commands.parts(commands.parse(words))
-    if len(both) < 2 or all(c.kind in AT_ONCE for c in both):
-        return [words]
+    def means(said: str) -> list[commands.Command]:
+        return [c for c in commands.parts(commands.parse(said)) if c.kind != "not_done"]
+    both, every = means(words), len(commands.parts(commands.parse(words)))
+    if every < 2 or every == len(both) and all(c.kind in AT_ONCE for c in both):
+        return [words]   # (what it can't do, in "set a timer for ten minutes and play some music", is no reason to offer neither)
     for m in _AND.finditer(words) if len(words) <= 160 else ():   # (read anew on both sides of each: 60 words took a quarter of a second)
         one, rest = words[:m.start()], words[m.end():]
-        if [*commands.parts(commands.parse(one)), *commands.parts(commands.parse(rest))] == both:
+        if [*means(one), *means(rest)] == both:
             return [*_one_by_one(one), *_one_by_one(rest)]
     return [words]
 

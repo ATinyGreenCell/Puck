@@ -303,6 +303,10 @@ def _and_to(words: str) -> str:
     return words.rstrip(" ,.!?") if commands._AND_TO.fullmatch(words.rstrip(" ,.!?")) else ""
 
 
+# ("Remind me at four, not before, to check the plates.": "not before, to check the plates" is what they were reminded of)
+_EXACTLY_THEN = re.compile(r"[\s,]*(?:not (?:before|earlier|later|sooner|a (?:minute|second) (?:before|earlier|later|sooner))|on the dot|sharp|at the (?:latest|earliest)|precisely)(?=[\s,]+(?:to|that|about)\b)", re.I)
+
+
 def _parse_set(text: str):
     if _EVERY_SO_LONG.search(text):
         return None   # (a timer rings once, and says so)
@@ -330,6 +334,8 @@ def _parse_set(text: str):
         if again and not _bare(rest):
             return None if head is not None and _a_timers(head, now) or not sure else \
                 _command("reminder_again", place=said_first if head else "")
+    if head is not None and (exactly := _EXACTLY_THEN.match(rest)) is not None:
+        rest = rest[exactly.end():]
     if head is not None and (put_right := _put_right(head, rest, now)) is not None:   # ("tomorrow, no, on Friday, to call Jen")
         head, rest = put_right
         said_first = f"{head.at:%Y-%m-%d %H:%M}"
@@ -378,7 +384,7 @@ def _parse_set(text: str):
     if when is None:
         return _command("reminder_ask", text=task, called=how) if how == "that" and named and m["plain"] else None
     if _a_timers(when, now):   # (the watch counts that by itself)
-        first = _timers_own(place, task) if second is not None and task else None
+        first = _timers_own(place, task) if (second is not None or m["forget"] is not None) and task else None   # ("Don't let me forget to call Tom in ten minutes.")
         return replace(first, then=second) if first is not None else None
     if not sure and not task:
         return None   # ("Ping me tomorrow.")

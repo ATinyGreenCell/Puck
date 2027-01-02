@@ -848,6 +848,9 @@ class Beside(Talk):
         cmd = s.command_for("Stop everything!")
         self.assertEqual([c.kind for c in commands.parts(cmd)], ["machine_freeze", "stop"])
         self.assertEqual([c.kind for c in commands.parts(s.command_for("Stop it!"))], ["stop"])
+        for said in ("I forgot the lid, stop it!", "It's going to hit the lid, stop it!", "He's in the rack, stop him!"):   # (no timer is)
+            self.assertEqual([c.kind for c in commands.parts(s.command_for(said))], ["machine_freeze", "stop"], said)
+        self.assertEqual([c.kind for c in commands.parts(s.command_for("It's making that noise, stop it!"))], ["stop"])
         self.assertEqual(s.command_for("Stop the print!").kind, "machine_freeze")
         s._rings = ["print"]
         self.assertEqual([c.kind for c in commands.parts(s.command_for("Stop the print!"))], ["stop"])

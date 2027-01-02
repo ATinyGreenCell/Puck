@@ -827,8 +827,9 @@ or about something.
   "2.5 grams" "2.5. 5 grams". A piece that can't be written down leaves a line in the entry that says so, with the
   name of its recording.
 - Timers work in the middle of it, also in one breath with the rest: "Set a timer for five minutes and then add 350
-  microliters of N3" sets it, and is written down as well. Nothing else is taken for a command. What comes behind "end
-  entry" in the same breath is said to Puck.
+  microliters of N3" sets it, and is written down as well. So does a stop that nobody would dictate: "Stop Jacques!", "Stop everything, call
+  an ambulance!", and not "Stop the robot, add the buffer". Nothing else is taken for a command. What comes behind "end entry" in the
+  same breath is said to Puck.
 - Two minutes with nothing said save it.
 - **Cut off by a call, the crown or the connection**, it is in the notebook at once, as far as it got. For three hours
   the watch has a "Go on" button, and a tap with nothing said after it is asked, once, "Shall we pick up where we left
@@ -1399,7 +1400,25 @@ is for others than just before: that finger was on its way to what was there. Ea
   whether what stands in front is whole without the stop (`machines/run_on.py`). "Does the door sensor stop the Prusa" isn't, and neither is
   "the alarms in the lid stop Jacques". Only for a machine by its name, at the very end; where Puck can't tell, nothing stops. And what you
   dictate (a note, a reminder, a list) has no end but yours: a stop belongs in a sentence of its own there.
-- "Stop it!" and "Stop, stop!": all of them, unless a timer rings or Puck is in the middle of something. Then it is about that.
+- With a comma behind it and something else: "Stop Jacques, play some music". A comma is only the recognizer's guess at how it was said, so it counts
+  as much as a full stop. Not where the rest takes it back or puts it off: "..., not now", "..., when he's done". "Stop everything, call an
+  ambulance!" names none of them and is one as well. "Stop the machine, take the tube out" isn't: that may be any machine.
+- "Tom, stop Jacques!", "Somebody stop Jacques!", "I asked you to stop Jacques!": whoever it is for, he stops. What only tells of it stops nothing:
+  "Tell Tom we have to stop Jacques", "Note to self, stop Jacques".
+- "Stop Jacques until I'm back", "Pause the print while I change the filament", "Stop Jacques for ten minutes": stopped now. Nothing goes on by
+  itself when the time is up. That takes a "resume".
+- "Stop it!" and "Stop, stop!": all of them, unless a timer rings or Puck is in the middle of something. Then it is about that. "I forgot the lid, stop it!"
+  is about the machines, whatever rings, and "The gel is boiling over, stop it!" is about the gel.
+- "He's in the rack, stop him!", "Can you get him to stop?": the machine that you have been speaking of. "Jacques is dripping on the Prusa, stop him!" stops
+  Jacques. "Tom is leaving with my pipette, stop him!" stops none.
+- Who is meant is worked out from the other end (`machines/whom.py`, 2027-01-02): every machine in the sentence counts, and one is left out only if it is to go on ("the
+  Prusa is fine", "not the Prusa"), if it only does its work beside one in trouble, or if "him" is another that does something to it. So "Jacques crashed into the Prusa, stop
+  it!" stops both, and "He's hitting the Prusa, stop it!", with nobody named but the one that is hit, stops all of them. Looking for the one that is meant had left the wrong
+  one running, each time it was wrong. A part counts for the machine that has it: "Jacques is fine but the vat is leaking, stop it!" stops Branzino, and "The Prusa is okay but the bed
+  is loose, stop it!" the Prusa.
+- "Stop Jacques! My hand is in there.", "Pause the print, my finger is stuck!": everything stops, whichever of them is named. Puck can't see which one the hand is in.
+- "Jacques crashed and he won't stop!", "I want him stopped!", "I can't stop him!", "Everything has to be stopped!": stops, without the word for it. "Jacques hit the lid, luckily Tom
+  stopped him" is over, and is none.
 - "Kill the print", "Cancel the print", "End the run on Jacques", "Kill everything": paused at once, and then Puck asks whether to
   end it for good.
 - "Resume", "Let Jacques go on", "Continue the print": asked first. "What's frozen?" says how each of them stands.
@@ -1614,6 +1633,14 @@ ones it finds as many since it goes word by word, 2026-12-22.)
 "Set a timer for 45 minutes and note that the gel started" does both, in the order said, and so does a third thing
 behind those (`commands.in_one_breath`; until 2026-12-22 the second was dropped without a word). What can't be done
 along with the rest -- a question for the model, a search, a protocol -- is said: "I left the rest: ask me that again."
+Puck looks for that twice. First where it knows the word a request begins with, and at the end once more, in all that nothing
+has taken up (`left_over.py`, 2027-01-02): a question is one, and so is what nobody says but to somebody who is to do it
+for them ("call Tom", "add ethanol to my shopping list", "translate this"). What is done at a bench ("spin it down", "send
+the samples to sequencing") is theirs, and is passed over. So "I have to call Tom, set a timer for five minutes" sets the timer, and no more.
+It is rules, with no model, so it knows only what somebody has thought of: of 150 sentences with two requests, written by another AI model that hadn't
+seen them, 24 still lost one without a word. All but three of those are mended (in the three, the second request stays in the note that was asked for),
+and the 150 are tests now (`tests/asks-two-things.txt`; 150 with only one request: `asks-one-thing.txt`). What a reviewer found with 37,700 more is in
+`tests/test_looked_over.py`.
 The recognizer drops commas, so without a mark or an "and" a second order is heard too, where it can be nothing else
 ("... for five minutes note that the gel started", "... add tips to my list"), though never inside a note.
 Two questions Puck answers itself are both answered ("Who are you and what can you do?"), and one asked twice in other

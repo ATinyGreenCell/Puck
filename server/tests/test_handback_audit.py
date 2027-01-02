@@ -583,6 +583,9 @@ class WhatIsSaidAndWhatIsDone(WholeWay):
             self.assertEqual(said, f"{session_mod.ONE_THING} Did you mean: remind me at 4 pm about the gel? Say yes, and I will.", how)
         for words, offer, left in (("add agarose to my to-do list, and note that lane 3 was empty", "add agarose to my to-do list", ["note that lane 3 was empty"]),
                                    ("how's the Prusa and pause the print on the Prusa", "pause the print on the Prusa", []),
+                                   # (with something it can't do beside it: then neither was offered, 2027-01-02)
+                                   ("set a timer for ten minutes and play some music", "set a timer for ten minutes", ["play some music"]),
+                                   ("add ethanol to my shopping list and set a timer for ten minutes", "set a timer for ten minutes", ["add ethanol to my shopping list"]),
                                    ("note that the salt and pepper plates are dry", "note that the salt and pepper plates are dry", []),
                                    ("add salt and pepper to my to-do list", "add salt and pepper to my to-do list", [])):
             got = handback.take(words, asked="well then")

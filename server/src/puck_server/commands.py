@@ -12,6 +12,7 @@ the timer end?"), statements ("I set a timer on my phone"), negations ("don't st
 and talk about other machines' alarms never set or cancel anything.
 """
 
+import contextvars
 import functools
 import itertools
 import re
@@ -19,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import bodies, power, which
+from . import bodies, left_over, power, which
 from .quickparse import _SMALL, NUMBER_AHEAD, detect, normalize, sane, trimmed
 
 MAX_TIMER_S = 24 * 3600
@@ -816,13 +817,15 @@ _NOT_LABEL = {"", "me", "it", "now", "please", "a timer", "timer", "the timer", 
 _VAGUE = {"stupid", "damn", "annoying", "running", "current", "active", "last", "latest", "first", "new", "old",
           "other", "ringing", "existing", "only", "one", "this", "that", "loud", "beeping"}
 _LABEL_STOP_WORDS = r"(?:a|an|the|my|our|and|set|start|then|to|for|is|was|on|in|of|with|it|that|this)"
+# ("Twenty minute timer for the gel because the last one ran off the end": "gel because the last 1")
+_FOR_A_REASON = re.compile(r"(?<![\s,])[\s,]++(?:because|'cause|since (?:it|the|my|i|we|he|she|they)|as (?:it|i|we|he|she|they))\b.*$")
 
 
 def _label(raw: str, most: int = MAX_LABEL_CHARS) -> str:
-    label = _FILLER_LABEL.sub("", " ".join(raw.split()).strip(" ,.-'"))
+    label = _FILLER_LABEL.sub("", " ".join((_FOR_A_REASON.sub("", raw) if most == MAX_LABEL_CHARS else raw).split()).strip(" ,.-'"))
     label = re.sub(r"\s+(?:please|now|for me|puck|thanks|thank you)$", "", label).strip()
-    if label in _NOT_LABEL or re.fullmatch(r"(?:[\d.\s]|and\b)+", label):
-        return ""
+    if label in _NOT_LABEL or re.fullmatch(r"(?:[\d.\s]|and\b)+|(?:on|in|for|of|with|to)(?:\s+(?:the|my|our|an?|it|that|this))?", label):
+        return ""   # ("I'd like 18 minutes on the timer.": that was "on the")
     if all(w in _VAGUE for w in label.split()):
         return ""
     # (all of it where it fits: "Remind me in ten minutes to check the gel and stop the print." was "check the gel and stop", a
@@ -1299,6 +1302,14 @@ def _either(m: re.Match) -> Command:
 IN_HOW_LONG = "In how long?"   # ("Remind me to order tips.": said as "When?", for a day will do as well)
 
 
+def _at_an_hour(s: str) -> bool:
+    """"Set an alarm for half past two.", "... for seven in the morning": Puck asked "For how long?"."""
+    from . import times
+    alarm = re.search(r"\balarm\b|^wake ", s) is not None   # ("Set a timer for two thirty.": minutes, or o'clock?)
+    return any("clock" in when.pieces and (alarm or re.search(r"\b(?:past|to|quarter|o'?clock|noon|midnight|[ap]\.? ?m)\b", s[when.start:when.end])) for when in times.every(s, datetime(2027, 1, 1))) or \
+        re.search(rf"\b(?:for|at|until|till|by) (?:\d{{1,2}}|{_NUMBER_WORDS}) (?:in the (?:morning|afternoon|evening)|at night|sharp|on the dot)\b", s) is not None
+
+
 def _parse_set(s: str) -> Command | None:
     s = _LISTED.sub(lambda m: str(_SMALL[m[0]]), s)
     i, m = next(((n, m) for n, form in enumerate(_SET_FORMS) if (m := form.match(s))), (-1, None))
@@ -1352,10 +1363,10 @@ def _parse_set(s: str) -> Command | None:
         if i == _REMIND_FORM:
             rm = re.search(r"\bme to (?P<l>.+)$", s)
             label = _label(rm["l"], MAX_TASK_CHARS) if rm else ""
-            return Command("timer_ask", label=label, text=IN_HOW_LONG)
+            return Command("timer_clock") if s.startswith("wake ") and _at_an_hour(s) else Command("timer_ask", label=label, text=IN_HOW_LONG)
         if _SO_MANY.search(s):
             return Command("timer_multi")
-        return Command("timer_ask", label=label)  # "For how long?"
+        return Command("timer_clock") if _at_an_hour(s) else Command("timer_ask", label=label)  # "For how long?"
     if d.seconds > MAX_TIMER_S:
         return Command("timer_too_long", seconds=d.seconds)
     if i == _REMIND_FORM and d.kind != "prep":
@@ -1505,7 +1516,9 @@ _TODO_ADD_AFTER = re.compile(_TODO_LEAD + r"(?:add|put|write|jot)\s+(?:(?:someth
 _TODO_NEW = re.compile(_TODO_LEAD + r"(?:(?:add|make|create)\s+(?:a\s+)?(?:new\s+)?|new\s+)(?:to[- ]?do|todo|task)"
                        r"(?:\s+(?:item|for|to|list with|list(?: for (?:me|us|today|tomorrow|this week))?(?=\s*(?:[:,.!?]|$))))?"
                        rf"(?:{_MARK}+(?P<item>.*?))?[\s.!?]*$|"
-                       + _TODO_LEAD + r"(?:to[- ]?do|todo)\s*:\s*(?P<item2>.+?)[\s.!?]*$", re.I)
+                       + _TODO_LEAD + r"(?:to[- ]?do|todo)\s*:\s*(?P<item2>.+?)[\s.!?]*$|"
+                       + _TODO_LEAD + r"(?:(?:here(?:'?s| is) )?(?:one|another|another one|something|a thing|an item|one more|one more thing|another thing))(?: more)? for "
+                       + _MY_LIST + r"\s*[:,.\u2013\u2014-]\s*(?P<item3>.+?)[\s.!?]*$", re.I)
 # "What do I need to do today?", and nothing more than that: "... to make competent cells?" is about the work, and was
 # answered with the to-do list (2026-12-22).
 # (...and only words that are about the list itself in front of it: "What's the concentration of Triton in my list?" and
@@ -1566,7 +1579,7 @@ def parse_todo(text: str) -> Command | None:
         return _off_the_list(Command("todo_done", text=m["item"] or m["item2"] or m["item3"]))
     for pattern in (_TODO_ADD_BEFORE, _TODO_ADD_AFTER, _TODO_NEW):
         if (m := pattern.match(s)):
-            item = next((m[g] for g in ("item", "item2") if g in m.groupdict() and m[g]), "") or ""
+            item = next((m[g] for g in ("item", "item2", "item3") if g in m.groupdict() and m[g]), "") or ""
             item = _THAT_I_NEED.sub("", trimmed(item, " .,:;!?-"))
             # ("We're out of tips, add them to my list.": "Them" stood on it, 2026-12-22)
             if re.fullmatch(r"(?:something(?: else)?|(?:an?|another|(?:one|1) more)(?: new)? (?:thing|item|task|one)|"
@@ -2014,6 +2027,20 @@ def parse_think(text: str) -> Command | None:
 _TIME_THERE = re.compile(r"(?:the )?(?:current |local )?(?:(?P<zone>time ?zone)|time|clock) (?P<prep>in|for|at) (?P<place>.+)")
 
 
+# They do it themselves, and say nothing of what for (not "I want to check my notes on lysis")
+_THEY_LOOK = re.compile(r"^\W*(?:(?:okay|ok|so|well|and|then|now|wait|hold on|sorry|right|all ?right)\W+)*(?:i(?:'?ll| will|'?m going to| am going to|'?m gonna| have to| need to| should| must|'?ve got to|"
+                        r" gotta| want to)|let me|(?:while|as|when|after|before|until|once) i(?:'?m| am|'?ve| have)?)(?: (?:just|quickly|also|first|go|and))* (?:check(?:ing|ed)?|look(?:ing|ed)? at|go through|look through|read) my (?:lab )?(?:notes?|notebook|e-?mails?|mails?|inbox|calendar|files?)"
+                        r"(?:\W+(?:first|again|now|quickly|later|too|for a (?:second|minute|moment)))*\W*$", re.I)
+
+
+# Their own things are only mentioned: "Remind me in ten minutes to check my email." (see _in_passing)
+_NO_SEARCH = contextvars.ContextVar("no_search", default=False)
+
+
+def _asks_for_their_own(s: str) -> bool:
+    return _OWN_THINGS.search(s) is not None and (_SEARCHING.search(s) or _ASKS_THEIR_OWN.match(s)) is not None
+
+
 def parse_lookup(text: str) -> Command | None:
     """An explicit "look up the next solar eclipse": lookup, with what to search for, or with none
     when that takes the conversation to know ("look it up", "look up what that costs"). Their own
@@ -2032,7 +2059,9 @@ def parse_lookup(text: str) -> Command | None:
     if about_before(s) and _parse(_clean(s)) is None:
         # ("How strong was it?": what was, the conversation knows)
         return Command("lookup_own", text="" if _POINTS_BACK.search(_THIS_DAY.sub(" ", s)) else s)
-    if _OWN_THINGS.search(s) and (_SEARCHING.search(s) or _ASKS_THEIR_OWN.match(s)):
+    if _THEY_LOOK.match(s):
+        return None   # ("I have to check my email.": a search of all there is of theirs began)
+    if _asks_for_their_own(s) and not _NO_SEARCH.get():
         if not _SEARCHING.search(s) and detect(s) is not None:
             return None   # "How much of my 100 micromolar primer do I need for ...": to be worked out, not looked for
         return Command("lookup_own", text=s)  # their words: this search stays on the LAN
@@ -3518,7 +3547,7 @@ _THEIR_THINGS = re.compile(r"\b(?:plates?|cells?|colon(?:y|ies)|gels?|samples?|t
                            r"cultures?|flasks?|discs?|disks?|mice|bands?|lanes?|primers?|controls?|reactions?|incubators?|hoods?|"
                            r"freezers?|centrifuges?|pcrs?)\b", re.I)
 _HEALTH_ASK = re.compile(
-    r"(?:"
+    r"(?!\W*(?:(?:and\s+)?check\W*)+$)(?:"   # ("Check. Check, and check.": what is ticked off at a bench)
     r"(?:is|are)\s+(?:there\s+)?(?:any|anything|something|all|everything)\b.*?"
     r"\b(?<!\bmy )(?<!\bto )(?:working|broken|wrong|failing|down|ok|okay|alright|fine)\b"   # (not "waiting for my ok")
     r"|(?:everything|anything)\s+(?:ok|okay|alright|fine|working|good)\b"
@@ -4620,12 +4649,12 @@ def _a_mode_is_over(text: str) -> Command | None:
 def parse(text: str, left: bool = True) -> Command | None:
     """A command in what was said, or None for anything the model should answer. Several, asked for in one breath, come
     one behind the other (Command.then), in the order they were said. left: a stop in it that isn't done is said to be left."""
-    text = _REMIND_ME_WHAT.sub(r"\1", sane(text))
+    text = _CURSES.sub(" ", _REMIND_ME_WHAT.sub(r"\1", sane(text)))
     cmd = _parse_all(text)
     if not left:
         return cmd
     from .machines import stop_words   # (it makes its commands with this module)
-    if (right := stop_words.put_right(text)) != text and (cmd is None or any(c.kind == "not_done" for c in parts(cmd)) or stop_words.one_is_left(right, cmd)):
+    if (right := stop_words.who_is_he(names := stop_words.put_right(text))) != text and (right != names or cmd is None or any(c.kind == "not_done" for c in parts(cmd)) or stop_words.one_is_left(right, cmd)):
         both = _parse_all(right)   # ("Cancel the timer and also stop Bronzino.": only the timer, and without a word. A review, 2027-01-01)
         if any(c.kind == stop_words.FREEZE for c in parts(both)):
             text, cmd = right, both
@@ -4633,15 +4662,55 @@ def parse(text: str, left: bool = True) -> Command | None:
 
 
 def with_what_is_left(text: str, cmd: Command | None) -> Command | None:
-    """...and that a stop in it isn't done, where that is so (stop_words.one_is_left)."""
+    """...and that a stop in it isn't done, where that is so (stop_words.one_is_left), or something else that was plainly asked of Puck (left_over)."""
     from .machines import stop_words   # (it makes its commands with this module)
-    if cmd is None or not stop_words.one_is_left(text, cmd):
-        return cmd
+    if cmd is None:
+        return None
     done = parts(cmd)
+    if not stop_words.one_is_left(text, cmd) and (
+            len(text) > LONGEST_COMMAND or any(c.kind in _SAYS_ENOUGH or c.kind.startswith(_ALL_OF_IT) for c in done) or
+            not left_over.is_left(text, done, parse_one, _asks_puck, tuple(_ONLY_TOLD), lambda said: parts(_parse_all(said)))):
+        return cmd
     return _in_turn([*(c for c in done if c.kind not in _ASKS_BACK), Command("not_done", text=LEFT_OUT), *(c for c in done if c.kind in _ASKS_BACK)])
 
 
 def _parse_all(text: str) -> Command | None:
+    cmd = _parse_these(text)
+    plainer = _IF_YOU_COULD.sub(r"\g<at>please ", _WHAT_WAS_IT.sub(r"\g<for> ", _NOT_BEFORE.sub(r"\g<in>", text)))
+    if (m := _THAT_D_BE_GREAT.search(plainer)) is not None and m.start():
+        plainer = plainer[:m.start()]
+    if plainer != text and (cmd is None or cmd.kind not in _RUNS_ON and cmd.kind != "stop"):   # (what is noted is in their own words)
+        other = _parse_these(plainer)
+        if other is not None and other.kind != "lookup_own" and (cmd is None or cmd.kind in ("lookup_own", "timer_ask", "not_done") or len(parts(other)) > len(parts(cmd)) or
+                                                                      len(parts(other)) == len(parts(cmd)) and (any(c.kind == "not_done" for c in parts(cmd)) or other.kind == cmd.kind == "timer_set" and other.label and not cmd.label)):
+            return other
+    return cmd
+
+
+_CLAUSE_ENDS = re.compile(r"(?<![,.;:!?])[,.;:!?]++\s+|(?<!\s)\s++(?=(?:while|when|as|so|because|since|until|till|and|then|before|after|in case)\b)", re.I)
+_SEARCH_FIRST = re.compile(r"\W*(?:(?:okay|ok|so|well|and|then|now|hey|hi|puck|please|just|also|can|could|would|will|you|i|we|want|need|like|i'd|to|help|me|go|let|let's|quickly)\W+)*"
+                           r"(?:search|look|check|find|google|open|pull up|bring up|go (?:to|through|over|back)|what|which|who|when|where|how|is|are|was|were|do|does|did|any|anything|has|had|show|read)\b", re.I)
+
+
+def _in_passing(text: str) -> tuple[bool, Command | None]:
+    """"Remind me in ten minutes to check my email.", "Turn on the flashlight so I can find my primers.", "Pause the print, I have to look at my notes.":
+    what is asked there begins no search of their things, as it did until 2027-01-02. Is it so, and what is asked?"""
+    clauses = [c for c in _CLAUSE_ENDS.split(text) if c.strip()]
+    others = [c for c in clauses if not _THEY_LOOK.match(c)]
+    they_look = len(others) < len(clauses) and not _asks_for_their_own(" ".join(others))   # ("I have to check my email and set a timer.": the model's)
+    if not clauses or not they_look and _asks_for_their_own(clauses[0]) and _SEARCH_FIRST.match(clauses[0]):
+        return False, None
+    token = _NO_SEARCH.set(True)
+    try:
+        cmd = _read_as_one(text)
+    finally:
+        _NO_SEARCH.reset(token)
+    if cmd is not None and not (cmd.kind in _WANTED_FOR or cmd.kind in _CAN_FOLLOW or cmd.kind in _ASKS_BACK):
+        cmd = None
+    return they_look or cmd is not None, cmd
+
+
+def _parse_these(text: str) -> Command | None:
     if (over := _a_mode_is_over(text)) is not None:
         return over
     from . import reminders   # (it makes its commands with this module)
@@ -4651,7 +4720,40 @@ def _parse_all(text: str) -> Command | None:
         if several == Command("stop") and (cmd := parse_machine(text)) is not None:
             return cmd   # ("No, stop!", with a print on its way to the printer: the print, not a ringing timer)
         return several
-    return parse_one(text)
+    cmd = parse_one(text)
+    if cmd is not None and cmd.kind in ("timer_set", "timer_ask", "reminder_set", "reminder_ask", "todo_add"):
+        # ("Remind me in an hour to flip the plates. In the meantime, play some music.": all of that was the name of the timer)
+        for n, end in enumerate(itertools.islice(_A_SENTENCE_ENDS.finditer(text), 4)):
+            if _GOES_ON_TO_THE_END.search(text[:end.start()]) or n == 0 and (asks := parse_one(text[:end.start()])) is not None and asks.kind in ("timer_ask", "reminder_ask", "todo_ask"):
+                break
+            if left_over.asked(text[end.end():]) and (alone := parse_one(_TRAILS_OFF.sub("", text[:end.start()]))) is not None and alone.kind in ("timer_set", "reminder_set", "todo_add"):
+                return alone   # (with_what_is_left says so)
+    if cmd is not None and (cmd.kind == "todo_add" and re.fullmatch(rf"(?:{_DROP_IT})\W*", cmd.text, re.I)):
+        return None   # ("One more thing for my list, never mind.")
+    if cmd is not None and cmd.kind == "timer_set" and cmd.label and not cmd.every and not re.search(r"\b(?:remind|called|named|labell?ed|titled|name it|call it)\b", text, re.I):
+        for end in itertools.islice(left_over.BETWEEN.finditer(text), 6):   # ("Set a ten minute timer for the gel, and call Tom.")
+            if left_over.is_an_order(text[end.end():]) and (alone := parse_one(text[:end.start()])) is not None and (alone.kind, alone.seconds) == (cmd.kind, cmd.seconds) and \
+                    alone.label and len(alone.label) < len(cmd.label) and not re.search(rf"\bto {re.escape(alone.label)}", text, re.I):
+                return alone
+    if cmd is None and len(text) <= LONGEST_COMMAND:   # ("Pause the print, play some music.": the model can do neither)
+        for end in itertools.islice(left_over.BETWEEN.finditer(text), 4):
+            if end.start() and (left_over.is_an_order(text[end.end():]) or left_over.to_nobody(text[end.end():]) and not _only_asked(text)) and not left_over.takes_words(text[:end.start()]) and (alone := parse_one(text[:end.start()])) is not None and \
+                    (alone.kind in _STAYS_SO or alone.kind in ("machine_act", "machine_freeze", "machine_kill", "timer_cancel")):
+                return alone   # (with_what_is_left says so)
+    return cmd
+
+
+# ("Add to my list: call Tom. Order more tips. Email the vendor.", "Remind me tomorrow to do three things. Call Tom. ...")
+_SEVERAL_THINGS = rf"\b(?:{_NUMBER_WORDS}|\d+|several|some|a few|these|the following) (?:\w+ )?(?:things|tasks|jobs|points|items|questions)\b"
+_GOES_ON_TO_THE_END = re.compile(rf"\b(?:add|put|write|stick|pop|jot)(?: (?:this|these|that|down|something|the following))* (?:to|on|onto) (?:my|the|our)\b|\b(?:list|things|this|these|following)\s*:|"
+                                 rf"{_SEVERAL_THINGS}", re.I)
+_A_SENTENCE_ENDS = re.compile(r"(?:(?<!\.[a-z])(?<![.!?;])[.!?;]++\s+|,\s+(?=[^.!?;]+\?))(?=\S)", re.I)
+_TRAILS_OFF = re.compile(r"(?<![\s,])(?:[\s,]++(?:and|also|oh|so|but|plus|then|while (?:we|i|you)'?(?:re|m) at it|by the way|in the meantime|meanwhile|(?:one|a) (?:more|quick|other|last) (?:thing|question)))+\W*$", re.I)
+# "Remind me in ten minutes, not before, to check the plates."
+_NOT_BEFORE = re.compile(r"(?P<in>\bin (?:\w+ ){1,4}?(?:seconds?|minutes?|hours?)),? (?:not (?:before|earlier|sooner|later)(?: than that)?|sharp|exactly|on the dot),?(?= to\b)", re.I)
+# "Set a timer for, what was it, seven minutes."
+_WHAT_WAS_IT = re.compile(r"(?P<for>\b(?:for|in|at|to|of|is|was|by|about|around))\b[\s,]+(?:(?:um+|uh+|oh|er+|like|say)[\s,]+)*(?:what (?:was|is) it|what did (?:i|we|he|she|they|it) say|what'?s it called|let me (?:see|think|check)|"
+                          rf"how (?:long|much) was it|hang on|hold on)(?: again)?[\s,?]+(?=(?:(?:um+|uh+|oh)[\s,]+)*(?:\d|{_NUMBER_WORDS}\b|half\b|an?\b|quarter\b))", re.I)
 
 
 # How people dress a request, in front and behind. The patterns that read one take some of that along, each its own:
@@ -4747,6 +4849,16 @@ def _took_it_along(cmd: Command, bare: Command) -> bool:
     return was != now and not (cmd.kind.startswith("timer_") and was[0] == f"{now[0]} again")   # ("to check it again")
 
 
+def _said_of_tubes(text: str) -> bool:
+    from .machines import stop_words   # (as in _only_asked)
+    return stop_words.of_tubes(text)
+
+
+def _is_put_off(text: str, why: str) -> bool:
+    from .machines import stop_words
+    return stop_words.is_put_off(why) or stop_words.calls_them_away(text)
+
+
 def _only_asked(text: str) -> bool:
     """Is it only asked whether to ("We should stop Jacques, okay?")?"""
     from .machines import stop_words   # (it makes its commands with this module)
@@ -4762,14 +4874,23 @@ def _a_plan(text: str) -> bool:
 
 def parse_one(text: str) -> Command | None:
     """What a sentence asks for when it is read as one request: a routine's steps, say, are one each."""
+    cmd = _read_as_one(text)
+    if cmd is not None and cmd.kind == "lookup_own" and cmd.text and not _NO_SEARCH.get() and (meant := _in_passing(text))[0]:
+        return meant[1]
+    return cmd
+
+
+def _read_as_one(text: str) -> Command | None:
     text = _REMIND_ME_WHAT.sub(r"\1", sane(text))
     if len(text) > LONGEST_COMMAND:   # a speech: only something to write down is ever this long
         return parse_todo(text[:LONGEST_COMMAND]) and None or parse_note(text) or parse_memory(text)
     cmd = _parse_whole(text)
     for bare in _undressed(text, cmd is not None):
         asked = _parse_whole(bare)
-        if asked is not None and (asked.kind in ("machine_freeze", "machine_kill") or asked.text == "pause") and (_a_plan(text) or _only_asked(text)):
+        if asked is not None and (asked.kind in ("machine_freeze", "machine_kill") or asked.text == "pause") and (_a_plan(text) or _only_asked(text) or re.search(r"\bnot (?:right |just )?(?:now|yet|today)\W*$", text, re.I)):
             continue
+        if asked is not None and asked.kind == "lookup_own" and _THEY_LOOK.match(text):
+            continue   # ("I need to check my email.")
         if asked is not None and (cmd is None or _took_it_along(cmd, asked)):
             cmd = replace(asked, label="unsure") if asked.kind == "forget_last" else asked   # (no undoing it: it asks)
     if cmd == Command("about_firmware", text="updates") and _FOR_THEM.search(text):
@@ -4784,9 +4905,14 @@ def parse_one(text: str) -> Command | None:
     if (cmd is None or cmd.kind in ("todo_done", "todo_remove")) and (m := _why(text)) is not None:
         asked = parse_one(text[:m.start()])
         if asked is not None and asked.kind in _WANTED_FOR and (cmd is None or asked.kind == cmd.kind) and not (
+                asked.kind == "machine_freeze" and (not asked.label and _said_of_tubes(text) or _is_put_off(text, text[m.start():]))) and not (
                 asked.kind == "stop" and re.search(r"\b(?:done|all|everything|that'?s it|good|fine|okay|ok|thanks|you)\W*$",
                                                    text[:m.start()], re.I)):   # ("Done, the gel is loaded.")
             return asked
+    if cmd is None and (m := _MEANWHILE.search(text)) is not None and not _plain_seams(m["what"]) and (asked := parse_one(text[:m.start()])) is not None and \
+            not ((you := re.match(r"you (?:also )?", m["what"], re.I)) is not None and (left_over.is_an_order(m["what"][you.end():]) or parse_one(m["what"][you.end():]) is not None)) and \
+            (asked.kind in _STAYS_SO or asked.kind == "machine_act" and asked.text.startswith("lights")):
+        return asked
     if cmd is None:
         from . import projects, swap   # (as reminders, above: they make their commands with this module)
         return swap.loosely(text) or projects.loosely(text)
@@ -4849,6 +4975,8 @@ _ASKS_FIRST = ("timer_ask", "timer_multi", "todo_ask", "reminder_ask", "entry_as
 _RUNS_ON = ("note", "todo_add", "remember")   # ("note that X and Y": Y is the note's too, unless it's plainly an order)
 _SEARCHES = ("lookup", "lookup_own", "think", "paper")
 _ALL_OF_IT = ("routine_", "wish_", "bug_", "note_start", "note_go_on", "note_add_to", "fix_", "skill_", "training_sample")   # (to the end)
+# (with these nothing more is to be said: it is told already, they want it quiet, or the rest is what they look for)
+_SAYS_ENOUGH = ("not_done", "stop", "stand_down", "repeat", "protocol_start", *_SEARCHES)
 
 _POLITELY = (r"(?:(?:please|puck|now|also|then|just|and|so|(?:can|could|would|will) you|i (?:need|want) you to|"
              r"go ahead and)[\s,]+){0,6}")
@@ -4875,6 +5003,13 @@ _BEGINS = (r"(?:set|start|make|put|cancel|stop|delete|remove|clear|kill|turn|swi
            r"(?:an?|another|one) [\w' .-]{0,30}?(?:timer|alarm))\b")
 _SO_LONG = (rf"(?:\d+|{_NUMBER_WORDS})[ -](?:[\w'-]+ ){{0,4}}?(?:hour|minute|second)s?[ -](?:[\w'-]+ ){{0,2}}?"
             r"(?:timer|alarm)\b")   # ("The gel's loaded. Twenty minute timer.")
+# "If you could put foil on my list, that would be great." (And not "If you could stop Jacques, what would happen?")
+_IF_YOU_COULD = re.compile(rf"(?P<at>^\W*|[.!?;,]\s+|\b(?:and|also|so|then|okay|ok|puck),?\s+)(?:maybe )?if you (?:could|can|would)(?: (?:just|please|also|maybe|possibly|kindly))*,?\s+(?={_BEGINS})(?![^?]*\?)"
+                           # (not "If you can turn off the light, we can image the gel.")
+                           r"(?=[^.!?;,]*(?:[.!?;]|$|,\s*(?:(?:and|then|also|please|thanks?|(?:that|it|this)(?:'?d| would)|(?:i|we)(?:'?d|'?ll| would| will)|(?:he|she|it|there|i)'?[sm])\b|"
+                           rf"(?:set|start|turn|switch|add|put|remind|cancel|pause|stop|play|call|make|take|note|tell|open|volume|flashlight)\b)))", re.I)
+_THAT_D_BE_GREAT = re.compile(r"(?<![\s,.!;-])(?:[\s,.!;-]++(?:(?:that|it|this)(?:'?d| would) (?:really |just )?(?:be (?:\w+ )?(?:great|nice|lovely|good|awesome|perfect|helpful|amazing|wonderful|cool|super|appreciated|handy|useful)|help(?: (?:me|a lot|out))*)|"
+                              r"(?:i|we)(?:'?d| would) (?:really )?appreciate (?:it|that))){1,3}[.!\s]*$", re.I)
 _PLAIN_ORDER = (r"(?:please )?(?:(?:make a )?note that|remember that|remind me (?:to|in|on|at|tomorrow|next)|"
                 r"(?:set|start) (?:an?|another|the) (?:[\w'.-]+ ){0,5}?(?:timer|alarm)|"
                 r"(?:add|put) (?:[\w'-]+ ){1,6}?(?:to|on) my (?:to[- ]?do )?list|"
@@ -4884,17 +5019,27 @@ _NOT_BEHIND = "".join(rf"(?<!\b{word})" for word in (
     "to", "that", "the", "a", "an", "and", "or", "you", "i", "we", "they", "should", "not", "don't", "can", "could",
     "would", "will", "say", "says", "said", "please", "just", "also"))
 _SEAM = re.compile(
-    r"(?:(?P<mark>(?<!\.[a-z])[.!?;]+)\s+|\s*,\s*|\s+(?=(?:(?:oh|um+|uh+)\s+)?(?:and|then|also|plus|so)\b))"   # ("Add gloves to my list oh and what time is it?")
+    # ("Set a timer for ten minutes can you also stop Jacques")
+    r"(?:(?P<mark>(?<!\.[a-z])[.!?;]+)\s+|\s*,\s*|\s+(?=(?:can|could|would|will) you (?:also|then)\b)|(?:(?<!\byou)(?<!\byou then)(?<!\byou also)|(?=\s+(?:and|plus)\b))\s+(?=(?:(?:oh|um+|uh+)\s+)?(?:and|then|also|plus|so)\b))"   # ("Add gloves to my list oh and what time is it?")
     rf"(?P<thought>(?:(?:oh|um+|uh+|well|but)[\s,.!]+){{0,2}}(?:(?!no (?:whisper|(?:your |the )?(?:normal|regular|usual|full|real) voice))(?:{_SECOND_THOUGHT})\b[\s,.!;:-]+){{1,5}})?"
-    r"(?:(?:and|then|also|plus|but|so|oh|now)[\s,]+|(?<=\?\s)if not[\s,]+|(?:okay|ok|um+|uh+|er+|well|right|all right|alright|great|cool|"
+    r"(?:(?:and|then|also|plus|but|so|oh|now|while (?:we|you|i)'?(?:re|m) at it|by the way|in the meantime|meanwhile|(?:one|a) more thing|another thing)[\s,]+|(?<=\?\s)if not[\s,]+|(?:okay|ok|um+|uh+|er+|well|right|all right|alright|great|cool|"
     rf"perfect|thanks|thank you|hey)\b[\s,.!]+){{0,5}}(?={_POLITELY}(?:{_BEGINS}|(?P<long>{_SO_LONG})))|"
     rf"(?P<bare>{_NOT_BEHIND}\s+)(?P<no>(?:(?:{_INSTEAD}|sorry|actually)\s+){{1,2}})?(?={_PLAIN_ORDER})", re.I)
+_GOES_WRONG = re.compile(r"\b(?:crash|collid|hit|fire|smok|burn|grind|leak|hand|finger|stuck|caught|crush|control)", re.I)
+_OH_MY = re.compile(r"(?:(?:oh|my|god|gosh|no|shit|fuck|crap|damn|hell|hey|wait|help|jesus|christ|uh|um|ah|ow|man|quick)\b[\s,.!]*)*", re.I)
+# "Remind me in ten minutes to flip the gel. Crap, stop the robot!": a timer by the name of "flip the gel crap"
+_CURSES = re.compile(r"(?<=[.!?,;])\s+(?:(?:oh|ah|my|holy|god|what the)\s+)*(?:crap|shit|damn(?: it)?|dammit|fuck|hell|god|gosh|jesus|christ|ugh|argh|yikes|whoa)[\s,.!]+(?=(?:(?:please|quick|quickly|puck|can you|could you)[\s,]+)*(?:stop|halt|freeze|pause)\b)", re.I)
+# (with the groups of a _SEAM)
+_A_SENTENCE_BEGINS = re.compile(r"(?P<mark>(?<!\.[a-z])[.!?;]+)\s+(?P<thought>(?!))?(?P<bare>(?!))?(?P<no>(?!))?(?P<long>(?!))?(?=\w)", re.I)
 # Asked of Puck, though it is no command of its own: something to tell or look up, or a question.
-_TELL_IT = r"(?:tell me (?!when|if|once|as soon)|show me|look (?:\w+ )?up|search|google|explain|calculate|convert)\b"
+_TELL_IT = (r"(?:tell me (?!when|if|once|as soon)|show me|find (?:me|us|out (?:what|who|when|where|how|why|if|whether))|look (?:\w+ )?up|search|"
+            r"google(?! (?:says?|said|is|was|has|thinks)\b)|explain|calculate|convert)\b")
 _ASKED = re.compile(
-    r"^\W*" + _POLITELY + "(?:" + _TELL_IT + r"|give me|(?:turn|switch) (?:on|off|up|down)|"
+    r"^\W*" + _POLITELY + "(?:" + _TELL_IT + r"|give me(?! (?:just )?(?:an?|one|two|half an?) (?:quick |little )?(?:sec(?:ond)?|minute|moment|break)s?\b)|(?:turn|switch) (?:on|off|up|down)|"
     r"note (?!that\b)\w|log (?!that\b|in\b|out\b|on\b|off\b)\w|(?:write|jot) (?:it |that |this )?down\b|"
-    r"(?:add|put|cross|check|tick|take|remove|delete)\b.{0,60}\bmy (?:to[- ]?do )?list\b|"
+    # ("Add ethanol to my shopping list and set a timer": that one isn't Puck's, and it was passed over without a word, 2027-01-02)
+    r"(?:add|put|write|jot|stick|pop|cross|check|tick|take|remove|delete)\b.{0,60}\b(?:(?:my|our) (?:[\w-]+ ){0,2}|(?:the|a) (?:to[- ]?do|shopping|grocery|order(?:ing)?|supply|packing|reading|wish) )list\b|"
+    r"(?:add|put|enter|book|schedule|write|save)\b.{0,60}\b(?:in|on|to|into) (?:my|our|the) (?:calendar|schedule|diary|agenda)\b|"
     r"walk me through|(?:begin|restart) (?:the|my)\b|let me know (?:how|what)\b|(?:un)?mute\b|"
     r"(?:raise|lower|increase|decrease|reduce|brighten) (?:the|your) (?:volume|brightness|screen)\b|"
     r"(?:turn|switch) (?:the|it|that) (?:\w+ ){0,3}(?:on|off|up|down)|"
@@ -4903,13 +5048,13 @@ _ASKED = re.compile(
     r"what(?:'?s| is| are| was| were| does?| did| would| should| can| time| day| kind)\b|how(?:'?s| (?:much|many|long|"
     r"do|does|did|is|are|hot|"
     r"cold|big|far|fast|high|should|can|would))\b|where(?:'?s| is| are| do| did| can)\b|who(?:'?s| is| was)\b|why\b|"
-    r"which\b|"
+    r"which\b(?! (?:is|are|was|were|means?|should|will|would|reminds|makes|gives|leaves|i|we|he|she|it|they)\b(?![^?]*\?))|"   # (not "..., which is plenty")
     r"when (?:is|are|does|do|did|will|was)\b|(?:can|could|would|will) you\b|is (?:it|there|that|the|my)\b|"
     r"are (?:there|the|my|you)\b|"
     r"do (?:you|i|we)\b|does\b|did (?:i|we|you|the)\b|should (?:i|we)\b)", re.I)
 _WONDERS = re.compile(r"\W*(?:\w+\W+){0,4}(?:wondering|curious|(?:want|like|love|need) to know)\b(?! (?:when|if)\b)", re.I)
 _A_TAG = re.compile(r"\W*(?:(?:can|could|would|will) you(?: (?:please|do (?:that|it)(?: for me)?|manage that))?|"
-                    r"is (?:that|it) (?:ok(?:ay)?|all right|fine|possible|good|right)|(?:do|did) you (?:get|hear|"
+                    r"is (?:that|it) (?:ok(?:ay)?|all right|fine|possible|good|right|it|all|so)|(?:do|did) you (?:get|hear|"
                     r"have) (?:that|it|me))\W*", re.I)
 # A remark an order may follow: "Great, ...", "Before I forget, ...", "The gel is running, ...", "I just loaded it, ..."
 _BY_THE_WAY = (rf"okay|ok|oh|and|so|yes|yeah|no|well|right|all right|alright|hm+|um+|uh+|{_AH}|"
@@ -4940,6 +5085,13 @@ _NO_REMARK = (rf"(?:{_NOT_YET}|should|would|could|might|must|maybe|supposed|need
               r"asking|(?<!thank )(?<!hear )(?<!see )you)")
 _REMARK = re.compile(rf"\W*(?:(?:{_IN_SHORT})[\s,.!]*){{1,5}}|"
                      rf"(?!.*\b{_NO_REMARK}\b)\W*(?:(?:{_LEADS_IN})[\s,.!]+){{0,5}}(?:{_SO_IT_IS})", re.I)
+# "I have to go, set a timer for five minutes.", "While I call Tom, turn off the lights.": what they do themselves. Only with one order behind it, and no "and"
+# ("I have to mix it, set a timer, and spin it" is all theirs). ("Well if it crashes, stop Jacques": "well" is no "we'll")
+_THEY_DO = re.compile(rf"\W*(?:(?:{_BY_THE_WAY})[\s,.!]+){{0,5}}(?P<who>(?:i'?ll|we'll)|(?:i|we)(?: will| have to| need to|(?:'?ve)? got to| gotta| must| should| (?:had )?better|'?d better|"
+                      r"(?:'?m| am|'?re| are) (?:going|about) to|'?m gonna| want to)|let me|(?:while|as) (?:i|we))(?: (?:just|quickly|also|first|really|now|still))* "
+                      rf"(?!(?:{_NOT_YET}|in|on|at|to|for|from|with|by|of|not|never|the|an?|step|next|tomorrow|tonight|today|later|know|hear|ask|tell|say|admit|confess|warn|see (?:if|whether|what|how|when|where)|find (?:out|me|us|an?|some|any)|look up|you|am|are|was|were|do|did|can|could)\b)(?P<what>[a-z]+"
+                      rf"(?:(?!\b(?:{_NOT_YET}|you|says?|said)\b)[^.!?;])*)", re.I)
+_AND_ON_IT_GOES = re.compile(rf"\b(?:and|then)\s+(?:then\s+)?(?!(?:a|one) (?:half|quarter)\b|(?:\d+|{_NUMBER_WORDS})\b)[a-z]+ [a-z]", re.I)
 _ABOUT_US = re.compile(rf"\W*(?:(?:{_BY_THE_WAY})[\s,.!]+){{0,5}}(?:i|we|it|that|this|the|my|our|all|done|finished|"
                         r"ready|hold|hang|wait)\b", re.I)
 _AND_CALLS_PUCK = re.compile(rf"(?P<mark>[.!?;]?)[\s,]*\b(?:(?:hey|okay|ok|so|and)[\s,]+)*{_WAKE_CLEAR}\W*$", re.I)
@@ -4971,6 +5123,11 @@ _NO_REASON = re.compile(
     r",\s*and (?:(?:the|my|some|more) )?[\w-]+\W*$|"
     r"(?:^|[.,;!]\s*)(?:no(?! need\b)|nope|wait|sorry|actually|never ?mind)\b", re.I)
 _CAN_YOU = re.compile(r"\W*(?:\w+\W+){0,2}(?:can|could|would|will) you\b", re.I)
+# "Blackout mode while I image the gel.", "Turn off the flashlight so I don't wake anybody.": that is for now, and stays so. (A pause is in machines.parse. And nothing that
+# moves: "Home Jacques while I change the tips." has a hand in there.)
+_MEANWHILE = re.compile(r"[\s,]+(?:while (?=(?:i|we|you|nobody|somebody|someone|everybody|everyone|the|my|our|(?-i:[A-Z][a-z]+))\b)|"
+                        r"so (?:that )?(?=(?:(?:i|we|you) (?:can|could|don'?t|do not|won'?t|may|see|hear)|nobody|no ?one|everybody|everyone|somebody|someone)\b))(?P<what>[^.!?;]+)[.!\s]*$", re.I)
+_STAYS_SO = frozenset({"flashlight", "screen_mode", "screen_brightness", "volume", "whisper_on", "whisper_off", "timer_extend"})
 _WANTED_FOR = _ONLY_TOLD - _OF_ITSELF | {
     "timer_cancel", "timer_extend", "timer_clock", "todo_add", "todo_ask", "todo_done", "todo_remove", "flashlight",
     "screen_mode", "screen_brightness", "volume", "machine_act", "machine_print", "machine_run", "machine_freeze", "machine_kill",
@@ -5115,6 +5272,11 @@ def _a_question_for_puck(words: str) -> bool:
         re.search(r"\byou", _CAN_YOU_TELL.sub("", words), re.I) is None
 
 
+# ("Give me a minute and stop both printers.")
+_GIVE_ME_A_MOMENT = re.compile(r"\W*(?:(?:no|oh|ok|okay|so|um+|uh+|and|but|puck|please|just|hey|can you|could you)\W+)*give (?:me|us) (?:just )?(?:an?|one|two|five|ten|half an?|a few|a couple(?: of)?|another) (?:quick |little )?(?:sec(?:ond)?|min(?:ute)?|moment)s?"
+                               r"(?:\W+(?:here|please|okay|ok|more))*\W*", re.I)
+
+
 def _leads_up(before: str, mark: bool) -> bool:
     """Is this said by the way, and what stands behind it an order for Puck, and for now? ("The gel is running. Set a
     timer"; not "Hey Dave, the gel is done, cancel the timer" -- but "Dave, it's done. Puck, cancel the timer")"""
@@ -5122,6 +5284,8 @@ def _leads_up(before: str, mark: bool) -> bool:
         before, mark = before[:called.start()], mark or bool(called["mark"])
     if _EXPLAINS.search(before) or called is None and _TO_SOMEBODY.match(before):
         return False
+    if _GIVE_ME_A_MOMENT.fullmatch(before):
+        return True
     return not _WAITS.match(re.split(r"[.!?;]\s+", before)[-1]) if mark else _REMARK.fullmatch(before) is not None
 
 
@@ -5154,12 +5318,18 @@ def _told(before: str, seam: re.Match, piece: str, note: bool) -> bool:
     return (_SOMEBODY_DID if re.match(r"(?:set|put)\b", piece, re.I) else _SOMEBODY_SHOULD).search(before) is not None
 
 
+def _stands_still(cmd: Command) -> bool:
+    return cmd.kind in ("machine_freeze", "machine_kill") or (cmd.kind, cmd.text) == ("machine_act", "pause")
+
+
 def _takes_back(seam: re.Match, cmd: Command, order: Command | None, piece: str) -> bool:
     """Is what stands behind a "no" or a "sorry" there instead of the order before it?"""
     if not (thought := seam["thought"] or seam["no"]) or re.search(r"\b(?:also|too|as well)\b", seam[0] + piece, re.I):
         return False
     if re.search(_DROP_IT, thought, re.I):
         return True
+    if order is not None and _stands_still(order) and not (_stands_still(cmd) or cmd.kind in ("stop", "timer_cancel", "note_start", *(k for k in _ASKS_BACK if k != "timer_multi")) or cmd.kind.startswith("machine_")):
+        return False   # ("Set a timer for ten minutes. Oh no, stop Jacques!": that "no" is no second thought, and the timer was gone without a word)
     no = re.search(rf"\b(?:{_INSTEAD})\b", thought, re.I)
     if order is None:   # ("Turn on the flashlight, wait, turn it off.")
         return cmd.kind not in _RUNS_ON and (no or re.match(_POLITELY + r"\w+ (?:it|that)\b", piece, re.I)) is not None
@@ -5204,6 +5374,8 @@ def _same_of_it(short: str, long: str) -> bool:
 def _said_again(cmd: Command, order: Command | None, piece: str, before: str) -> bool:
     """The same order once more? "Add tips to my list. Can you add tips to my list?" put them on it twice, and "It's too
     loud, turn the volume down." went down two steps. (Not "Set another one for five minutes.")"""
+    if order is not None and order.kind == cmd.kind == "machine_freeze" and order.label.lower() == cmd.label.lower() and cmd.text not in ("bare", "it"):
+        return True   # ("Jacques is crashing, stop Jacques!")
     if _ONE_MORE.search(piece):
         return False
     if order is None:
@@ -5238,7 +5410,7 @@ def _asked_twice(cmd: Command, order: Command | None, piece: str, so_far: str) -
 _ON_THE_LIST = re.compile(_TODO_LEAD + r"(?:add|put|write|stick|pop|jot)\s+(?!(?:it|that|this|them|those|these)\b)(?P<item>(?:(?!\b(?:to|on|onto|in)\b).)+?)\s+(?:to|on(?:to)?|in)\s+the\s+list"
                           r"(?:\s+(?:too|also|as well))?[\s.,!]*$", re.I)
 _NAMES_MY_LIST = re.compile(rf"\b(?:to|on(?:to)?|in)\s+{_MY_LIST}", re.I)
-_ADD_MORE = re.compile(r"\W*(?:also )?(?:add (?!(?:it|that|this|them)\b)|put (?=.* on (?:it|there|my)\b))"
+_ADD_MORE = re.compile(r"\W*(?:(?:can|could|would|will) you )?(?:(?:also|then|please) )*(?:add (?!(?:it|that|this|them)\b)|put (?=.* on (?:it|there|my)\b))"
                        r"(?P<item>[^\W\d][^\d.,;:!?]{1,40}?)(?: (?:to|on) (?:it|there|my (?:to[- ]?do )?list))?"
                        r"(?: (?:also|too|as well|please))*\W*", re.I)
 
@@ -5271,12 +5443,17 @@ def _of_a_machine(seam: re.Match, before: str, behind: str, read) -> bool:
 def _seams(text: str, read) -> list[re.Match]:
     """Where one thing they ask for may end and the next begin."""
     found = list(itertools.islice(_SEAM.finditer(text), 12))
+    if _GOES_WRONG.search(text):   # ("Set a timer for ten minutes. Jacques is crashing!": a stop by itself, and the timer was gone without a word)
+        found += [m for m in itertools.islice(_A_SENTENCE_BEGINS.finditer(text), 6) if not any(f.start() <= m.start() < f.end() for f in found) and
+                  (first := read(text[max([0, *(f.end() for f in found if f.end() <= m.start())]):m.start()])) is not None and not _stands_still(first) and first.kind != "stop" and
+                  (told := read(re.split(r"(?<=[.!?;])\s|,\s", text[_OH_MY.match(text, m.end()).end():], maxsplit=1)[0])) is not None and told.kind == "machine_freeze"]
+        found.sort(key=lambda m: m.start())
     seams = [m for at, m, end in zip([0, *(m.end() for m in found)], found, [*(m.start() for m in found[1:]), len(text)])
              if _of_a_machine(m, text[at:m.start()], text[m.end():end], read)][:6]
     kept: list[re.Match] = []
     for seam, end in zip(seams, [*(m.start() for m in seams[1:]), len(text)]):
         before, behind = text[kept[-1].end() if kept else 0:seam.start()], text[seam.end():end]
-        if seam["long"] is not None and read(before) is not None:
+        if seam["long"] is not None and (order := read(before)) is not None and order.kind.startswith("timer_"):
             continue   # ("Cancel the five minute timer, ten minute timer.")
         if seam["bare"] is not None:   # ("Set a timer for five minutes note that ...", and nothing in a note)
             order = read(before)
@@ -5285,6 +5462,13 @@ def _seams(text: str, read) -> list[re.Match]:
                 continue
         kept.append(seam)
     return kept
+
+
+_OPENS_THEM = re.compile(r"\W*(?:\w+\W+){0,3}?(?:open|pull up|bring up|go to|get) (?:up )?(?:my|the) [\w ]{3,20}? and (?:then )?(?:find|look|search|check|see|tell|show)\b", re.I)
+# ("Take a note, oh no, stop Jacques!", "Make a note, can you stop Jacques?")
+_CRIES_OR_ASKS = re.compile(r"\b(?:oh|no|wait|hey|but|please|quick|quickly|help|actually|sorry|shit|fuck|damn|god|(?:can|could|would|will) you)\b", re.I)
+_HAS_NO_WORDS_YET = {"note_start": "note", "todo_ask": "todo_add", "reminder_ask": "reminder_set"}
+_A_CRY = re.compile(r"\W*(?:(?:oh|ah|aah|ow|hey|puck|please|somebody|someone|god|my|no)\W+)*help(?: me| us)?(?:\W+(?:help(?: me| us)?|please|puck|quick|now))*\W*", re.I)
 
 
 def in_one_breath(text: str, first=None, means=None) -> Command | None:
@@ -5309,14 +5493,22 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
         begins = [(meant, n) for n, m in enumerate(seams) if (meant := first(text[:m.start()])) is not None]
         begun, n = begins[-1] if begins else (None, len(seams))
         seams = seams[n:]
+    if seams and begun is None and not re.search(r"[.!?;]", seams[0]["mark"] or "") and not re.search(r"\b(?:and|then|also|plus)\b", seams[0][0], re.I) and \
+            (empty := read(text[:seams[0].start()])) is not None and (kept := _HAS_NO_WORDS_YET.get(empty.kind)) is not None and \
+            (all_of_it := read(text)) is not None and all_of_it.kind == kept and not text.rstrip().endswith("!") and \
+            not _CRIES_OR_ASKS.search(seams[0][0]) and not _CRIES_OR_ASKS.match(text[seams[0].end():]):
+        seams = seams[1:]   # (that is what it says)
     if not seams:
         return None
     anybodys = _of_the_moment(begun) and not _NAMES_IT.search(text[:seams[0].start()])
     starts, ends = [0, *(m.end() for m in seams)], [*(m.start() for m in seams), len(text)]
     pieces = [text[a:b] for a, b in zip(starts, ends)]
     whole = read(text)
-    if whole is not None and whole.kind.startswith(_ALL_OF_IT):
-        return None
+    if whole is not None and (whole.kind.startswith(_ALL_OF_IT) or whole.kind == "lookup_own" and _OPENS_THEM.match(text) and not any(an_order(read(p), p) for p in pieces[2:])):
+        return None   # ("Open my notes and find the lysis recipe.")
+    if whole is not None and whole.kind in ("reminder_set", "timer_set", "todo_add") and re.search(rf"{_SEVERAL_THINGS}\W*$", pieces[0], re.I) and \
+            (told := read(pieces[0])) is not None and told.kind == whole.kind and not any(an_order(read(p), p) for p in pieces[1:]):
+        return None   # ("Remind me at noon to ask Tom three things. When is he leaving? Who has the key?")
     # ("Can you repeat that, and make a note of it?": what is asked at its end is the "can you")
     can_you = re.match(r"\W*(?:\w+\W+){0,2}(?:can|could|would|will) you\b", pieces[0], re.I) is not None
     orders = [begun or read(pieces[0]), *(
@@ -5324,9 +5516,13 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
         for p in pieces[1:])]
     if any(o is not None for o in orders):
         orders = [Command("todo_add", text=m["item"].strip()) if o is None and (m := _ON_THE_LIST.match(p)) is not None else o for o, p in zip(orders, pieces)]
+    # ("Turn on the flashlight, what was that?": Puck has said nothing that it could say again)
+    orders[1:] = [None if o is not None and o.kind == "repeat" and orders[0] is not None and orders[0].kind in _CAN_FOLLOW and left_over.to_nobody(p) else o for o, p in zip(orders[1:], pieces[1:])]
     if _only_asked(text):   # ("We should stop Jacques. Do you agree?")
         orders = [None if o is not None and (o.kind in ("machine_freeze", "machine_kill") or (o.kind, o.text) == ("machine_act", "pause")) and
                   _only_asked(p + "?") else o for o, p in zip(orders, pieces)]
+    if orders[0] is not None and orders[0].kind == "abilities" and _A_CRY.fullmatch(pieces[0]):
+        orders[0] = None   # ("Help! Stop Jacques!": he stood still, and then it began to say what it can do)
     undo = orders[0] is None and _UNDO.match(_strip_lead(_clean(pieces[0])))   # (parse_followup, stop_and_more)
     done, left_out, twice, no_timer, skipped, loose, at, cmd = [], False, False, False, False, False, 0, orders[0]
     for n, (seam, piece, order) in enumerate(zip(seams, pieces[1:], orders[1:]), 1):
@@ -5337,6 +5533,8 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
             # ("What's the weather in Boston tomorrow? Is it going to rain?": there, and then)
             order = replace(order, place=order.place or cmd.place, text=order.text or cmd.text)
         before, clear = text[at:ends[n - 1]], an_order(order, piece)
+        if n == 1 and cmd is None and not done and left_over.takes_words(before) and _CRIES_OR_ASKS.search(seam[0]) is None and not re.search(r"[.!?;]", seam["mark"] or "") and not re.search(r"\b(?:and|then|also|plus)\b", seam[0], re.I):
+            return None   # ("Text Tom, set a timer for five minutes.": that is the message)
         now = order is not None and (order.kind in _CAN_FOLLOW or order.kind in _ASKS_BACK)
         told = _told(before, seam, piece, cmd is not None and cmd.kind in _RUNS_ON)
         both = read(text[at:ends[n]]) if cmd is not None and cmd is not begun else None
@@ -5416,17 +5614,22 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
         if cmd is None or cmd.kind in _SEARCHES:   # a question for the model, or a remark, and then an order
             # (not "My list says check the gel and stop the print.")
             its = _part_of_a_plan(before, seam, piece) or _READ_OUT.search(before) is not None and not _asks_puck(before) and not _for_now(piece)
-            asked = cmd is not None and not its or _asks_puck(before) and not re.search(
+            asked = cmd is not None and not its or (_asks_puck(before) or order is not None and left_over.asked(before)) and not re.search(
                 rf"\b(?:{_INSTEAD}|{_DROP_IT})\b", seam["thought"] or "", re.I) and (   # ("Is it done? No. Set ...")
                 seam["mark"] or not (piece.rstrip().endswith("?") or told)) and not (
                 order == Command("timer_query") and re.search(rf"\b{_TIMER_NOUN}\b", before, re.I))
             # ("Did you set the timer? How long is left?": the answer names those that run)
-            apart = order is not None and not told and _leads_up(before, bool(seam["mark"])) and (
+            # ("I have to go, set a timer for five minutes, turn off the flashlight.": both, or the model has all of it)
+            theirs = all(an_order(o, p) for o, p in zip(orders[n:], pieces[n:])) and not any(orders[1:n]) and not re.search(r"\b(?:and|then)\b", seam[0], re.I) and \
+                (do := _THEY_DO.fullmatch(before)) is not None and not any(o.kind.startswith("timer_") and _AND_ON_IT_GOES.search(p) for o, p in zip(orders[n:], pieces[n:])) and (
+                    (its := read(do["what"])) is None or its.kind == "lookup_own")
+            # ("We have to cancel the gel timer, pause the Prusa.": that is Puck's too)
+            apart = order is not None and not told and (theirs or _leads_up(before, bool(seam["mark"]))) and (
                 order.kind not in _ONLY_TOLD or order.kind in ("timer_query", "todo_read") or
                 clear and order.kind not in _OF_ITSELF and not re.search(r"\b(?:there|then)\b", piece, re.I))
             clear = clear and order.kind not in _OF_ITSELF
             if now and (asked and clear or apart) and (seam["mark"] or order.kind not in _ASKS_BACK):
-                left_out, at, cmd = left_out or bool(asked), starts[n], order
+                left_out, at, cmd = left_out or bool(asked) and not (left_over.is_a_sigh(before) or order is not None and _stands_still(order) and left_over.in_a_fright(before)) and re.search(rf"\b(?:{_DROP_IT})\b[^?]*$", before, re.I) is None, starts[n], order
                 continue
             if apart and not (asked or done) and n == len(seams) and order.kind in ("protocol_start", "stop"):
                 return order   # ("The gel is running. Open the miniprep protocol.", "That's enough, stop.")
@@ -5442,6 +5645,9 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                 # ("I need you to cancel the gel timer and stop Jacques." is no timer for stopping him: a review, 2027-01-01)
                 re.search(r"\bto (?!\d)\w", before[_ASKED_OF_PUCK.match(before).end():]) and not _its_time_is_said(cmd, before) and not (
                     seam["mark"] or piece.rstrip().endswith("?") and _QUESTION_START.match(_clean(piece)))):
+            if order == Command("repeat") and _stands_still(cmd) and left_over.in_a_fright(piece):
+                skipped = True   # ("Jacques, stop, what was that?" asks for nothing to be said again)
+                continue
             if order is not None and order.kind != "stop" and \
                     (seam["thought"] or seam["bare"] is not None or
                      len(parts(both)) < len(parts(cmd)) + len(parts(order))) and \
@@ -5460,13 +5666,15 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                 # ("Next, put the tubes on ice." moved the protocol, and "Never mind, take the other one." cancelled the
                 # timer. "Next. How much P1 do I add?" is for Puck)
                 return None
-            if order is None and (_asks_puck(piece) or re.fullmatch(r"\W*next\W*", piece, re.I)) and \
+            if order is None and (_asks_puck(piece) or left_over.asked(piece) or re.fullmatch(r"\W*next\W*", piece, re.I)) and \
                     (cmd is begun or cmd.kind in (*_CAN_FOLLOW, *_ASKS_BACK)) and \
                     not (whole is None and cmd.kind in (*_ONLY_TOLD, *_ASKS_BACK)):   # (all of it is for the model)
                 if whole is not None and (whole.kind, whole.text) == (cmd.kind, cmd.text) and cmd.kind.startswith(("build_", "project_")) and \
                         re.search(r"\b(?:it|that|they|those|them)\b", piece, re.I):
                     continue   # ("What's the state of the scale driver, is it ready to use or still half done?": of the same)
-                left_out = skipped = True
+                if cmd.kind == "timer_query" and left_over.OF_THE_SAME.match(piece) or cmd.kind == "timer_clock" and re.match(r"\W*tell me when it'?s\b", piece, re.I):
+                    continue   # ("How long is left? Is it nearly done?", "Set a timer until noon and tell me when it's noon.")
+                left_out, skipped = left_out or not (left_over.is_a_sigh(piece) or left_over.to_nobody(piece) or _stands_still(cmd) and left_over.in_a_fright(piece)), True   # ("Stop everything, what was I thinking!")
                 continue
             if cmd is begun:
                 continue
@@ -5476,6 +5684,7 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                     not told if cmd.kind in _RUNS_ON else order.kind in ("note", "remember", "unremember") or
                     # ("Remind me at 5 to water the plants and add gloves to my list": nobody is to be reminded of that)
                     order.kind == "todo_add" and _NAMES_MY_LIST.search(piece) is not None or
+                    (order.kind, order.text) == ("machine_act", "pause") and "," in seam[0] or
                     order.kind.startswith("timer_") and order.kind != "timer_cancel"):
                 done.append(cmd)
                 at, cmd = starts[n], order

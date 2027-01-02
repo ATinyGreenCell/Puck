@@ -109,9 +109,8 @@ class AStop(Taken):
     def test_what_is_wrong_outweighs_a_plan_and_a_question(self):
         self.check({
             "stop jacques": """You have to stop Jacques before you open it, it smells!|Something's burning! You have to stop Jacques before you open it.|
-                It smells. You have to stop Jacques before you open it.|We have to stop Jacques before opening it, something's burning!""",
-            BOTH: "The first layer came loose. I need to stop the print before I leave.|I need to stop the print before I leave, it's stringing!",
-            "stop jacques, not_done": "Smoke! We should stop Jacques! Can you hear me?", BOTH + ", not_done": "We should stop the print, it's on fire! Can you hear me?",
+                It smells. You have to stop Jacques before you open it.|We have to stop Jacques before opening it, something's burning!|Smoke! We should stop Jacques! Can you hear me?""",
+            BOTH: "The first layer came loose. I need to stop the print before I leave.|I need to stop the print before I leave, it's stringing!|We should stop the print, it's on fire! Can you hear me?",
             "-": "He's fine. I need to stop Jacques before I leave today.|Nothing is stuck. We should stop the print. What do you think?"})
 
     def test_which_one_they_don_t_mean(self):
@@ -126,11 +125,64 @@ class AStop(Taken):
                 Stop the robot, hold on a second.|Stop the robot, I need a minute.|Jacques, stop for a moment.|Stop Jacques first.|Stop Jacques too.""",
             BOTH: "Stop the print for a minute.|Stop the print instantly.|Stop printing for now.",
             "stop": "Stop everything for a second.",
-            "-": """Stop Jacques in five minutes.|Stop Jacques for five minutes.|Resume Jacques in an hour.|Stop the print for a second time.|Cancel Jacques tomorrow.|
+            "-": """Stop Jacques in five minutes.|Resume Jacques in an hour.|Stop the print for a second time.|Cancel Jacques tomorrow.|
                 Stop Jacques at noon.|Stop Jacques at the next tip."""})
         for text in lines("Stop Jacques for now.|Stop Jacques for a second.|Stop the print for a minute."):
             self.assertIsNotNone(stop_words.heard(text), text)
         self.assertIsNone(stop_words.heard("Freeze for a minute."), "a tube")
+
+    def test_a_comma_behind_it_is_as_good_as_a_full_stop(self):
+        """"Stop Jacques. Play some music." stopped him, and with a comma in between, which a recognizer puts as it likes, he went on."""
+        for tail in lines("""play some music.|call Tom.|call an ambulance!|get the door.|come here.|go home.|the gel is done.|Tom is here.|lunch is here.|somebody's at the door.|good job.|great.|too fast!|too much!|blood!|
+                change of plan.|next question.|what a mess.|what the hell?|what do I do now?|what did he do?|what was that?|is that blood?|is it still moving?|is this the right plate?|are these plates still good?|did you see that?|who did that?|
+                how do I open the door?|can I open the door?|should I open the door?|can we talk?|can you hear me?|can you call Tom?|would you?|when is lunch?|why is he moving?|any news?|set a timer for five minutes.|turn on the flashlight.|
+                save the file.|read that back.|translate good morning.|put the tubes on ice.|spin it down.|check the deck.|order more tips.|email the vendor.|he goes too fast.|the display says there's a crash!|Tom said he's out of tips.|
+                nobody put the lid on.|every tube is dry!|each well is empty!|soon he'll be in the rack!|once and for all!|on the double!|in the name of god!|for the love of god!|as soon as you can.|by the way the gel is done.|
+                in case you didn't hear me!|after that call Tom.|tomorrow we'll go on.|tonight's run is wrong.|note that he missed a tip.|sorry I bumped the table.|looks like he's stuck.|sounds wrong.|cancel my meeting."""):
+            for front, label in (("Stop Jacques", "jacques"), ("Oh no, stop Jacques", "jacques"), ("Can you stop the Prusa", "prusa"), ("Halt both printers", "branzino,prusa")):
+                cmd = stop_words.heard(f"{front}, {tail}")
+                self.assertEqual((cmd and cmd.kind, cmd and cmd.label), ("machine_freeze", label), f"{front}, {tail}")
+
+    def test_but_not_where_it_is_taken_back_put_off_or_asked_about(self):
+        for tail in lines("""not now.|not yet.|never mind.|when he's done.|once the tip is off.|after this run.|after that plate.|if he beeps.|unless he's done.|as soon as he's done.|in ten minutes.|at five.|at the end of the run.|on Friday.|
+                tomorrow.|later.|later, please.|next week.|every time he beeps.|every Friday.|is what he said.|is step four.|was on the list.|would be a mistake.|says the manual.|Tom said.|what does that do?|what does that mean?|what would happen?|
+                how does that work?|how do I say that?|is that how I say it?|is that right?|would that work?|should I?|should we?|what?|sounds like a good name for a song."""):
+            self.assertIsNone(stop_words.heard(f"Stop Jacques, {tail}"), tail)
+        for said in lines("""The instructions are: stop Jacques, open the door, remove the plate.|Step four: stop the robot, open the door.|Don't stop Jacques, play some music.|He said stop Jacques, call Tom.|Did you stop Jacques, or is he done?|
+                Stop the gel timer, call Tom.|Stop the vortex, take the tube out."""):
+            self.assertIsNone(stop_words.heard(said), said)
+
+    def test_behind_what_nobody_does_himself_at_a_bench(self):
+        """"Clean the deck and stop the robot." is one job of theirs. "Play some music and stop Jacques." is two things asked of Puck."""
+        for front in lines("""Play some music|Put on some music|Call Tom|Call an ambulance|Text my brother|Email the vendor|Order more filter tips|Translate good morning into German|Check the weather|Add milk to the grocery list"""):
+            # ("Text my brother, stop Jacques.": that is what he is to be told)
+            for seam in (" and ", ", and ", " and then ", ". ", *(() if front.startswith(("Text", "Email")) else (", ",))):
+                self.assertEqual((cmd := stop_words.heard(f"{front}{seam}stop Jacques.")) and (cmd.kind, cmd.label), ("machine_freeze", "jacques"), f"{front}{seam}stop Jacques.")
+        for said in lines("""Clean the deck and stop the robot.|Tell Tom to come over and stop Jacques.|Ask Tom to open the door and stop Jacques.|Call Tom so he can stop Jacques.|Call Tom if you can't stop Jacques.|
+                Text my brother that he should come and stop Jacques.|Email Tom how to open the door and stop Jacques.|Remind Tom to check the gel and stop Jacques.|Order the one that can stop Jacques."""):
+            self.assertIsNone(stop_words.heard(said), said)
+
+    def test_from_now_on_for_so_long(self):
+        """"Pause the print while I change the filament." went to the model, which asked first at best. That they have to say resume then is in the answer."""
+        self.check({
+            "stop jacques": """Stop Jacques until I'm back.|Stop Jacques till I say go.|Stop Jacques until five.|Stop Jacques until Tom is here.|Stop Jacques while I change the tips.|Stop Jacques, while I change the tips.|Could you stop Jacques while I change the tips?|
+                I need you to stop Jacques while I change the tips.|Stop the robot while I open the door.|Stop Jacques so I can open the door.|Stop Jacques so nobody gets hurt.|Stop Jacques for five minutes.|Stop Jacques for another ten minutes.|Stop Jacques for half an hour.|
+                Stop Jacques for an hour or two.|Stop Jacques for a few minutes.|Pause Jacques until I'm back.|
+                Freeze Jacques until Tom is back.|Freeze Jacques until Hannah is back.|Freeze Jacques until tomorrow.|Freeze the robot for ten minutes.""",
+            "stop prusa": "Can you stop the Prusa until I'm back, please?|Stop the Prusa for two to three hours.",
+            BOTH: "Stop the print until I'm back.|Stop printing until I'm back.",
+            "stop": "Stop everything until I'm back.|Stop everything while I change the tips.|Freeze everything until I say so.|Hold everything while I open the door.|Pause everything until tomorrow.|Freeze everything until Hannah is back.|Freeze everything while Marcus opens the lid.",
+            "machine_act prusa pause": "Pause the Prusa until I'm back.|Pause the Prusa for a minute while I change the filament.|Pause the Prusa for twenty minutes.",
+            "machine_act pause": "Pause the print while I change the filament.|Pause the print, while I change the filament.|Pause the print so I can change the filament.",
+            "stop jacques, timer_set 300": "Stop Jacques until I'm back and set a timer for five minutes.|Stop Jacques while I change the tips. Set a timer for five minutes.",
+            "stop jacques, not_done": "Stop Jacques until I'm back. Call Tom.",
+            # (nobody stops him for that long: a "don't" got lost there. And what is asked, told, or about tubes is none)
+            "-": """Stop Jacques until he's done.|Stop Jacques while he's holding a tip.|Don't stop Jacques until I'm back.|Never stop Jacques while I'm away.|You can't stop Jacques while I'm away.|Can I stop Jacques while I'm away?|
+                Is it safe to stop Jacques while I'm away?|What happens if I stop Jacques while I'm away?|I'll stop Jacques until Tom is here.|We had to stop Jacques until Tom was here.|Tom will stop the Prusa while I'm away.|
+                Stop the timer until I'm back.|Stop the music while I'm on the phone.|Stop talking while I think.|Freeze until use.|Freeze for ten minutes.|Freeze everything until tomorrow.|Freeze everything until Monday.|Freeze everything until April first.|Freeze everything for ten minutes.|Freeze the cells until I'm back.|
+                Stop the reaction while I get the ice.|Stop Jacques for a third time."""})
+        for said in lines("Stop Jacques until I'm back.|Stop everything while I change the tips.|Stop Jacques until I'm back. Set a timer for five minutes.|Set a timer for five minutes. Stop Jacques while I change the tips."):
+            self.assertIsNotNone(stop_words.heard(said), said)
 
     def test_one_and_not_the_other(self):
         self.check({
@@ -373,16 +425,28 @@ class InOneBreath(Taken):
             "timer_set 300 gel, stop jacques": "I need you to set a gel timer for five minutes and stop Jacques.",
             "timer_set 600 check the gel and stop Jacques": "I need you to remind me in ten minutes to check the gel and stop Jacques."})
 
+    def test_what_they_do_meanwhile(self):
+        """"Blackout mode while I image the gel." went to the model. (Nothing that moves, though: they have a hand in there.)"""
+        self.check({
+            "screen_mode Blackout": "Blackout mode while I image the gel.",
+            "screen_mode blackout": "Go dark while I image the gel.|Go dark so nobody sees the watch.",
+            "flashlight white": "Turn on the flashlight while I look for the tube.|Turn on the flashlight while Tom looks for the tube.",
+            "flashlight off": "Turn off the flashlight so I don't wake anybody.|Turn off the flashlight so that nobody wakes up.",
+            "whisper_on": "Whisper so we don't wake anybody.",
+            "machine_act jacques lights_on": "Turn on Jacques' lights while I change the tips.",
+            "flashlight white, timer_set 300": "Turn on the flashlight while I look for the tube and set a timer for five minutes.",
+            "-": """Home Jacques while I change the tips.|Turn on the centrifuge while I look for the tube.|Should I turn on the flashlight while I look for the tube?|He turned on the flashlight while I looked for the tube."""})
+
     def test_a_stop_that_isn_t_done_is_said(self):
         """What could not be read was taken for a remark in front of the rest, and nobody heard that their stop was lost."""
         self.check({
-            "machine_act prusa pause, not_done": "Stop Jacques for a second but he dropped the tip, so pause the Prusa right away.",
+            "stop jacques, machine_act prusa pause": """Stop Jacques for a second but he dropped the tip, so pause the Prusa right away.|
+                Stop Jacques and the plate isn't there yet? Pause the Prusa.""",
             "machine_act simpliamp cancel, not_done": """Stop the vortex, no, stop Jacques. Halt the PCR.|
                 Freeze Jacques but move the arm of the microscope and then halt the PCR.""",
             "not_done, print on prusa": "Only the blue one, halt Jacques right away! Print it again?",
-            f"not_done, {BOTH.replace('stop', 'end')}": "Please freeze Jacques and then end the run? Cancel the print.",
-            "stop jacques, not_done": """Stop Jacques for a second. End the run.|Stop the robot right away. End the run.|
-                Stop Jacques and the plate isn't there yet? Pause the Prusa.""",
+            f"stop jacques, not_done, {BOTH.replace('stop', 'end')}": "Please freeze Jacques and then end the run? Cancel the print.",   # (he went on until 2027-01-02)
+            "stop jacques, not_done": "Stop Jacques for a second. End the run.|Stop the robot right away. End the run.",
             # (and not where it is done, kept, taken back, or about tubes)
             "machine_act prusa pause": "Pause the print, the Prusa is making noise.|Don't stop Jacques, pause the Prusa.",
             "end prusa": "Kill Jacques, no, the Prusa.",
@@ -414,7 +478,7 @@ class InOneBreath(Taken):
         self.check({"stop jacques": "Emergency! Stop Jacques!|emergency, can you please stop jacques", "stop prusa": "emergency, stop the MK4 stop the MK4, it's spaghetti!|there's smoke, just stop the pressa",
                     "stop branzino": "The vat is leaking, stop Branzino!|The vat is leaking! I need you to stop Bronzino!|Bronzino stop. The vat is leaking.|the vat is leaking, just stop branzino",
                     "stop branzino,jacques": "There's smoke! Stop Branzino and the robot!|there's smoke, make jacques and branzino stop!", "stop jacques,prusa": "There's smoke. Stop Jacques and the Prusa.",
-                    "stop jacques, stop branzino": "Stop Jacques! It's leaking so stop Branzino too!",   # (and what is an order stays one)
+                    "stop branzino,jacques": "Stop Jacques! It's leaking so stop Branzino too!",   # (and what is an order stays one)
                     "-": "The Prusa caught fire last year.|The Prusa caught fire once.|Jacques just crashed yesterday.|The Prusa is crashing when it's cold."})   # (nor is one offered)
         for text in ("Stop Jacques, and then freeze everything!", "My hand is in there! Stop Jacques!", "Freeze! Stop Jacques!", "Emergency!"):
             stops = [c.label for c in commands.parts(Session(FakeWS(), FakeCtx(), "watch", own_key=True).command_for(text)) if c.kind == stop_words.FREEZE]
