@@ -5647,6 +5647,7 @@ _SAME_AS.append(("what do i have waiting for me|(?:what|whats|what's)(?: is|'s|s
 _SAME_AS.append(("(?:what(?:'?s| is)(?: on)?|pull up|read out|open|let me see|give me|show me|display) my wish list(?: again)?", "what's on my wish list"))   # learned: fix 20261229-1921-1
 _SAME_AS.append(('(?:what|which) voices (?:are installed|are available|do you have|do you support|do you offer|can i choose from|can i switch to|are on here|are there to pick|are there)|give me a list of voices', 'what voices do you have'))   # learned: fix 20261231-1925-1
 _SAME_AS.append(("how (?:noisy|loud) is it (?:in this room|in here|here)|what's the (?:sound level|noise level|decibel reading|noise reading) here", 'how loud is it in here'))   # learned: fix 20261231-1929-1
+_SAME_AS.append(('(?:set|reset)? ?(?:the )?speed (?:to|back to) (?:normal|default)|normal (?:rate|speed|setting for speed)|make it normal speed', 'normal speed'))   # learned: fix 20270101-0940-1
 
 
 def words_of(text: str) -> str:
