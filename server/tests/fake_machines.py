@@ -110,6 +110,7 @@ class Machine:
         self.state, self.until, self.moving_since = "", NEVER, None
         self.moved: list[tuple[float, float]] = []      # when it was in motion: (from, to)
         self.ran_s, self.running_since = 0.0, None      # how long it has been at its job: not while it is paused
+        self.began = self.warms_since = -NEVER          # when it last began to run, and to get ready for that
         self.runner: web.AppRunner | None = None
         self.address = ""
 
@@ -208,7 +209,7 @@ class Machine:
         if self.running_since is not None:
             self.ran_s, self.running_since = self.ran_s + at - self.running_since, None
         if state in ("running", "printing"):
-            self.running_since = at
+            self.running_since = self.began = at
         moves = state in self.MOVES
         if moves and self.moving_since is None:
             self.moving_since = at
@@ -225,6 +226,12 @@ class Machine:
     def at_it_s(self) -> float:
         self.now()
         return self.ran_s + (time.monotonic() - self.running_since if self.running_since is not None else 0.0)
+
+    def went_on(self) -> bool:
+        """Has it got ready and then begun? (Puck may have paused it again since: it does so within moments. So nobody is to wait until they see it
+        at it.)"""
+        self.now()
+        return self.began > self.warms_since > -NEVER
 
     def stood_at(self) -> float | None:
         """When it last came to stand still."""
@@ -417,7 +424,8 @@ class Prusa(Machine):
         super()._to(state, for_s, at)
 
     def _warm_up(self, at: float | None = None) -> None:
-        self.cold = (time.monotonic() if at is None else at) - self.paused_at >= self.cools_s
+        self.warms_since = time.monotonic() if at is None else at
+        self.cold = self.warms_since - self.paused_at >= self.cools_s
         self._to("warming", self.warm_s, at=at)
 
     @property

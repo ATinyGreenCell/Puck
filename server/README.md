@@ -1395,6 +1395,10 @@ is for others than just before: that finger was on its way to what was there. Ea
   samples" is about samples, so "Freeze" by itself waits a little over half a second for more.) "Cut the power!" too, and Puck
   says that the power itself is at the plug.
 - "Stop Jacques!", "Pause Jacques", "Stop the run", "Stop the arm": that one. "Stop the print": every printer.
+- In one breath with something else: "What's 20 times 30 stop Jacques". The recognizer writes no comma where it heard no pause, so Puck looks
+  whether what stands in front is whole without the stop (`machines/run_on.py`). "Does the door sensor stop the Prusa" isn't, and neither is
+  "the alarms in the lid stop Jacques". Only for a machine by its name, at the very end; where Puck can't tell, nothing stops. And what you
+  dictate (a note, a reminder, a list) has no end but yours: a stop belongs in a sentence of its own there.
 - "Stop it!" and "Stop, stop!": all of them, unless a timer rings or Puck is in the middle of something. Then it is about that.
 - "Kill the print", "Cancel the print", "End the run on Jacques", "Kill everything": paused at once, and then Puck asks whether to
   end it for good.

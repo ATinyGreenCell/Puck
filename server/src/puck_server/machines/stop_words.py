@@ -39,7 +39,7 @@ from dataclasses import replace
 from functools import lru_cache
 
 from .. import commands
-from . import PRINTERS, Machine, _KIND_WORD, _THE_PRINT, _compiled, _names_for
+from . import PRINTERS, Machine, _KIND_WORD, _THE_PRINT, _compiled, _names_for, run_on
 from .kinds import halts_of
 
 FREEZE, RESUME, KILL = "machine_freeze", "machine_resume", "machine_kill"
@@ -482,7 +482,9 @@ _GOES_INTO_IT = re.compile(r"(?:\b(?:an?|the|my|our|your|his|their|this|that|to|
 _NOT_IN_IT = re.compile(r"\b(?:in case|stop|halt|freeze|pause|kill|cancel|abort|terminate|note|write|log|jot|record|remember|remind)\b")
 # ("Paper jams stop the print.", "Smoke detectors stop the Prusa.": that is what they do)
 _THEY_DO = re.compile(r"(?:(?!(?:it|he|she|that|this|there|no|wrong|oh|my)\b)[\w'-]+ )?(?:crashes|jams|leaks|clogs|tangles|errors|problems|mistakes|failures|collisions|fires|detectors|alarms|sensors)")
-_PLANS_IT = re.compile(r"\b(?:to|how|why|when|that)\b")
+_PLANS_IT = re.compile(r"\b(?:to|how|why|when|that|will|would|can|could|may|might|should)\b")
+_AS_A_RULE = re.compile(r"(?:according to|normally|usually|always|typically|generally|in general|by default|as a rule|these days|(?:\w+ )?times out of|(?:most|half) (?:of )?the time|sometimes|often|technically|in (?:theory|practice|principle|my experience))\b")   # ("Normally three wrong passwords halt the Prusa")
+_ON_A_LIST = re.compile(r"\b(?:on|to|onto) (?:[\w'-]+ ){1,3}list [a-z]", re.I)   # ("Put these on Friday's list: empty the bins, stop the printers.")
 _ASKS_OR_IF = re.compile(rf"(?:(?:no|oh|hey|so|and|but|well|wait|ok|okay|yes|yeah|now|sorry|then|also|maybe|perhaps) )*(?:{_IF.pattern}|(?:at|in|on|by|for|from|who|where|which|whose|will|would|can|could|has|have|had|were|as|while|until|till|whether)\b)")
 
 
@@ -500,7 +502,8 @@ def _in_front(words: list[str]) -> str | None:
         return ""
     for k in range(len(words), 0, -1):
         told, cry = " ".join(words[:k]), " ".join(words[k:])
-        if (not cry or _BEFORE_IT.fullmatch(cry)) and _tells(told, mark=False) and not (words[k:k + 1] == ["and"] and _PLANS_IT.search(told)):
+        if (not cry or _BEFORE_IT.fullmatch(cry)) and _tells(told, mark=False) and not (words[k:k + 1] == ["and"] and _PLANS_IT.search(told)) and \
+                not _ON_A_LIST.search(told) and not (how := run_on.how(told)) == run_on.WAITS and not (how == run_on.NO_VERB and _AS_A_RULE.match(told)):
             return told   # (not "It's dangerous to open the door and stop the print.")
     return None
 
@@ -628,20 +631,64 @@ def apart(text: str) -> tuple[commands.Command, str] | None:
         if 1 < n < 7 and named(stop := _whole(_plain(text[:word.start()]), known, held)) and _AN_ORDER.match(text, word.start()) is not None and \
                 _does_it_too(text[word.start():], *commands._RUNS_ON, *commands._ASKS_BACK):
             return replace(stop, text="and"), f"{text[:word.start()].rstrip(' ,')}. {text[word.start():]}"   # ("Stop Jacques, pause the Prusa.")
-        if n < 2 or word[0].lower() not in ("stop", "halt", "freeze"):
+        if not n or word[0].lower() not in ("stop", "halt", "freeze"):
             continue
         tail = text[word.start():]
         if not named(stop := _one_sentence(_plain(tail), known, held, tail) or _and_more(_plain(tail), known, held, tail)):
             continue
-        if _ONE_ORDER.match(order := text[:words[n - 1].end()]) is not None and not _GOES_INTO_IT.search(order.lower()) and not _READS_OUT.search(order) and \
+        if n > 1 and _ONE_ORDER.match(order := text[:words[n - 1].end()]) is not None and not _GOES_INTO_IT.search(order.lower()) and not _READS_OUT.search(order) and \
                 _has_its_words(order, _A_PAUSE.search(text[:word.start()]) is not None and named(_whole(_plain(tail), known, held))):
             return replace(stop, text="more"), f"{order}. {tail}"
-        for k in range(n, max(1, n - 7), -1):
+        for k in range(n, max(1, n - 7), -1):   # (two words of an order at least)
             order, cry = text[:words[k - 1].end()], " ".join(w[0].lower() for w in words[k:n])
             if (not cry or _BEFORE_IT.fullmatch(cry)) and not (_NO_CRY.fullmatch(cry) and _HAS_A_PLAN.search(order)) and _ONE_ORDER.match(order) and \
+                    run_on.how(order) != run_on.WAITS and \
                     not _GOES_INTO_IT.search(order.lower()) and not _READS_OUT.search(order) and _does_it_too(order):
                 return replace(stop, text="more"), f"{order}. {tail}"
+        if named(_whole(_plain(tail), known, held)):   # (the last thing they said)
+            for k in range(n, max(0, n - 7), -1):
+                order, cry = text[:words[k - 1].end()], " ".join(w[0].lower() for w in words[k:n])
+                if (not cry or _BEFORE_IT.fullmatch(cry)) and not _READS_OUT.search(order) and not (text.rstrip().endswith("?") and _WE_SHOULD.search(cry)) and \
+                        _is_over(order, cry):   # ("It's almost done. We should stop Jacques, okay?")
+                    return replace(stop, text="more"), f"{order}. {tail}"
     return None
+
+
+# What is kept as they say it, or answered by what comes next: that has no end but theirs.
+_KEPT = frozenset({"note", "note_start", "note_add_to", "note_go_on", "remember", "todo_add", "todo_ask", "reminder_set", "reminder_once", "reminder_ask", "entry_ask",
+                   "entry_fix", "bug_add", "bug_ask", "routine_teach", "wish_add", "training_start"})
+# ("Turn off the light after the wash stop Jacques": then, as like as not. "What comes after glycolysis stop Jacques" isn't)
+_THEN_MAYBE = re.compile(r"(?!(?:(?:so|and|but|ok|okay|well|hey|puck|also) )*(?:what|who|which|where|how|why|is|are|do|does|did|if|when)\b|"
+                         r".*(?<!\bi )(?<!\bwe )(?<!\byou )(?<!\bthey )(?<!\bto )\b(?:is|are|was|were|do(?! it| something)|does|did|can|could|will|would|have|has) (?:i|you|we|they|he|she|it|anyone|anybody|anything|something|there)\b).*(?:\b(?:after|before|once|whenever|unless|while|as soon as|in case)\b|"
+                         r"(?<!know )(?<!check )(?<!see )(?<!sure )(?<!out )(?<!up )(?<!ask )(?<!tell me )(?<!wonder )(?<!remember )(?<!matter )(?<!care )\b(?:if|when)\b(?! (?:is|are|was|were|do|does|did)\b))", re.I)
+
+
+_ASKS_ONE = re.compile(r"(?:(?:so|and|but|ok|okay|well|hey|puck|also)[\s,]+)*(?:what|who|where|when|why|how|which)(?:'?s|'?re| (?:is|are|was|were)| (?:[\w-]+ ){1,3}(?:is|are|was|were)) ", re.I)
+_REMINDS = re.compile(r"\b(?:remind|reminder)\b", re.I)   # ("Remind me in ten minutes, stop Jacques.": of that)
+# ("You should open the door, stop the robot.", "They clean the deck, stop the robot.": that is how it is done)
+_FILLS = r"(?:(?:so|and|but|ok|okay|well|hey|puck|also|then|no|yes|yeah)[\s,]+)*"
+_TELLS_A_WAY = re.compile(rf"{_FILLS}(?:(?:i|we|you|they|one)(?: (?:just|also|really))* (?:should|must|ought)\b|(?:you|they|one)(?: (?:just|also|really))* (?:ha(?:ve|s)|needs?) to\b|"
+                          r".*\b(?:always|usually|normally|typically)\b|(?:you|they|we) (?!(?:are|were|have|had|need|want|can|could|will|would|may|might|see|saw|smell|hear|heard|feel|felt|think|thought|"
+                          r"know|knew|forgot|lost|left|made|broke|got|ran|cut|hurt|hit|put|set|took|went|came|found|fell|did|do|don't|just|really|never|\w+ed|\w+n't)\b)[a-z]+\b)", re.I)
+_ASKS = re.compile(_FILLS + r"(?:what|who|where|when|why|how|which|is|are|was|were|do|does|did|can|could|will|would|should|have|has)(?:'?s|'?re|'?ll|'?d|n'?t)?\b", re.I)
+_A_CRY = re.compile(r"(?:oh|no|hey|wait|ah+|whoa|woah|shit|fuck|god|jesus|stop|ok|okay|um+|uh+|please|quick|quickly|hang|hold|watch|crap|damn|yikes|ow|ouch)\b")
+_TO_DO = re.compile(r"\b(?:to|and) (?!(?:the|a|an|my|our|your|his|her|this|that|these|those|me|him|it|them|us|\d+)\b)[a-z]+", re.I)
+
+
+def _is_over(front: str, cry: str) -> bool:
+    """Is what stands in front of a stop, one by name and the last thing they said, over without it? "What's 20 times 30 stop Jacques"."""
+    one = commands.parse_one(front)
+    if one is not None and (one.kind in _KEPT or (one.label or one.text) and one.kind in ("timer_set", "timer_ask") and not cry):
+        return False
+    last = re.split(r"[.!?;:]\s+", front.strip())[-1]
+    if _REMINDS.search(front) or _ASKS.match(last) is None and _TELLS_A_WAY.match(last):
+        return False
+    if "and" in cry.split() and (_ASKS_ONE.match(front) is None or _TO_DO.search(front)) or _ON_A_LIST.search(front):
+        return False   # ("Clean the deck and stop the robot", "It's dangerous to open the door and stop the print")
+    how = run_on.how(front)
+    if how == run_on.BROKEN_OFF:
+        return not cry or _A_CRY.match(cry) is not None   # (not "the ones on the right")
+    return not _THEN_MAYBE.match(front) and (how == run_on.WHOLE or how == run_on.NO_VERB and one is not None and not one.text and not one.label)
 
 
 def orders_of(text: str) -> str:
@@ -763,6 +810,8 @@ def _but_not_that(said: str, known: list[Machine], held: list[Machine]) -> comma
         if (m := pattern.fullmatch(said)) is None:
             continue
         which, spared = next((k, v) for k, v in m.groupdict().items() if k != "stop" and v)
+        if pattern is _FIRST_NOT and re.search(r"\b(?:i|we|they|he|she|who|which|to|will|would|can|could|may|might|must)$", spared):
+            continue   # ("Don't touch the blue keys, they stop the Prusa.")
         stop = _ONLY_THAT.sub("", m["stop"].strip(" .,"))
         cmd, tubes = _whole(stop, known, held) or _within(stop, known, held, said), _NEEDS_TROUBLE.fullmatch(stop)
         if which == "end" and cmd is not None and cmd.kind == FREEZE and not tubes:

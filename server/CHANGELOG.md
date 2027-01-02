@@ -10,6 +10,16 @@
 
 ---
 
+## [1.47.3] — 2027-01-01
+
+A stop in one breath with something quite different is a stop now. "What's 20 times 30 stop Jacques" stops him at once.
+
+### Fixes
+
+- **"What's 20 times 30 stop Jacques" did nothing.** Where I hear no pause I write no comma, and so it was one long question to me. Now I look whether what stands in front is whole by itself. If it is, the stop goes out at once: "How long until lunch stop Branzino", "37 degrees freeze Jacques". What you wanted in front of it I do as well if it's one of the things I do by myself, like the time, or the flashlight. Otherwise I tell you to ask me again, also for 20 times 30. "Does the door sensor stop the Prusa" isn't whole without its end, and nothing stops. Of 150 such sentences that somebody else wrote, and that I had never heard, I stopped for 122. Before, it was 7. Then I learned from the other 28, but **it still won't be every one**: a stop in a sentence of its own is surer, and the red button surer than that.
+- **"Don't touch the blue keys, they stop the Prusa" stopped it.** So did "Normally three wrong passwords halt the printers". Both only tell me something. Of 150 sentences like these, which talk of a stop and mean none, I had still stopped for 19, and I have gone over all of them. If I ever do stop one for nothing, say "resume".
+- **A stop behind a reminder or a note is part of it, as before.** "Remind me in ten minutes to check the gel stop Jacques" is what you want to be told, as far as I can know. There it needs a sentence of its own.
+
 ## [1.47.2] — 2027-01-01
 
 Every part of me was looked over again for what could go wrong at your bench. The acid goes into the water now, also when I do the sum myself. With something in your eye you hear what to do, and not that I look it up. A machine stops when you tell it to, and not when you only talk about it. And the everyday lab sums I work out myself, where my model got one in five wrong now and then.
