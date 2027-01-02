@@ -82,7 +82,7 @@ def say(value: float, code: str) -> str:
     number = _exactly(value)
     if code == "X":
         return f"{number}x"
-    words = labcalc.UNIT_WORDS.get(code) or {"kg": "kilograms", "g": "grams", "mg": "milligrams", "ug": "micrograms", "ng": "nanograms"}.get(code, code)
+    words = labcalc.UNIT_WORDS.get(code) or {"kg": "kilograms", "g": "grams", "mg": "milligrams", "ug": "micrograms", "ng": "nanograms", "pg": "picograms"}.get(code, code)
     return f"{number} {re.sub(r's(?= per |$)', '', words, count=1) if number == '1' else words}"
 
 

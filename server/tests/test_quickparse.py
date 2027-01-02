@@ -76,6 +76,78 @@ class HowManyAndWhatEachIs(unittest.TestCase):
         self.assertEqual(quickparse.parse_dilution("bleach is 5% and i need 200 mls of half a percent for surface sterilising. how much bleach"),
                          {"stock": 5.0, "stock_unit": "%", "final": 0.5, "final_unit": "%", "volume": 200.0, "volume_unit": "mL"})
 
+    def test_mils(self):
+        """"Two and a half mils" was 2, and half a mil nothing (2027-01-01)."""
+        for said, ml in (("two and a half mils", 2.5), ("half a mil", 0.5), ("a mil and a half", 1.5), ("a quarter mil", 0.25), ("one and a half mls", 1.5), ("a mil", 1.0), ("2 mils", 2.0)):
+            self.assertEqual(quickparse.lab_quantities(f"add {said} of LB"), {(ml, "mL")}, said)
+        for said in ("half liter", "a half liter", "half a liter", "half of a liter", "one half liter"):
+            self.assertEqual(quickparse.lab_quantities(f"add {said} of LB"), {(0.5, "L")}, said)
+        self.assertEqual(quickparse.lab_quantities("one and a half liters, two and a half liter"), {(1.5, "L"), (2.5, "L")})
+        self.assertEqual(quickparse.detect("How much agar for two and a half mils at 0.8 percent?")[1]["volume"], 2.5)
+        self.assertEqual(quickparse.lab_quantities("seed half a mil cells per well"), set())   # (a million)
+
+    def test_as_it_is_said_at_a_bench(self):
+        """"50 milligrams per mil" was fifty milligrams, so the calculators left every such question to the model (2027-01-01)."""
+        for said, amounts in (("50 milligrams per mil", {(50, "mg/mL")}), ("fifty migs per mil", {(50, "mg/mL")}), ("10 milligrams a mil", {(10, "mg/mL")}),
+                              ("half a milligram per mil", {(0.5, "mg/mL")}), ("300 nanograms per mike", {(300, "ng/uL")}), ("5 mikes of enzyme", {(5, "uL")}),
+                              ("50 milligrams a liter", {(50, "mg/L")}), ("10 mgs of it", {(10, "mg")}), ("2 mils of 10 milligrams per mil", {(2, "mL"), (10, "mg/mL")}),
+                              ("2 mil cells per well", set()), ("ask Mike for 2 tubes", set()), ("the watch has 2 mics", set()), ("a mil spec connector", set())):
+            self.assertEqual(quickparse.lab_quantities(said), amounts, said)
+        for said in ("i have a 50 milligram per mil stock and need 50 micrograms per mil in 200 mils how much do i add",
+                     "i have a 50 milligram a mil stock and need 50 micrograms per mil in 200 mils how much do i add"):
+            self.assertEqual(quickparse.detect(said), ("dilution", D(50, "mg/mL", 50, "ug/mL", 200, "mL")), said)
+
+    def test_so_many_and_a_half(self):
+        """"Two and a half ml" was 2, an eight and a half centimeter rotor 8, a two and a quarter percent gel 2; and, for a day, "twenty-two and a half milligrams" 20 and 2.5 (2027-01-01)."""
+        for said, want in (("two and a half ml", "2.5 ml"), ("2 and a half ml", "2.5 ml"), ("an eight and a half centimeter rotor", "an 8.5 centimeter rotor"), ("a two and a quarter percent gel", "a 2.25 percent gel"),
+                           ("twenty-two and a half milligrams", "22.5 milligrams"), ("Four hundred twelve and a half milliliters", "412.5 milliliters"), ("three hundred and sixty-two and three quarters mikes", "362.75 microliters"),
+                           ("one hundred and three quarters liters", "100.75 liters"), ("two and a half million cells", "2.5 million cells"), ("half a million cells", "0.5 million cells"), ("one and a half thousand plants", "1500 plants"),
+                           ("a five and a half kb plasmid", "a 5.5 kb plasmid"), ("between one and a half and two grams", "between 1.5 and 2 grams"), ("three quarters of a percent", "0.75 percent"), ("a mike and a half", "1.5 microliter"),
+                           ("two-and-a-half-fold", "2.5-fold"), ("ph seven and a half", "ph 7.5"), ("two and a half volumes of ethanol", "2.5 volumes of ethanol")):
+            self.assertEqual(quickparse.normalize(said), want)
+        for said in ("2 and a half hours", "at 2 and a half past 3", "2 plates and a half liter of agar", "two fifty and a half", "1.5 and a half"):   # (lengths of time are read elsewhere; and what is no number stays none)
+            self.assertEqual(quickparse.normalize(said), said)
+
+    def test_a_part_of_one_gram(self):
+        """"Quarter of a gram of agarose in 50 mils": its half a percent wasn't said (2027-01-01)."""
+        for said, grams in (("half a gram", 0.5), ("half of a gram", 0.5), ("half gram", 0.5), ("quarter of a gram", 0.25), ("a quarter gram", 0.25), ("three quarters of a gram", 0.75),
+                            ("a tenth of a gram", 0.1), ("a gram and a half", 1.5), ("one and a quarter grams", 1.25), ("two and a half grams", 2.5)):
+            self.assertEqual(quickparse.lab_quantities(f"add {said} of agarose"), {(grams, "g")}, said)
+            self.assertIn(grams, quickparse.numbers_in(f"add {said} of agarose"), said)
+        for said, amounts in (("the third gram of it", set()), ("a gram and a half liter of water", set()), ("half of the 50 grams", {(50, "g")})):
+            self.assertEqual(quickparse.lab_quantities(said), amounts, said)
+
+    def test_what_it_is_an_amount_of_has_none_of_its_own(self):
+        """"2 micrograms of plasmid at 250 nanograms per microliter" was 2 micrograms per microliter, and a right "eight microliters" wasn't
+        said (2027-01-01; the real model had it right)."""
+        for said, amounts in (("2 micrograms of plasmid at 250 nanograms per microliter", {(2, "ug"), (250, "ng/uL")}),
+                              ("two micrograms of plasmid at fifty nanograms per microliter", {(2, "ug"), (50, "ng/uL")}),
+                              ("10 grams of agar and 5 grams per liter", {(10, "g"), (5, "g/L")}),
+                              ("50 milligrams of kanamycin per liter", {(50, "mg/L")}), ("1 milligram of 6-BA per liter", {(1, "mg/L")}),
+                              ("25 milligrams of spectinomycin in a liter", {(25, "mg/L")})):
+            self.assertEqual(quickparse.lab_quantities(said), amounts, said)
+
+    def test_whether_it_comes_to_that(self):
+        """"...into 10 mils, is that one millimolar?" was asked back: "What final concentration do you need?" (the real model, 2027-01-01)."""
+        for said in ("if i take 20 microliters of a 50 millimolar stock into 10 mils is that one millimolar", "i put 5 mils of 10x in 45 mils of water is that 1x",
+                     "i put 5 mils of 10x buffer in 50 mils is it 1x now", "20 mikes of 50 millimolar in 10 mils does that give me 0.1 millimolar",
+                     "is 20 microliters of 50 millimolar stock in one mil one millimolar", "will 100 microliters of 1 molar stock in 100 mils make 1 millimolar"):
+            self.assertTrue(quickparse.asks_if_so(said), said)
+        for said in ("is there a way to make 10 mils of 1 millimolar from a 50 millimolar stock", "can i make 10 mils of 1 millimolar from a 50 millimolar stock",
+                     "i have a 50 millimolar stock and want 10 mils of 1 millimolar how much is that", "how much 50 millimolar stock is that for 10 mils of 1 millimolar",
+                     "dilute my 50 millimolar stock to 1 millimolar in 10 mils is that possible", "is it 20 microliters of stock for 1 mil at 1 millimolar from 50"):
+            self.assertFalse(quickparse.asks_if_so(said), said)
+
+    def test_a_part_of_something(self):
+        for said, parts in (("I need a tenth of that", {0.1, 10}), ("two thirds of the bottle", {2, 3, 2 / 3}), ("half strength", {0.5, 2}), ("at quarter strength", {0.25, 4}), ("2 thirds of it", {2, 3, 2 / 3}),
+                            ("one to one with water", {2}), ("1:1", {2}), ("one part stock to nine parts water", {10}),
+                            ("the third tube", set()), ("on the tenth of May", set()), ("a fifth plate", set()), ("half a liter", set()), ("the third of it", set())):
+            self.assertEqual(quickparse.parts_in(said), parts, said)
+
+    def test_what_they_make_together(self):
+        for said, made in (("ten mils of 50 percent glycerol and ten mils of water", {20}), ("10 mL and 500 uL", {10.5, 10500}), ("2 mL, 3 mL and 5 mL", {5, 7, 8, 10}), ("5 g in 10 mL", set()), ("10 mL", set())):
+            self.assertEqual(quickparse.together(said), made, said)
+
     def test_what_is_one_number_stays_one(self):
         for text, number in (("twenty four tubes", 24), ("a ninety-six well plate", 96), ("thirty five minutes", 35), ("two hundred gram bags", 200)):
             self.assertIn(number, quickparse.numbers_in(text), text)
@@ -83,6 +155,24 @@ class HowManyAndWhatEachIs(unittest.TestCase):
     def test_the_count_is_no_amount(self):
         self.assertIn(3, quickparse.bare_numbers("three six-well plates"))
         self.assertIn(6, quickparse.bare_numbers("6 flasks of 300 milliliters"))
+
+
+class ALigation(unittest.TestCase):
+    def test_in_equal_moles(self):
+        """It got three times as much insert, at a ratio nobody had named (the calculator itself, 2027-01-01)."""
+        for asked, ratio in (("equal moles of a 1 kb insert and a 4 kb vector i use 100 nanograms vector how much insert", 1.0),
+                             ("equimolar ligation 50 ng of a 5 kb vector with a 1 kb insert how much insert", 1.0),
+                             ("ligation 50 ng of a 5 kb vector with a 1 kb insert how much insert", 3.0),
+                             ("three to one insert to vector 50 nanograms of a 5 kb vector and the insert is 1 kb", 3.0)):   # (an insert's mass, it thought)
+            self.assertEqual((quickparse.parse_ligation(asked) or {}).get("ratio"), ratio, asked)
+        self.assertIsNone(quickparse.parse_ligation("equimolar at 3 to 1, 50 ng of a 5 kb vector with a 1 kb insert how much insert"))
+        self.assertIsNone(quickparse.parse_ligation("insert, 30 ng, with a 5 kb vector and a 1 kb insert"))
+
+    def test_by_its_light_no_mass_is_missing(self):
+        """"I can work that out exactly if you tell me the mass, the volume, and what it is", to somebody with an absorbance (2027-01-01)."""
+        for asked in ("i diluted the dna one to fifty and the a260 is 0.2 whats the concentration", "the absorbance is 0.4 whats the concentration", "od is 0.3 how concentrated is it"):
+            self.assertFalse(quickparse.wants_molarity(asked), asked)
+        self.assertTrue(quickparse.wants_molarity("i dissolved 5 grams whats the concentration"))
 
 
 if __name__ == "__main__":

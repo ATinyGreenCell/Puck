@@ -22,6 +22,9 @@ would ask the box looks there:
 
 In all three the night's work waits, as it does for somebody talking (talking.now). And a loan ends by itself once nothing
 has been asked of the box for IDLE_MIN minutes: a model somebody forgot about is a Puck without a brain.
+
+A loan made for a command ends with it, and the command with the loan, where its model had a place of its own: its next
+question would name that model, and the bridge would load it again, over Puck's brain.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -42,6 +46,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from .builds import _alive, _born, _family
 from .config import DATA_DIR, SERVER_ROOT, Settings
 from .environment import theirs
 from .record import write_private
@@ -55,6 +60,9 @@ IDLE_MIN = 30.0          # nothing asked of the box for this long, and the loan 
 LOOK_EVERY_S = 15.0      # how often the server looks whether it is: a request from another computer goes past the bridge and
 #                          its log, and is only seen while the box is at it
 FINISH_S = 20.0          # what Puck is in the middle of saying is let finish, this long at most, before its brain goes
+WATCH_S = 0.5            # how often `swap NAME -- CMD` looks whether the model is still lent,
+LETS_GO_S = 10.0         # ...how long CMD has to end when it isn't, before it is made to,
+TAKEN_BACK = 75          # ...and what `swap` itself ends with then (EX_TEMPFAIL: later it may work)
 # What of the NPU's memory no list of models shows: Puck's own voice and ear run there too. (26.2 GB of 47.9 in use with
 # only its brain loaded, 23 GB; and Qwen3.8-27B, 48 + 52 = 100% by the list, took 26 s to say that it doesn't fit beside it,
 # where Nemotron, 48 + 38, did: tried on the box, 2026-12-31.)
@@ -78,11 +86,23 @@ class Loan:
     moved: tuple[str, ...] = ()   # what else was taken out for it, and goes in again after
     idle_min: float = IDLE_MIN    # (0: until it is given back)
     moving: str = ""              # "in" or "back": models are being loaded this moment
+    id: str = ""                  # this loan and no other: a command gives back its own, not one that somebody made since
+    pid: int = 0                  # of the command it is for (`swap NAME -- CMD`), and ends with. 0: lent by hand
+    born: str = ""                # ...which process of that number, and in which run of the machine (builds._born)
 
     @property
     def quiet(self) -> bool:
         """Is Puck to have nothing read ahead?"""
         return self.how != BESIDE or bool(self.moving)
+
+    @property
+    def over(self) -> str:
+        """Why nobody can have it any more, or "". (After a power cut, or a `kill -9`, Puck went without its brain for the whole of
+        --idle, and with --idle 0 for good: a review, 2027-01-01.)"""
+        boot = _born(os.getpid()).partition("/")[0]
+        if self.born and boot and self.born.partition("/")[0] != boot:
+            return "the box has been started anew"
+        return "what it was for has ended" if self.pid and self.born and not _alive(self.pid, self.born) else ""
 
 
 def short(model: str) -> str:
@@ -93,6 +113,7 @@ def short(model: str) -> str:
 # ---- what everything that would ask the box looks at ----
 
 _seen: tuple[tuple, Loan | None] = ((), None)
+ASKED_BACK = "brain-asked-back"   # its date, in data/: when they last told Puck to take its brain back. The night's work lends it no more that night
 
 
 def now() -> Loan | None:
@@ -107,10 +128,11 @@ def now() -> Loan | None:
             return _seen[1]
         d = json.loads(FILE.read_text(encoding="utf-8"))
         loan = Loan(str(d["model"]), str(d.get("how") or OUT), float(d.get("since") or 0.0), tuple(map(str, d.get("moved") or ())),
-                    float(d.get("idle_min", IDLE_MIN)), str(d.get("moving") or ""))
+                    float(d.get("idle_min", IDLE_MIN)), str(d.get("moving") or ""),
+                    str(d.get("id") or ""), int(d.get("pid") or 0), str(d.get("born") or ""))   # (none of these before 2027-01-01)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
         log.warning("couldn't read who has my brain (%s): taken for nobody", type(e).__name__)
         return None
     _seen = (mark, loan)
@@ -213,6 +235,10 @@ async def speak(cmd, on_box: bool = True):
     """What Puck says and does about it (Session)."""
     loan = now()
     if cmd.kind == "brain_back":
+        # (However it stands: whoever talks to Puck at night has it back by their second word, and then this found nothing to take back,
+        # and the coder went in again 45 minutes later.)
+        with contextlib.suppress(OSError):
+            FILE.with_name(ASKED_BACK).touch()
         if loan is None:
             yield "I have it: nobody else is using its place."
         elif loan.moving == "back" or _coming_back:
@@ -290,7 +316,10 @@ class Kit:
             from tiinykit import client
         except ImportError:
             raise CantSwap("tiinykit isn't here, and only it can take a model out of the box. Is this the machine Puck runs on?") from None
-        self._client, self._box = client, client.Tiiny()
+        try:
+            self._client, self._box = client, client.Tiiny()
+        except (SystemExit, OSError, ValueError) as e:   # (settings it can't read: it ends the program over them, and that was Puck's server)
+            raise CantSwap(f"tiinykit doesn't start: {e}") from None
 
     def _asked(self, what, *args, **kw):
         try:
@@ -357,11 +386,13 @@ def own_model() -> str:
 
 
 @contextlib.contextmanager
-def _alone():
+def _alone(wait: bool = True):
     """One swap at a time: typed on the box, and asked of Puck meanwhile, they would each undo the other's half."""
     FILE.parent.mkdir(parents=True, exist_ok=True)
+    if FILE.parent.stat().st_uid != os.geteuid():   # (what root writes down Puck can't read, and it took the box back: 2027-01-01)
+        raise CantSwap("that is for the user that Puck runs as (so without sudo)")
     with open(FILE.with_suffix(".lock"), "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
 
 
@@ -380,8 +411,9 @@ def _note(loan: Loan) -> Loan:
     return loan
 
 
-def lend(name: str, kit=None, say=print, idle_min: float = IDLE_MIN, own: str = "") -> Loan:
-    """The model `name` means, loaded, and what had to go for it gone. When it can't be: everything as it was, and why."""
+def lend(name: str, kit=None, say=print, idle_min: float = IDLE_MIN, own: str = "", mine: str = "", command: bool = False) -> Loan:
+    """The model `name` means, loaded, and what had to go for it gone. When it can't be: everything as it was, and why.
+    (`mine`: the id it gets. `command`: it is for one, whose number _run writes down.)"""
     own = own or own_model()
     with _alone():
         kit = kit or Kit()
@@ -389,16 +421,24 @@ def lend(name: str, kit=None, say=print, idle_min: float = IDLE_MIN, own: str = 
         want = pick(own if name == "share" else name, models)
         loaded = [m for m in models if m.loaded]
         moved = tuple(before.moved) if before else ()
+        loan = Loan(want.id, SHARED, time.time(), idle_min=idle_min, id=mine or secrets.token_hex(4), born=_born(os.getpid()))
+        lives = before is not None and not before.moving and not before.over
+        if lives and (command or before.pid):
+            if want.id == own and before.how == SHARED:
+                return before   # (a second tool that codes with Puck's own brain: that is shared already, for as long as it is)
+            # (The next loan took a command's model from under it, and was ended by that command's end: a review, 2027-01-01.)
+            raise CantSwap(f"{short(before.model)} has had the box {_for(time.time() - before.since)}, " +
+                           (f"for a command that still runs (process {before.pid})" if before.pid else "lent by hand") + ". swap back ends that")
         if want.id == own and before is None and any(m.id == own for m in loaded):
-            return _note(Loan(own, SHARED, time.time(), idle_min=idle_min))
-        # (one lent after another: the first is done with, and isn't put back after)
+            return _note(loan)
+        # (one lent after another, by hand: the first is done with, and isn't put back after)
         done_with = [m for m in loaded if before and m.id == before.model and m.id not in (own, want.id)]
         go = make_room([m for m in loaded if m not in done_with], want, own)
         if go is None:
             raise CantSwap(f"{short(want.id)} doesn't fit: it takes {want.share}% of the NPU's memory")
         stays = any(m.id == own for m in loaded) and own not in [m.id for m in go]
         how = SHARED if want.id == own else BESIDE if stays else OUT
-        loan = _note(Loan(want.id, how, time.time(), tuple(dict.fromkeys((*moved, *(m.id for m in go if m.id != own)))), idle_min, "in"))
+        loan = _note(replace(loan, how=how, moved=tuple(dict.fromkeys((*moved, *(m.id for m in go if m.id != own)))), moving="in"))
         try:
             for m in [*done_with, *go]:
                 say(f"taking out {short(m.id)}{' (Puck knows)' if m.id == own else ''} ...")
@@ -416,11 +456,29 @@ def lend(name: str, kit=None, say=print, idle_min: float = IDLE_MIN, own: str = 
                     loan = _note(replace(loan, how=OUT))
                     kit.unload(own)
                     kit.load(want.id)
+            return _note(replace(loan, moving="", since=time.time()))
         except BaseException:   # (Ctrl-C in the middle of it, too)
             say("That didn't work. Putting everything back as it was ...")
-            _put_back(loan, kit, own, say)
+            if not (lives and _as_it_was(before, {m.id for m in loaded}, kit, say)):
+                _put_back(loan, kit, own, say)
             raise
-        return _note(replace(loan, moving="", since=time.time()))
+
+
+def _as_it_was(before: Loan, loaded: set[str], kit, say) -> bool:
+    """One lent after another, and the second can't be had: the first is in again, and still lent. (Puck's brain was put back
+    instead, over whatever was being done with the first: a review, 2027-01-01.)"""
+    try:
+        there = {m.id for m in kit.models() if m.loaded}
+        for other in there - loaded:
+            kit.unload(other)
+        for one in loaded - there:
+            say(f"loading {short(one)} again ...")
+            kit.load(one)
+        _note(before)
+    except (CantSwap, OSError) as e:
+        say(f"{e}. Puck's own brain, then ...")
+        return False
+    return True
 
 
 def _let_it_finish(kit, own: str) -> None:
@@ -431,10 +489,17 @@ def _let_it_finish(kit, own: str) -> None:
             time.sleep(0.25)
 
 
-def give_back(kit=None, say=log.info, own: str = "") -> bool:
-    """Puck's own brain in its place again, and whatever else had to go. True once it is there."""
+def give_back(kit=None, say=log.info, own: str = "", mine: Loan | None = None) -> bool:
+    """Puck's own brain in its place again, and whatever else had to go. True once it is there. `mine`: only that loan ends; what
+    somebody else has by now stays. (A coding tool closed at night ended the loan of the night's work: a review, 2027-01-01.)"""
     with _alone():
         loan = now()
+        if mine is not None and loan is not None and loan.id != mine.id:
+            say(f"the box is lent to {short(loan.model)} now, and stays so")
+            return True
+        # (Puck has taken it back already, and then what it was for may have asked for its model once more, which loaded it again: so
+        # there is a look at the box all the same. "Puck has its brain back" was said, and the coder was in its place.)
+        loan = loan or mine
         if loan is None:
             return True
         if loan.how == SHARED and not loan.moving and not loan.moved:
@@ -446,17 +511,39 @@ def give_back(kit=None, say=log.info, own: str = "") -> bool:
             say(f"can't ask the box: {e}")
             FILE.unlink(missing_ok=True)
             return False
-        return _put_back(loan, kit, own or own_model(), say)
+        return _put_back(loan, kit, own or own_model(), say, running=mine is None)
 
 
-def _put_back(loan: Loan, kit, own: str, say) -> bool:
-    """However it goes, the loan is over after this: a Puck still without its brain gets it by itself then (boxcheck.py)."""
-    _note(replace(loan, moving="back"))
+def _let_it_end(loan: Loan, say) -> None:
+    """The command it was for is stopped now by its `swap` (_run), and only then does the model go: the last question of a benchmark
+    came just after that, and the bridge loaded the coder again in the middle of Puck's brain being loaded."""
+    if not _alive(loan.pid, loan.born):
+        return
+    say(f"waiting for what it was for to end (process {loan.pid}) ...")
+    its, until = {p: _born(p) for p in _family(loan.pid)}, time.monotonic() + 1.5 * LETS_GO_S
+    while time.monotonic() < until and any(_alive(p, born) for p, born in its.items()):
+        time.sleep(0.1)
+
+
+def _put_back(loan: Loan, kit, own: str, say, running: bool = False) -> bool:
+    """However it goes, the loan is over after this: a Puck still without its brain gets it by itself then (boxcheck.py).
+    `running`: what it was for may still run."""
+    with contextlib.suppress(OSError):   # (on a full disk this was the end of it, and the brain stayed out)
+        _note(replace(loan, moving="back"))
     try:
-        loaded = {m.id for m in kit.models() if m.loaded}
-        if loan.model != own and loan.model in loaded:
-            say(f"taking out {short(loan.model)} ...")
-            kit.unload(loan.model)
+        if running:
+            _let_it_end(loan, say)
+        models = kit.models()
+        there, its = [m for m in models if m.loaded], next((m for m in models if m.id == own), None)
+        loaded = {m.id for m in there}
+        go = [loan.model] if loan.model != own and loan.model in loaded else []
+        if own not in loaded and its is not None:   # (and what else leaves no room for it, the biggest first: left in by a loan that ended badly)
+            rest = sorted((m for m in there if m.id not in go), key=lambda m: -m.share)
+            while rest and make_room(rest, its, own):
+                go.append(rest.pop(0).id)
+        for one in go:
+            say(f"taking out {short(one)} ...")
+            kit.unload(one)
         if own not in loaded:
             say(f"loading {short(own)}, Puck's own brain ...")
             kit.load(own)
@@ -516,11 +603,15 @@ async def tend(used=used_lately, back=begin_going_back) -> bool:
         if _under_way():
             return False
         log.warning("a swap to %s was left half way: putting my brain back", short(loan.model))
+    elif why := loan.over:
+        log.info("the loan to %s is over (%s): taking my brain back", short(loan.model), why)
     elif loan.idle_min <= 0:
         return False
     else:
-        _used_at = max(_used_at, loan.since, await asyncio.to_thread(used))
-        if time.time() - _used_at < loan.idle_min * 60:
+        asked, at = await asyncio.to_thread(used), time.time()
+        # (What is still to come doesn't count. The clock had been set back, and a loan was in use until it was that late again.)
+        _used_at = max((t for t in (_used_at, loan.since, asked) if 0 < t <= at), default=at)
+        if at - _used_at < loan.idle_min * 60:
             return False
         log.info("nobody has asked %s anything for %.0f minutes: taking my brain back", short(loan.model), loan.idle_min)
     back()
@@ -529,9 +620,9 @@ async def tend(used=used_lately, back=begin_going_back) -> bool:
 
 # ---- the command ----
 
-def _tell(line: str) -> None:
+def _tell(line: str, to=None) -> None:
     with contextlib.suppress(OSError):   # (the terminal is gone: the connection dropped)
-        print(line, flush=True)
+        print(line, file=to, flush=True)
 
 
 def _bridge() -> str:
@@ -574,7 +665,8 @@ def _hung_up(*_) -> None:
     raise KeyboardInterrupt
 
 
-_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+_HANGS_UP = (signal.SIGHUP, signal.SIGTERM)
+_SIGNALS = (signal.SIGINT, *_HANGS_UP)
 
 
 @contextlib.contextmanager
@@ -587,19 +679,75 @@ def _signals():
             signal.signal(sig, handler)
 
 
-def _run(command: list[str], env: dict) -> int:
-    """What they code with, in this terminal. A Ctrl-C there is for it (it stops the model's answer, in most), not for us."""
+def _run(command: list[str], env: dict, loan: Loan | None = None) -> int:
+    """What they code with, in this terminal. A Ctrl-C there is for it (it stops the model's answer, in most), not for us.
+    `loan`: the one it has the model by. When that is over, so is the command: told "take your brain back", Puck did, and the next
+    question of a benchmark put it out again, every time (a review, 2027-01-01)."""
+    came: list[int] = []
     signal.signal(signal.SIGINT, lambda *_: None)   # (not SIG_IGN, which it would inherit)
+    for sig in _HANGS_UP:   # (one that comes while it is being started waits until it can be stopped: it ran on, with Puck's brain put back in)
+        signal.signal(sig, lambda sig, _: came.append(sig))
     try:
         child = subprocess.Popen(command, env=env)
     except OSError as e:
         print(f"swap: couldn't run {command[0]}: {e.strerror or e}", file=sys.stderr)
         return 127
     try:
-        return child.wait()
+        for sig in _HANGS_UP:
+            signal.signal(sig, _hung_up)
+        if came:
+            _hung_up()
+        if loan is not None:   # (it stands for as long as the command runs, should this be killed before it)
+            with contextlib.suppress(OSError), _alone(wait=False):
+                if (there := now()) is not None and there.id == loan.id:
+                    _note(replace(there, pid=child.pid, born=_born(child.pid)))
+        if loan is None or loan.how == SHARED:   # (it asks Puck's own, which harms nobody, lent or not)
+            return child.wait()
+        while (there := now()) is not None and there.id == loan.id and there.moving != "back":
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return child.wait(WATCH_S)
+        _stop(child)
+        _tell(f"swap: stopped {command[0]}: {short(loan.model)} isn't lent any more. Puck was told to take its brain back" +
+              (f", or nothing was asked for {loan.idle_min:g} minutes" if loan.idle_min else "") +
+              ". The next question would have loaded it again.", sys.stderr)
+        return TAKEN_BACK
     except KeyboardInterrupt:
-        child.terminate()
+        _stop(child)
         return 130
+
+
+def _stop(child: subprocess.Popen) -> None:
+    """The command, and all that it has started, are asked to end, and made to after LETS_GO_S. Only then does the model go. (Of a
+    shell line only the shell was stopped; and nothing, where it didn't listen. What ran on asked for its model by name, and the
+    bridge loaded that over Puck's brain, just back: a review, 2027-01-01.)"""
+    its, asked, kill_at = {child.pid: _born(child.pid)}, set(), time.monotonic() + LETS_GO_S
+    while True:
+        child.poll()   # (one that has ended is there until it is asked how)
+        its = {p: born for p, born in its.items() if _alive(p, born)}
+        kin: set[int] = set()
+        for p in its:   # (also of those whose parent has ended, and who are of nobody's family any more)
+            if p not in kin:
+                kin.update(_family(p))
+        its.update((p, _born(p)) for p in kin if p not in its)
+        late = time.monotonic() - kill_at
+        if its and late > 5:   # (root's, or stuck in the kernel)
+            return _tell(f"swap: still there, and not to be stopped: {', '.join(map(str, its))}", sys.stderr)
+        if not its:
+            return
+        for p in its:
+            if late >= 0 or p not in asked:
+                with contextlib.suppress(OSError):
+                    os.kill(p, signal.SIGKILL if late >= 0 else signal.SIGTERM)
+                    os.kill(p, signal.SIGCONT)   # (one that rests doesn't hear it else)
+        asked.update(its)
+        time.sleep(0.1)
+
+
+def minutes(text: str) -> float:
+    """(-5 and nan were both taken for 0, which is never.)"""
+    if not 0 <= (n := float(text)) < float("inf"):
+        raise argparse.ArgumentTypeError(f"{text} isn't a number of minutes (0: never)")
+    return n
 
 
 def main(argv: list[str] | None = None, kit=None) -> int:
@@ -609,7 +757,7 @@ def main(argv: list[str] | None = None, kit=None) -> int:
     p = argparse.ArgumentParser(prog="swap", description="Another model on the box for a while, and Puck's own brain back after.",
                                 epilog="swap NAME -- CMD: for as long as CMD runs, which finds the model at $OPENAI_BASE_URL as $SWAP_MODEL.")
     p.add_argument("name", nargs="?", default="", help="part of a model's name; or share, or back; none: what there is")
-    p.add_argument("--idle", type=float, default=IDLE_MIN, metavar="MIN",
+    p.add_argument("--idle", type=minutes, default=IDLE_MIN, metavar="MIN",
                    help=f"minutes without a question to it after which Puck takes its brain back (default {IDLE_MIN:g}; 0: never)")
     args = p.parse_args(argv)
     with _signals():
@@ -617,40 +765,52 @@ def main(argv: list[str] | None = None, kit=None) -> int:
 
 
 def _do(args, command: list[str], own: str, kit) -> int:
+    mine, loan, code = secrets.token_hex(4), None, 1
     try:
         if not args.name:
             _list(kit or Kit(), own)
             return 0
         if args.name == "back":
             began, had = time.monotonic(), now()
-            if had is None:
+            if "PUCK_NIGHT" not in os.environ:   # (as when it is said to Puck: speak. Typed between the two goes of a night, the coder went in again. The night itself tidies up with it too)
+                with contextlib.suppress(OSError):
+                    FILE.with_name(ASKED_BACK).touch()
+            kit = kit or (Kit() if had is None else None)
+            if had is None and any(m.id == own and m.loaded for m in kit.models()):
                 _tell("Nothing to put back: Puck has its brain.")
                 return 0
-            ok = give_back(kit, _tell, own)
+            # (None lent, and its brain isn't there: the box didn't answer for a moment as the last one was given back, and that one's model
+            # stayed in. "Nothing to put back" was said to that, and Puck had no brain in the morning: a second review, 2027-01-01.)
+            ok = give_back(kit, _tell, own, None if had is not None else Loan(own, OUT, time.time(), id=mine))
             _tell(f"Puck has its brain back ({time.monotonic() - began:.0f} s)." if ok else "Puck's brain isn't back yet: see above.")
             return 0 if ok else 1
         began = time.monotonic()
-        loan = lend(args.name, kit, _tell, max(0.0, args.idle), own)
-        took = time.monotonic() - began
-    except CantSwap as e:
-        print(f"swap: {e}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    name = f"tiiny/{loan.model}"
-    try:
-        _tell_how(loan, name, took)
-        if not command:
+        loan = lend(args.name, kit, _tell, args.idle, own, mine, bool(command))
+        name = f"tiiny/{loan.model}"
+        _tell_how(loan, name, time.monotonic() - began)
+        if command:
+            code = _run(command, {**theirs(), "OPENAI_BASE_URL": f"{_bridge()}/v1", "OPENAI_API_BASE": f"{_bridge()}/v1",
+                                  "OPENAI_API_KEY": "puck", "SWAP_MODEL": name}, loan if loan.id == mine else None)
+        else:
             _tell("swap back when you're done, or tell Puck \"take your brain back\"." +
                   (f" After {loan.idle_min:g} minutes without a question to it, that happens by itself." if loan.idle_min else ""))
-            return 0
-        return _run(command, {**theirs(), "OPENAI_BASE_URL": f"{_bridge()}/v1", "OPENAI_API_BASE": f"{_bridge()}/v1",
-                              "OPENAI_API_KEY": "puck", "SWAP_MODEL": name})
+            code = 0
+    except (CantSwap, OSError) as e:
+        print(f"swap: {e}", file=sys.stderr)
     except KeyboardInterrupt:
-        return 130
+        code = 130
     finally:
-        if command and give_back(kit, _tell, own):
-            _tell("Puck has its brain back.")
+        if command:
+            for sig in _SIGNALS:   # (one that comes now, with the command over, left Puck without its brain)
+                signal.signal(sig, signal.SIG_IGN)
+            if loan is None and (there := now()) is not None and there.id == mine:
+                loan = there   # (it came just as this was lent)
+            if loan is not None and loan.id == mine:
+                if not give_back(kit, _tell, own, loan):
+                    code = code or 1
+                elif now() is None:
+                    _tell("Puck has its brain back.")
+    return code
 
 
 def _tell_how(loan: Loan, name: str, took: float) -> None:

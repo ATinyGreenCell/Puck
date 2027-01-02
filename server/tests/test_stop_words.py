@@ -4,6 +4,7 @@ Parses sentences and nothing else; the machines are made up, at an address nobod
 
 import functools
 import re
+import time
 import unittest
 from unittest import mock
 
@@ -60,10 +61,37 @@ STOPS = {
         The printer is leaking!|Stop everything except Jacques!""",
     "branzino,jacques": "Stop everything but the Prusa!|Pause everything except for the Prusa.",
     "jacques,prusa": """Stop Jacques and the Prusa!|Stop Jacques, the Prusa!|Freeze Jacques and the Prusa.|Stop Jacques and stop the Prusa!"""}
-BARE = "Freeze!|Freeze.|Freeze, freeze!|Halt!|Abort!|Puck, freeze!|No, no, stop! Freeze!|Freeze, everybody!|Everybody freeze!|I said freeze!|Fire!|Fire! Fire!|Smoke!"
+# ...and as it is really said: with a word that is only yelled, or what is the matter and no mark between (a recognizer writes none), with a name as
+# it was heard, or mistyped (a review, 2027-01-01: of 6,500 such stops, made by rule and by hand, one in four was none, or another machine's)
+YELLED = {
+    "jacques": """Crap, stop Jacques!|crap stop jacques|ow ow stop the robot|Uh oh, stop Jacques.|ugh jacques stop|hold on stop jacques|Damn it, stop Jacques!|god damn it just stop jacques|
+        stop jacques dammit|stop jacques damn it|stop jacques you idiot|Stop Jacques, you stupid robot!|stop jacques shit|stop jacques for god's sake|stop jacques ow|jacques stop jacques stop|
+        freeze jacques freeze|Jacques! Jacques! Stop!|stop - jacques|jacques emergency stop|hit the emergency stop on jacques|Emergency! Jacques!|Emergency! Stop Jacques!|emergency can you stop jacques|
+        i need jacques stopped|what are you doing stop jacques|
+        it's hitting the rack stop jacques|there's no tip stop jacques|no tips stop jacques|wrong plate stop jacques|that's the wrong plate stop jacques|i forgot the tips stop jacques|
+        he dropped the tip we have to stop jacques|he missed the well stop jacques|the lid is still on stop jacques|the plate isn't there stop jacques|i messed up stop jacques|
+        stop jacques that isn't right|stop jacques there's no tip|stop jacques wrong plate|the robot freeze he missed the plate|i forgot the tips, jacques freeze|Jacques just crashed!""",
+    "prusa": """the print came loose stop the prusa|the bed isn't clear stop the prusa|it isn't sticking stop the prusa|it ran out of filament the prusa freeze|stop the prusa damn|uh oh stop the prusa|
+        the prusa the prusa stop|The Prusa caught fire!""",
+    "branzino": "the vat is leaking, stop Branzino!|the vat is leaking stop branzino|the vat is empty stop branzino|there's resin everywhere stop branzino",
+    "jacques,prusa": "the arm is crashing into the rack stop the prusa",
+    BOTH_PRINTERS: "the printer, no, stop!|the printer please stop|print stop|make it stop printing|tell the printer to stop|stop the print wrong file|emergency stop printing"}
+MISHEARD = {
+    "jacques": """stop jock|stop jock he's crashing|oh no stop jax|can you stop zhak please|stop the oh tee two|stpo jacques|sotp the robot|stop teh robot|stop the robto|stop jaqcues|freez jacques|
+        please stop the oh tee two he's crashing""",
+    "prusa": "stop the pressa|stop the pruza|please stop the pressa it's smoking|the bed isn't clear stop the pruza|stop the mark 4|stop the mark four it's spaghetti|stop the prsua|stop teh pressa",
+    "branzino": "stop bronzino|please stop bronzino the vat is empty|stop bronzino the vat is leaking|the vat is empty stop bronzino|stop bronzino's print|i need bronzino stopped",
+    "jacques,prusa": "stop jax and the pressa", BOTH_PRINTERS: "stop the pirnt|stop teh printers", ALL: "stop everthing|stop all machiens"}
+SEVERAL = {
+    "jacques,prusa": """stop jacques stop the prusa|stop both jacques and the prusa|stop jacques and also the prusa|stop jacques plus the prusa|jacques and the prusa stop|tell jacques and the prusa to stop|
+        oh no stop jacques and the prusa|stop jacques and the prusa you idiot|stop jacques the prusa|stop the prusa jacques|i need jacques and the prusa to stop""",
+    "branzino,jacques,prusa": "stop jacques branzino and the prusa|stop jacques, branzino and the prusa|jacques branzino and the prusa stop|stop jacques and both printers"}
+EVERYTHING = """stop all|stop everything emergency|stop it my hand is in there|stop stop my hand|ow my hand|help my hand|my arm is stuck|my arm is in there|My wrist is caught!|stop my arm is stuck|
+    make the machines stop|the machines please stop|everything, no, stop!|all machines halt something's burning"""
+BARE = "Freeze!|Freeze.|Freeze, freeze!|Halt!|Abort!|Puck, freeze!|No, no, stop! Freeze!|Freeze, everybody!|Everybody freeze!|I said freeze!|Fire!|Fire! Fire!|Smoke!|There's a fire!|there's a fire in the lab"
 STOP_IT = """Stop it!|Stop, stop!|Stop! Stop! Stop!|No, no, stop, stop!|Stop him!|Stop that!|Make it stop!|Stop it, stop it!|Stop that thing!|
     Stop right now!|Stop now!|No no no stop!|Oh no, stop!|Oh my god, stop!|Stop whatever you're doing!|I said stop!|Everybody stop!|
-    Don't move!|Stand still!"""
+    Don't move!|Stand still!|shit shit stop|ow ow stop|crap stop|nobody move|no one move|nobody move freeze"""
 # Nothing but pronouns: what is said of tubes, too, and of whatever rings
 IT = "Stop both!|Stop all three!|Stop them all!|Freeze both.|Freeze them all.|Pause it all.|Shut it off!|Shut them down.|Turn them both off.|Power it down."
 ENDS = {
@@ -111,6 +139,22 @@ NEVER = """Stop.|Stop listening.|Stop whistling.|Stop pushing.|Stop talking.|Sto
     There's smoke in the bottle.|Fire up the centrifuge.|Hold the door.|Hold it.|Freeze everything but the enzymes.|Jacques is making noise.|
     What if Jacques hits me?|It just hit me that I forgot the primers.|Jacques is still moving.|The robot is still moving.|The centrifuge is making a terrible noise.|Pull the plug on that project.|I said stop at five.|
     My gloves are on the printer.|Jacques is on the left.|He's holding my beer."""
+# The near misses of YELLED and the others: what is told of a stop, with something the matter in it, or sounds like one
+SPOKEN_OF = """I can't reach Jacques! Stop it by hand. I keep trying.|I can't reach the Prusa! Stop it by hand.|the Prusa: stop it by hand|he told me stop jacques|the manual says stop the printer|the crash made me stop the prusa|a jam forced me to stop the print|the error didn't stop jacques|the crash won't stop jacques|
+    something broke so i had to stop jacques|it came loose so i stop the prusa|the fire alarm will stop the machines|a clog can stop the printer|in case of fire stop the machines|after the crash they stop jacques|
+    if it's broken you stop jacques|i mean if it crashes, stop branzino|by the way if it crashes, stop jack|when it's stuck stop the prusa|no, in ten minutes stop jacques|no, did anyone stop jacques|no i'm not sure we should stop jacques|i don't think we should stop jacques|
+    not sure we should stop the prusa|there's no need to stop jacques|there's no button to stop the prusa|i saw dana stop the prusa|i had dana stop the prusa|he won't let me stop jacques|nobody stop jacques|
+    it's dangerous to open the door and stop the print|it's wrong to stop jacques|the wrong button will stop the prusa|i forgot to stop jacques|i forgot how to stop the prusa|i missed my stop|
+    there's no stop codon in it|the print came loose and dana will stop the prusa|it's stringy but don't stop the print|make a note there's no tip stop jacques|note that there was no tip so we stop jacques|
+    the emergency stop on jacques is broken|does jacques have an emergency stop|who hit the emergency stop on the prusa|you have to stop jacques by hand|i need jacques stopped by five|i need jacques fixed|
+    i washed the cells freeze everything|i lost the cells freeze everything|the cells are empty freeze all of them|freeze everything that isn't labeled|freeze everything that fell over|jacques freeze the samples|
+    freeze all|stop all the timers|stop all alarms|my arm hurts|his arm is stuck|help me with my hand cream|nobody moves the plates without asking|there's a fire extinguisher by the door|there's a fire drill at noon|
+    the prusa caught fire last year|did the prusa catch fire|what if jacques just crashed|the server just crashed|
+    stop the press|stop the pressure|stop the process|stop the brush|stop check|stop at two|stop the joke|stop the jock|stop the jacuzzi|stop the sprint|stop the prince|stop jake it's not funny|jake stop it that's gross|
+    the robto is cute|is the robto ok|stopp codon|a stpo codon is uag|
+    jacques and dana stop for lunch|jacques and the prusa stopped|did jacques and the prusa stop|when jacques and the prusa stop tell me|tell dana and raj to stop|get the students to stop talking|
+    paper jams stop the print|smoke detectors stop the prusa|leaks stop the resin printer|the prusa stop button is broken|the print stop function is broken|it crashed when did jacques stop|it's stuck will jacques stop|
+    print stop signs|ask the printer to stop by at noon|make it stop printing at layer ten when it's done"""
 
 
 def lines(text: str) -> list[str]:
@@ -142,6 +186,46 @@ class Words(Case):
                     self.assertIsNotNone(cmd, "not taken for a stop")
                     self.assertEqual((cmd.kind, self.sorted(cmd)), (stop_words.FREEZE, ",".join(sorted(label.split(",")))))
                     self.assertNotEqual(cmd.text, "bare", "it would wait to hear whether more comes")
+
+    def test_yelled_misheard_mistyped_and_several_at_once(self):
+        for said in (YELLED, MISHEARD, SEVERAL, {ALL: EVERYTHING}):
+            for label, texts in said.items():
+                for text in lines(texts):
+                    with self.subTest(text):
+                        cmd = stop_words.heard(text)
+                        self.assertIsNotNone(cmd, "not taken for a stop")
+                        self.assertEqual((cmd.kind, self.sorted(cmd)), (stop_words.FREEZE, label))
+                        self.assertNotEqual(cmd.text, "bare", "it would wait to hear whether more comes")
+
+    def test_what_is_only_told_of_a_stop_is_none(self):
+        for text in lines(SPOKEN_OF):
+            with self.subTest(text):
+                self.assertIsNone(stop_words.heard(text))
+                cmd = commands.parse(text)
+                self.assertFalse(cmd is not None and cmd.kind in stop_words.KINDS, cmd)
+
+    def test_two_that_sound_alike_both_stand_still(self):
+        machines.save(Machine("jacky", "Jaxx", "opentrons", NOWHERE, ("read", "act")))
+        for text in ("Stop Jocques!", "Please stop Jocques, he's crashing!"):
+            self.assertIn("jacques", self.sorted(stop_words.heard(text)) or "", text)
+
+    def test_no_sentence_takes_long(self):
+        """("Now" twenty-six times and "they stop it" was looked at for a minute, and the whole server with it.)"""
+        for word in ("now", "no", "help", "damn it", "oh no", "right now", "stop", "stop it", "jacques", "stop jacques", "it's wrong", "no tip", "there's no tip", "jacques and", "stop the prusa and", "emergency", "ow"):
+            for longest in (96, stop_words.LONGEST - 1):   # (what is longer isn't read at all. The short one first: what doubles with each word fails there, and doesn't hang)
+                for end in (" they stop it", " stop jacques", " stop jacques he's crashing"):
+                    text = (f"{word} " * longest)[:longest - len(end)].rstrip() + end
+                    at = time.process_time()
+                    stop_words.heard(text)
+                    self.assertLess(time.process_time() - at, 1.0, text)
+
+    def test_one_alone_is_no_list(self):
+        """("Kill Jacques freeze the Prusa for good": a list of one, and made into a sentence again it was this one, without an end.)"""
+        for verb in ("kill", "end", "cancel", "stop", "freeze", "resume", "continue"):
+            for other in ("stop", "freeze", "halt", "kill"):
+                for end in ("", " for good", " for good now"):
+                    stop_words.heard(f"{verb} jacques {other} the prusa{end}")   # (RecursionError)
+        self.assertEqual(self.sorted(stop_words.heard("stop jacques stop the prusa for good")), self.sorted(stop_words.heard("stop jacques and the prusa for good")))
 
     def test_the_words_that_may_be_the_beginning_of_something_else_wait_a_moment(self):
         for text in lines(BARE):

@@ -53,6 +53,58 @@ class WithinOneKind(unittest.TestCase):
         self.assertEqual(convert.answer("What's 20 degrees Celsius in Celsius?"), "")
 
 
+class BelowZero(unittest.TestCase):
+    """"What's minus 20 Celsius in Fahrenheit?", said aloud, was 68 degrees: the word in front of the number was left out (2027-01-01)."""
+
+    def test_as_it_is_said(self):
+        for asked in ("What's minus 20 celsius in fahrenheit?", "what's minus twenty degrees celsius in fahrenheit", "What is negative 20 C in F?",
+                      "what's 20 below zero celsius in fahrenheit", "What's 20 degrees below zero in Fahrenheit?", "What is −20 °C in °F?", "what's -20 C in F",
+                      "minus 20 celsius is how much fahrenheit", "How much fahrenheit is minus 20 celsius?"):
+            self.assertEqual(convert.answer(asked), "-20 degrees Celsius is -4 degrees Fahrenheit.", asked)
+        self.assertEqual(convert.answer("Convert minus 4 Fahrenheit to Celsius."), "-4 degrees Fahrenheit is -20 degrees Celsius.")
+        self.assertEqual(convert.answer("What's minus 196 Celsius in kelvin?"), "-196 degrees Celsius is 77.15 kelvin.")
+
+    def test_a_freezer_s_without_its_scale(self):
+        self.assertEqual(convert.answer("What's minus 80 in Fahrenheit?"), "-80 degrees Celsius is -112 degrees Fahrenheit.")
+        self.assertEqual(convert.answer("How cold is minus 20 in Fahrenheit?"), "-20 degrees Celsius is -4 degrees Fahrenheit.")
+        self.assertEqual(convert.answer("What's 98.6 in Celsius?"), "98.6 degrees Fahrenheit is 37 degrees Celsius.")
+        self.assertEqual(convert.answer("What's 5 in C?"), "", "that may be anything")
+
+    def test_a_step_is_no_temperature(self):
+        for asked in ("What's 5 degrees Celsius warmer in Fahrenheit?", "How much is a difference of 5 degrees Celsius in Fahrenheit?",
+                      "What's 5 minus 20 celsius in fahrenheit?", "what's 5-20 celsius in fahrenheit", "What's 2 to 8 Celsius in Fahrenheit?"):
+            self.assertEqual(convert.answer(asked), "", asked)
+
+    def test_nothing_is_that_cold(self):
+        self.assertEqual(convert.answer("What's minus 300 Celsius in kelvin?"), "Nothing is that cold: it ends at -273.15 degrees Celsius.")
+        self.assertEqual(convert.answer("What's minus 273.15 Celsius in kelvin?"), "-273.15 degrees Celsius is 0 kelvin.")
+
+
+class OnlyAnAmountByItself(unittest.TestCase):
+    """"What's 12 times 25 milliliters in liters?" -- "25 milliliters is 0.025 liters.": the sum in front was left out (2027-01-01)."""
+
+    def test_a_sum_isnt_for_here(self):
+        for asked in ("What's 12 times 25 milliliters in liters?", "what's half of 3 liters in milliliters", "What's a third of 2 grams in milligrams?",
+                      "what's twice 50 milligrams in grams", "What's 24 reactions of 25 microliters in milliliters?", "How many minutes is 2 hours and 15 minutes?",
+                      "how many seconds is 1 minute 30 seconds", "What's 2 to 3 milliliters in microliters?", "what's 1 over 4 liters in milliliters",
+                      "how many microliters is 1/10 of a milliliter", "What's 90 seconds divided by 3 in minutes?", "what's 10 to the 6 micrograms in grams",
+                      "I have 3 tubes with 250 microliters each, how much is that in milliliters?", "a dozen tubes of 1.5 milliliters in liters",
+                      "I used 20 of 50 milliliters, what's left in microliters?", "what's 5 minus 3 milliliters in microliters"):
+            self.assertEqual(convert.answer(asked), "", asked)
+
+    def test_and_what_isnt_one_still_is(self):
+        for asked, said in (
+                ("I have 3 tubes here. What's 250 microliters in milliliters?", "250 microliters is 0.25 milliliters."),
+                ("what's 2 and a half grams in milligrams", "2.5 grams is 2,500 milligrams."),
+                ("how many milliliters are in three quarters of a liter", "0.75 liters is 750 milliliters."),
+                ("What's 15 milliliters per tube in microliters?", "15 milliliters is 15,000 microliters."),
+                ("What's 2 milligrams in micrograms for my 10x stock?", "2 milligrams is 2,000 micrograms."),
+                ("How many kilobases is 4500 base pairs?", "4,500 base pairs is 4.5 kilobases."),
+                ("What's 0.1 percent Tween 20 in grams per liter?", "0.1 percent is 1 gram per liter. That reads the percentage as weight in volume, in water."),
+                ("What's 2 milligrams per milliliter in millimolar, the molar mass is 182.17?", "2 milligrams per milliliter is 10.98 millimolar, at 182.17 grams per mole.")):
+            self.assertEqual(convert.answer(asked), said, asked)
+
+
 class PartsPerMillion(unittest.TestCase):
     """A part per million of anything dilute in water is a milligram in a litre: the same number, and said so."""
 
@@ -204,6 +256,18 @@ class TheGrowthRegulators(unittest.TestCase):
         found = molar_masses.lookup("25 milligrams of 2,4-D sodium salt")
         self.assertIsNotNone(found)
         self.assertIsNone(found.mw)
+
+
+class Pressure(unittest.TestCase):
+    def test_what_a_gauge_shows(self):
+        """Inches of mercury in kilopascal went to a web search, three times out of three (2027-01-01)."""
+        for asked, said in (("25 inches of mercury in kilopascal", "25 inches of mercury is 84.66 kilopascals."), ("what's 1 atmosphere in inches of mercury", "1 atmosphere is 29.92 inches of mercury.")):
+            self.assertEqual(convert.answer(asked), said, asked)
+
+    def test_a_bar(self):
+        self.assertEqual(convert.answer("is the bar 5 meters in length"), "")
+        for asked, said in (("30 psi in bar", "30 psi is 2.068 bar."), ("how many psi is 5 bar", "5 bar is 72.52 psi.")):
+            self.assertEqual(convert.answer(asked), said, asked)
 
 
 if __name__ == "__main__":

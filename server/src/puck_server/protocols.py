@@ -488,12 +488,32 @@ def timer_name(title: str, step: int, limit: int) -> str:
     return title[:limit - len(tail)].strip() + tail
 
 
+# What the puck's font has no sign for, written with those it has. Left out, as all of it was until 2027-01-01, "10⁶ cells"
+# stood there as "10 cells", "1·5 mL" as "15 mL", and "5 μM", with the Greek letter, as "5 M".
+_PLAINLY = str.maketrans({"µ": "u", "μ": "u", "°": " deg ", "º": " deg ", "—": "-", "–": "-", "−": "-", "‐": "-", "‑": "-", "’": "'", "‘": "'",
+                          "′": "'", "“": '"', "”": '"', "″": '"', "×": "x", "·": ".", "⋅": ".", "⁄": "/", "÷": "/", "±": "+/-", "≤": "<=", "≥": ">=",
+                          "≈": "~", "∼": "~", "≠": " not ", "‰": " per mille", "→": "->", "™": "", "®": "", "©": "", "•": "-",
+                          **{c: " " + unicodedata.normalize("NFKD", c).replace("⁄", "/") for c in "½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒"}})
+_RAISED = re.compile("[⁺⁻⁰¹²³⁴-⁹]+")
+
+
+def _in_plain_signs(text: str) -> str:
+    text = _RAISED.sub(lambda m: "^" + unicodedata.normalize("NFKC", m[0]), text).translate(_PLAINLY)
+    out = []
+    for c in unicodedata.normalize("NFKD", text).translate(_PLAINLY):   # (again: a ℃ is a ° and a C only now)
+        if c.isspace() or 32 <= ord(c) < 127:
+            out.append(c)
+        elif (name := unicodedata.name(c, "")).startswith("GREEK "):    # "α-tubulin", "ΔG"
+            out.append(name.split()[3].lower() if "SMALL" in name else name.split()[3].capitalize())
+        elif unicodedata.category(c)[0] in "LNS" and ord(c) < 0x1F000:  # (not an accent, nor an emoji)
+            out.append("?")
+    return "".join(out)
+
+
 def screen_text(cue: str, limit: int = 150) -> str:
     """A cue for the puck's screen: its font has the Latin glyphs, not every sign a protocol may
     carry, and a long cue is cut at a word rather than mid-word."""
-    text = (cue.replace("µ", "u").replace("°", " deg ").replace("—", "-").replace("–", "-")
-            .replace("’", "'").replace("“", '"').replace("”", '"').replace("×", "x"))
-    text = re.sub(r"\s+", " ", "".join(c for c in text if c == "\n" or 32 <= ord(c) < 127)).strip()
+    text = re.sub(r"\s+", " ", _in_plain_signs(cue)).strip()
     if len(text) <= limit:
         return text
     return text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "..."

@@ -290,6 +290,13 @@ class CheckExtraction(unittest.TestCase):
     def test_numbers_must_have_been_said(self):
         args = {"stock": 10, "stock_unit": "uM", "final": 200, "final_unit": "nM", "volume": 50, "volume_unit": "uL"}
         self.assertIsNone(check_extraction(args, "ten micromolar stock, fifty microliters at two hundred nanomolar"))
+        half = {"stock": 12, "stock_unit": "M", "final": 1, "final_unit": "M", "volume": 500, "volume_unit": "mL"}   # (they were asked for the volume again)
+        said = "I have 12 molar hydrochloric and need half a liter of one molar"
+        self.assertIsNone(check_extraction(half, said))
+        self.assertIsNone(check_extraction({**half, "volume": 0.5, "volume_unit": "L", "final": 1000, "final_unit": "mM"}, said))
+        for wrong in ({"volume": 5000}, {"volume_unit": "uL"}, {"volume": 0.5}):
+            self.assertEqual(check_extraction({**half, **wrong}, said), "What volume do you want to make?", wrong)
+        self.assertEqual(check_extraction({**half, "stock": 10, "stock_unit": "mg/mL"}, "I have 1 percent and need half a liter of one molar"), "What's your stock concentration?")
         self.assertEqual(check_extraction(args, "ten micromolar stock at two hundred nanomolar"),
                          "What volume do you want to make?")
 

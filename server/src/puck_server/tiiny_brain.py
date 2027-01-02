@@ -22,8 +22,8 @@ from datetime import date, datetime
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
 
-from . import beside, boxcheck, modelapi, commands, convert, density, elements, handback, lab, labcalc, memory, molar_masses, own as own_mod, quickparse, safety, sums, weighing, working, trace
-from . import projects, swap, talking
+from . import beside, boxcheck, claims, modelapi, commands, convert, density, elements, everyday, figures, formulas, handback, lab, labcalc, memory, molar_masses, own as own_mod, percent, quickparse, safety, sums, theirs, weighing, working, trace
+from . import projects, retold, swap, talking
 from .brain import Conversation, pop_speech_chunks, text_of, without_theirs
 from .personality import DEFAULT_MANNER
 from .config import Settings
@@ -432,7 +432,9 @@ def told_in_a_list(shown: str) -> set[tuple[float, str]]:
 
 def a_number_nobody_gave(sentence: str, *, allowed: set | None, worked: set,
                          worked_here: list[float], theirs_units: set[str], looked_up: bool,
-                         unsourced: bool, from_a_sum: set[bool], unvouched: list[float] | tuple = ()) -> bool:
+                         unsourced: bool, from_a_sum: set[bool], unvouched: list[float] | tuple = (),
+                         counted: set[float] | frozenset = frozenset(),
+                         of_theirs: set[tuple[float, str]] | frozenset = frozenset()) -> bool:
     """Does `sentence` say a lab quantity that is in nothing the model was shown? Then it is not spoken.
 
     This is the rule the whole answer rests on, so there is one copy of it: every pass that speaks a
@@ -445,6 +447,8 @@ def a_number_nobody_gave(sentence: str, *, allowed: set | None, worked: set,
     for this very sentence. `from_a_sum` is written to, not read: it records that a sum was the only
     thing vouching for a number, so the caller knows not to fall back on "I couldn't check this".
     `unvouched`: the sums of this sentence that rest on a number nobody gave (Given): never said.
+    `counted`: those that are so many things out of so many, as they counted them: a percentage that may be; and moles that may.
+    `of_theirs`: what their own numbers come to, with the units they gave them: that may be said, a strength as well (theirs.py).
     """
     if unvouched:
         # Lab maths the calculators could not read, set up by the model with a constant of its own: "two flasks of
@@ -467,9 +471,11 @@ def a_number_nobody_gave(sentence: str, *, allowed: set | None, worked: set,
     # question itself carries a quantity in that unit: then they gave the units and Puck only did the
     # arithmetic. "What's 15 percent of 240?" is 36 percent; "what percent is my ethanol", with no
     # percentage in it at all, is not Puck's to work out.
+    new = {q for q in new if q not in of_theirs} if new else new
     cannot_vouch = NOT_VOUCHED_BY_A_SUM - theirs_units
     ours = {q for q in (new or ()) if any(abs(q[0] - v) <= 1e-6 * max(1.0, abs(v)) for v in worked_here)}
-    laundered = {q for q in ours if q[1] in cannot_vouch}
+    laundered = {q for q in ours if q[1] in cannot_vouch and not (
+        (q[1] == "%" or quickparse.measure(q[1])[0] == "amount") and any(_same(q[0], v) for v in counted))}
     if laundered:
         from_a_sum.add(True)
     if ours - laundered:
@@ -567,9 +573,10 @@ class Given:
     The numbers are read only once a sum turns up in an answer."""
 
     def __init__(self, question: str, texts: list[str], worked: set, before: str = "",
-                 allowed: set[tuple[float, str]] | None = None) -> None:
+                 allowed: set[tuple[float, str]] | None = None, own: int = 0) -> None:
+        """`own`: how many of the `texts`, from the first, are what they said themselves."""
         self.lab_maths = bool(question) and tool_hint(question) is not None
-        self._texts, self._worked = [question, *texts], worked
+        self._texts, self._worked, self._own = [question, *texts], worked, 1 + own
         self._numbers: set[float] | None = None
         self._question, self._before = question, before   # (the one before: "and how much spectinomycin?")
         self._allowed = allowed or set()
@@ -577,12 +584,15 @@ class Given:
         self._known_shares: set[float] | None = None
         self._known_factors: set[float] | None = None
         self.from_memory = False   # an amount rested on a strength out of the model's memory: that is worth a search
+        self.a_share = False       # ...and a percentage of two numbers they gave isn't, whatever was wrong with it
         self._less: set[float] = set()   # one amount that may be said less another
+        self.its_working, self.its_sums = "", []   # what the model wrote in front of this answer, and the sums in that
+        self._read: theirs.Theirs | None = None
 
     def numbers(self) -> set[float]:
         if self._numbers is None:
             self._numbers = {n for text in self._texts if text for n in quickparse.numbers_in(text)} \
-                | {float(v) for v, _ in self._worked}
+                | {float(v) for v, _ in self._worked} | quickparse.parts_in(self._question) | quickparse.together(self._question) | {v for v, _ in quickparse.counted_out(self._question)}
         return self._numbers
 
     def one_less_the_other(self, value: float, of: tuple[working.Step, working.Step]) -> None:
@@ -590,6 +600,26 @@ class Given:
         300 milliliters is. As one sum it is made of a 100 that nobody gave."""
         if not any(self.unvouched([step.value], [step.made_of], step.said) for step in of):
             self._less.add(value)
+
+    def of_theirs(self, values: list[float], written: list[str], sentence: str) -> dict[tuple[float, str], bool]:
+        """The amounts in the sentence that are what their own numbers come to, with the units they gave them, and every one of those used (theirs.py); and
+        those, as False, that would be if they weren't ten or a thousand times as much."""
+        found: dict[tuple[float, str], bool] = {}
+        said = quickparse.lab_quantities(sentence) if written or self.its_sums else set()
+        if not said or not self._question:
+            return found
+        if self._read is None:   # (once)
+            self._read = theirs.Theirs(self._question, self._before, {v for v, code in self._worked if code == "gmol"})
+        for q in said:
+            # ("About 22.5 micrograms each, so 45 micrograms total", behind 1.8 * 12.5 = 22.5: the 45 has no sum of its own. Nor has "28 microliters", behind 0.05 / 1.8 = 0.0278)
+            its = [text for v, text in zip(values, written) if _same(q[0], v)]
+            others = [] if its else list(dict.fromkeys([*written, *self.its_sums]))[-12:]
+            for text in (*its, *others, *(f"({text}) * {n:g}" for text in others for n in self._read.times)):
+                if (follows := self._read.follows(q, text)) and not self._read.all_of_them(f"{self.its_working}\n{text}"):
+                    continue
+                if follows is not None and found.get(q) is not True and (follows or text in its):
+                    found[q] = follows
+        return found
 
     def unvouched(self, values: list[float], written: list[str], sentence: str = "") -> list[float]:
         """The values of the sums that can't vouch for themselves. `sentence`: with the sums worked out; `written`: as
@@ -602,25 +632,47 @@ class Given:
             asked |= quickparse.lab_quantities(self._before)
         kinds = {quickparse.measure(code)[0] for _, code in asked}
         both = {"mass", "vol"} <= kinds
+        several = len([1 for _, code in asked if quickparse.measure(code)[0] in ("mass", "vol", "amount", "conc", "conc_mass")]) >= 2   # ("3.3 microliters", behind "200 / 60", to one with none of that in it: 2027-01-01)
+        shares, of_theirs = self.counted(values, written), self.of_theirs(values, written, sentence)
         for v, text in zip(values, written):
             parts = sums.made_of(text) or []
             said = [q for q in quickparse.lab_quantities(sentence) if _same(q[0], v)]
-            follows = next((f for q in said if (f := self._follows(q, asked, kinds)) is not None), None)
+            with_units = [f for q, f in of_theirs.items() if _same(q[0], v)]
+            if any(with_units):
+                self._came_to.update(said)
+                continue
+            # ("About 42 milliliters" of a gel, for 41.7: it is the 41.7 that is 0.5 grams at 1.2 percent, and it was held back for the 42, 2027-01-01)
+            rounded = re.fullmatch(r"round\((?P<sum>.+), -?\d+\)", text, re.S)
+            exact = v if rounded is None or (its := sums.evaluate(rounded["sum"])) is None else its
+            follows = next((f for q in said if (f := self._follows((exact, q[1]), asked, kinds)) is not None), None)
             if (follows is False or not follows and self._more_or_less()) and any(
                     self._of_theirs(q, text, asked) for q in said):
                 follows = True
             speed = rf"(?<![\d.,]){re.escape(sums.spoken(v))} ?(?:rpm|(?:x|times) g)\b"
             if follows is None and re.search(speed, sentence):   # the rotor is theirs
                 follows = all(sums.is_given(x, self.numbers() | _OF_A_ROTOR) for x in parts)
-            given = all(_plainly_given(x, self.numbers()) if both else sums.is_given(x, self.numbers()) for x in parts)
-            if v in self._less:
+            plain = self.numbers() | ({100.0} if "conc_pct" in kinds else set())   # ("5 - 300 * 1.5 / 100", of their 1.5 percent)
+            given = all(_plainly_given(x, plain) if both else sums.is_given(x, self.numbers()) for x in parts)
+            if both and given and follows is None and said and not any(self._comes_out_as(q, text, asked) for q in said):
+                follows = False   # (a strength out of its memory, that is)
+            if v in self._less or v in shares and all(code == "%" for _, code in said):
                 continue
-            if follows is False or ((self.lab_maths or both) and not follows and not given):
+            if with_units and not follows:
+                log.warning("with their units it comes to a thousand times as much as the model says, or as little (%s)", sums.spoken(v))
+                found.append(v)
+            elif follows is False or ((self.lab_maths or both or several) and not follows and not given):
+                self.a_share = bool(said) and all(code == "%" for _, code in said) and len(quickparse.numbers_in(self._question)) > 1
                 found.append(v)
                 self.from_memory = self.from_memory or follows is False or not self.lab_maths
             else:
                 self._came_to.update(said)   # ("0.35 grams, that is [= 0.35 * 1000] milligrams")
         return found
+
+    def counted(self, values: list[float], written: list[str], sentence: str = "") -> set[float]:
+        """The sums that are a part of something they gave, in percent: "45 of 60 seeds came up, what percentage is that?" No other
+        percentage is vouched for by a sum (NOT_VOUCHED_BY_A_SUM). Nor are moles, but for those in a volume of theirs at a strength of theirs."""
+        return percent.vouched(values, written, self._question, f"{self._question}\n{self._before}") | {
+            q[0] for q in quickparse.lab_quantities(sentence) if any(formulas.so_many_moles(q, text) for text in (self._question, f"{self._question}\n{self._before}"))}
 
     def _shares(self) -> set[float]:
         """What an amount may be a share by: 8 bottles or "half" in the question or the one before, and in view 1 to
@@ -629,6 +681,7 @@ class Given:
         if self._known_shares is None:
             own = f"{self._question}\n{self._before}"
             found = quickparse.bare_numbers(own) | {n for word, n in _SHARES.items() if word in own.lower()}
+            found |= quickparse.parts_in(self._question)   # ("one part perlite to three parts soil": a quarter of it, 2027-01-01)
             found |= {float(v) for v, _ in self._worked}
             for text in filter(None, {*self._texts, self._before}):
                 read = quickparse.normalize(text)
@@ -669,26 +722,62 @@ class Given:
             return None
         both, percent = {"mass", "vol"} <= kinds, "conc_pct" in kinds
         counts, shares = {1.0} | quickparse.bare_numbers(self._question) - {0.0}, self._shares()
-        factors = self._more_or_less()
+        if len(counts) <= 12:   # ("three six-well plates": 18 of them, and 39.6 ml wasn't made of 2 in each, 2027-01-01)
+            counts |= {a * b for a, b in itertools.combinations(counts, 2)}
+        factors, doses = self._more_or_less(), self._doses()
         percents = [value for value, code in self._allowed if code == "%"]
         strengths = [q for q in self._allowed if quickparse.measure(q[1])[0] in ("conc_mass", "conc_ppm")] + \
             [(10 * value, "g/L") for value in percents]
-        for value, code in asked:
+        # (so much for each kilo: what follows from a weight is that share of it. "10 × 0.025 = 0.25 g", for a mouse of 25 grams
+        # at 10 mg per kg, was said, and the 0.25 mg that is right was not: 2027-01-01)
+        its = [(value * share, code) for value, code in asked if (value, code) not in doses and quickparse.measure(code)[0] == "mass"
+               for share in doses.values()] + [q for q in asked if quickparse.measure(q[1])[0] != "mass"] if doses else asked
+        for value, code in its:
             other, its_size = quickparse.measure(code)
             a, b = value * its_size, said[0] * size
             if other not in ("mass", "vol") or not a or not b:
                 continue
-            if other == kind and any(_near(b, a * k * f) for k in counts for f in factors):
+            if other == kind and any(_near(b, a * k * f) for k in counts for f in {*factors, *([1.0] if doses else [])}):
                 return True
-            if other == kind and not both and not percent and (
+            if other == kind and not both and not percent and not doses and (
                     b >= a or any(_near(100 * b / a * k, p) for k in counts for p in percents)
                     or any(_near(x, n) for k in counts for n in shares for x in (b / a * k, a / b * k, a / b / k))):
                 return True
             strength = b / a if kind == "mass" else a / b
-            if other != kind and any(quickparse.same_quantity((strength / k / f, "g/L"), q)
+            # (4 × 10 µg out of 0.5 mg/ml: a volume goes up with both, and its strength, as it is counted here, down)
+            if other != kind and any(quickparse.same_quantity((strength / k / f if kind == "mass" else strength * k * f, "g/L"), q)
                                      for k in counts for f in {1.0, *factors} for q in strengths):
                 return True
         return None if both or percent and kind in kinds else False
+
+    def _comes_out_as(self, said: tuple[float, str], written: str, asked: set[tuple[float, str]]) -> bool:
+        """Whether a sum can come to a mass or a volume at all, with each number in it as what it is a number of: where all masses are twice and all
+        volumes three times as large, a mass has to come to twice as much. "Is 25 milligrams of kanamycin enough for 40 milliliters?": 40 * 0.05 was vouched
+        for by "10 to 50 of sample" in the file about their bench, which Puck reads before every answer, and would have been by their 50 ml tubes.
+        Where one of their own numbers has no unit, it may be anything (2027-01-01)."""
+        mass, vol = 2.0, 3.0
+        if (kind := quickparse.measure(said[1])[0]) not in ("mass", "vol"):
+            return True
+        grows = {"mass": (mass,), "vol": (vol,), "conc_mass": (mass / vol,), "conc_ppm": (mass / vol, 1.0), "conc_pct": (mass / vol, 1.0)}
+        anything = (1.0, mass, vol, mass / vol, vol / mass)
+        own = f"{self._question}\n{self._before}"
+        may_be = [(n, (1.0,)) for n in (1.0, 100.0, *_IN_A_TIME)] + [(n, (1.0,)) for share in self._shares() if share for n in (share, 1 / share)]
+        may_be += [(value, grows.get(quickparse.measure(code)[0], anything)) for value, code in {*asked, *quickparse.lab_quantities(own), *self._allowed, *self._came_to}]
+        bare = quickparse.bare_numbers(own) | quickparse.parts_in(own) | {f * n for f in self._more_or_less() for n in (1, 100)}
+        for text in self._texts[1:self._own]:
+            bare |= quickparse.bare_numbers(text)
+        may_be += [(n, anything) for n in {*bare, *(float(v) for v, _ in self._worked)}]
+        choices = [{by for n, each in may_be if any(_near(abs(part), n * step) for step in (*_STEPS, 0.01)) for by in each} for part in sums.made_of(written) or []]
+        for chosen in itertools.islice(itertools.product(*choices), 600) if choices else ():
+            as_large = sums.with_numbers(written, [part * by for part, by in zip(sums.made_of(written) or [], chosen)])
+            if as_large is not None and abs(as_large - said[0] * grows[kind][0]) <= (0.03 if written.startswith("round(") else 0.006) * abs(said[0] * grows[kind][0]):
+                return True
+        return False
+
+    def _doses(self) -> dict[tuple[float, str], float]:
+        """Each "10 mg per kg" in the question, and what share of a weight that is."""
+        return {q: q[0] * quickparse.measure(q[1])[1] / (1.0 if m[3].lower()[0] == "g" else 1000.0)
+                for m in _A_DOSE.finditer(quickparse.normalize(self._question)) for q in quickparse.lab_quantities(f"{m[1]} {m[2]}")}
 
     def _of_theirs(self, said: tuple[float, str], written: str, asked: set[tuple[float, str]]) -> bool:
         """Whether a sum is made of their own numbers and nothing else: a pellet of 1.37 - 1.02 grams, what is left of
@@ -703,7 +792,7 @@ class Given:
         may_be = [(c, c, 0) for c in _STEPS]
         if sizes:
             amounts = [value * quickparse.measure(code)[1] / size for value, code in {
-                *asked, *self._allowed, *self._came_to} if quickparse.measure(code)[0] == kind]
+                *asked, *self._allowed, *self._came_to, *quickparse.counted_out(own)} if quickparse.measure(code)[0] == kind]
             amounts += [n * its / size for n in quickparse.bare_numbers(own) for its in sizes]
             may_be = [(c, 1.0, 0) for c in _STEPS] + [(a * c, a, 1) for a in amounts for c in _STEPS]
             may_be += [(n, n, 0) for share in self._shares() if share for n in (share, 1 / share)]
@@ -719,13 +808,17 @@ class Given:
         for chosen in itertools.islice(itertools.product(*choices), 200) if choices else ():
             once = sums.with_numbers(written, [m for m, _ in chosen])
             twice = sums.with_numbers(written, [m * 2 ** d for m, d in chosen])
-            if once is not None and twice is not None and _near(once, said[0]) and _near(twice, 2 * once):
+            # (rounded as it is said, twice as much may come to one more or less in the last place: 1.67 is 1.7, and 3.33 is 3.3)
+            if once is not None and twice is not None and _near(once, said[0]) and \
+                    abs(twice - 2 * once) <= (0.03 if written.startswith("round(") else 0.005) * abs(2 * once):
                 return True
         return False
 
 
 _OF_A_ROTOR = {1.118, 1.12, 0.5}   # what stands in the formula itself, between a speed, a radius and a force
 _STEPS = (1.0, 1e3, 1e-3, 1e6, 1e-6)   # from a unit to the next
+_A_DOSE = re.compile(r"(?<![\d.,])(\d+(?:\.\d+)?) ?([mµμun]?g|(?:milli|micro|nano)?grams?) ?(?:/|(?:per|for each|for every) )(?:an? |1 )?"
+                     r"(kg|kilos?|kilograms?|g|grams?)\b", re.I)   # "10 mg per kg"
 _SHARES = {"half": 2.0, "halv": 2.0, "third": 3.0, "quarter": 4.0, "fifth": 5.0, "tenth": 10.0, "hundredth": 100.0,
            "thousandth": 1000.0, "both": 2.0, "pair": 2.0, "couple": 2.0, "twice": 2.0, "double": 2.0, "triple": 3.0,
            "dozen": 12.0}
@@ -1030,6 +1123,15 @@ def _same(a: float, b: float) -> bool:
     return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
 
 
+def _as_much(q: quickparse.Qty, value: float, code: str) -> bool:
+    """Whether the model's number is the amount they said, if in another unit: half a liter is its 500 mL. (Asked for a volume they
+    had given, they were asked for it again: the real model, 2027-01-01.)"""
+    if labcalc._unit(q.code) == code:
+        return _same(q.value, value)
+    theirs, its = quickparse.measure(q.code), quickparse.measure(code)
+    return theirs[0] == its[0] in ("vol", "conc", "conc_mass") and _same(q.value * theirs[1], value * its[1])
+
+
 def check_extraction(args: dict, said: str) -> str | None:
     """None if every number in the model's inputs was said, with that unit, for that role
     (each said quantity fills one input; /1000 only for kilobases and kilodaltons said as such;
@@ -1059,7 +1161,7 @@ def check_extraction(args: dict, said: str) -> str | None:
         if key in _UNIT_OF:
             code = labcalc._unit(str(args.get(_UNIT_OF[key], "")))
             families = ("vol",) if key == "volume" else _CONC_FAMILIES
-            q = bind(lambda q: q.family in families and labcalc._unit(q.code) == code and _same(q.value, value))
+            q = bind(lambda q: q.family in families and _as_much(q, value, code))
             if q is None:
                 one = bound.get("stock")
                 if key == "final" and one and _same(one.value, value) and quickparse.is_wanted(said, one):
@@ -1111,10 +1213,17 @@ def _strip_think(text: str) -> str:
 _HALF_A_TAG = re.compile(r"</?(?:t(?:h(?:i(?:nk?)?)?)?)?\Z")
 
 
-def _so_far(raw: str) -> str:
-    """The same for a reply that is still coming: half a tag at its end is none of the answer ("</th" was said out loud,
-    where a model server sends it in two pieces)."""
-    return _HALF_A_TAG.sub("", _strip_think(raw))
+def _so_far(raw: str, marked: bool = False, whole: bool = False) -> str:
+    """The same for a reply that is still coming (not `whole`): half a tag at its end is none of the answer ("</th" was said out loud,
+    where a model server sends it in two pieces). Nor is its working, where it has been told how to mark that (`marked`: _has_marks).
+    Where it hasn't, "THINK: big letters" is an answer like any other."""
+    text = _HALF_A_TAG.sub("", _strip_think(raw))
+    return handback.aloud(text, whole) if marked else text
+
+
+def _has_marks(convo: Conversation) -> bool:
+    """Whether the question stood behind the note (handback.briefing), if only the first time that it was asked."""
+    return bool(convo.briefing or convo.not_taken[0])
 
 
 class TiinyBrain:
@@ -1515,13 +1624,33 @@ class TiinyBrain:
         convo.messages.append({"role": "assistant", "content": answer, **more})
         return answer
 
-    def _calc(self, convo: Conversation, user_text: str, tool: str, args: dict, t0: float) -> str:
+    @staticmethod
+    def _with_what_it_is_about(convo: Conversation, user_text: str) -> str:
+        """What they said, and in front of it what it points back to or answers ("I have sulfuric acid." ... "How do I dilute it?")."""
+        said, before = [user_text], convo.settled()[-10:]
+        while before and before[-1].get("role") == "user":   # (this question itself, when it is being answered already)
+            before = before[:-1]
+        for at in range(len(before) - 2, -1, -2):
+            theirs, pucks = before[at], before[at + 1]
+            if theirs.get("role") != "user" or pucks.get("role") != "assistant" or \
+                    not (_POINTS_BACK.search(said[0]) or text_of(pucks["content"]).rstrip().endswith("?")):
+                break
+            said.insert(0, text_of(theirs["content"]))
+        return "\n".join(said)
+
+    def _calc(self, convo: Conversation, user_text: str, tool: str, args: dict, t0: float, **more) -> str:
+        if tool in ("dilution", "fold_dilution") and safety.strong_acid(self._with_what_it_is_about(convo, user_text)):
+            args = {**args, "acid": True}   # (kept with it, for "And for a liter?")
         result = labcalc.run_tool(tool, args)
         answer = labcalc.sentence(tool, result)
         if args.get("say_for") and "error" not in result:
             answer = labcalc.said_for(args, answer)
+        if args.get("first") and not args.get("say_for") and "error" not in result:
+            answer = f"{args['first']} {answer}"   # ("1 milligram per milliliter is 5.37 millimolar": what their stock was taken as)
+        if args.get("acid") and "error" not in result:
+            answer = f"{answer} {safety.RIGHT[0]}"
         log.info("calc %s(%s) -> %s (%.2fs)", tool, args, answer, time.monotonic() - t0)
-        return self._remember(convo, user_text, answer, calc=(tool, args))   # (for "And for a liter?")
+        return self._remember(convo, user_text, answer, calc=(tool, args), **more)   # (for "And for a liter?")
 
     def _box_failed(self, e: BaseException, asked: bool = True) -> str:
         """Every failure to reach the box goes through here: when it was, why in Puck's own words, and a look at
@@ -1540,6 +1669,10 @@ class TiinyBrain:
             self.brain_fault = f"I can't reach {self.where}"
         self.box.in_the_background(self._session(), self.last_worked_at, asked)
         return self.brain_fault
+
+    def _how_bad(self) -> int:
+        """For the log: that a lent brain can't be asked is no fault, and stood among the errors of the nightly review."""
+        return logging.INFO if self.on_box and swap.out() is not None else logging.ERROR
 
     def _box_trouble(self, e: BaseException) -> str:
         """What to say when the box didn't answer. The looking into it happens in _box_failed; this is only the
@@ -1714,10 +1847,37 @@ class TiinyBrain:
         what = labcalc._volume_phrase(q.value, q.code) if q.family == "vol" else f"{labcalc.fmt(q.value)} {labcalc._word(q.code)}"
         return self._remember(convo, user_text, f"For {what}: {weighed[0].lower()}{weighed[1:]}", weighed=again[0])
 
+    @staticmethod
+    def _told_in_full(convo: Conversation, user_text: str) -> tuple[str, str]:
+        """The last question with what this one changes in it, and what that is, or "", "". Only after a sum: of Puck's own, or of the
+        model's with its working. (What a dilution or a weighing is asked once more for has its own way: _once_more.)"""
+        said, at = convo.settled(), -2
+        while True:
+            if len(said) < -at or said[at].get("role") != "user" or said[at + 1].get("role") != "assistant":
+                return "", ""
+            question, answer = said[at], said[at + 1]
+            if not (answer.get("from_here") in ("my calculator", "the definition of the units") or answer.get("summed") or (answer.get("calc") or ("",))[0] == "ligation_insert"):
+                return "", ""
+            last = answer.get("asked_as") or question.get("asked_as") or text_of(question["content"])
+            if re.search(r"\d", quickparse.normalize(last)) or at <= -6:
+                break
+            at -= 2   # ("If I start now, when is it done?" had no number of its own: it is still the pump they ask about)
+        told = retold.in_full(user_text, last)
+        # ("I had diluted it one to ten.", after an A260: that with this)
+        if told[0] or answer.get("from_here") != "my calculator" or not (more := retold.added(user_text, last)):
+            return told
+        # (and it has to change something: "and it was plate 10" got the last answer once more, 2027-01-01)
+        return (more, "") if (now := formulas.answer(more)) and now != text_of(answer["content"]).strip() else told
+
     async def reply(self, convo: Conversation, user_text: str) -> AsyncIterator[str]:
         """Yield the reply one speakable sentence at a time."""
         convo.touch()
         t0 = time.monotonic()
+        # (phenol on a hand, bleach into the acid waste: there is nothing to look up, nor to work out, and no time to)
+        if apart := safety.at_once(user_text) or safety.never_together(user_text):
+            log.info("said at once: %s", apart)
+            yield self._remember(convo, user_text, apart, from_here="the safety rules I keep")
+            return
         # Lab maths: the numbers spoken always come from labcalc, never from the model.
         found = quickparse.detect(user_text, several=True)  # instant, when the question is unambiguous
         if found is None:
@@ -1733,6 +1893,19 @@ class TiinyBrain:
                                   or self._converted_again(convo, user_text)):
                 yield answer
                 return
+        # "And at 500?": the last question with that in it, wherever that question went (retold.py). Kept is what they said.
+        asking, changed = self._told_in_full(convo, user_text) if found is None else ("", "")
+        retold_as, asking = {"asked_as": asking} if asking else {}, asking or user_text
+        if retold_as:
+            log.info("taken as %r", asking)
+            found = quickparse.detect(asking, several=True)
+        if found is None and (put := everyday.in_other_words(asking))[0] and (found := quickparse.detect(put[0], several=True)):
+            log.info("read as %r", put[0])
+            found[1]["first"], retold_as = put[1], {"asked_as": put[0]}
+        if found is None and not retold_as and len(user_text) <= 300 and not self._ours(convo, user_text) and \
+                (plainer := figures.plainer(user_text)) and self._ours(convo, plainer):
+            log.info("read as %r", plainer)   # ("um how many micrograms in a mike at 2 milligrams per mil")
+            retold_as, asking, found = {"asked_as": plainer}, plainer, quickparse.detect(plainer, several=True)
         if found is None and (known := molar_masses.describe(user_text) or (
                 asked := self._still_answering(convo, user_text)) and quickparse.asks_for_a_constant(asked) == "mw" and
                 molar_masses.describe(f"{asked.rstrip(' ?.!')} of {user_text}")):   # "...of what?" "Kinetin."
@@ -1761,37 +1934,50 @@ class TiinyBrain:
             log.info("elements: %s", element)   # an element, or a formula weighed from the table
             yield self._remember(convo, user_text, element, from_here="the periodic table")
             return
-        if found is None and (weighed := weighing.answer(user_text, convo.settled())):
+        if found is None and (weighed := weighing.answer(asking, convo.settled())):
             log.info("weighing: %s", weighed)   # several reagents, or pieces from the last few turns
-            yield self._remember(convo, user_text, weighed, weighed=user_text)
+            yield self._remember(convo, user_text, weighed, weighed=asking)
             return
-        if found is None and (read_back := density.answer(user_text)):
+        if found is None and (read_back := density.answer(asking)):
             log.info("density: %s", read_back)   # a weighed millilitre, read back as a strength
             yield self._remember(convo, user_text, read_back, from_here="the density table")
             return
-        if found is None:
+        just_said = text_of(convo.settled()[-1]["content"]) if convo.settled() and convo.settled()[-1].get("role") == "assistant" else ""
+        about = convo.settled()[-1].get("about", just_said) if retold_as and convo.settled() else just_said   # ("and 60 microliters?", of what had that strength)
+        if found is None and (so := formulas.answer(asking) or formulas.of_it(asking, about) or formulas.so_many_in(user_text, just_said) or formulas.done_at(user_text, just_said) or
+                              formulas.will_be_at(user_text, [text_of(m["content"]) for m in convo.settled() if m.get("role") == "user"]) or
+                              formulas.for_so_many(user_text, text_of(convo.settled()[-2]["content"]) if just_said and len(convo.settled()) > 1 else "", just_said)):
+            # One sum with nothing to choose, where every number of theirs has its place: what the model got wrong now and then (formulas.py).
+            log.info("formulas: %s", so)
+            acid = (so.startswith(("Yes", "No")) or safety.about_thinning_it(user_text)) and safety.strong_acid(self._with_what_it_is_about(convo, user_text))
+            if changed:
+                so = f"For {changed}: {so if so.startswith(('Yes', 'No')) else so[0].lower() + so[1:]}"
+            yield self._remember(convo, user_text, f"{so} {safety.RIGHT[0]}" if acid else so, from_here="my calculator", about=about, **retold_as)
+            return
+        if found is None and not retold_as:
             ask = quickparse.form_question(user_text) or \
                 (MOLARITY_ASK if quickparse.wants_molarity(user_text) else None)
             if ask:  # a calculation it can't do yet: ask for what's missing, never let the model guess
                 yield self._remember(convo, user_text, ask)
                 return
-        if found is None and (put := convert.answer(user_text)):
+        if found is None and (put := convert.answer(asking)):
             # The same amount in other units, worked out here, exactly: "What's 5 ppm in mg/L?" was sent to a web
             # search, and in a trial on the box the model multiplied it by a molar mass (convert.py, 2026-12-25).
             # Last of the calculators, so that everything they own -- what to weigh, how to dilute, what is missing
             # from either -- is asked and answered as before, and this only takes what none of them wanted.
             yield self._remember(convo, user_text, put, from_here="the definition of the units",
-                                 converted=convert.amount_of(put))
+                                 converted=convert.amount_of(put), **retold_as)
             return
         if found:
-            yield self._calc(convo, user_text, *found, t0)
+            yield self._calc(convo, user_text, *found, t0, **retold_as)
             return
-        tool = tool_hint(user_text)
-        if tool and quickparse.has_ingredients(tool, user_text) and not _SOMEONE_SAID.search(user_text):
+        tool = tool_hint(asking)
+        if tool and quickparse.has_ingredients(tool, asking) and not _SOMEONE_SAID.search(user_text) and \
+                not (tool == "dilution" and quickparse.asks_if_so(user_text)):
             log.info("quick parse unsure; asking the box to fill in %s", tool)
             history = convo.window()
             try:
-                args = await self._extract(tool, user_text, history)
+                args = await self._extract(tool, asking, history)
             except ExtractionError as e:
                 log.warning("couldn't extract %s inputs: %s", tool, e)
                 yield "Sorry, I didn't get all the numbers. Could you say them again?"
@@ -1804,10 +1990,16 @@ class TiinyBrain:
                 args = {k: v for k, v in args.items() if k in _schema_properties(tool)}
                 recent_user = " ".join(m["content"] for m in history[-4:]
                                        if m.get("role") == "user" and isinstance(m.get("content"), str))
-                yield self._checked(convo, user_text, t0, tool, args, user_text, f"{recent_user} {user_text}", [])
+                yield self._checked(convo, user_text, t0, tool, args, asking, f"{recent_user} {asking}", [])
                 return
-        async for sentence in self._chat(convo, user_text, t0):
+        async for sentence in self._chat(convo, user_text, t0, **retold_as):
             yield sentence
+
+    @staticmethod
+    def _ours(convo: Conversation, text: str) -> bool:
+        """Whether one of the calculators has an answer to it."""
+        return bool(quickparse.detect(text, several=True) or elements.answer(text) or weighing.answer(text, convo.settled()) or density.answer(text) or
+                    formulas.answer(text) or quickparse.form_question(text) or quickparse.wants_molarity(text) or convert.answer(text))
 
     @staticmethod
     def _allowed_numbers(shown: list[dict], question: dict, theirs: str) -> set[tuple[float, str]] | None:
@@ -1815,7 +2007,7 @@ class TiinyBrain:
         (`shown`, exactly the messages it gets, pages included) and in `theirs`, what the scientist
         said earlier. None when nothing in view has any, and nothing was looked up: then the answer
         isn't about quantities at all and there is nothing to check."""
-        asked = quickparse.lab_quantities(question["content"])
+        asked = quickparse.lab_quantities(question.get("asked_as") or question["content"])
         said = [m["content"] for m in shown if m.get("role") == "user" and isinstance(m.get("content"), str)]
         if not question.get("found") and not asked and not any(quickparse.lab_quantities(u) for u in said[-3:]):
             return None
@@ -1824,8 +2016,8 @@ class TiinyBrain:
             allowed |= quickparse.written_quantities(text) | quickparse.side_by_side(text)
         return allowed
 
-    async def _chat(self, convo: Conversation, user_text: str, t0: float) -> AsyncIterator[str]:
-        question = {"role": "user", "content": user_text}
+    async def _chat(self, convo: Conversation, user_text: str, t0: float, **more) -> AsyncIterator[str]:
+        question = {"role": "user", "content": user_text, **more}
         convo = convo.asked(question)
         async for sentence in self._answer(convo, question, t0):
             yield sentence
@@ -1967,7 +2159,8 @@ class TiinyBrain:
         """_stream, for a reply that may begin with its working (handback.THINK). If that is all that comes, it is asked for
         the answer. If the first sentence behind it isn't what the working came to ("twenty-two past three", after 3:37), or
         the working itself doesn't add up, nothing of it goes out, and it is asked once more, in the words of whats_off.
-        Half a second either way, with all of it read. ("again": what went out so far, the working, is no part of the reply.)"""
+        Half a second either way, with all of it read. ("again": what went out so far, the working, is no part of the reply. "once more": it
+        is, and the answer to it comes the second time.)"""
         wrote, passed, judged, more = "", 0, False, ""   # (passed: so much of it has gone out)
         stream = self._stream(messages, most=NUM_PREDICT + WORKING_TOO)
         try:
@@ -1975,9 +2168,15 @@ class TiinyBrain:
                 over = kind == "done"
                 if not judged:
                     wrote += "" if over else payload
+                    if handback.works_below(wrote):   # ("THINK:", and the lines of it below: none of them is the answer)
+                        if not over:
+                            continue
+                        wrote = handback.on_its_line(wrote)
                     begins = handback.behind_its_working(wrote)
                     answer = wrote[begins:].strip()
                     if over and payload == "stop" and begins and not answer:
+                        if wrote[passed:]:
+                            yield "text", wrote[passed:]
                         more = handback.AND_THE_ANSWER
                         break
                     if begins and answer:
@@ -2005,7 +2204,9 @@ class TiinyBrain:
         anew = more not in (handback.AND_THE_ANSWER, handback.AS_IT_CAME_OUT, handback.THE_TIME)
         log.info("its working, and %s: asked for that", "no answer behind it" if more == handback.AND_THE_ANSWER else
                  "a step that doesn't add up" if anew else "not what it came to")
-        yield ("again", "") if anew else ("text", "\n")
+        yield ("again", "") if anew else ("once more", "")
+        if not anew:
+            yield "text", "\n"
         stream = self._stream([*messages, {"role": "assistant", "content": wrote.strip()}, {"role": "user", "content": more}],
                               most=NUM_PREDICT + (WORKING_TOO if anew else 0))
         try:
@@ -2027,14 +2228,16 @@ class TiinyBrain:
                                              for m in convo.window()[-3:] if isinstance(m["content"], str)]
         messages.insert(len(messages) - 1, {"role": "user", "content": ABOUT_YOURSELF})
         said: list[str] = []
-        buf, counted = "", []
+        raw, consumed, buf, counted, marked = "", "", "", [], _has_marks(convo)
         try:
             async for kind, payload in self._stream(messages):
+                raw += "" if kind == "done" else payload
+                if len(visible := _so_far(raw, marked, whole=kind == "done")) > len(consumed):
+                    buf, consumed = buf + visible[len(consumed):], visible
                 if kind == "done":
                     break
-                buf += _strip_think(payload)
-                if (wanted := _SEARCH.search(buf)):   # not a second time: there is nothing out there to find
-                    buf = buf[:wanted.start()]
+                if (wanted := _SEARCH.search(buf)) or marked and handback.read(buf) is not None:   # not a second time: there is nothing out there to find
+                    buf = buf[:wanted.start()] if wanted else handback.in_front(buf)
                     break
                 sentences, buf = pop_speech_chunks(buf, first=not said, counted=counted)
                 for sentence in sentences:
@@ -2043,7 +2246,7 @@ class TiinyBrain:
                         said.append(sentence)
                         yield sentence
         except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as e:
-            log.error("the box failed while answering about Puck itself: %s", e)
+            log.log(self._how_bad(), "the box failed while answering about Puck itself: %s", e)
             if not said:
                 if convo.messages and convo.messages[-1] is question:
                     convo.messages.pop()   # no answer: don't leave a dangling question in the history
@@ -2103,11 +2306,15 @@ class TiinyBrain:
         text = ""
         try:
             async for kind, payload in self._stream(messages):
-                if kind == "done" or "\n" in text.strip():
+                if kind == "done" or "\n" in handback.aloud(text).strip():
                     break
                 text = _strip_think(text + payload)
         except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as e:
             log.warning("couldn't get search words: %s", e)
+        if handback.its_working(text) and not _SEARCH.search(text := handback.aloud(text, whole=True).strip()):
+            # (it worked the sum out once more instead, and "THINK: 37/40 = 92.5% white" was what was searched for: 2027-01-01)
+            log.info("no search words: it has worked something out")
+            return ""
         words = _SEARCH.sub("", text).strip().split("\n")[0].strip(" \"'`*.[]()“”‘’")
         if not before and _PRACTISED.search(words) and not _PRACTISED.search(question) and _POINTS_BACK.search(question):
             log.info("%r is about nothing they said: %r is out of the practice", question[:60], words[:60])
@@ -2397,7 +2604,9 @@ class TiinyBrain:
             if a_number_nobody_gave(sentence, allowed=allowed, worked=worked,
                                     worked_here=worked_here, theirs_units=theirs_units,
                                     looked_up=True, unsourced=False, from_a_sum=from_a_sum,
-                                    unvouched=given.unvouched(worked_here, made_of, sentence)):
+                                    unvouched=given.unvouched(worked_here, made_of, sentence),
+                                    counted=given.counted(worked_here, made_of, sentence),
+                                    of_theirs={q for q, so in given.of_theirs(worked_here, made_of, sentence).items() if so}):
                 return ""
             if set_to.not_there(sentence, sums.really_worked_out(worked_here, made_of)):
                 return ""
@@ -2408,16 +2617,16 @@ class TiinyBrain:
                 return ""   # as in the first half of the answer (moved_a_number)
             return sentence
 
-        raw, consumed, buf, counted = "", "", "", []
+        raw, consumed, buf, counted, marked = "", "", "", [], _has_marks(convo)
         stream = self._stream(messages)
         try:
             async for kind, payload in stream:
+                raw += "" if kind == "done" else payload
+                if len(visible := _so_far(raw, marked, whole=kind == "done")) > len(consumed):
+                    buf, consumed = buf + visible[len(consumed):], visible
                 if kind == "done":
                     break
-                raw += payload
-                visible = _so_far(raw)
-                buf, consumed = buf + visible[len(consumed):], visible
-                if _SEARCH.search(buf):   # it may not search: what it was asked about is theirs
+                if _SEARCH.search(buf) or marked and handback.read(buf) is not None:   # it may not search: what it was asked about is theirs
                     log.info("the model asked to search off their own files: not searching")
                     buf = ""
                     break
@@ -2585,15 +2794,15 @@ class TiinyBrain:
         # A number the model worked out itself, in a unit a sum may not vouch for: it is never said, not even with
         # "I couldn't check this" in front of it. An audit had "104.1 percent ethanol" spoken that way (2026-12-18).
         from_a_sum: set[bool] = set()
-        theirs_units = {unit for _, unit in quickparse.lab_quantities(
-            question["content"] if isinstance(question.get("content"), str) else "")}
+        as_asked = question.get("asked_as") or (question["content"] if isinstance(question.get("content"), str) else "")   # ("and at 500?", told in full)
+        theirs_units = {unit for _, unit in quickparse.lab_quantities(as_asked)}
         # ...and whether each of those sums is made of numbers somebody gave (Given).
         made_of_here: list[str] = []
         their_last = [m["content"] for m in convo.messages if m.get("role") == "user"
                       and isinstance(m.get("content"), str)][-weighing.BACK:]
-        given = Given(question["content"] if isinstance(question.get("content"), str) else "",
+        given = Given(as_asked,
                       [*their_last, earlier, *(f.text for f in known), lab.read(), *shown_to_it(window, question)],
-                      worked, their_last[-2] if len(their_last) > 1 else "", allowed)
+                      worked, their_last[-2] if len(their_last) > 1 else "", allowed, own=len(their_last))
 
         # What it worked out in front of the answer, gone over here (working.py): read once there is an answer.
         in_front: dict[str, working.Working] = {}
@@ -2611,10 +2820,12 @@ class TiinyBrain:
             made_of_here.clear()
             if sums.has_sum(sentence):
                 sentence = sums.work_out_in(sentence, worked_here, made_of_here)
-            sentence = gone_over().on_time(sentence)
+            sentence = gone_over().on_time(sentence, " ".join(spoken))
+            given.its_working, given.its_sums = handback.its_working(_strip_think(raw)) if briefed else "", []
             if gone_over().steps:
-                theirs = quickparse.numbers_in(asked)
-                made_of_here[:] = [gone_over().spelled_out(made, theirs) for made in made_of_here]
+                own = quickparse.numbers_in(asked)
+                given.its_sums = [step.made_of for step in gone_over().steps]
+                made_of_here[:] = [gone_over().spelled_out(made, own) for made in made_of_here]
                 for value, made in gone_over().behind(sentence):
                     if value not in worked_here:
                         worked_here.append(value)
@@ -2627,23 +2838,49 @@ class TiinyBrain:
             """Whether what is said now can be right: no sum that couldn't be worked out, no conversion that is off beside
             what was said before it, and nothing behind a working that is off, "Yes, that's exactly right." included."""
             return sums.FAILED not in sentence and sums.conversion_checks_out(" ".join([*so_far, sentence])) and \
-                not gone_over().off and not gone_over().tells_another_time(sentence)
+                not gone_over().off and not gone_over().left_out and not gone_over().tells_another_time(sentence, " ".join(so_far))
+
+        another: set[bool] = set()   # (whether it was asked once more for saying another number than its working came to)
+
+        def insists(sentence: str) -> bool:
+            """Whether it says a number once more that isn't in its working: then neither of the two is to be believed. (One that is in there, and that
+            Puck couldn't work out, is none of those: "pair = 16.67", "= 2.5 pg/µL".)"""
+            if not another or not gone_over().says_another(sums.MARK.sub(" ", sentence), datetime.now()) or \
+                    gone_over().has_it_written(sentence, handback.its_working(_strip_think(raw))):
+                return False
+            log.warning("it says another number than its working twice (%r): not spoken", sentence[:120])
+            return True
 
         def whats_off(sentence: str) -> str:
             """"" for an answer that says what its own working came to, and nothing else; or in which words it is asked for
             again. (A strength out of its memory is another matter: that is looked up, or not said, below.)"""
+            if gone_over().off and (two := gone_over().mixed):
+                return handback.TWO_SIZES.format(a=two[0], b=two[1], think=handback.THINK)
             if gone_over().off:
                 return handback.WORKED_OUT_AGAIN.format(step=gone_over().off[0], think=handback.THINK)
-            elsewhere = gone_over().begins_elsewhere(datetime.now(), f"{asked}\n{convo.their_words()}")
+            if gone_over().left_out:
+                return handback.LEFT_OUT.format(what=gone_over().left_out, think=handback.THINK)
+            if (thinned := gone_over().undiluted) and re.search(r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twelve|twenty|thirty|forty|fifty|hundred|thousand|million)\b", sentence, re.I):
+                return handback.LEFT_OUT.format(what=f"{thinned} dilution", think=handback.THINK)   # (asked once, and then believed: it may not matter)
+            elsewhere = gone_over().begins_elsewhere(datetime.now(), f"{asked}\n{convo.their_words()}",
+                                                     "\n".join([text_of(m["content"]) for m in convo.settled() if m.get("role") == "assistant"][-3:]))
             if elsewhere and not gone_over().moved_to_their_time(asked):   # (asked once, and then believed)
                 return handback.BEGINS_ELSEWHERE.format(at=elsewhere[0], theirs=elsewhere[1], think=handback.THINK)
             if odds := gone_over().at_odds(sentence):
                 return handback.ONE_OF_THEM.format(worked=odds[0], said=odds[1], think=handback.THINK)
             if gone_over().leaves_out_when(asked, sentence):
                 return handback.THE_TIME
-            sentence = worked_out(sentence)
-            good = adds_up([], sentence) and (not guessed(sentence) or bool(constant or unsourced or given.from_memory))
+            as_it_said, sentence = sentence, worked_out(sentence)
+            vouched = not guessed(sentence)
+            good = adds_up([], sentence) and (vouched or bool(constant or unsourced or given.from_memory))
             from_a_sum.clear()
+            # (asked once more, and not said if it comes to the same. In the 265 questions recorded on 2027-01-01 it contradicted itself twice with
+            # four: the answer was wrong three times, and the working twice, so neither is to be trusted then. A sum for Puck is none of its own:
+            # asked for "about [= sqrt(12000 / (1.118e-5 * 8.4))] rpm" once more, it came back with a thousand times that, 2027-01-01)
+            if good and vouched and (gone_over().says_another(sums.MARK.sub(" ", as_it_said), datetime.now()) or gone_over().contradicts(asked, as_it_said)):
+                log.info("it says %r, and its working is %r", as_it_said[:100], handback.its_working(_strip_think(raw))[:200])
+                another.add(True)
+                return handback.AS_IT_CAME_OUT
             return "" if good else handback.AS_IT_CAME_OUT
 
         # What the pages, or their notes, set a step to. (A question to think hard about has no such source.)
@@ -2674,7 +2911,9 @@ class TiinyBrain:
             return set_otherwise(sentence) or a_number_nobody_gave(sentence, allowed=allowed, worked=worked,
                                         worked_here=worked_here, theirs_units=theirs_units,
                                         looked_up=looked_up, unsourced=unsourced, from_a_sum=from_a_sum,
-                                        unvouched=given.unvouched(worked_here, made_of_here, sentence))
+                                        unvouched=given.unvouched(worked_here, made_of_here, sentence),
+                                        counted=given.counted(worked_here, made_of_here, sentence),
+                                        of_theirs={q for q, so in given.of_theirs(worked_here, made_of_here, sentence).items() if so})
 
         their_number = "" if looked_up or recalling else commands.asks_their_number(text_of(question["content"]))
 
@@ -2684,7 +2923,7 @@ class TiinyBrain:
                 BENCH_SAYS: lab.read(), REMEMBERED: "\n".join(f.text for f in known)}, allowed or set()) \
                 if their_number and not worked_here and not gone_over().steps else ""   # (a sum is no number of theirs)
 
-        deep, not_taken = question.get("own") == "think", ""
+        deep, asked_again = question.get("own") == "think", convo.not_taken[0] == question["content"] != ""   # (nothing came of what it had handed back)
         if deep:   # what was said just before, then all of it as one question
             messages = [{"role": "system", "content": THINK_PROMPT}, *({"role": m["role"], "content": m["content"]} for m in convo.messages[:-1][-4:]
                         if isinstance(m["content"], str)), {"role": "user", "content": question["found"]}]
@@ -2694,7 +2933,7 @@ class TiinyBrain:
             # differently is read from the first token -- 1,068 tokens and 1.2 s in the median (2026-12-18). What
             # this step needs to be told stands in `found` with the pages, where it is read either way.
             # (the note of the question's own prompt too, which the box has read: _briefed)
-            at = next((i for i in range(len(window) - 1, -1, -1) if window[i]["content"] == question["content"]), 0)
+            at = next((i for i in range(len(window) - 1, -1, -1) if window[i]["content"] in (question["content"], question.get("asked_as"))), 0)
             messages = self._begin(convo) + window[:at] + self._briefed(convo) + window[at:]
         elif looked_up:  # the exchange before it, the question, the search, the pages
             messages = [{"role": "system", "content": self.answer_prompt}] + window[-5:]
@@ -2712,19 +2951,32 @@ class TiinyBrain:
             # that was sitting in this very conversation -- two of four replays of "summarize the last
             # lab entry" said exactly that, which is untrue (2026-12-18).
             own_things = NO_SEARCH_FOR_THEIRS if commands.about_their_own_things(question["content"]) else ""
-            for aside in (wearer, own_things, EARLIER.format(earlier=earlier) if earlier else "", so_far,
+            if (in_full := quickparse.in_full(as_asked)) != question["content"] and messages[-1].get("content") == question["content"]:
+                messages[-1] = {**messages[-1], "content": in_full}
+            for aside in (wearer, handback.also_called(question["content"]) if convo.briefing else "", own_things, EARLIER.format(earlier=earlier) if earlier else "", so_far,
                           KNOWN.format(facts="\n".join(f.line() for f in known)) if known else "",
                           UNASKED.format(said=told_them) if (told_them := convo.just_told()) else ""):
                 if aside:
                     messages.insert(len(messages) - 1, {"role": "user", "content": aside})
-            if not_taken := convo.not_taken[1] if convo.briefing and convo.not_taken[0] == question["content"] else "":
+            if asked_again and convo.briefing and (not_taken := convo.not_taken[1]):   # (asked without the note it isn't shown that, and may say that it's done all the same: undone)
                 messages += [{"role": "assistant", "content": f"{handback.MARK} {not_taken}"},
-                             {"role": "user", "content": handback.NOT_TAKEN.format(words=not_taken, mark=handback.MARK)}]
+                             {"role": "user", "content": handback.nothing_came(not_taken, question["content"])}]
         names_here: list[Named] = []   # read when the first name comes up, and once
+
+        def handed_over(words: str, ours: bool = False) -> handback.HandedBack:
+            """These words for Puck, which answers the question then and keeps it with that answer (Session._puck_answers): here
+            it goes out of the conversation. The pages that were read for it go with it, so whether there were any is kept
+            with the words: asked about late blight, the page had it write "PUCK: what's the weather in Rivera isolate
+            JX117", and those words out of a dictated entry would have gone to the forecast service as a town (a review, 2027-01-01)."""
+            handed = handback.HandedBack(words)
+            handed.pages, handed.ours = convo.shows_pages(), ours
+            if convo.messages and convo.messages[-1] is question:
+                convo.messages.pop()
+            return handed
 
         def undone(sentence: str) -> str:
             """What the model says once nothing came of its words for Puck, but never that it is done."""
-            if not_taken and not spoken and handback.SAYS_DONE.match(sentence):
+            if asked_again and not safety.tells_it_right(sentence) and (handback.SAYS_DONE.match(sentence) or handback.SAYS_IT_IS.match(sentence) or claims.says_done(sentence)):   # ("The print is paused.")
                 log.warning("the model said %r, and nothing was done", sentence[:80])
                 return handback.NOTHING_DONE
             return sentence
@@ -2734,14 +2986,26 @@ class TiinyBrain:
             return "" if question.get("own") else handback.cant_see(sentence, text_of(question["content"]))
 
         unseen = ""
+        asked_about = self._with_what_it_is_about(convo, text_of(question["content"]))
 
         def pours_it_wrong(sentence: str) -> bool:
             """The water into the acid: then Puck's own words are the whole answer (safety.py)."""
             begun = f"{spoken[-1]} " if spoken and not whole(spoken[-1]) else ""
-            if not safety.tells_it_wrong(begun + sentence, text_of(question["content"])):
+            if not safety.tells_it_wrong(begun + sentence, asked_about):
                 return False
             log.warning("the model would pour the water into the acid: %r", sentence[:80])
             return True
+
+        def the_order() -> tuple[str, ...]:
+            """Behind an answer about thinning a strong acid that hasn't told what goes into what: there are more ways to say it the
+            wrong way round than pours_it_wrong knows."""
+            asked, lately = text_of(question["content"]), convo.settled()[-4:]
+            about = safety.about_thinning_it(asked_about) or (safety.the_same_for(asked) or safety.the_order_again(asked)) and any(safety.about_thinning_it(text_of(m["content"])) for m in lately if m.get("role") == "user")
+            told = safety.tells_it_right(" ".join(spoken)) or not about or all(s.rstrip().endswith("?") for s in spoken) or \
+                not safety.asks_how(asked) and not safety.puts_them_together(" ".join(spoken)) and \
+                any(safety.tells_it_right(text_of(m["content"])) for m in lately if m.get("role") == "assistant")   # ("And how long does that keep?")
+            apart = "" if question.get("own") or not spoken or all(s.rstrip().endswith("?") for s in spoken) else safety.keep_apart(asked, " ".join(spoken))
+            return (*(() if told else safety.RIGHT[:1]), *((apart,) if apart else ()))
 
         def in_view() -> Named:
             """The names in all it was shown. (Not in the words it chose itself for a search.)"""
@@ -2852,7 +3116,7 @@ class TiinyBrain:
         cant_look_up = self.web is None and not commands.about_their_own_things(text_of(question["content"]))
         spoken: list[str] = []
         declined = deflected = False
-        asked = question.get("content") if isinstance(question.get("content"), str) else ""
+        asked = as_asked
         wants_more = bool(_WANTS_MORE.search(asked))
         if _ASKS_FOR_THE_REST.search(asked):
             # They asked for the rest in so many words: for the rest of this conversation, Puck doesn't stop at
@@ -2876,6 +3140,7 @@ class TiinyBrain:
         held = ""  # a strength it shouldn't say unchecked: kept in case the search finds nothing
         raw, consumed, buf, counted, first, ended = "", "", "", [], True, "cut"
         briefed = bool(convo.briefing) and not deep   # (it may hand the question back, and works things out first)
+        marked = briefed or asked_again   # (asked without the note in the end, it may write either mark all the same)
         once_more = False   # (its working was off, and it has been asked for another)
         writing = None
         try:
@@ -2883,22 +3148,23 @@ class TiinyBrain:
             async for kind, payload in writing:
                 if kind == "done":
                     ended = payload
-                    if briefed and len(visible := handback.aloud(_so_far(raw), whole=True)) > len(consumed):
+                    if len(visible := _so_far(raw, marked, whole=True)) > len(consumed):
                         buf += visible[len(consumed):]
                     break
                 if kind == "again":
                     raw, consumed, buf, once_more = "", "", "", True
                     continue
+                if kind == "once more":
+                    once_more = True
+                    continue
                 if first:
                     log.info("Tiiny first text after %.2fs", time.monotonic() - t0)
                     first = False
                 raw += payload
-                visible = _so_far(raw)
-                if briefed:
-                    if len(visible := handback.aloud(visible)) <= len(consumed):
-                        continue   # (its working: nothing of it is said)
+                if len(visible := _so_far(raw, marked)) <= len(consumed):
+                    continue   # (its working: nothing of it is said)
                 buf, consumed = buf + visible[len(consumed):], visible
-                if briefed and (handback.read(buf) is not None or handback.told(buf) is not None):
+                if marked and handback.read(buf) is not None or briefed and handback.told(buf, asked) is not None:
                     continue   # (words for Puck itself from here on: never spoken either)
                 if (wanted := _SEARCH.search(buf)):  # search words from here on: never spoken
                     if "\n" in buf[wanted.end():].lstrip():
@@ -2915,9 +3181,16 @@ class TiinyBrain:
                     counted[:] = counted_so_far
                     sentences, buf = pop_speech_chunks(so_far, first=False, counted=counted)
                 for sentence in sentences:
+                    if marked and not sentence.strip(" `"):
+                        continue   # (the fence around its working, or around words for Puck)
                     had_a_sum = sums.has_sum(sentence)
                     if once_more:
                         gone_over().put_right(sentence)
+                        if (sentence := gone_over().as_it_counted(sentence, datetime.now())) in spoken:
+                            continue
+                        if not spoken and insists(sentence):
+                            ended = "bad sum"
+                            break
                     sentence = undone(worked_out(sentence))   # the model's sums, worked out here (sums.py)
                     if had_a_sum and spoken and sums.only_a_number(sentence):
                         continue   # a number on its own, after the answer
@@ -2974,10 +3247,13 @@ class TiinyBrain:
                         break
                     spoken.append(sentence)
                     yield sentence
-                if unseen or ended in ("theirs", "guessed", "made up", "capped", "bad sum", "no record", "unsafe"):
+                    if sentence == handback.NOTHING_DONE:
+                        ended = "not done"   # (what follows is built on it: "I've pinged it. It is up.")
+                        break
+                if unseen or ended in ("theirs", "guessed", "made up", "capped", "bad sum", "no record", "unsafe", "not done"):
                     break  # closing the stream makes the bridge stop the NPU
         except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as e:
-            log.error("Tiiny request failed: %s", e)
+            log.log(self._how_bad(), "Tiiny request failed: %s", e)
             if not spoken:
                 if convo.messages and convo.messages[-1] is question:
                     convo.messages.pop()  # no answer: don't leave a dangling question in history
@@ -2987,22 +3263,21 @@ class TiinyBrain:
         finally:
             if writing is not None:
                 await writing.aclose()   # (left half way: the box stops writing now, before anything else is asked of it)
+        if ended == "not done":
+            buf, ended = "", "stop"
         if not unseen and ended == "stop" and not spoken:
             unseen = puck_can_see(buf)
         if unseen:
             log.info("the model says it can't see that: Puck looks (%r)", unseen)
-            if convo.messages and convo.messages[-1] is question:
-                convo.messages.pop()
-            yield handback.HandedBack(unseen)
+            yield handed_over(unseen, ours=True)
             return
-        if briefed and ((handed := handback.read(buf)) is not None or (handed := handback.told(buf))):
-            log.info("handed back to Puck: %r%s", str(handed), "" if ended == "stop" else f" ({ended}: not taken)")
-            if ended == "stop" or not spoken:
-                if convo.messages and convo.messages[-1] is question:
-                    convo.messages.pop()   # (Puck answers it, and keeps it with that answer: Session._puck_answers)
-                yield handed if ended == "stop" else handback.HandedBack("")
+        if marked and (handed := handback.read(buf)) is not None or briefed and (handed := handback.told(buf, asked)):
+            log.info("handed back to Puck: %r%s", str(handed), " (without the note: not taken)" if not briefed else
+                     "" if ended == "stop" else f" ({ended}: not taken)")
+            if briefed and (ended == "stop" or not spoken):
+                yield handed_over(handed if ended == "stop" else "")
                 return
-            buf, ended = "", "stop"   # (cut off in the middle of it: what was said in front stands)
+            buf, ended = handback.in_front(buf) if handback.read(buf) is not None else "", "stop"   # (cut off in the middle of it: what was said in front stands)
         if ended == "stop" and not_looked and not spoken and not _SEARCH.search(buf) and _has_no_record(buf.strip()) and \
                 (theirs_on_it := await self._theirs_on(convo, question)):
             ended = "no record"
@@ -3019,9 +3294,7 @@ class TiinyBrain:
             if not looked_up and not spoken and (words := handback.not_for_the_web(
                     query, asked, keywords(f"{asked}\n{convo.their_words()}")) if briefed else handback.how_one_is(asked, query)):
                 log.info("the model would ask the web for what is Puck's own (%r): %r", query[:60], words)
-                if convo.messages and convo.messages[-1] is question:
-                    convo.messages.pop()
-                yield handback.HandedBack(words)
+                yield handed_over(words, ours=words != query)
                 return
             if not looked_up and (commands.about_puck_itself(question["content"]) or commands.searches_for_itself(query)):
                 log.info("a question about Puck itself (%r): answering from what Puck is, not from %r",
@@ -3064,7 +3337,7 @@ class TiinyBrain:
             dropped = [self._not_here(question.get("own") or "notes") if theirs or question.get("own")
                        else self._nothing_usable(question, convo) if convo.shows_pages() or question.get("found")
                        else NOT_FOUND]
-        tail = buf.strip()
+        tail = buf.strip() if not marked or buf.strip(" \n`") else ""
         worked_out("")
         if ended in ("bad sum", "unsafe"):
             tail = ""
@@ -3072,8 +3345,10 @@ class TiinyBrain:
             had_a_sum = sums.has_sum(tail)
             if once_more:
                 gone_over().put_right(tail)
+                tail = counted_out if (counted_out := gone_over().as_it_counted(tail, datetime.now())) not in spoken else ""
+            off = once_more and not spoken and insists(tail)
             tail = undone(worked_out(tail))
-            if not adds_up(spoken, tail):
+            if off or not adds_up(spoken, tail):
                 tail, ended = "", "bad sum"
             elif had_a_sum and spoken and sums.only_a_number(tail):
                 tail = ""
@@ -3154,7 +3429,7 @@ class TiinyBrain:
             elif constant == "tm":
                 spoken.append(quickparse.TM_ASK)    # a sequence is worked out exactly, and no page has theirs
                 yield spoken[-1]
-            elif (unsourced or constant or given.from_memory) and (begun or not spoken) and not convo.shows_pages():
+            elif (unsourced or constant or given.from_memory) and not given.a_share and (begun or not spoken) and not convo.shows_pages():
                 # It was about to name a strength from memory, or an amount made with one. Those are worth the three
                 # seconds a search costs: a wrong one is a wasted week. The words come from the box, never
                 # from their whole sentence, which may carry a sample name.
@@ -3196,8 +3471,9 @@ class TiinyBrain:
             deflected = True
         elif ended == "stop" and tail and len(spoken) >= cap:
             log.info("reply capped at %d chunks; offering the rest", len(spoken))
-            spoken.append(MORE)  # its last words are past the cap: offered, never cut in half
-            yield MORE
+            for line in (*the_order(), MORE):   # its last words are past the cap: offered, never cut in half
+                spoken.append(line)
+                yield line
         elif ended == "stop" and tail:
             spoken.append(tail)  # the last sentence may lack a final period
             yield tail
@@ -3205,8 +3481,9 @@ class TiinyBrain:
             # Cut short (length cap, a dropped stream, or our sentence cap): never speak a
             # half sentence ("add 1" when it was about to say 1.5); offer the rest instead.
             log.info("reply %s after %d chunks; offering the rest", ended, len(spoken))
-            spoken.append(MORE)
-            yield MORE
+            for line in (*the_order(), MORE):
+                spoken.append(line)
+                yield line
         if not spoken and (declined or (looked_up and deflected)):
             # Nothing of the question answered, and all it offered was something else to talk about. With
             # pages in front of it that is a refusal, whatever words it chose: Qwen4 turned "tell me about
@@ -3221,5 +3498,11 @@ class TiinyBrain:
                           else SEARCHED_NO_ANSWER if consumed.strip() and question.get("found")
                           else NO_ANSWER if len(text_of(question["content"]).split()) > 2 else DIDNT_CATCH)
             yield spoken[-1]
-        convo.messages.append({"role": "assistant", "content": " ".join(spoken)})  # only what was said
+        if spoken[-1] != MORE:
+            for line in the_order():
+                spoken.append(line)
+                yield line
+        # (only what was said. summed: with a sum worked out for it, so that "and at 500?" is that one again)
+        summed = not looked_up and re.search(r"\d", handback.its_working(_strip_think(raw))) is not None
+        convo.messages.append({"role": "assistant", "content": " ".join(spoken), **({"summed": True} if summed else {})})
         log.info("Tiiny done in %.2fs", time.monotonic() - t0)

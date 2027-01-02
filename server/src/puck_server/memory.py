@@ -778,6 +778,9 @@ _UNIT_SAID = {
 }
 
 
+_MICRO = str.maketrans({"\u00b5": "u", "\u03bc": "u"})
+
+
 def _a_unit_they_said(name: str, words: set[str]) -> bool:
     forms = _UNIT_SAID.get(name)
     if forms is None or (name == "C" and "fahrenheit" in words):
@@ -798,20 +801,24 @@ _SCAFFOLD = frozenset(w[:7] for w in """use uses used using look looks looking l
 def why_not(fact: str, lines: list[int], talk: list[dict]) -> str:
     """Why this proposal isn't kept; "" if it is."""
     those = [talk[i - 1] for i in lines if isinstance(i, int) and 1 <= i <= len(talk)]
-    theirs = [e["heard"] for e in those]
+    # (µM is uM, the unit, not M; on both sides: of what was typed with a real µ nothing was kept, "'uL' isn't in their words",
+    # twice in the night of 2027-01-01.)
+    theirs = [e["heard"].translate(_MICRO) for e in those]
+    fact = fact.translate(_MICRO)
     if not theirs:
         return "no line it comes from"
     said = " ".join(theirs)
     said += " " + normalize(said) + " " + _DIGIT.sub(lambda m: str(_DIGITS.index(m[0].lower())), said)   # "two four D" is 2,4-D
     plain = set(re.findall(r"[a-z0-9]+(?:[.,]\d+)*", said.lower()))
+    glued = set(re.findall(r"(?<=\d)[A-Za-z]+(?![A-Za-z0-9])", said))   # ("50uL", typed in one: with its capitals, for 5mM isn't 5 MM)
     numbers = numbers_in(said)
-    for name in _names(fact.replace("\u00b5", "u").replace("\u03bc", "u")):   # (µM is uM: the unit, not M)
+    for name in _names(fact):
         low = name.lower()
         if re.fullmatch(r"[\d.,]+%?", low):   # by value: 100 is not in "1100 psi", nor 2.5 in "25 liters"
             if numbers_in(low.rstrip("%")) - numbers:
                 return f"{name!r} isn't in their words"
             continue
-        if _a_unit_they_said(name, plain):
+        if name in glued or _a_unit_they_said(name, plain | glued):
             continue
         near = difflib.get_close_matches(low, plain, n=1, cutoff=0.8) if not any(c.isdigit() for c in low) else []
         # As a word of its own, however it was spaced ("p CAMBIA 1301"): "Eva" is not in "evaluation".
@@ -826,7 +833,7 @@ def why_not(fact: str, lines: list[int], talk: list[dict]) -> str:
     if extra := sorted(numbers_in(normalize(fact)) - numbers):
         return f"{extra[0]:g} isn't in their words"
     about, heard = _stems(fact), _stems(said)
-    puck = _stems(" ".join(line for e in talk for line in (e.get("said") or []) if isinstance(line, str)))
+    puck = _stems(" ".join(line for e in talk for line in (e.get("said") or []) if isinstance(line, str)).translate(_MICRO))
     borrowed = [w for w in sorted((about & puck) - _SCAFFOLD)
                 if w not in heard and not difflib.get_close_matches(w, heard, n=1, cutoff=0.8)]
     if borrowed:

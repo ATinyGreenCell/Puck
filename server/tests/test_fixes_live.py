@@ -22,8 +22,8 @@ import test_audit_blind_selfchange as selfchange
 import test_fixes
 
 SRC, TESTS = Path(commands.__file__).parent, Path(__file__).parent
-LIGHT = ("Put the screen back to normal.", "screen_mode", "_BLACKOUT_OFF", "put the screen back(?: to normal)?")
-POWER = ("Give me the power level.", "battery", "_BATTERY", "give me (?:the|your) power level")
+LIGHT = ("Put the screen back to blorp.", "screen_mode", "_BLACKOUT_OFF", "put the screen back(?: to blorp)?")
+POWER = ("Give me the blorp level.", "battery", "_BATTERY", "give me (?:the|your) blorp level")
 TRICKS = ("Show off a little.", "abilities", fixes.SAME_AS, "show off a (?:little|bit)", "what can you do")
 
 
@@ -135,7 +135,7 @@ class In(Puck):
         fix, was = self.drafted(*LIGHT), commands._BLACKOUT_OFF
         self.assertIsNone(kind(LIGHT[0]))
         self.assertEqual(live.put_in(fix.id), live.Came())
-        self.assertEqual((kind(LIGHT[0]), kind("Give me the power level.")), ("screen_mode", None))
+        self.assertEqual((kind(LIGHT[0]), kind("Give me the blorp level.")), ("screen_mode", None))
         self.assertEqual((self.states(fix), fixes.active(), self.lines_of_fixes()), (["shipped"], None, [fix.id]))
         self.assertEqual([f.id for f in fixes.in_now()], [fix.id])
         self.assertEqual(live.take_out(), live.Came())
@@ -164,7 +164,7 @@ class In(Puck):
         self.assertEqual((self.tree / fixes.LEARNED_TEST).read_text(), self.said_in_tests)
 
     def test_one_that_doesnt_go_together_with_one_that_is_in_changes_nothing(self):
-        first = self.drafted("Put the screen back to normal.", "battery", "_BATTERY", "put the screen back to normal")
+        first = self.drafted("Put the screen back to blorp.", "battery", "_BATTERY", "put the screen back to blorp")
         second = self.drafted(*LIGHT)
         self.assertEqual(live.put_in(first.id), live.Came())
         before = self.lines_of_fixes()
@@ -175,7 +175,7 @@ class In(Puck):
         self.assertEqual([f.id for f in fixes.to_check_again()], [second.id], "tonight")
 
     def test_one_that_puck_doesnt_start_with_is_left_out(self):
-        fix = self.drafted("Put the screen back to normal.", "screen_mode", "_BLACKOUT_OFF", "put the screen back (")   # (no such pattern)
+        fix = self.drafted("Put the screen back to blorp.", "screen_mode", "_BLACKOUT_OFF", "put the screen back (")   # (no such pattern)
         with self.assertLogs("puck_server.fixes.live", "ERROR") as logged:
             self.assertEqual(live.put_in(fix.id), live.Came(live.DOESNT_START))
         self.assertNotIn("put the screen", " ".join(logged.output))
@@ -300,7 +300,7 @@ class Yes(Puck):
         await self.yes(s, fix)
         await self.all_in(s)
         self.assertLess(time.monotonic() - began, 10)
-        done = "Done: I understand “Put the screen back to normal.” now."
+        done = "Done: I understand “Put the screen back to blorp.” now."
         self.assertEqual([(o["id"], o["state"], o["said"]) for o in self.shown(s, "fix")],
                          [(fix.id, "shipping", "Putting it in."), (fix.id, "in", done)])
         self.assertEqual([sorted(f["id"] for f in o["fixes"]) for o in self.shown(s, "fixes")],
@@ -331,7 +331,7 @@ class Yes(Puck):
         self.assertEqual(await self.say(s, "What's waiting for me?"), "Nothing is waiting for you: no fixes to my code, and no skills "
                          "drafted from your wishes.")
         await self.all_in(s)
-        self.assertEqual(self.said(s)[-1], "Done: I understand “Put the screen back to normal.” now.")
+        self.assertEqual(self.said(s)[-1], "Done: I understand “Put the screen back to blorp.” now.")
 
     async def test_gone_in_the_middle_of_it_it_goes_in_and_is_news_when_they_are_back(self):
         fix, s = self.drafted(*LIGHT), self.session()
@@ -345,7 +345,7 @@ class Yes(Puck):
         await back._fixes_in_to_watch()
         self.assertEqual([(o["id"], o["state"]) for o in self.shown(back, "fix")], [(fix.id, "in")])
         with mock.patch.object(session, "MENTION_AFTER_S", 0.01):
-            self.assertIn("Put the screen back to normal", (await self.after(back, "How do I store competent cells?"))[1])
+            self.assertIn("Put the screen back to blorp", (await self.after(back, "How do I store competent cells?"))[1])
 
     async def test_when_it_takes_a_restart_it_says_so_and_for_how_long(self):
         self.came = live.Came(restart=True)
@@ -415,7 +415,7 @@ class Asked(Puck):
         with mock.patch.object(session.Session, "_may_decide_fixes", lambda s: True):
             said = await self.lines(self.session(), commands.Command("fix_list"))
         self.assertEqual(said, ["3 fixes to my own code are waiting for you, tested.",
-                                "With them, I'd understand “Put the screen back to normal.” as asking me to change my screen, “Give me the power "
+                                "With them, I'd understand “Put the screen back to blorp.” as asking me to change my screen, “Give me the blorp "
                                 "level.” as asking me to tell you my battery and “Show off a little.” as “what can you do”.",
                                 "Approve or decline them on this watch's screen."])
         self.assertLess(len(" ".join(said).split()), 60, "some twenty seconds")
@@ -433,7 +433,7 @@ class Asked(Puck):
             self.assertEqual(await self.lines(s, cmd), ["This is the latest."])
             self.assertEqual(asked, [("about_firmware", "updates")])
             self.drafted(*LIGHT)
-            self.assertIn("Put the screen back to normal", " ".join(await self.lines(s, cmd)))
+            self.assertIn("Put the screen back to blorp", " ".join(await self.lines(s, cmd)))
         self.assertEqual(len(asked), 1)
 
     def test_what_is_asked_for_and_what_isnt(self):

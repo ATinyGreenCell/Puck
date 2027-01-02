@@ -297,6 +297,12 @@ def task(text: str) -> str:
     return _bare(_FILLER_END.sub("", _bare(_POLITE_END.sub("", m["rest"][h.end():]))))
 
 
+def _and_to(words: str) -> str:
+    """The second thing they are to be reminded of, where the time stands between the two."""
+    from . import commands   # (it reads its sentences with this module)
+    return words.rstrip(" ,.!?") if commands._AND_TO.fullmatch(words.rstrip(" ,.!?")) else ""
+
+
 def _parse_set(text: str):
     if _EVERY_SO_LONG.search(text):
         return None   # (a timer rings once, and says so)
@@ -349,8 +355,10 @@ def _parse_set(text: str):
     task = _FILLER_END.sub("", _POLITE_END.sub("", task).strip(" ,.!?;:-\n"))
     if not sure and how != "to":
         return None   # ("Tell me about ...", "Alert me that ...")
-    tail = None
+    tail, more = None, ""
     named = times.every(task, now)
+    if head is None and how == "to" and named and (then := _and_to(task[named[-1].end:])):
+        task, more = task[:named[-1].end], then   # ("... to check the gel at five and wash the membrane")
     if named and not task[named[-1].end:].strip(" ,.!?") and not (
             how == "that" and _SAYS_WHEN.search(task[:named[-1].start])) and not (
             _BARE_HOUR.fullmatch(task[named[-1].start:named[-1].end].strip()) and _AS_COLD.match(task)):
@@ -362,7 +370,7 @@ def _parse_set(text: str):
         both = times.joined(head, tail, now) if head is not None and how != "that" else None
         if head is None or both is not None:
             when, place = both or tail, its_words if head is None else whole.replace("\n", " ")
-            task = _FILLER_END.sub("", task[:tail.start].strip(" ,.!?;:-"))
+            task = _FILLER_END.sub("", task[:tail.start].strip(" ,.!?;:-")) + more
         elif (put_right := _put_right(head, task[(cut := _before_it(task, tail)):], now)) is not None:
             when, task = put_right[0], task[:cut].strip(" ,.!?;:-")   # ("tomorrow at three to call Jen, no, at four")
             place = f"{when.at:%Y-%m-%d %H:%M}"

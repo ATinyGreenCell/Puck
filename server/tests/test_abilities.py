@@ -61,7 +61,7 @@ class NothingGoesStale(unittest.TestCase):
         made = kinds_the_parser_can_make()
         # These are made in session.py, not by the parser: they are replies inside something
         # already going on (a dictation, a microphone check, training mode).
-        made |= {"dictate", "training_sample", "mic_sample", "note_end", "meant_offer"}
+        made |= {"dictate", "training_sample", "mic_sample", "note_end", "meant_offer", "at_once"}
         self.assertEqual({k for k in abilities.INTERNAL if k not in made}, set(),
                          "INTERNAL lists kinds that no longer exist")
 

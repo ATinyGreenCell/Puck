@@ -140,10 +140,9 @@ def _hours(data: dict, day: date, first: int, last: int) -> list[tuple[int, dict
     the next hour's entry, and the ones for 11 PM at 00:00 tomorrow. Rain was told an hour late (2026-12-31)."""
     out = []
     for hour in range(first, last + 1):
-        begins = datetime(day.year, day.month, day.day, hour)
-        own, after = (_index(data, "hourly", f"{t:%Y-%m-%dT%H}") for t in (begins, begins + timedelta(hours=1)))
+        own = _index(data, "hourly", f"{datetime(day.year, day.month, day.day, hour):%Y-%m-%dT%H}")
         if own is not None:
-            falls = {} if after is None else _row(data, "hourly", after)
+            falls = _row(data, "hourly", own + 1)   # (the next there is: behind 1 AM that is 3 AM when the clocks go forward, 2027-01-01)
             out.append((hour, _row(data, "hourly", own) | {key: falls.get(key) for key in _STAMPED_AT_THE_END}))
     return out
 

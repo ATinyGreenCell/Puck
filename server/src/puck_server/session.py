@@ -46,7 +46,7 @@ from . import situation as situation_mod
 from . import skills as skills_mod
 from . import speech as speech_mod
 from . import changelog, claims, gestures, sums, turnend
-from . import bugs, entries, followup, freezing, projects, swap, updating, usual, whisper
+from . import bugs, entries, followup, freezing, projects, safety, swap, updating, usual, whisper
 from . import brain as brain_mod
 from . import handback
 from . import forget as forget_mod
@@ -61,7 +61,7 @@ from .brain import split_first_clause
 from .config import DATA_DIR
 from .machines import stop_words
 from .text import speakable, voice_text
-from .tiiny_brain import LOOKING, LOOKING_HERE, SAID_IT_ALL
+from .tiiny_brain import LOOKING, LOOKING_HERE, NO_ANSWER, SAID_IT_ALL
 
 log = logging.getLogger(__name__)
 
@@ -299,7 +299,11 @@ PUT_ON_RECORD = frozenset({"note", "note_add_to", "todo_add", "remember", "routi
                            "bug_should", "reminder_set", "reminder_once", *commands.POINTS})
 # An act of a machine that the model understood they want, and that is done only when they ask for it themselves (handback.py)
 ONLY_OUTRIGHT = "I only do that when you ask for it outright. Say: {words}."
-LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "machine_freeze", "machine_kill", "stop"})
+ONE_THING = "One thing at a time: ask me for the rest after this."   # (in front of an offer, which a yes has to follow: commands.LEFT_OUT otherwise)
+# So often the model is asked one question, whatever it hands back: as it stands, for other words, and without that way out. ("Is the block
+# still hot, jacques has my plate ready" went round 479 times in a minute, and until the box was switched off: a review, 2027-01-01.)
+MOST_ASKED = 3
+LOCKED_MAY = frozenset({"machine_status", "machine_all", "machine_can", "machine_freeze", "machine_kill", "stop", "at_once"})
 # Of the ways to end a conversation, those that stop a print on its way to a printer too: not "bye", nor "stop talking"
 STOPS_A_START = re.compile(r"\b(?:stop|cancel)\b(?! (?:listening|talking|whistling))", re.I)
 # A print's "Is the bed clear?" waits this long for its yes, from when it was said to the end (Session._offer): time to
@@ -1352,7 +1356,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         content, ended = commands.split_dictation_end(text)  # "...ran at 120 volts, end entry"
         if ended:
             return commands.Command("note_end", text=content)
-        cmd = commands.parse(text)
+        cmd = commands.parse(text, left=False)
         return cmd if commands.orders_a_timer_while_dictating(text, cmd) else commands.Command("dictate", text=text)
 
     def _to_an_alert(self, text: str) -> commands.Command | None:
@@ -3277,7 +3281,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         return self._recorded(self._with_quip(cmd, self.run_command(cmd)), said)
 
     def remember_command(self, cmd: commands.Command, text: str, said: list[str], quiet: bool = False,
-                         dictated: bool = False) -> None:
+                         dictated: bool = False, machine: bool = False) -> None:
         """What the conversation keeps of a command, spoken or typed (ask.py), marked by whose words are in it. A typed
         one was kept without the marks, and its words went out in a later search (2026-12-22)."""
         # (a lab entry is remembered as it's saved; a search, their notes' too, records its own exchange, with its
@@ -3293,7 +3297,8 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         # up" after "note that the Rivera isolate JX117..." searched for the isolate: audit, 2026-12-19).
         self._remember_turn(text, said, theirs=bool(kinds & READS_THEIRS),
                             dictated=dictated or bool(kinds & PUT_ON_RECORD)
-                            or ("skill" in kinds and self._skill_wrote), quiet=quiet)
+                            or ("skill" in kinds and self._skill_wrote), quiet=quiet,
+                            machine=machine or any(k.startswith("machine_") for k in kinds))
 
     async def _recorded(self, sentences: AsyncIterator[str], sink: list[str]) -> AsyncIterator[str]:
         async for sentence in sentences:
@@ -3646,18 +3651,20 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         return "I'll remember that." if kept else ""
 
     def _remember_turn(self, text: str, said: list[str], theirs: bool = False,
-                       dictated: bool = False, quiet: bool = False) -> None:
+                       dictated: bool = False, quiet: bool = False, machine: bool = False) -> None:
         """A command and its answer go into the conversation too, so the model knows what was done
         ("Timer set for 5 minutes") and never contradicts it. theirs: it read out their notes, list or
         memory, whose words never go into a web search (Conversation.keep_notes_home). dictated: this
         is a lab entry they spoke into the notebook, which the model may read but which is not one of
-        "their own words" for the purpose of wording a search (Conversation.their_words)."""
+        "their own words" for the purpose of wording a search (Conversation.their_words). machine: about
+        one of their machines, which "it" may be in the next question (Conversation.of_machines)."""
         if said:
-            self.conversation.messages.append({"role": "user", "content": text,
+            about_it = {"machine": True} if machine else {}
+            self.conversation.messages.append({"role": "user", "content": text, **about_it,
                                                **({"own": True} if theirs else {}),
                                                **({"dictated": True} if dictated else {})})
             # quiet: done and not said (Quietly). The model still reads it; "repeat that" passes over it.
-            self.conversation.messages.append({"role": "assistant", "content": " ".join(said),
+            self.conversation.messages.append({"role": "assistant", "content": " ".join(said), **about_it,
                                                **({"quiet": True} if quiet else {})})
             self.conversation.touch()
 
@@ -3669,10 +3676,10 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             if not self.device_id.startswith("sim:"):
                 memory.take_in_later(self.conversation.lately()[-2:])
 
-    async def guarded_reply(self, text: str, gen: AsyncIterator[str] | None = None) -> AsyncIterator[str]:
+    async def guarded_reply(self, text: str, gen: AsyncIterator[str] | None = None, asked_before: int = 0, pages: bool = False) -> AsyncIterator[str]:
         """The model's reply (or `gen`, a lookup's answer), minus any sentence claiming it did
         something: it can only talk, and a made-up "I've set a timer" would be believed. What it hands back is for Puck to
-        answer (_puck_answers)."""
+        answer (_puck_answers). asked_before: how often it has been asked this already, and whether it had pages in view then."""
         convo = self.conversation
         start = len(before := convo.settled())
         asked = text if gen is None else ""   # (an answer read in pages or notes may well say that something is done)
@@ -3709,7 +3716,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             if aclose is not None:
                 await aclose()
         if handed is not None:
-            async for line in self._puck_answers(handed, text, said):
+            async for line in self._puck_answers(handed, text, said, asked_before + 1, pages):
                 yield line
             return
         if fixed:  # the history keeps what was said, not the claim
@@ -3717,25 +3724,39 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         elif said and to_note:
             yield commands.SAY_IT_THEN[to_note]
 
-    async def _puck_answers(self, handed: str, text: str, said: list[str]) -> AsyncIterator[str]:
+    async def _puck_answers(self, handed: handback.HandedBack, text: str, said: list[str], asked: int, pages: bool) -> AsyncIterator[str]:
         """What they asked is Puck's own to tell or to do, and the model has said in which words (handback.py): it is told
-        now, or offered. What nothing comes of it may put in other words, once, and then it is asked without that way out."""
+        now, or offered. What nothing comes of it may put in other words, once, and then it is asked without that way out.
+        asked: how often it has been asked by now. That ends somewhere, whatever it writes. pages: whether any were in view
+        before, for this question: it is told which of its words weren't taken, and those may be a page's."""
         if (over := SAID_IT_ALL.get()) is not None:
             await over.wait()   # (prepared while they might yet go on: nothing is looked at or offered until they are done)
         convo = self.conversation
-        their_own = lookup_mod.keywords(f"{text}\n{convo.their_words()}") if convo.shows_pages() else None
-        before = [brain_mod.text_of(m["content"]) for m in convo.messages[-7:]]   # (the last three exchanges, and maybe this question)
-        got = handback.take(handed, None if their_own is None else (lambda town: lookup_mod.keywords(town) <= their_own), asked=text,
-                            before=before[:-1] if before and before[-1] == text else before)
+        pages, their_own = pages or handed.pages or convo.shows_pages(), lookup_mod.keywords(f"{text}\n{convo.their_words()}")
+
+        def may_go(town: str) -> bool:
+            """To the forecast service: a town they spoke of. One that only the model names may be out of its head, but not off a
+            page, nor out of their notes and what they dictated."""
+            return lookup_mod.keywords(town) <= their_own or not pages and convo.keep_notes_home(town) == town
+        # (words of Puck's own, for a search or for "I can't see it", are about the right machine as they are)
+        got = handback.take(handed, may_go, asked="" if handed.ours else text, before=convo.of_machines(), pages=pages)
         if got.does is not None and got.does.kind == "whisper_off" and self._once_more(text):
             got.tells, got.does, got.offer = [*got.tells, got.does], None, ""
+        if not self._whispers() and not self._typed():   # (another of their devices does. This one began to: a review, 2027-01-01)
+            got.tells = [commands.Command("volume", level=c.level, change=True) if c.kind == "whisper_louder" else c for c in got.tells]
         trace.add("handed_back", words=str(handed), tells=[c.kind for c in got.tells],
-                  offers=got.offer or None, outright=got.outright or None, refused=got.refused or None)
+                  offers=got.offer or None, which=list(got.which) or None, cant=got.cant or None, outright=got.outright or None, refused=got.refused or None)
+        if not got and (asked >= MOST_ASKED or not convo.briefing):
+            log.warning("nothing comes of %r, and the model has been asked %d times: no answer", str(handed)[:80], asked)
+            said.append(NO_ANSWER)
+            yield NO_ANSWER
+            self._remember_turn(text, said)
+            return
         if not got and convo.not_taken[0] != text:
             log.info("nothing comes of %r: asked for other words", str(handed)[:80])
             convo.not_taken = (text, str(handed))
             try:
-                async for line in self.guarded_reply(text):
+                async for line in self.guarded_reply(text, asked_before=asked, pages=pages):
                     yield line
             finally:
                 convo.not_taken = ("", "")
@@ -3743,29 +3764,47 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         briefing, convo.briefing = convo.briefing, ""   # (what it reads out of their notes isn't handed back again)
         try:
             if not got:
-                async for line in self.guarded_reply(text):
+                async for line in self.guarded_reply(text, asked_before=asked, pages=pages):
                     yield line
                 return
+
+            def say(line: str) -> str:
+                said.append(line)
+                return line
+            to_note = commands.points_behind(text)   # ("Is it done yet? Make a note of that.")
+            left, asks = got.left or bool(to_note), got.does is not None or bool(got.which)   # (a question comes last: what is left is said in front of it)
+            if got.cant:
+                yield say(got.cant)
             cmds = [c for c in (_one_after_the_other(got.tells), commands.Command("meant_offer", text=got.offer) if got.does else None) if c]
             for cmd in cmds:
                 log.info("command: %s (handed back by the model)", cmd)
+                if cmd.kind == "meant_offer" and left:
+                    yield say(ONE_THING)
                 if cmd.kind == "meant_offer" and got.does.kind == "timer_set" and self.body.model == bodies.CHAT_PAGE:
                     from .ask import remind_instead
                     async for line in remind_instead(self, got.does):   # (nothing rings from there)
-                        said.append(line)
-                        yield line
+                        yield say(line)
                     continue
                 if cmd.kind == "meant_offer":
                     self._offer(got.does, got.offer)
                 async for line in self.carry_out(cmd, text, said):
                     yield line
             if got.outright:
-                said.append(ONLY_OUTRIGHT.format(words=got.outright))
-                yield said[-1]
+                yield say(ONLY_OUTRIGHT.format(words=got.outright))
+            if got.which:
+                if left:
+                    yield say(ONE_THING)
+                self._ask_which(got.which, list(got.which))
+                yield say(got.question)
+            if got.left and not asks:
+                yield say(commands.LEFT_OUT)
+            machine = bool(got.which or got.cant or got.outright or got.does is not None and got.does.kind == "machine_act")
             if cmds:   # (one exchange, with whatever the model had said in front of it)
-                self.remember_command(cmds[0], text, said, dictated=got.does is not None and got.does.kind in PUT_ON_RECORD)
+                self.remember_command(cmds[0], text, said, dictated=got.does is not None and got.does.kind in PUT_ON_RECORD, machine=machine)
             else:
-                self._remember_turn(text, said)
+                self._remember_turn(text, said, machine=machine)
+            if to_note and not asks:
+                yield commands.SAY_IT_THEN[to_note]
         finally:
             convo.briefing = briefing
 
@@ -4013,6 +4052,15 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
         self._which_ask = (commands.Which(choices, tuple(said)), time.monotonic())
 
     def command_for(self, text: str) -> commands.Command | None:
+        """What they want done, or None for the model. What can't wait goes before all but a stop of their machines: "Stop! I got acid in my eye!" made Puck
+        go quiet, and no more, and next to a ringing timer it was chatter."""
+        cmd = self._what_they_want(text)
+        if self._dictation is None and (now := safety.at_once(text)) and \
+                all(c.kind in ("stop", "not_done", "alarm_ignore", "meant_offer", stop_words.FREEZE, stop_words.KILL) for c in commands.parts(cmd)):
+            return commands.all_of([*(c for c in commands.parts(cmd) if c.kind in (stop_words.FREEZE, stop_words.KILL)), commands.Command("at_once", text=now)])
+        return cmd
+
+    def _what_they_want(self, text: str) -> commands.Command | None:
         now = time.monotonic()
         if (stop := self._a_stop(text)) is not None:   # (whatever Puck has asked, or is ringing: freezing.py)
             return self._stop_and_the_rest(stop, text)
@@ -5187,7 +5235,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             more = f", and {len(several) - 4} more" if len(several) > 4 else ""
             yield f"I have {len(several)} of those: {names}{more}. Which one?"
             return
-        if one is None and re.match(r"(?:how|what|why|when)\b", name):   # "walk me through how to pour a gel"
+        if one is None and (re.match(r"(?:how|what|why|when)\b", name) or commands.EXPLAINED.search(self._utterance)):   # "walk me through how to pour a gel"
             async for line in self.guarded_reply(self._utterance):
                 yield line
             return
@@ -5957,7 +6005,7 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
             yield "The longest timer I can set is 24 hours."
         elif cmd.kind == "timer_extend":
             yield "I can't change a running timer. Cancel it and set a new one."
-        elif cmd.kind == "not_done":
+        elif cmd.kind in ("not_done", "at_once"):
             yield cmd.text
         elif cmd.kind == "timer_clock":
             yield "I can only set timers for a length of time, like remind me in 10 minutes." if self._timer_ask else \
@@ -6000,7 +6048,12 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 yield commands.say_cancelled(value, cmd)
         elif cmd.kind == "timer_query":
             status, value = await self.device_tool("self.timer.list", {})
-            if status == "unknown":
+            of = machines_mod.time_left_on(self._utterance, [str(t.get("label") or "") for t in commands._timers(value)]) \
+                if status in ("ok", "unknown") and self._understood == (cmd,) else None
+            if of is not None:   # ("How long until Jacques is done?")
+                async for line in machines_mod.speak(of):
+                    yield line
+            elif status == "unknown":
                 yield "There's no timer running."
             elif status != "ok" or not isinstance(value, dict):
                 yield "Sorry, I couldn't reach the timers just now."
@@ -6248,6 +6301,9 @@ class Session(followup.Reminding, entries.AboutEntries, bugs.AboutBugs, wishes.A
                 return
             status, _ = await self.device_tool("self.audio_speaker.set_volume", {"volume": new})
             yield f"Volume {new} percent." if status == "ok" else "Sorry, I couldn't change my volume."
+            if status == "ok" and new > volume and self._whispers() and not self._told_the_way_out:   # ("Full volume.")
+                self._told_the_way_out = True
+                yield whisper.FULL_VOICE
         elif cmd.kind == "mic_calibrate":
             self._mic_check = miccheck.MicCheck(gain)  # starts listening once this is said
             yield miccheck.ASK_QUIET

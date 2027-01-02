@@ -315,6 +315,17 @@ class Units(unittest.TestCase):
                 self.assertNotEqual(memory.why_not(fact, [1], [{"heard": heard, "said": []}]), "")
         self.assertEqual(memory.why_not("Used 5 \u00b5M picloram.", [1], [{"heard": "five micromolar picloram", "said": []}]), "")
 
+    def test_a_real_micro_sign_is_a_u_on_both_sides(self):
+        """Typed with one, or said by Puck: "'uL' isn't in their words", and it was forgotten, twice in a night (2027-01-01)."""
+        for typed in ("50 \u00b5L of TE for the miniprep", "50 \u03bcL of TE for the miniprep", "50\u00b5L of TE for the miniprep", "50 uL of TE for the miniprep"):
+            for kept in ("Uses 50 \u00b5L of TE for the miniprep.", "Uses 50 \u03bcL of TE for the miniprep.", "Uses 50 uL of TE for the miniprep."):
+                self.assertEqual(memory.why_not(kept, [1], [{"heard": typed, "said": []}]), "", (typed, kept))
+        for typed, kept in (("grew it in 5mM MES at 37C, 100mg/L kanamycin", "Grew it in 5 mM MES at 37 C with 100 mg/L kanamycin."),
+                            ("eluted in 30ul of water", "Eluted in 30 \u00b5L of water.")):
+            self.assertEqual(memory.why_not(kept, [1], [{"heard": typed, "said": []}]), "", (typed, kept))
+        for typed, kept in (("50 \u00b5L of TE", "Uses 50 mL of TE."), ("5mM MES", "Used 5 M MES."), ("5uM picloram", "Used 5 mM picloram."), ("50 mL of TE", "Uses 50 \u00b5L of TE."), ("5 \u00b5M picloram", "Used 5 nM picloram.")):
+            self.assertIn("isn't in their words", memory.why_not(kept, [1], [{"heard": typed, "said": []}]), (typed, kept))
+
     def test_a_unit_they_didnt_say_is_still_not_theirs(self):
         self.assertEqual(memory.why_not("Used 5 uM picloram.", [1], [{"heard": "we used five nanomolar picloram", "said": []}]),
                          "'uM' isn't in their words")

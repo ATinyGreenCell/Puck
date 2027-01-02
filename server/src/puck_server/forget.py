@@ -1791,7 +1791,8 @@ def _strip(messages: list[dict], gone: list[Exchange], grams: dict | None = None
             m["query"], _ = _redact(m["query"], grams)
         i += 1
     for m in messages if n else ():
-        m.pop("weighed", None)   # (a question kept for "And for a liter?": it may be one of those)
+        for kept in ("weighed", "asked_as", "about"):   # (a question kept for "And for a liter?": it may be one of those)
+            m.pop(kept, None)
     return n
 
 
@@ -1827,6 +1828,8 @@ def strip_conversations(gone: list[Exchange], live) -> int:
     write down as shown to the model."""
     if gone:
         trace.only_own_words()
+        from . import ask   # (only the running server has any)
+        ask.forget_answers(live)
         for convo in getattr(live, "_conversations", {}).values():
             convo.entry_left = []   # (of a lab entry read back, what is left: it may be out of what goes)
     n = sum(_strip(convo.messages, gone) for convo in getattr(live, "_conversations", {}).values())

@@ -48,7 +48,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 
-from . import bodies, handback, trace
+from . import bodies, handback, protocols, trace
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -78,12 +78,17 @@ NEEDS_A_BODY = {"flashlight", "screen_brightness", "screen_brightness_range", "s
 def _needs_a_body(cmd) -> bool:
     """NEEDS_A_BODY; but "Remind me to order tips." only wants to know when: Friday needs nothing, and the phone itself
     can count ten minutes."""
+    if cmd.kind == "protocol_start" and protocols.find(cmd.label) == (None, []):
+        return False   # ("Walk me through a miniprep": none of that name to step through. It is explained, or they hear that there is none)
     return cmd.kind in NEEDS_A_BODY and not (cmd.kind == "timer_ask" and cmd.called)
 
 
+ASKS_THE_MODEL = {"lookup", "lookup_own", "think"}   # commands that are questions
 NEEDS_A_BODY_SAID = "That one needs your watch or the bench puck in front of you. Ask me there."
+HALF_DONE_SAID = "that went wrong, and it may be done all the same: look before you send it again. Puck's own log says why"
 BUSY_WAIT_S = 20.0   # a body answering now, or another typed question: waited for this long, then "busy"
 JOIN_CAP_S = 900.0   # a body answering for longer than this (stuck): the typed exchange joins without it ending
+STILL_THERE_S = 0.5  # so often it is looked at whether they still wait for the answer
 BUSY = "I'm in the middle of another answer. Ask me again in a moment."
 # A timer asked for on the Chat page. The watch rings what it is told of, and it asks for news every five minutes while
 # nothing else is on (machines/alerts.WATCH_IDLE_S), then again at the very minute: what is due sooner might come late.
@@ -104,6 +109,10 @@ class Busy(Exception):
 
 class Gone(Exception):
     """The asker went away before the answer was ready: nothing is answered, nothing joins the conversation."""
+
+
+class HalfDone(Exception):
+    """Something went wrong in the middle of an order, or behind it: some of it may have been done."""
 
 
 # ── tokens ──
@@ -275,11 +284,12 @@ def _one_at_a_time(ctx) -> asyncio.Lock:
     return lock
 
 
-async def answer(ctx, text: str, name: str, still_there=None, tell=None, page: bool = False) -> dict:
+async def answer(ctx, text: str, name: str, still_there=None, tell=None, page: bool = False, mark: str = "") -> dict:
     """The answer to a typed question, as sentences; a timer when one was asked for. Busy when another answer in the
     same conversation went on for longer than BUSY_WAIT_S; Gone when still_there() says the asker has left (a Shortcut
     gives up after Siri's own time limit): then nothing is answered, or nothing joins the conversation.
     tell(sentence): awaited with each sentence as soon as it is there. page: asked on the Chat page, not by a Shortcut.
+    mark: the id it came with there (Once), which its words keep in the conversation.
 
     The answer comes back at once; the exchange joins the one conversation in the background (_join_later), after any
     answer a body is giving, and the next typed question waits for that."""
@@ -293,7 +303,7 @@ async def answer(ctx, text: str, name: str, still_there=None, tell=None, page: b
         raise Busy(BUSY) from None
     joining = None
     try:
-        said, joining = await _answer(ctx, text, name, still_there or (lambda: True), tell, page)
+        said, joining = await _answer(ctx, text, name, still_there or (lambda: True), tell, page, mark)
         if joining is not None and not _answering(ctx, joining[0]):
             _join_now(ctx, *joining)   # (nobody answering: in the conversation before the answer goes out)
             joining = None
@@ -304,8 +314,153 @@ async def answer(ctx, text: str, name: str, still_there=None, tell=None, page: b
             turn.release()
         else:   # (the turn goes with it: the next typed question begins once this one is in the conversation)
             task = asyncio.ensure_future(_join_later(ctx, turn, *joining))
+            task.set_name(f"join {mark}")
             _JOINING.add(task)
             task.add_done_callback(_JOINING.discard)
+
+
+# ── once, however often it is sent ──
+
+KEEP_S = 600.0         # an answer can be asked for again for so long
+ALONE_S = 90.0         # one that nobody has followed for so long is given up (a page that has lost us asks again for 55 s)
+KEEP_EACH = 20         # so many of one sign-in's, the last ones
+KEEP_CHARS = 200_000   # and no more than this of everybody's together
+
+
+class Once:
+    """A message that came with an id of its own, made up by the Chat page. It is answered once, however often it is sent, also
+    while the page is gone for a moment, and its answer is kept for a while for whoever asks for it again. (A connection
+    broke just as an answer came, the page sent the order once more, and it was carried out twice, 2027-01-01.) In memory
+    only: a restart forgets it, and so does deleting for good (forget.strip_conversations)."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.said: list[str] = []                   # its answer's sentences so far
+        self.end: tuple[int, dict] | None = None    # all of it, and the status it has when it goes in one piece
+        self.ended = 0.0
+        self.task: asyncio.Task | None = None       # (held: the loop itself knows a task only weakly)
+        self.given_up = False                       # they don't want it any more (never_mind)
+        self._here, self._alone = 0, time.monotonic()   # how many follow it, and since when nobody does
+        self._news = asyncio.Event()
+
+    def wanted(self) -> bool:
+        """Somebody waits for it, or did until just now. One that goes round and round without a word would have the box at
+        work for hours otherwise, behind a page that is long closed."""
+        return not self.given_up and (self._here > 0 or time.monotonic() - self._alone < ALONE_S)
+
+    async def tell(self, sentence: str) -> None:
+        self.said.append(sentence)
+        self._tell_all()
+
+    def over(self, status: int, got: dict) -> None:
+        self.end, self.ended = (status, got), time.monotonic()
+        self._tell_all()
+
+    def _tell_all(self) -> None:
+        self._news.set()
+        self._news = asyncio.Event()
+
+    def size(self) -> int:
+        return len(self.text) + sum(len(s) for s in self.said)
+
+    async def follow(self, every_s: float):
+        """Its sentences, from the first, as they come; None whenever nothing has come for every_s. Over once `end` is there."""
+        n, self._here = 0, self._here + 1
+        try:
+            while True:
+                news = self._news
+                while n < len(self.said):
+                    n += 1
+                    yield self.said[n - 1]
+                if self.end is not None:
+                    return
+                try:
+                    await asyncio.wait_for(news.wait(), every_s)
+                except asyncio.TimeoutError:
+                    yield None
+        finally:
+            self._here, self._alone = self._here - 1, time.monotonic()
+
+
+def _kept(ctx) -> dict[tuple[str, str], Once]:
+    kept = getattr(ctx, "typed_once", None)
+    if not isinstance(kept, dict):
+        kept = ctx.typed_once = {}
+    return kept
+
+
+def once(ctx, whose: str, mark: str, text: str, name: str, again: bool = False) -> Once:
+    """The message with this id (mark) from this sign-in (whose): its answer is begun, if it hasn't been before. Busy when too
+    many of theirs are being answered; ValueError when the id was another message's.
+    again: only its answer is wanted, which got lost. When nothing is known of it (LookupError) it is not begun: it may have
+    been carried out by the Puck that was restarted since, and whether to ask again is for them to say."""
+    kept, key = _kept(ctx), (whose, mark)
+    m = kept.get(key)
+    if m is None and again:
+        raise LookupError(mark)
+    if m is None:
+        _make_room(kept, whose)
+        m = kept[key] = Once(text)
+        m.task = asyncio.ensure_future(_answer_once(ctx, kept, key, m, name))
+    elif m.text != text:
+        raise ValueError("that id was another message's")
+    return m
+
+
+async def _answer_once(ctx, kept: dict, key: tuple[str, str], m: Once, name: str) -> None:
+    broke_off = {"error": "Puck's answer broke off: ask again?"}
+    try:
+        m.over(200, await answer(ctx, m.text, name, still_there=m.wanted, tell=m.tell, page=True, mark=key[1]))
+    except Busy as e:
+        kept.pop(key, None)   # (nothing has been done about it: sent again it is asked again)
+        m.over(503, {"say": str(e), "sentences": [str(e)], "busy": True})
+    except Gone:
+        m.over(500, broke_off)
+    except Exception as e:  # noqa: BLE001 -- said to whoever waits for it, and kept: some of it may have been done
+        log.exception("a question typed on the Chat page went wrong")
+        m.over(500, {"error": HALF_DONE_SAID if isinstance(e, HalfDone) else "that went wrong: Puck's own log says why"})
+    finally:
+        if m.end is None:   # (Puck is being stopped)
+            m.over(500, broke_off)
+
+
+def _make_room(kept: dict[tuple[str, str], Once], whose: str) -> None:
+    """Before the next one: what is over, and old or one too many, goes. What is still being answered stays."""
+    over = sorted((k for k, m in kept.items() if m.end is not None), key=lambda k: kept[k].ended)   # (the oldest first)
+    while over and time.monotonic() - kept[over[0]].ended >= KEEP_S:
+        del kept[over.pop(0)]
+    while sum(k[0] == whose for k in kept) >= KEEP_EACH:
+        if (oldest := next((k for k in over if k[0] == whose), None)) is None:
+            raise Busy(BUSY)
+        over.remove(oldest)
+        del kept[oldest]
+    while over and sum(m.size() for m in kept.values()) > KEEP_CHARS:
+        del kept[over.pop(0)]
+
+
+def not_joined(ctx, whose: str) -> list[dict]:
+    """This sign-in's messages that the conversation hasn't got yet: still being answered, or waiting until nobody talks to
+    Puck (_join_later). For a page that was opened again meanwhile: {id, text} each."""
+    joining = {t.get_name() for t in _JOINING}
+    return [{"id": mark, "text": m.text} for (who_, mark), m in _kept(ctx).items()
+            if who_ == whose and not m.given_up and (m.end is None or f"join {mark}" in joining)]
+
+
+def never_mind(ctx, whose: str, mark: str) -> bool:
+    """They don't want the answer to this one any more: no more of it is written, and nothing of it joins the conversation.
+    (An order that is being carried out is, to its end.) False when it was over by then, or nothing is known of it."""
+    m = _kept(ctx).get((whose, mark))
+    if m is None or m.end is not None:
+        return False
+    m.given_up = True
+    return True
+
+
+def forget_answers(ctx) -> None:
+    """Something is being deleted for good: no answer that is over can be asked for again."""
+    kept = _kept(ctx)
+    for k in [k for k, m in kept.items() if m.end is not None]:
+        del kept[k]
 
 
 def get_ready(ctx, name: str, page: bool = False) -> None:
@@ -354,9 +509,10 @@ def _keep_asked(s, name: str) -> None:
         _ASKED[name] = (time.monotonic(), {q: getattr(s, q) for q in (*OPEN_QUESTIONS, "_asked_again")})
 
 
-async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool = False) -> tuple[dict, tuple | None]:
+async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool = False,
+                  mark: str = "") -> tuple[dict, tuple | None]:
     """(what to say, what joins the conversation: None when nothing does)"""
-    from . import commands
+    from . import commands, machines
     from . import session as session_mod
     from . import talking
     talking.touch()   # (a typed question has the box too: the night's jobs give it way, talking.py)
@@ -380,8 +536,11 @@ async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool 
     log.info("typed by %r: %r", s.device_id, text)
     trace.add("typed", text=text, by=name)
     _ask_on(s, name)
+    cmd = None
     try:
         cmd, about_a_bug = s.command_for(text), s._bug_ask
+        if cmd == commands.Command("timer_query"):   # ("How long until Jacques is done?" needs no watch)
+            cmd = machines.time_left_on(text, []) or cmd
         if not session_mod.keeps_the_offer(cmd):
             s._close_questions()   # (answered now, or they have moved on)
         trace.add("understood", asked=text, command=cmd.kind if cmd else None, route="command" if cmd else "model")
@@ -399,18 +558,27 @@ async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool 
             return {"say": line, "sentences": [line]}, None
         sentences, timers = [], []
         several = commands.parts(cmd)
+        # (what is being done is done to its end: of a "stop it" that had nothing to stop, the freeze stayed on when the page was gone, and nobody was told.
+        # Of two orders, both are. What only asks the model is a question like any other: "think hard about it" went on behind a closed page)
+        to_its_end = cmd is not None and (s._acts(cmd) or not any(c.kind in ASKS_THE_MODEL for c in several))
         lines = _each(s, several, timers) if len(several) > 1 else \
             remind_instead(s, cmd) if page and cmd is not None and cmd.kind in TIMER_SET and cmd.seconds else \
             s.carry_out(cmd, text, []) if cmd is not None else s.guarded_reply(text)
-        try:
-            async for line in lines:
-                sentences.append(_say(str(line)))
-                if tell is not None:
-                    await tell(sentences[-1])
-                if not still_there():
-                    break   # (nobody is waiting for the rest: the box stops writing it)
-        finally:
-            await _closing(lines)
+
+        async def say_them() -> None:
+            try:
+                async for line in lines:
+                    sentences.append(_say(str(line)))
+                    if tell is not None:
+                        await tell(sentences[-1])
+                    if not still_there() and not to_its_end:
+                        break   # (nobody is waiting for the rest: the box stops writing it)
+            finally:
+                await _closing(lines)
+        if to_its_end:
+            await say_them()
+        else:
+            await _while_they_wait(say_them(), still_there)
         if not still_there():
             log.info("the Shortcut went away before its answer was ready: nothing of it joins the conversation")
             raise Gone()
@@ -422,11 +590,34 @@ async def _answer(ctx, text: str, name: str, still_there, tell=None, page: bool 
         if s._unheard is not None and s._unheard[0].kind not in commands.A_START:
             s._meant, s._unheard = (s._unheard[0], time.monotonic(), s._unheard[1]), None
         _keep_asked(s, name)
+        if mark:   # (the page shows what it typed once: here, or as it is being answered)
+            known = {id(m) for m in before}
+            for m in (m for m in mine.messages if id(m) not in known and m.get("role") == "user"):
+                m["typed"] = mark
+                break
         return {"say": " ".join(sentences), "sentences": sentences, **({"timer": timers[0]} if timers else {})}, \
             (shared, before, mine, s)
+    except Exception as e:
+        if cmd is None or isinstance(e, (Busy, Gone)) or not s._acts(cmd):
+            raise
+        raise HalfDone(cmd.kind) from e   # (the words came back into the box with "that went wrong" alone: sent again, the gloves were on the list twice)
     finally:
         _SESSION_LOG.info("turn (0.0s speech): typed, %s", "answered")
         t.finish()
+
+
+async def _while_they_wait(answering, still_there) -> None:
+    """The answer, and no more of it once they have closed the page, also where not a sentence of it has come yet. (It was looked at behind each
+    sentence only: a question that went round without one had the box at work for hours behind a closed page, a review, 2027-01-01.)"""
+    task = asyncio.ensure_future(answering)
+    try:
+        while not (await asyncio.wait({task}, timeout=STILL_THERE_S))[0]:
+            if not still_there():
+                return
+        await task   # (what went wrong in it is told as ever)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def remind_instead(s, cmd):
@@ -435,8 +626,9 @@ async def remind_instead(s, cmd):
     now = datetime.now()
     at = (now + timedelta(seconds=cmd.seconds + 59)).replace(second=0, microsecond=0)   # (never before its time)
     if REMINDS_FROM_S <= cmd.seconds < 24 * 3600:
+        a_thing = re.search(rf"\b(?:about|of|for|that) (?:the |my |our )?{re.escape(cmd.label)}\b", s._utterance, re.I)   # ("remind me ... to gel")
         what = f"that {commands.say_duration(cmd.seconds)} are over" if not cmd.label else \
-            f"to {cmd.label}" if re.search(r"\bremind\b", s._utterance, re.I) else f"about the {cmd.label}"
+            f"to {cmd.label}" if re.search(r"\bremind\b", s._utterance, re.I) and not a_thing else f"about the {cmd.label}"
         words = f"remind me {'tomorrow ' if at.date() > now.date() else ''}at {times.the_hour(at)} {what}"
         offer = commands.parse(words)
         if offer is not None and offer.kind == "reminder_set":

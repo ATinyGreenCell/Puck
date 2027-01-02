@@ -504,6 +504,12 @@ class Conversation:
             msgs = msgs[1:]
         return msgs
 
+    def of_machines(self) -> list[str]:
+        """What was said of their machines in the last three exchanges, by them and by Puck itself, the newest last: what "it" may be in
+        their next question (handback.take), so nothing of another topic, hours ago. Nothing the model said is in it, which may be out of a
+        page. (The mark stays here: the model gets no more of a message than window gives it, and app.KEPT_MARKS are what goes to disk.)"""
+        return [text_of(m["content"]) for m in self._recent(ahead=True)[-7:-1] if m.get("machine")]
+
     def window(self, with_found: bool = False, ahead: bool = False) -> list[dict]:
         """The recent messages, as the model gets them. with_found: including its web searches, as
         it asked for them, and what the latest one found. (Without those steps it learned to just
@@ -513,7 +519,12 @@ class Conversation:
         latest = max((i for i, m in enumerate(msgs) if m.get("found")), default=-1)
         out = []
         for i, m in enumerate(msgs[:-1] if ahead else msgs):
-            out.append({"role": m["role"], "content": m["content"]})
+            content = m["content"]
+            # "And if it was 20 percent?" is told in full when it is asked (retold.py), and stands there so afterwards: behind it "how many died
+            # then" had the 36 of the 15 percent before it, one time in three (the real model, 2027-01-01). And so the box has read it.
+            if with_found and m["role"] == "user" and i < len(msgs) - 1 and isinstance(content, str):
+                content = m.get("asked_as") or msgs[i + 1].get("asked_as") or content
+            out.append({"role": m["role"], "content": content})
             if with_found and m.get("query"):
                 pages = m.get("found") if i == latest and i >= len(msgs) - _FOUND_FOR_MESSAGES else None
                 out += [{"role": "assistant", "content": f"{SEARCH} {m['query']}"},
@@ -663,6 +674,8 @@ class Conversation:
         if (at := self._exchange(question, since)) is not None:
             asked = self.messages[at.start]
             del self.messages[at]
+        if asked.get("machine"):   # (about the same machine, as far as they heard it: of_machines)
+            told["machine"] = True
         self.messages += [asked, told]
         for c in self._answering:   # (stopped a moment ago, and about to put in what the model wrote)
             if c.messages.question is asked and c.messages.is_open():

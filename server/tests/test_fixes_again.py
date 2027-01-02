@@ -95,9 +95,9 @@ class Offered(test_fixes.Folder, quick.Case):
 class CheckedAgain(selfchange.Nights):
     """Soon after Puck has started with other code, with the wording each had."""
 
-    LIGHT, POWER = "Put the screen back to normal.", "Give me the power level."
-    WORDING = {LIGHT: "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to normal",
-               POWER: "PATTERN: _BATTERY\nADD: give me (?:the|your) power level"}
+    LIGHT, POWER = "Put the screen back to blorp.", "Give me the blorp level."
+    WORDING = {LIGHT: "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to blorp",
+               POWER: "PATTERN: _BATTERY\nADD: give me (?:the|your) blorp level"}
 
     def setUp(self):
         super().setUp()
@@ -170,10 +170,10 @@ class CheckedAgain(selfchange.Nights):
     def test_what_was_said_lately_and_it_takes_too_is_judged_as_in_the_night(self):
         """The most useful wordings are those that take what really was said, and went to the model: whether that asks for the
         same is the model's to say. Not asked again, just these were never ready before the next night."""
-        lately, like = "Tell me the power level.", "How's your battery?"
+        lately, like = "Tell me the blorp level.", "How's your battery?"
         fixes.decline(self.light.id)
         fix = fixes.get(self.power.id)
-        fix.pattern, fix.like, fix.alternative = fixes.SAME_AS, like, "(?:give|tell) me the power level"
+        fix.pattern, fix.like, fix.alternative = fixes.SAME_AS, like, "(?:give|tell) me the blorp level"
         fixes.save(fix)
         self.a_deploy()
         judged, talked_over = [], [True]
@@ -191,7 +191,7 @@ class CheckedAgain(selfchange.Nights):
             with mock.patch.object(_night._practice, "plainly", plainly):
                 self.assertEqual(self.again(), [self.POWER])
         self.assertEqual((judged, talked_over), ([(like, [lately])], []), "asked once more after giving way")
-        self.assertEqual(fixes.ready()[0].alternative, "(?:give|tell) me the power level")
+        self.assertEqual(fixes.ready()[0].alternative, "(?:give|tell) me the blorp level")
 
     def test_checked_twice_at_once_it_is_one_fix_still(self):
         """Puck starting, while the night's run or an earlier check is at the same fix."""

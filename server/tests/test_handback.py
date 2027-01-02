@@ -35,6 +35,10 @@ def enrol(case, *which):
 
 LAB = (("cycler", "the SimpliAmp", "simpliamp"), ("prusa", "the Prusa", "prusalink"), ("ot2", "Jacques", "opentrons"),
        ("nano", "the NanoDrop", "nanodrop"), ("box", "the box", "box"))
+# ...and as they are called at the bench. (Which machines the note has its examples of goes by these: "how's Branzino", "pause the
+# print on Branzino", "what can you do with the SimpliAmp".)
+BENCH = (("branzino", "Branzino", "elegoo"), ("jacques", "Jacques", "opentrons"), ("nanodrop", "the NanoDrop", "nanodrop"),
+         ("prusa", "the Prusa", "prusalink"), ("simpliamp", "the SimpliAmp", "simpliamp"), ("box", "the box", "box"))
 
 
 class TheNote(unittest.TestCase):
@@ -108,6 +112,43 @@ class WhileItWhispers(quick.Case):
         self.assertEqual(whisper.where(), [])
         await ask.settled()
 
+    async def test_typed_a_louder_whisper_is_their_watch_s(self):
+        """The model hands it back, and the Chat itself was noted as whispering: then Puck whispered somewhere for good (a review, 2027-01-01)."""
+        whisper.keep("watch", on=True)
+        for words, step, says in (("whisper louder", 1, "A bit louder. For my full voice, say normal voice."), ("whisper louder", 2, "A bit louder."),
+                                  ("whisper louder", 3, "A bit louder."), ("whisper louder", 3, "I can't whisper any louder."), ("whisper softer", 2, "A bit softer.")):
+            ctx = FakeCtx(replies=(handback.HandedBack(words),))
+            got = await ask.answer(ctx, "it's hard to make out a word", "the dashboard", page=True)
+            await ask.settled()
+            self.assertIn(says, got["say"])
+            self.assertEqual((whisper.where(), whisper.step("watch")), (["watch"], step))
+        whisper.keep("shortcut:the dashboard", on=True)   # (as it was noted)
+        self.assertEqual(whisper.where(), ["watch"])
+        whisper.keep("watch", on=False)
+        self.assertEqual((await ask.answer(FakeCtx(), "stop whispering", "the dashboard", page=True))["say"], "I'm not whispering anywhere.")
+
+    async def test_typed_what_may_be_about_them_is_asked_back(self):
+        for yes in ("yes", "yes, stop", "yes, normal voice"):
+            whisper.keep("watch", on=True)
+            ctx = FakeCtx()
+            self.assertEqual((await ask.answer(ctx, "can I talk normally?", "the dashboard", page=True))["say"], "Did you mean: stop whispering? Say yes, and I will.")
+            self.assertEqual(whisper.where(), ["watch"])
+            self.assertIn("normal voice again", (await ask.answer(ctx, yes, "the dashboard", page=True))["say"], yes)
+            self.assertEqual(whisper.where(), [], yes)
+            await ask.settled()
+
+    async def test_typed_while_it_only_whispers_back(self):
+        """No whisper mode: they whisper to their watch. "I'm not whispering anywhere.", and it whispered on."""
+        ctx = FakeCtx()
+        watch = session_mod.Session(types.SimpleNamespace(), ctx, "watch")
+        watch.body, watch._whispered_to, ctx.live_sessions = bodies.Body(kind="watch"), True, {"watch": watch}
+        said = (await ask.answer(ctx, "stop whispering", "the dashboard", page=True))["say"]
+        self.assertEqual(said, "Okay, I'll speak in my normal voice again, on your watch too. When you whisper to your watch, I whisper back. "
+                               "Tell it don't whisper back, and I won't.")
+        self.assertFalse(watch._whispers())
+        self.assertEqual((await ask.answer(ctx, "stop whispering", "the dashboard", page=True))["say"], "I'm not whispering anywhere.")
+        await ask.settled()
+
     async def test_typed_with_nothing_whispering_it_is_what_it_was(self):
         self.assertEqual((await ask.answer(FakeCtx(), "stop whispering", "the dashboard", page=True))["say"], "I'm not whispering anywhere.")
         ctx = FakeCtx(replies=("About what?",))
@@ -130,7 +171,7 @@ class WhatIsHidden(unittest.TestCase):
             self.assertIn(shown.strip(), answer)
 
     def test_a_word_that_only_begins_so_is_said(self):
-        for reply in ("T", "TH", "THINK", "Think: twice.", "I THINK: no"):
+        for reply in ("T", "TH", "THINK", "Think twice.", "Thinking it over: no.", "I THINK: no"):
             self.assertEqual(handback.aloud(reply, whole=True), reply)
 
     def test_where_the_answer_begins(self):
@@ -182,6 +223,14 @@ class WhatIsTaken(unittest.TestCase):
             got = handback.take(words)
             self.assertEqual((got.tells, got.does.kind, got.offer), ([], kind, words))
 
+    def test_a_number_is_nothing_to_do(self):
+        """"Add a 23.", behind the average of 12, 15 and 18: it offered to put it on the list, three times out of three (2027-01-01)."""
+        for words in ("add 23 to my to-do list", "add a 23 to my to-do list", "add twenty three to my to-do list", "add another 1.5 to my to-do list"):
+            got = handback.take(words, asked="add a 23")
+            self.assertEqual((bool(got), got.refused), (False, [words]), words)
+        for words in ("add 23 tubes to my to-do list", "add order 50 mL tubes to my to-do list", "add plate 23 to my to-do list"):
+            self.assertEqual(handback.take(words).offer, words)
+
     def test_what_a_machine_is_only_told_by_them(self):
         """Nothing that ends or starts a job, or heats or measures anything, comes of what the model writes."""
         for words in ("cancel the print on the Prusa", "stop the run on the SimpliAmp", "blank the NanoDrop", "freeze everything",
@@ -212,20 +261,19 @@ class AsTheyNamedIt(unittest.TestCase):
     (2026-12-31): a yes to that would have paused the other printer, and let the tangle run."""
 
     def setUp(self):
-        enrol(self, *LAB, ("resin", "Branzino", "elegoo"))
+        enrol(self, *BENCH)
 
     def test_the_machine_is_the_one_they_named(self):
         for asked, handed, offer in (
                 ("hit pause on the prusa, filaments tangled", "pause the print on Branzino", "pause the print on the Prusa"),
                 ("hit pause on the prusa", "pause the print on the Prusa", "pause the print on the Prusa"),
-                ("hold that print a sec", "pause the print on Branzino", "pause the print on Branzino"),
                 ("the box is full of junk, pause the resin one", "pause the print on Branzino", "pause the print on Branzino"),
                 ("pause the resin print, not the prusa", "pause the print on Branzino", "pause the print on Branzino")):
             self.assertEqual(handback.take(handed, asked=asked).offer, offer, asked)
         self.assertEqual([c.label for c in handback.take("how's Branzino", asked="is the prusa done").tells], ["Prusa"])
         self.assertEqual(handback.take("cancel the print on Branzino", asked="stop the prusa").outright, "cancel the print on the Prusa")
         for asked in ("is the PCR box free", "is the pcr done, jacques has the next plate"):
-            self.assertEqual([c.label for c in handback.take("how's the SimpliAmp", asked=asked).tells], ["cycler"], asked)
+            self.assertEqual([c.label for c in handback.take("how's the SimpliAmp", asked=asked).tells], ["SimpliAmp"], asked)
 
     def test_or_none(self):
         """What that one can't do, or when they named two and it picked a third."""
@@ -240,20 +288,33 @@ class AsTheyNamedIt(unittest.TestCase):
         resin = ("is the resin printer printing", "Branzino is printing, 40 percent done.")
         cycler = ("how's the pcr", "The SimpliAmp is idle.")
         for before, asked, handed, want in (
-                (resin, "cool. and which bits of it do you control", "what can you do with the SimpliAmp", ("machine_can", "resin")),
-                ((*cycler, *resin), "what does our driver cover", "what can you do with the SimpliAmp", ("machine_can", "resin")),
-                ((*resin, "thanks", "You're welcome."), "is it done yet", "how's the SimpliAmp", ("machine_status", "resin")),
-                (cycler, "is that print done", "how's the Prusa", ("machine_status", "prusa")),       # (a print: no cycler's)
-                (cycler, "anybody printing", "how's the Prusa", ("machine_status", "prusa")),         # (nothing points back)
+                (resin, "cool. and which bits of it do you control", "what can you do with the SimpliAmp", ("machine_can", "branzino")),
+                ((*cycler, *resin), "what does our driver cover", "what can you do with the SimpliAmp", ("machine_can", "branzino")),
+                ((*cycler, "thanks", "You're welcome."), "is it done yet", "how's Branzino", ("machine_status", "simpliamp")),
+                (cycler, "is that print done", "how's Branzino", ("machine_status", "branzino")),     # (a print: no cycler's)
+                (cycler, "anybody printing", "how's Branzino", ("machine_status", "branzino")),       # (nothing points back)
                 (cycler, "and what does it do on the prusa", "what can you do with the Prusa", ("machine_can", "prusa")),
-                (("are jacques and the prusa done", "Both are."), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "cycler")),
-                ((), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "cycler"))):
+                (("are jacques and the prusa done", "Both are."), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "simpliamp")),
+                ((), "what can it do", "what can you do with the SimpliAmp", ("machine_can", "simpliamp"))):
             with self.subTest(asked, before=before):
                 got = handback.take(handed, asked=asked, before=before)
                 self.assertEqual([(c.kind, machines.find(c.label).id) for c in got.tells], [want])
         self.assertEqual(handback.take("pause the print on Branzino", asked="pause it", before=("how's the prusa", "Halfway.")).offer, "pause the print on the Prusa")
         self.assertEqual(handback.take("pause the print on Branzino", asked="pause that", before=cycler).offer, "pause the print on Branzino",
                          "the cycler has no print to pause: it stays what the model made of it, and is asked about by name")
+
+    def test_another_minute_is_no_other_printer(self):
+        """Branzino just spoken of, "hold it, I need another minute" offered to pause the Prusa, and a yes did (16 of 16, a third look, 2027-01-01)."""
+        resin, other = ("is the resin printer printing", "Branzino is printing, 40 percent done."), ("is the prusa printing", "The Prusa is printing, 40 percent done.")
+        for asked in ("hold it i need another minute", "pause it and put the other plate in", "can you pause it i want to use the other resin", "put it on hold would you, i left the lid beside the sink",
+                      "hang on with that print, it's not the right color", "hold it i need to read the abs at 600", "pause it that's not the one i wanted to print"):
+            self.assertEqual(handback.take("pause the print on Branzino", asked=asked, before=resin).offer, "pause the print on Branzino", asked)
+        for asked in ("hold it while i put another spool on", "hold it i'd rather use petg instead", "pause it while i plate the resistant ones"):
+            self.assertEqual(handback.take("pause the print", asked=asked, before=other).offer, "pause the print on the Prusa", asked)
+        for asked in ("no not that one, pause the other one", "pause the other printer", "not that printer, the other"):
+            self.assertEqual(handback.take("pause the print on Branzino", asked=asked, before=resin).offer, "pause the print on the Prusa", asked)
+        got = handback.take("pause the print on the Prusa", asked="put the resin print on hold")
+        self.assertEqual((got.offer, got.question), ("", "Pause the print on Branzino, or on the Prusa? Say which, and I will."), "they said one, and it took the other")
 
     def test_what_goes_on_the_list_is_no_note(self):
         self.assertEqual(handback.take("note that autoclave the forceps", asked="autoclave the forceps needs to go on the list at some point").offer,
@@ -276,7 +337,8 @@ class TheWeatherIsPucksOwn(unittest.TestCase):
             words = self.words("SimpliAmp thermal cycler temperature", asked)
             got = handback.take(words)
             self.assertEqual([(c.kind, c.label.lower(), c.text) for c in got.tells], [("machine_status", *its)], (asked, words))
-        for asked in ("how hot should the lid be", "what temp does the bed need for PLA", "why is the lid heated", "is the heat block hot", "how long does the block take to get cold",
+        for asked in ("what temp for the lid", "what's the right temperature for the block", "what temperature is safe to open the lid", "how hot is too hot for the block", "what temperature would you put the bed at",
+                      "how hot should the lid be", "what temp does the bed need for PLA", "why is the lid heated", "is the heat block hot", "how long does the block take to get cold",
                       "how do I clean the block", "bed temperature for PETG", "is it cold outside", "how hot do the lid and the bed get"):
             self.assertEqual(self.words("PCR lid temperature", asked), "", asked)
 
@@ -320,6 +382,24 @@ class TheWeatherIsPucksOwn(unittest.TestCase):
             self.assertEqual(self.words(words, "im new here, what sort of things am I allowed to ask you?"), words)
         for query in ("how to order agar online", "note taking apps", "remind me app", "what's new in CRISPR", "add notes to pdf"):
             self.assertEqual(self.words(query, query), "", query)
+
+
+class NothingWasDone(unittest.TestCase):
+    """What the model says once nothing came of its words for Puck."""
+
+    def test_that_it_is_done_in_other_words(self):
+        """"Heating the block to 95 now." and "Ping sent." were believed (a third look, 2027-01-01)."""
+        for said in ("Ping sent.", "Benchpc has been pinged.", "Heating the block to 95 now.", "The block is set to 95.", "Opened.", "Order placed.", "The run is cancelled.", "On hold.", "I've passed it on to Jacques.", "It's being paused."):
+            self.assertTrue(handback.SAYS_IT_IS.match(said) or handback.SAYS_DONE.match(said), said)
+        for said in ("Nothing was sent.", "Nothing has been started.", "I can't open it from here.", "The gate is opened by hand.", "Heating the block takes about a minute.", "Mixing is the part that matters.", "The run was started at noon.",
+                     "It's stopped by the lid sensor when it's open.", "Your order hasn't been placed."):
+            self.assertIsNone(handback.SAYS_IT_IS.match(said), said)
+
+    def test_a_long_line_is_not_read_over_and_over(self):
+        """Each "and" of it was tried anew, on both sides: a quarter of a second for sixty words."""
+        line = "what's the weather in Boston and " + " and ".join(f"add tips number {n} to my to-do list" for n in range(12))
+        with quick.at_most(0.3):
+            handback.take(line, asked=line)
 
 
 class FromTheBrain(_InAnAnswer):
@@ -413,7 +493,7 @@ class FromTheBrain(_InAnAnswer):
         await self.replies("Is labpc down?", "PUCK: how's labpc")
         asked = [(m["role"], m["content"]) for m in self.bridge.requests[-1]["messages"]]
         self.assertEqual(asked[-3:], [("user", "Is labpc down?"), ("assistant", "PUCK: check labpc ssh status"),
-                                      ("user", handback.NOT_TAKEN.format(words="check labpc ssh status", mark=handback.MARK))])
+                                      ("user", handback.nothing_came("check labpc ssh status", "Is labpc down?"))])
         await self.replies("Is it raining?", "PUCK: how's the weather")
         self.assertEqual(self.bridge.requests[-1]["messages"][-1]["content"], "Is it raining?", "that was about another question")
 
@@ -506,16 +586,17 @@ class Typed(quick.Case):
         self.assertEqual(await self.ask(ctx, "yes"), "<reminder_set the gel>")
 
     async def test_the_machine_they_named_is_the_one_that_is_offered(self):
-        enrol(self, *LAB, ("resin", "Branzino", "elegoo"))
+        enrol(self, *BENCH)
         said = await self.ask(self.ctx(handback.HandedBack("pause the print on Branzino")), "hit pause on the prusa, filaments tangled")
         self.assertEqual(said, "Did you mean: pause the print on the Prusa? Say yes, and I will.")
 
     async def test_the_driver_they_wrote_for_it(self):
         """The end of a conversation (2026-12-31 22:36): twice to the web, for what stands in Puck's own code."""
+        enrol(self, *BENCH)
         ctx = self.ctx(handback.HandedBack("what can you do with the SimpliAmp"))
-        self.assertEqual(await self.ask(ctx, "What can we do with the new nanodrop driver?"), "<machine_can nano>")
+        self.assertEqual(await self.ask(ctx, "What can we do with the new nanodrop driver?"), "<machine_can nanodrop>")
         self.assertEqual(ctx.brain.briefed, [], "Puck knows that sentence, and asks no model")
-        self.assertEqual((await self.ask(ctx, "No i mean the driver we wrote for it recently")).lower(), "<machine_can nano>")
+        self.assertEqual((await self.ask(ctx, "No i mean the driver we wrote for it recently")).lower(), "<machine_can nanodrop>")
 
     async def test_a_timer_is_a_reminder_from_there(self):
         """"I can't set timers or reminders. Say "remind me in 20 minutes" to set one.", it said."""

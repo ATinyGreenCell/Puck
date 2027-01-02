@@ -21,8 +21,9 @@ What it will do:
   it, and never guesses one.
 
 What it will not do: it is not a calculator for how much to weigh out or how to dilute something
-(labcalc.py and quickparse.py own those), and anything it cannot read exactly it leaves alone, so the
-question goes on to whoever can answer it.
+(labcalc.py and quickparse.py own those), nor for a sum with a conversion behind it ("12 times 25
+milliliters in liters"), and anything it cannot read exactly it leaves alone, so the question goes on
+to whoever can answer it.
 """
 
 from __future__ import annotations
@@ -101,6 +102,17 @@ _unit("length", 1e-6, "micrometers", r"microm(?:eter|etre)s?", r"microns?", r"[u
 _unit("length", 1e-9, "nanometers", r"nanomet(?:er|re)s?", r"nms?")
 _unit("length", 0.0254, "inches", r"inch(?:es)?", r"in")
 _unit("length", 0.3048, "feet", r"feet", r"foot", r"ft")
+# ---- pressure ---------------------------------------------------------------------------------
+# A gauge shows one of these, and a page has it in another.
+_unit("pressure", 6894.757293168, "psi", r"psi", r"pounds? per square inch")
+_unit("pressure", 1e5, "bar", r"bars?")
+_unit("pressure", 1e2, "millibar", r"millibars?", r"mbars?")
+_unit("pressure", 1e6, "megapascals", r"megapascals?", r"mpa")
+_unit("pressure", 1e3, "kilopascals", r"kilopascals?", r"kpa")
+_unit("pressure", 1.0, "pascals", r"pascals?")
+_unit("pressure", 101325.0, "atmospheres", r"atmospheres?", r"atms?")
+_unit("pressure", 133.322387415, "millimeters of mercury", r"millimet(?:er|re)s? of mercury", r"mm ?hg", r"torrs?")
+_unit("pressure", 3386.388640341, "inches of mercury", r"inch(?:es)? of mercury", r"in ?hg", r"inches ?hg")
 # ---- a piece of DNA -----------------------------------------------------------------------------
 _unit("DNA", 1.0, "base pairs", r"base ?pairs?", r"bps?", r"bases?")
 _unit("DNA", 1000.0, "kilobases", r"kilobases?", r"kbs?", r"kbps?")
@@ -118,7 +130,7 @@ _A_DISTANCE = re.compile(r"\b(?:wide|width|long|length|tall|height|thick|thickne
 # Parts per million, percent and mass per volume are the same number only in water, and only when
 # little is dissolved. Said, so nobody carries it to a solvent where it is wrong (ethanol: 1 ppm by
 # weight is 0.79 mg/L).
-_ONE_OF = {"feet": "foot", "inches": "inch"}   # ("1 inches", "1 inche": neither is what the voice should say)
+_ONE_OF = {"feet": "foot", "inches": "inch", "millimeters of mercury": "millimeter of mercury", "inches of mercury": "inch of mercury"}   # ("1 inches", "1 inche": neither is what the voice should say)
 _IN_WATER = {"parts per million", "parts per billion", "percent"}
 _WATER_PPM = " For water-based solutions, parts per million and milligrams per liter are the same number."
 _WATER_PCT = " That reads the percentage as weight in volume, in water."
@@ -142,12 +154,32 @@ _THE_OTHER_WAY = re.compile(
     rf"\bhow (?:much|many)\s+(?P<to>{_UNIT_RE})\b[^.?!]{{0,30}}?\b(?:is|are|in|would be|does)\b[^.?!]{{0,30}}?"
     rf"{_NUMBER}\s*(?P<from>{_UNIT_RE})\b", re.I)
 # Temperature, which has no common base unit: "what's 65 degrees Celsius in Fahrenheit?"
-_DEGREES = r"(?:degrees?\s*)?(?P<c{n}>c(?:elsius|entigrade)?)|(?:degrees?\s*)?(?P<f{n}>f(?:ahrenheit)?)|(?P<k{n}>k(?:elvin)?)"
+_DEGREES = r"(?:(?:degrees?|°)\s*)?(?P<c{n}>c(?:elsius|entigrade)?)|(?:(?:degrees?|°)\s*)?(?P<f{n}>f(?:ahrenheit)?)|(?P<k{n}>k(?:elvin)?)"
 _TEMPERATURE = re.compile(
-    rf"{_NUMBER}\s*(?:{_DEGREES.format(n=1)})\b[^.?!]{{0,30}}?\b(?:in|into|to|as)\s+(?:{_DEGREES.format(n=2)})\b", re.I)
+    rf"{_NUMBER}\s*(?:{_DEGREES.format(n=1)})\b[^.?!]{{0,30}}?\b(?:in|into|to|as|is (?:how (?:much|many)|what)(?: in)?)\s+(?:{_DEGREES.format(n=2)})\b", re.I)
 _TEMPERATURE_BACK = re.compile(
     rf"\bhow (?:much|many|hot|cold|warm)\s+(?:is\s+)?(?:{_DEGREES.format(n=2)})\b[^.?!]{{0,20}}?"
     rf"{_NUMBER}\s*(?:{_DEGREES.format(n=1)})\b", re.I)
+
+# "What's minus 80 in Fahrenheit?": a freezer's, and no scale said. Only with the other one written out.
+_TEMPERATURE_BEHIND = re.compile(rf"{_NUMBER}\s*(?:{_DEGREES.format(n=1)})\b[\s,]+(?:so )?(?:how (?:much|many|hot|cold|warm)|what)(?: is (?:that|it))?(?: in)? (?:{_DEGREES.format(n=2)})(?: (?:is|are) (?:that|it))?[\s?.!]*$", re.I)
+_WITHOUT_ITS_SCALE = re.compile(
+    rf"\b(?:what(?:'?s| is| are| would)|how (?:much|cold|hot|warm|many) (?:is|are)|convert|and|so) {_NUMBER}\s*(?:degrees?|°)?\s*"
+    r"(?:in|into|to|as) (?:degrees? )?(?:(?P<c2>celsius|centigrade)|(?P<f2>fahrenheit)|(?P<k2>kelvin))\b", re.I)
+# As it is said. Without this, minus 20 degrees Celsius were 68 degrees Fahrenheit, and the freezer's minus 80 were 176 (2027-01-01).
+_BELOW_ZERO = (
+    (re.compile(r"(?:\b(?:minus|negative) |[−–])(?=\d)", re.I), "-"),
+    (re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?(?: ?°| degrees?)?(?: ?(?:c(?:elsius|entigrade)?|f(?:ahrenheit)?)\b)?) below(?: (?:zero|0))?(?= (?:in|into|to|as|c|f|celsius|centigrade|fahrenheit)\b)", re.I), r"-\1"))
+_ABSOLUTE_ZERO = -273.15
+_A_STEP = re.compile(r"\b(?:warm|cold|hott?|cool|high|low)er\b|\b(?:difference|rise|drop|increase|decrease|change|more|less|by)\b", re.I)
+
+# Only an amount that stands there by itself is put in other units. Of "12 times 25 milliliters", "half of 3 liters", "2 hours and
+# 15 minutes" the last part was: 0.025 liters, 3,000 milliliters and 120 minutes (2027-01-01).
+_A_NUMBER_BY_ITSELF = re.compile(r"(?<![\w.,-])-?\d+(?:\.\d+)?(?![\w.]*\d)(?!-?(?:fold|mer|well)\b|x\b)")
+_IN_A_NAME = re.compile(r"\b(?:tween|triton(?: x)?|peg|brij|np|nonidet p|span|ph)[ -]?\d+(?:\.\d+)?", re.I)
+_MAKES_IT_ANOTHER = re.compile(
+    r"\b(?:half|halves|thirds?|quarters?|fifths?|sixths?|eighths?|tenths?|hundredths?|twice|double[ds]?|triple[ds]?|both|dozens?|(?<!base )pairs?|couple|times|"
+    r"plus|minus|divided|multiplied|split|squared|cubed|sum|difference|left|remaining|remains|altogether|(?:in|a|the) total|average)\b|[+*×÷/]\s*\d", re.I)
 
 # It really is a question about units, and not about how much to weigh or how to dilute: those have
 # calculators of their own, and a sentence that names a solution to make is theirs.
@@ -267,16 +299,32 @@ def _answer(value: float, from_unit: tuple[str, float, str], to_unit: tuple[str,
     return f"{_said(value, from_said)} is {_said(out, to_said)}, at {molar_masses.as_said(mw)} grams per mole.{note}"
 
 
+def _by_itself(text: str, m: re.Match) -> bool:
+    """Is the amount of this match all there is to work out in its sentence? (Not "12 times 25 milliliters".)"""
+    begins = max((p.end() for p in re.finditer(r"[.?!](?!\d)", text[:m.start("n")])), default=0)
+    ends = next((m.end() + p.start() for p in re.finditer(r"[.?!](?!\d)", text[m.end():])), len(text))
+    asked = text[begins:ends]
+    names = [*molar_masses.name_spans(text), *(hit.span() for named in (_IN_A_NAME, _MOLAR_MASS) for hit in named.finditer(text)), m.span("n")]
+    others = [hit for hit in _A_NUMBER_BY_ITSELF.finditer(text, begins, ends) if not any(a <= hit.start() < b for a, b in names)]
+    return not others and _MAKES_IT_ANOTHER.search(asked) is None
+
+
 def _temperature(text: str) -> str:
-    for pattern in (_TEMPERATURE, _TEMPERATURE_BACK):
+    for below, sign in _BELOW_ZERO:
+        text = below.sub(sign, text)
+    for pattern in (_TEMPERATURE, _TEMPERATURE_BACK, _TEMPERATURE_BEHIND, _WITHOUT_ITS_SCALE):
         if (m := pattern.search(text)) is None:
             continue
+        if not _by_itself(text, m) or _A_STEP.search(text):   # ("5 degrees Celsius warmer" are 9 in Fahrenheit, and not 41)
+            return ""
         value = float(m["n"])
-        was = "C" if m["c1"] else "F" if m["f1"] else "K"
         want = "C" if m["c2"] else "F" if m["f2"] else "K"
+        was = ("F" if want == "C" else "C") if pattern is _WITHOUT_ITS_SCALE else "C" if m["c1"] else "F" if m["f1"] else "K"
         if was == want:
             return ""
         celsius = value if was == "C" else (value - 32) / 1.8 if was == "F" else value - 273.15
+        if celsius < _ABSOLUTE_ZERO - 1e-6:
+            return "Nothing is that cold: it ends at -273.15 degrees Celsius."
         out = celsius if want == "C" else celsius * 1.8 + 32 if want == "F" else celsius + 273.15
         name = {"C": "degrees Celsius", "F": "degrees Fahrenheit", "K": "kelvin"}
         # To the hundredth, not to four figures: 37 degrees Celsius is 310.15 kelvin exactly, and "310.1" loses
@@ -324,6 +372,41 @@ def amount_of(said: str) -> tuple[float, str] | None:
     return None
 
 
+# "Is 3000 psi 20.7 megapascals?" (To one like it the model said no, and ten times as much, two times out of three, 2027-01-01.)
+_IS_IT = re.compile(
+    rf"^\W*(?:(?:so|and|ok(?:ay)?|hey|puck|wait|um+|uh+)[\s,]+)*(?:is|are|isn'?t|aren'?t|does|do)\s+(?:an? |about |around )?{_NUMBER}\s*(?P<from>{_UNIT_RE})"
+    rf"\s+(?:(?:really|about|around|roughly|the same as|as much as|equal(?: to)?|equals?|make)\s+)*(?P<n2>\d+(?:\.\d+)?)\s*(?P<to>{_UNIT_RE})\s*(?:then|right)?[\s?.!]*$", re.I)
+
+
+_IS_IT_AS_WARM = re.compile(rf"^\W*(?:(?:so|and|ok(?:ay)?|hey|puck)[\s,]+)*(?:is|are|does)\s+{_NUMBER}\s*(?:{_DEGREES.format(n=1)})\s+(?:(?:about|around|equal(?: to)?|the same as)\s+)*"
+                            rf"(?P<n2>-?\d+(?:\.\d+)?)\s*(?:{_DEGREES.format(n=2)})[\s?.!]*$", re.I)
+# "The filter is 0.2 microns, how many nanometers?"
+_ASKED_BEHIND = re.compile(rf"{_NUMBER}\s*(?P<from>{_UNIT_RE})\b[\s,]+(?:so )?(?:how (?:much|many)|what) (?P<to>{_UNIT_RE})(?: (?:is|are) (?:that|it|this|they)| would that be)?[\s?.!]*$", re.I)
+
+
+def is_it(text: str) -> str:
+    """"Yes, 3,000 psi is 20.68 megapascals.": for somebody who asks if the one is the other; "" for anything else."""
+    said = normalize(text)
+    for below, sign in _BELOW_ZERO:
+        said = below.sub(sign, said)
+    if len(text) <= 120 and (warm := _IS_IT_AS_WARM.match(said)) is not None:
+        its = _temperature(f"{warm['n']} {'c' if warm['c1'] else 'f' if warm['f1'] else 'k'} in {'celsius' if warm['c2'] else 'fahrenheit' if warm['f2'] else 'kelvin'}")
+        found = re.search(r" is (-?[\d,]+(?:\.\d+)?) ", its)
+        return f"{'Yes' if abs(float(found[1].replace(',', '')) - float(warm['n2'])) <= 0.5 else 'No'}, {its}" if found else ""
+    if len(text) > 120 or (m := _IS_IT.match(said)) is None:
+        return ""
+    one, other = _unit_at(m, "from", said), _unit_at(m, "to", said)
+    if one is None or other is None or one[0] != other[0] or one[2] == other[2]:
+        return ""
+    worth, theirs = float(m["n"]) * one[1] / other[1], float(m["n2"])
+    out = _answer(float(m["n"]), one, other, said, None)
+    if not out or not worth:
+        return ""
+    last = 10.0 ** -len(m["n2"].partition(".")[2])   # (what they say is that, rounded where it ends: 20.7 of 20.68)
+    near = abs(worth - theirs) <= max(0.5 * last if last < theirs else 0, 1e-9 * worth)
+    return f"{'Yes' if near else 'Nearly' if abs(worth - theirs) <= 0.02 * worth else 'No'}, {out[0].lower() if not out[0].isdigit() else out[0]}{out[1:]}"
+
+
 def answer(text: str) -> str:
     """The same amount in the units they asked for, or '' where this is not that question.
 
@@ -335,12 +418,14 @@ def answer(text: str) -> str:
     said = normalize(text)
     if _FOR_A_CALCULATOR.search(said):
         return ""
-    if (hot := _temperature(said)):
+    if (hot := _temperature(said) or is_it(text)):
         return hot
-    for pattern in (_THE_OTHER_WAY, _INTO):
+    for pattern in (_THE_OTHER_WAY, _INTO, _ASKED_BEHIND):
         if (m := pattern.search(said)) is None:
             continue
         from_unit, to_unit = _unit_at(m, "from", said), _unit_at(m, "to", said)
+        if not _by_itself(said, m):
+            return ""
         # Parts per million and milligrams per litre are worth the same, and that is the answer worth
         # having: only the very same unit twice is no question.
         if from_unit is None or to_unit is None or from_unit[2] == to_unit[2]:

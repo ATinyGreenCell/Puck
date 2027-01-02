@@ -9,6 +9,7 @@ import asyncio
 import json
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +19,7 @@ from pages import Pages, needs_node  # noqa: E402
 from test_dash import Dash  # noqa: E402
 from test_freeze import Bench  # noqa: E402
 
-from puck_server import machines, red_button  # noqa: E402
+from puck_server import machines, notebook, red_button  # noqa: E402
 from puck_server.machines import halts  # noqa: E402
 
 RED = """
@@ -105,6 +106,73 @@ class OnThePage(Pages, Both):
 
     async def asyncTearDown(self):
         await Both.asyncTearDown(self)
+
+    async def test_looks_that_hang_do_not_keep_it_waiting(self):
+        """A browser has six connections to one address at most, over plain http: with six looks that got no answer the stop waited for
+        19 seconds behind them (a second review, 2027-01-01)."""
+        await self.robot()
+        seen = await self.page(RED + """
+          await page.until(() => stop() && page.text().includes('Connected now')); await page.still();
+          page.net.before = async (method, path) => { if (method === 'GET' && !path.includes('/freeze')) await new Promise(() => {}); };
+          for (let i = 0; page.net.busy < 6 && i < 40; i++) await page.go(['#/bench', '#/todo', '#/notebook', '#/nightly', '#/readings', '#/overview'][i % 6]);
+          const hung = page.net.busy, since = Date.now();
+          page.touch(stop()); page.letGo(stop());
+          await page.until(() => page.net.asked.some((a) => a.endsWith('/freeze') && a.startsWith('POST')));
+          return [hung, Date.now() - since];
+        """, at="#/overview")
+        self.assertEqual(seen[0], 6, seen)
+        self.assertLess(seen[1], 3000)
+        await self.until(lambda: self.f.on, 20)
+
+    async def test_a_look_that_it_let_go_of_is_no_silence(self):
+        """The stop lets go of every look that is on its way, to have a line for itself. The overview took its own for silence: "Puck isn't answering: is
+        the box on?" for eight seconds, for somebody who had just pressed Freeze (2027-01-01)."""
+        await self.robot()
+        seen = await self.page(RED + """
+          await page.until(() => stop()); await page.still();
+          const big = () => (page.$$('.big')[0] || { textContent: '' }).textContent;
+          let held = 0, lost = 0;
+          page.net.before = async (method, path) => {
+            if (method === 'GET' && path.endsWith('/status') && !held++) await new Promise(() => {});   // (no answer to the first look,
+            if (method === 'POST' && !lost++) await new Promise(() => {});   // nor to the first press: the second has every look make room)
+          };
+          await page.go('#/overview'); await page.until(() => held === 1);
+          page.touch(stop()); page.letGo(stop());
+          let silence = '';
+          await page.until(() => { if (page.text().includes("isn't answering")) silence = page.text().slice(0, 120); return silence || big() === 'Your machines are frozen'; }, 15000);
+          return [silence, held, big()];
+        """, at="#/bench")
+        self.assertEqual([seen[0], seen[2]], ["", "Your machines are frozen"], seen)
+        self.assertGreater(seen[1], 1, "it was asked again")
+
+    async def test_it_lets_go_of_no_more_looks_than_it_needs(self):
+        """It needs one line of the six. The overview, opened a moment before, came up two seconds later for it: its look was asked from the start again."""
+        await self.robot()
+        seen = await self.page(RED + """
+          await page.until(() => stop()); await page.still();
+          let wait = true, held = 0;
+          page.net.before = async (method, path) => { if (method === 'GET' && path.endsWith('/status')) { held++; while (wait) await new Promise((r) => setTimeout(r, 10)); } };
+          await page.go('#/overview'); await page.until(() => held === 1);
+          await frozen(); wait = false;
+          await page.until(() => page.$$('.big')[0] && page.$$('.big')[0].textContent === 'Your machines are frozen', 15000);
+          return held;
+        """, at="#/bench")
+        self.assertEqual(seen, 1, "one look, and it went on")
+
+    async def test_what_is_opened_begins_below_it(self):
+        """The bar stays at the top with the tabs, and the heading of a day that was picked went behind it (2027-01-01). Here it
+        is as high as with three machines on a phone: more than half of the screen.
+        """
+        await self.robot()
+        for day in (22, 24):
+            notebook.add_entry("Poured forty LB plates.", datetime(2026, 12, day, 9, 30))
+        seen = await self.page(RED + """
+          const row = await page.until(() => page.$$('.days .row').find((r) => r.textContent.startsWith('2026-12-22')) && page.$('.entry') && page.$$('.days .row')[1]);
+          await frozen(); page.lies((el) => el === bar() ? [116, 420] : undefined); row.click();
+          await page.until(() => page.doc.brought.some((el) => el.textContent.startsWith('Tuesday, December 22')));
+          return [page.doc.brought.slice(-1)[0].style.scrollMarginTop || '0px', bar().getBoundingClientRect().bottom];
+        """, at="#/notebook")
+        self.assertGreaterEqual(float(seen[0].removesuffix("px")), seen[1])
 
     async def test_one_touch_stops_them_and_holding_down_lets_them_go_on(self):
         robot, prusa, resin = await self.all_three()

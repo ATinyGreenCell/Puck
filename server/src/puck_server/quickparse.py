@@ -9,6 +9,7 @@ anything the answer would silently ignore makes it decline (pH values, temperatu
 are fine).
 """
 
+import itertools
 import math
 import re
 from bisect import bisect_right
@@ -74,7 +75,7 @@ _UNITS = [
     (r"x(?=\b)(?!\s*g\b)(?!\s*\.?\d)(?!\s*dilution)", ("conc_fold", "X")),
     (r"%|percent", ("conc_pct", "%")),
     (r"microliters?|microlitres?|[uµμ]l(?=\b)", ("vol", "uL")),
-    (r"milliliters?|millilitres?|mls?(?=\b)|mils?(?=\b)", ("vol", "mL")),
+    (r"milliliters?|millilitres?|mls?(?=\b)|mils?(?=\b)(?! (?:cells?|spec)\b)(?!(?<=l) (?!of\b)\w+ cells\b)", ("vol", "mL")),
     (r"nanoliters?|nanolitres?|nl(?=\b)", ("vol", "nL")),
     (r"liters?|litres?|l(?=\b)", ("vol", "L")),
     (r"nanograms?|ng(?=\b)", ("mass", "ng")),
@@ -199,8 +200,64 @@ def trimmed(text: str, marks: str) -> str:
     return text[i:]
 
 
-_VOLUME_WORD = r"(?:milli|micro)?lit(?:er|re)s?\b"
+_VOLUME_WORD = r"(?:(?:milli|micro)?lit(?:er|re)s?|mils?(?! cells\b)|mls)\b"   # ("two and a half mils" was 2, until 2027-01-01)
 _AMOUNT_WORD = r"(?:(?:(?:milli|micro|nano|pico)?(?:grams?|moles?|molar)|percent)\b)"
+# What the units are called at a bench: "50 mils", "10 milligrams per mil", "300 nanograms per mike", "a 50 mg a mil stock". ("50 milligrams
+# per mil" was fifty milligrams, and the calculators left such a question alone, until 2027-01-01.) Not "3 mil cells", and not Mike, nor a mic.
+# A mil is a thousandth of an inch as well, and a mike a thousandth of a millimeter: not of a sheet, and not of a bead.
+_THICK = r"(?! (?:thick\w*|poly\w*|plastic|sheet\w*|film|bags?|tape|foil|vinyl|mylar|tarps?|gauge|traces?)\b)"
+_WIDE = r"(?! (?:(?:(?:glass|silica|latex|polystyrene|steel|gold|silver) )?(?:particles?|beads?|spheres?)|(?:thick )?(?:sections?|slices?)|thick\w*|filters?|pores?|mesh|membranes?|wide|long|across|syringe filters?|scale|diameter)\b)"
+_BENCH_UNIT = re.compile(rf"\bmil(?P<mils>s?)\b(?! (?:cells?|spec)\b)(?!(?<=l) (?!of\b)\w+ cells\b){_THICK}|(?P<before>(?:\d|\b(?:per|how many|(?:an?|one|three|3) (?:half|quarters?|thirds?|tenths?)|(?:half|quarters?|thirds?|tenths?)(?: of)? an?|an?(?= mikes? and an? (?:half|quarter)\b)|{_NUM_WORD})) ?)(?:mike(?P<mikes>s?)\b{_WIDE}|(?P<migs>migs?|mgs)\b|ugs\b)", re.I)
+_A_VOLUME_OF_IT = re.compile(r"(?<![a-z])((?:milli|micro|nano)?grams?|mg|[uµμ]g|ng) an? (?=(?:(?:milli|micro)?lit(?:er|re)|ml|[uµμ]l)\b(?! at a time))", re.I)
+
+
+# "30 units a mil", "60 nanograms a mike": that is per, too
+_PER_A_MIKE = re.compile(r"(?<![a-z])((?:(?:milli|micro|nano)?grams?|mg|[uµμ]g|ng|units?|cells|protoplasts|spores|phages?|particles|[cp]fus?)) an? (?=(?:(?:milli|micro)?lit(?:er|re)|ml|[uµμ]l|mike|mil)\b(?! at a time))", re.I)
+
+
+def _at_the_bench(m: re.Match) -> str:
+    if m["mils"] is not None:
+        return f"milliliter{m['mils']}"
+    return m["before"] + (f"microliter{m['mikes']}" if m["mikes"] is not None else "milligrams" if m["migs"] else "micrograms")
+
+
+def in_full(text: str) -> str:
+    """What they said, with the bench's short words for units in full: "how many mikes are 0.035 mils" was taken for micrometers by the model, and
+    250 mikes a minute for 30 mils took seven seconds (2027-01-01)."""
+    return _BENCH_UNIT.sub(_at_the_bench, text)
+
+
+_PARTS = {"half": 2, "halve": 2, "third": 3, "quarter": 4, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+          "twentieth": 20, "fiftieth": 50, "hundredth": 100, "thousandth": 1000}
+_SO_MANY_NTHS = r"(?P<k>an?|one|two|three|four|five|seven|nine|[1-9])[ -](?P<nth>" + "|".join(_PARTS) + r")s?"
+_MEASURED = r"(?P<unit>(?:milli|micro)?(?:lit(?:er|re)|gram)s?\b)"
+_NUM_WORDS = rf"(?:{_NUM_WORD})(?:(?:[\s-]+|\s+and\s+)(?:{_NUM_WORD}))*"   # (all of it: "twenty-two and a half milligrams" was 20 and 2.5, and the right "four hundred twelve and a half" held back, 2027-01-01)
+_WITH_A_PART = (   # "two and a quarter liters", "a milliliter and three quarters", "a tenth of a milliliter": those were 0.25, 1 and 1
+    re.compile(rf"\b(?P<n>\d+|{_NUM_WORDS}) and {_SO_MANY_NTHS} (?:of an? )?{_MEASURED}", re.I),
+    re.compile(rf"\b(?P<n>\d+|an?|{_NUM_WORDS}) {_MEASURED} and (?P<k>an?|one|three|3)[ -](?P<nth>half|quarter)s?\b(?! (?:of (?:it|that|the|my)|(?:milli|micro)?(?:lit|gram)))", re.I),
+    re.compile(rf"(?<!and )\b{_SO_MANY_NTHS} (?:of )?(?:an?|one|1) {_MEASURED}", re.I))
+
+
+# ...and so many and a half of anything else. ("Two and a half ml" typed, "an eight and a half centimeter rotor", "a two and a quarter percent gel" and "two and a
+# half million cells" were 2, 8, 2 and 2, until 2027-01-01.) But lengths of time and times of day, which are read elsewhere ("two and a half hours").
+_AND_A_PART = re.compile(rf"(?<![\w.,])(?P<n>\d+|{_NUM_WORDS})[ -]and[ -](?P<k>an?|one|1|three|3)[ -](?P<nth>half|quarter)s?\b"
+                         r"(?![ -](?:(?:an? )?(?:hours?|hrs?|h|minutes?|mins?|seconds?|secs?|days?|weeks?|months?|years?)|past|to|till|until|before|after|o'?clock)\b)", re.I)
+_A_PART_OF_A_MILLION = re.compile(r"(?<!\band )(?<!\band a )(?<!\band one )(?<![\w.,-])(?:(?P<k>an?|one|1|three|3) )?(?P<nth>half|quarter)s?(?: of)?(?: an?)? (?=(?:hundred|thousand|million|billion)\b)", re.I)
+
+
+def _and_a_part(m: re.Match) -> str:
+    value = (_how_many(m["n"]) if "n" in m.re.groupindex else 0.0) + _how_many(m["k"] or "a") / _PARTS[m["nth"].lower()]
+    return m[0] if value != value else f"{value:.12g}" + " " * m[0].endswith(" ")
+
+
+def _how_many(word: str) -> float:
+    return 1.0 if word.lower() in ("a", "an") else float(word if word.isdigit() else _phrase_value(word) or "nan")
+
+
+def _with_a_part(m: re.Match) -> str:
+    n = _how_many(m["n"]) if "n" in m.re.groupindex else 0.0
+    value = n + _how_many(m["k"]) / _PARTS[m["nth"].lower()]
+    return m[0] if value != value else f"{value:.6g} {m['unit']}"
 
 
 def normalize(text: str) -> str:
@@ -209,10 +266,14 @@ def normalize(text: str) -> str:
     unclear is left alone ('a few hundred', '0,5')."""
     t = re.sub(r"[^\S\n]{2,}", " ", text)   # (a long run of blanks after a number took seconds below)
     t = re.sub(r"\n[\s]{2,}", "\n", t)
-    t = re.sub(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b", lambda m: m.group(0).replace(",", ""), t)
+    t = re.sub(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d_]|,\d)", lambda m: m.group(0).replace(",", ""), t)
     t = re.sub(r"\bper cent\b", "percent", t, flags=re.I)
+    t = _A_VOLUME_OF_IT.sub(r"\1 per ", _BENCH_UNIT.sub(_at_the_bench, _PER_A_MIKE.sub(r"\1 per ", t)))
     t = re.sub(r"(?<![\w.,])\.(\d)", r"0.\1", t)
     t = _FOLD_WORD.sub(lambda m: f"{_FOLD_VALUE[m.group(1).lower()]}-fold", t)
+    for some in _WITH_A_PART:
+        t = some.sub(_with_a_part, t)
+    t = _A_PART_OF_A_MILLION.sub(_and_a_part, _AND_A_PART.sub(_and_a_part, t))
 
     def phrase(m: re.Match) -> str:
         value = _phrase_value(m.group(0))
@@ -224,14 +285,15 @@ def normalize(text: str) -> str:
                t, flags=re.I)
     t = _NUMBER_PHRASE.sub(phrase, t)
     # "a liter", "half a liter", "a quarter liter", "a liter and a half", "1 and a half liters"
-    t = re.sub(rf"\bhalf (?:of )?an? (?={_VOLUME_WORD})", "0.5 ", t, flags=re.I)
+    t = re.sub(rf"(?<!\band )(?<!\band a )\b(?:(?:an?|one|1) )?half (?:of )?(?:an? )?(?={_VOLUME_WORD})", "0.5 ", t, flags=re.I)
     t = re.sub(r"\b(\d+) and a half (?=percent\b|%)", r"\1.5 ", t, flags=re.I)   # "bleach at half a percent" was no strength
-    t = re.sub(r"(?<!\band )(?<!\band a )\b(half|an? quarter|an? tenth)(?: of)?(?: (?:an?|one|1))? (?=percent\b|%)",
-               lambda m: {"half": "0.5 ", "rter": "0.25 ", "enth": "0.1 "}[m[1][-4:].lower()], t, flags=re.I)
+    t = re.sub(r"(?<!\band )(?<!\band a )\b(half|an? quarter|3 quarters|an? tenth)(?: of)?(?: (?:an?|one|1))? (?=percent\b|%)",
+               lambda m: {"half": "0.5 ", "rter": "0.25 ", "ters": "0.75 ", "enth": "0.1 "}[m[1][-4:].lower()], t, flags=re.I)
     t = re.sub(r"(?<!\band )(?<!\band [a1] )\b(?:(3) quarters|(?:an? |1 )?quarter) (?:of )?(?:an? )?"
                rf"(?={_VOLUME_WORD})", lambda m: "0.75 " if m[1] else "0.25 ", t, flags=re.I)
     t = re.sub(rf"\b(?:an?|one|1) ({_VOLUME_WORD}) and a half\b", r"1.5 \1", t, flags=re.I)
     t = re.sub(rf"\b(\d+) and a half (?={_VOLUME_WORD}|{_AMOUNT_WORD})", r"\1.5 ", t, flags=re.I)
+    t = _parts_of_one(t)
     return re.sub(rf"(?<!\bper )\b(?:a|one) (?={_VOLUME_WORD})", "1 ", t, flags=re.I)
 
 
@@ -265,6 +327,27 @@ def without_times_and_sizes(text: str) -> str:
 def numbers_in(text: str) -> set[float]:
     """Every number in the text (after normalization), for checking a model's extraction."""
     return {float(n) for n in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", normalize(_apart(text)))}
+
+
+_A_PART = re.compile(rf"\b(?:(?P<n>an?|one|two|three|four|five|seven|[1-9])[ -])?(?P<part>{'|'.join(_PARTS)})s?\b"
+                     r"(?=$|[.,?!;]| (?:of|the|my|as much|as strong|that|it|this|strength|concentration)\b)", re.I)
+
+
+_ONE_TO = re.compile(rf"(?<![\w.:,])(?:1|one)(?: part(?: of)?(?: \w+)?)?(?: to |:| : )(?P<n>\d{{1,4}}|{_NUM_WORD})\b(?![:.]\d)", re.I)
+
+
+def parts_in(text: str) -> set[float]:
+    """"A tenth of that", "two thirds of the bottle", "half strength", "one to one with water" (a half, then): what that is divided by, or
+    taken times. (Not "the third tube".)"""
+    # ("1 to 10" is ten times, and Puck's own calculator has it so: eleven was 1.8 micromolar for 2. In parts, or with something, it is one more)
+    found = {1 + n for m in _ONE_TO.finditer(text) if (n := float(m["n"] if m["n"].isdigit() else _phrase_value(m["n"]) or 0))
+             and (n <= 4 or re.search(r"\bparts?\b", m[0]) or re.match(r" (?:parts?|with)\b", text[m.end():]))}
+    for m in _A_PART.finditer(text):
+        n, part = (m["n"] or "").lower(), _PARTS[m["part"].lower()]
+        if n or part in (2, 4):   # ("half the volume", "quarter strength"; but "the tenth of May")
+            many = 1.0 if n in ("", "a", "an") else float(n if n.isdigit() else _phrase_value(n))
+            found |= {many, float(part), many / part} - {1.0}
+    return found
 
 
 # "Three six-well plates", "two ninety-six well plates", "two one-liter bottles": how many, and what each of them is.
@@ -312,7 +395,8 @@ _ALLOWED_NUMBERS = [
 
 # How many there are of what one volume was said for: "both 500 mL bottles", "24 reactions of 25 µL", "3 x 50 mL"
 _NUMBER_IN_WORDS = re.compile(r"\b(?:half|quarter|double|twice|triple|dozen|couple|(?<!base )pair|several|both|"
-                              r"(?:du|tri|quadru)plicates?)\b|[\u00bc-\u00be\u2150-\u215e]")
+                              r"(?:du|tri|quadru)plicates?|as (?:much|many)|same (?:amount|volume|weight|mass)|equal (?:volume|amount|weight)s?|"
+                              r"an? (?:kilo(?:gram)?|kg|(?:milli|micro|nano)?gram) and(?= \d))\b|[\u00bc-\u00be\u2150-\u215e]")   # ("and add as much buffer": half as strong)
 _THINGS = r"(?:(?!(?:for|of|in|into|at|to|with|and|or|per|from|on|by|well|times?|min(?:ute)?s?|hours?|days?|" \
           r"(?:micro|milli|nano|pico)?(?:lit(?:er|re)|gram|molar)s?|[munp\u00b5\u03bc]?[lgm]|percent|[kb]b|x)\b)" \
           r"[a-z\u00b5\u03bc]+ ){0,2}(?:reactions|rxns|samples|tubes|bottles|flasks|plates|dishes|wells|gels|cultures|" \
@@ -1074,6 +1158,8 @@ _MOLARITY_CUE = re.compile(
     r"\bmolarity\b|\bmolar concentration\b|\bhow (?:many )?(?:molar|millimolar|micromolar|nanomolar)\b|"
     r"\bwhat(?:'?s| is) (?:the |its |that )?concentration\b|\bconcentration in (?:molar|millimolar|micromolar)\b|"
     r"\bin (?:molar|millimolar|micromolar|nanomolar)\b|\bhow concentrated\b|\bhow many moles per\b")
+# "I diluted it one to fifty and the A260 is 0.2, what's the concentration": no mass and no volume is missing there (2027-01-01)
+_BY_LIGHT = re.compile(r"\b(?:a ?2[368]0|absorb\w*|extinction|optical density|od ?\d*)\b", re.I)
 _MASS_UNITS = {"g": "g", "gram": "g", "grams": "g", "mg": "mg", "milligram": "mg", "milligrams": "mg",
                "ug": "ug", "µg": "ug", "μg": "ug", "microgram": "ug", "micrograms": "ug",
                "ng": "ng", "nanogram": "ng", "nanograms": "ng"}
@@ -1108,8 +1194,12 @@ def wants_molarity(text: str) -> bool:
     """A molarity question, whether or not it could be read (then Puck asks, never the model).
     Not when a molar concentration is in it: that's a different question."""
     t = without_times_and_sizes(text).lower()
-    if not (_MOLARITY_CUE.search(t) and re.search(r"(?<![a-z])\d", t)):
+    if not (_MOLARITY_CUE.search(t) and re.search(r"(?<![a-z])\d", t)) or _BY_LIGHT.search(t):
         return False
+    from . import figures   # (which reads with this)
+    if {"mass", "vol"} <= {measure(code)[0] for _, code in lab_quantities(t)} and (figures.words_left(figures.in_figures(t)) or _ONE_TO.search(t) or re.search(r"\d-fold\b|\bpur(?:e|ity)\b", t)) and \
+            (not _IN_MOLES.search(t) or (r := molar_masses.lookup(t)) is not None and r.mw is not None):
+        return False   # ("30 milligrams of BSA in 3 milliliters, and as much glycerol": the mass and the volume are there, and it asked for them, 2027-01-01)
     return not any(q.family == "conc" for q in _quantities(t))
 
 
@@ -1205,6 +1295,7 @@ _ROLE_BEFORE = re.compile(
     rf"\b(?P<role>{_VECTOR}|{_INSERT})\s+(?:(?:size\s+)?(?:is|of|at|that's|which is)\s+)?"
     r"(?:(?:about|around|roughly)\s+)?$")
 _LEN = r"\d+(?:\.\d+)?\s*-?\s*(?:kilobases?|kb|kbp|base pairs?|bp|bases)"
+_AS_MANY_MOLES = re.compile(r"\b(?:equal|same|identical)(?: (?:number|amounts?|numbers) of)? (?:moles|molar|molecules|copies|copy numbers?)\b|\bequimolar\b|\bas many (?:moles|molecules|copies)\b")
 _RATIO = re.compile(r"(?<![\w.,])(\d+(?:\.\d+)?)\s*(?:to|:)\s*(\d+(?:\.\d+)?)(?!\w|\.\w)")
 
 
@@ -1244,15 +1335,18 @@ def parse_ligation(text: str) -> dict | None:
                      rf"(?P<role>{_VECTOR}|{_INSERT})\b", after)
     if bound and _role(bound.group("role")) == "insert":
         return None  # "30 ng of a 1 kb insert"
-    if re.search(rf"\b(?:{_INSERT})\b[^.?!\d]{{0,15}}$", t[max(0, mass.start - 30):mass.start]):
+    if re.search(rf"\b(?:{_INSERT})\b(?! ?(?:to|:|/|over) ?(?:the |my )?(?:{_VECTOR})\b)[^.?!\d]{{0,15}}$", t[max(0, mass.start - 30):mass.start]):
         return None  # "insert, 30 ng"
     ratios = [m for m in _RATIO.finditer(t) if not any(q.start < m.end() and m.start() < q.end for q in qs)]
     if len(ratios) > 1 or (ratios and float(ratios[0].group(2)) != 1):
         return None  # "1 to 5", "1:3": which way round is ambiguous
+    as_many = _AS_MANY_MOLES.search(t) is not None   # (they got three times as much: "equal moles of a 1 kb insert and a 4 kb vector", 2027-01-01)
+    if as_many and ratios and float(ratios[0].group(1)) != 1:
+        return None
     if _stray(t, [(q.start, q.end) for q in qs] + [m.span() for m in ratios]):
         return None
     return {"vector_ng": mass.value, "vector_bp": sizes["vector"], "insert_bp": sizes["insert"],
-            "ratio": float(ratios[0].group(1)) if ratios else 3.0}
+            "ratio": float(ratios[0].group(1)) if ratios else 1.0 if as_many else 3.0}
 
 
 # ---- primer Tm -------------------------------------------------------------------------------
@@ -1422,6 +1516,11 @@ def detect(text: str, *, reagent: molar_masses.Reagent | None = None, mw: float 
     text = without_times_and_sizes(said)
     if len(text) > LONGEST_QUESTION:
         return None
+    if several:   # ("15 plates at 25 mils": what goes into all of them, as it is made in one go)
+        from . import everyday   # (which reads with this)
+        if (whole := everyday.for_all(said)) and (found := detect(whole[0], reagent=reagent, mw=mw, tools=tools)) and found[0] not in ("molarity", "primer_tm", "ligation_insert"):
+            found[1].update(say_for=True, all_of=whole[1])
+            return found
     for tool, parser in PARSERS.items():
         if tools is not None and tool not in tools:
             continue
@@ -1433,6 +1532,29 @@ def detect(text: str, *, reagent: molar_masses.Reagent | None = None, mw: float 
         found[1]["say_for"] = True      # (5 grams in two bottles: in each, or shared between them?)
         return found
     return None
+
+
+# "If I take 20 microliters of a 50 millimolar stock into 10 mils, is that one millimolar?": they did that, and ask what it comes to.
+_IS_THAT = re.compile(r"\b(?:is|was|isn'?t|would|wouldn'?t|will|won'?t|does|doesn'?t|did|makes?|gives?) (?:that|this|it|i|me)\b"
+                      r"(?: (?:then|now|be|give|make|made|come|to|get|got|me|us|at|about|around|roughly|really|still|only|exactly|just|have|"
+                      r"equal|work|out|as|end|up|with|being|like|a|an|the same as))* (?=\d)", re.I)
+_IS_SO_MUCH = re.compile(r"^(?:(?:so|and|ok|okay|hey|puck|wait|hm+|um+|uh+|then)[, ]+)*(?:is|are|does|do|did|will|would) "
+                         r"(?:(?:a|an|my|the|putting|adding|taking|using|diluting) )*\d", re.I)
+
+
+def asks_if_so(text: str) -> bool:
+    """Whether they ask if what they mix has the strength they name: a yes or a no, and nothing to make up. (The calculator's inputs were filled
+    in for it, and the answer was "What final concentration do you need?", 2027-01-01.)"""
+    t = normalize(text)
+    for m in _IS_THAT.finditer(t):   # ("...and i make it up to 50 mils, is that 1 millimolar")
+        amounts = _quantities(t[m.end():].lower())
+        if amounts and amounts[0].start == 0 and amounts[0].family.startswith("conc"):
+            return True
+    if _IS_THAT.search(t) is not None:
+        return False
+    amounts = _quantities(t.lower())
+    return _IS_SO_MUCH.match(t) is not None and bool(amounts) and amounts[-1].family.startswith("conc") and (
+        len(amounts) > 2 or len(amounts) == 2 and _ONE_TO.search(t) is not None)
 
 
 def has_ingredients(tool: str, text: str) -> bool:
@@ -1705,11 +1827,11 @@ def followup(question: str, steps: list[tuple[str, str]]) -> tuple[str, dict] | 
 # "And for a liter?", "What about 250 milliliters?", "Same at 100 millimolar", "What's 10 percent more of that?": the last
 # calculation with this in the place of its own amount. The chat model did that sum, and what it said was held back as
 # numbers that nobody gave, or was looked for online (tried with the real model, 2026-12-22).
-_AND_SO = r"^(?:(?:so|ok|okay|now|then|well|um|uh|great|thanks|hey puck|puck)[ ,.]+){0,4}"
+_AND_SO = r"^(?:(?:so|ok|okay|now|then|well|um|uh|oh|no|nope|sorry|actually|wait|but|cool|right|great|thanks|hey puck|puck)[ ,.]+){0,4}"
 _ONCE_MORE = re.compile(
     _AND_SO + r"(?P<lead>(?:(?:and )?(?:(?:what|how) about|what if (?:i|we) (?:make|made|want|wanted|need|needed|do|did|had|have|use|used)|"
     r"(?:the |do the )?same(?: thing| again| amount)?|what (?:is|would) (?:it|that)(?: be)?|what's (?:it|that)|make (?:it|that))|and) )?"
-    r"(?P<how>for|with|at|in|to(?: make)?)? ?(?P<amount>\d.{0,40}?)(?: of (?:it|that|them|those))?"
+    r"(?P<how>for|with|at|in|from|to(?: make)?)? ?(?P<amount>\d.{0,40}?)(?: of (?:it|that|them|those))?"
     r"(?: (?:instead|then|now|total|in total|as well|too|please)){0,3}[ .?!]*$")
 _TIMES_THAT = re.compile(
     _AND_SO + r"(?:and )?(?:(?:what (?:is|would be)|what's|how much (?:is|would be)|how about|what about|make (?:it|that)|give me) )?"
@@ -1742,7 +1864,8 @@ def another(text: str) -> Another | None:
         return None
     amount = m["amount"].strip()
     if re.fullmatch(r"\d+(?:\.\d+)?", amount):
-        return Another(number=float(amount)) if m["how"] == "for" and " of " not in t else None   # (not "3 of them")
+        # (not "3 of them"; but "what if I make 100 of it")
+        return Another(number=float(amount)) if m["how"] == "for" and " of " not in t or re.search(r"\b(?:make|made|want|need)(?:ed)? [\d.]+ of (?:it|that)\b", t) else None
     found = _quantities(amount)
     whole = len(found) == 1 and (found[0].start, found[0].end) == (0, len(amount)) and found[0].value > 0
     verb = re.search(r"\bwhat if (?:i|we) (\w+)", m["lead"] or "")
@@ -1774,7 +1897,7 @@ def _nearer_the_stock(new: Qty, args: dict) -> bool:
 
 def with_another(new: Another, args: dict) -> dict | None:
     """The inputs of the last calculation, with this in the place of its own. The answer is to say what it is for."""
-    args = {k: v for k, v in args.items() if k != "say_for"}
+    args = {k: v for k, v in args.items() if k not in ("say_for", "all_of")}
     if new.amount is None:
         if new.times is not None and "mass" in args:
             return None     # twice a molarity isn't the molarity in twice the volume
@@ -1786,7 +1909,7 @@ def with_another(new: Another, args: dict) -> dict | None:
         whose = args.get("volume_is", "final")
         if new.word in ("want", "to make") or new.word in ("in", "to") and whose == "stock":
             args.pop("volume_is", None)     # they have 50 µL of stock: "What if I want 100 µL?" is what comes of it
-        elif new.word in ("have", "use") and whose == "final" and ("final" in args or "factor" in args) or \
+        elif new.word in ("have", "use", "from") and whose == "final" and ("final" in args or "factor" in args) or \
                 new.word == "make" and whose == "stock":
             return None                     # "What if I have 10 mL?", of 500 mL to make: of the stock?
         return {**args, "volume": value, "volume_unit": code, "say_for": True}
@@ -1795,10 +1918,10 @@ def with_another(new: Another, args: dict) -> dict | None:
     key = next((k for k in ("final", "concentration") if k in args), None)
     if not family.startswith("conc") or key is None:
         return None
-    if key == "final" and new.word in ("have", "use", "with", "in", None):
+    if key == "final" and new.word in ("have", "use", "with", "in", "from", None):
         # "What if I have 10X?" was told how to make a liter of 10X, twice as much as goes in (an audit, 2026-12-22)
         nearer = _nearer_the_stock(new.amount, args)
-        if new.word == "have" or new.word in ("use", "with") and nearer:
+        if new.word in ("have", "from") or new.word in ("use", "with") and nearer:
             return {**args, "stock": value, "stock_unit": code, "say_for": "stock"}
         if nearer or new.word in ("use", "with"):   # "and 10X?", "with 2X?": another stock, or more to make?
             return None
@@ -1916,10 +2039,10 @@ def left_over(text: str, args: dict, settled: set[str] = frozenset()) -> str | N
 # Numbers with lab units a calculation would produce (amounts, weights, factors...): a chat
 # answer may only repeat these if they were said.
 _EXTRA_UNITS = re.compile(
-    r"(?<![\w.,])(\d+(?:\.\d+)?)\s*-?\s*(?:(?P<kDa>kda|kilodaltons?)\b|(?P<gmol>g/mol|grams? per mole?)\b|"
-    r"(?P<fold>fold)\b|(?P<kg>kilograms?|kg)\b|(?P<mg>milligrams?|mg)\b|(?P<ug>micrograms?|[uµμ]g)\b|"
+    r"(?<![\w.,])(\d+(?:\.\d+)?)\s*-?\s*(?:(?P<kDa>kda|kilodaltons?)\b|(?P<MDa>mda|megadaltons?)\b|(?P<gmol>g/mol|grams? per mole?)\b|"
+    r"(?P<fold>fold)\b|(?P<kg>kilograms?|kg)\b|(?P<mg>milligrams?|mg)\b|(?P<ug>micrograms?|[uµμ]g)\b|(?P<pg>picograms?|pg)\b|"
     r"(?P<g>grams?|g)\b|(?P<mmol>millimoles?|mmol)\b|(?P<umol>micromoles?|[uµμ]mol)\b|"
-    r"(?P<nmol>nanomoles?|nmol)\b|(?P<pmol>picomoles?|pmol)\b|(?P<mol>moles?|mol)\b|"
+    r"(?P<nmol>nanomoles?|nmol)\b|(?P<pmol>picomoles?|pmol)\b|(?P<fmol>femtomoles?|fmol)\b|(?P<mol>moles?|mol)\b|"
     # An instrument's own dials: a regulator set in psi, a vacuum chamber in inches of mercury.
     # Wrong by a step is a wasted run, so they are numbers Puck has to have been told.
     r"(?P<psi>psi|pounds? per square inch)\b|(?P<inHg>in(?:ches)? ?hg|inches of mercury)\b)")
@@ -1928,9 +2051,10 @@ _EXTRA_UNITS = re.compile(
 # unit code -> (what it measures, its size in that family's base unit): 200 mg/L is 200 µg/mL
 _SIZES = {code: (family, _FAMILY_SCALE.get(code, 1.0)) for _, (family, code) in _UNITS if family.startswith("conc")}
 _SIZES |= {"L": ("vol", 1.0), "mL": ("vol", 1e-3), "uL": ("vol", 1e-6), "nL": ("vol", 1e-9),
-           "kg": ("mass", 1e3), "g": ("mass", 1.0), "mg": ("mass", 1e-3), "ug": ("mass", 1e-6), "ng": ("mass", 1e-9),
-           "bp": ("len", 1.0), "kb": ("len", 1e3), "kDa": ("gmol", 1e3), "gmol": ("gmol", 1.0),
+           "kg": ("mass", 1e3), "g": ("mass", 1.0), "mg": ("mass", 1e-3), "ug": ("mass", 1e-6), "ng": ("mass", 1e-9), "pg": ("mass", 1e-12),
+           "bp": ("len", 1.0), "kb": ("len", 1e3), "kDa": ("gmol", 1e3), "MDa": ("gmol", 1e6), "gmol": ("gmol", 1.0),
            "mol": ("amount", 1.0), "mmol": ("amount", 1e-3), "umol": ("amount", 1e-6), "nmol": ("amount", 1e-9),
+           "fmol": ("amount", 1e-15),
            "pmol": ("amount", 1e-12), "psi": ("pressure", 1.0), "inHg": ("vacuum", 1.0)}
 # "20 to 200 µg/mL" says both ends. Only a dash or "to": with "and" or "or", "since 2019 and
 # 100 mg/L" licensed 2019 mg/L.
@@ -1996,8 +2120,11 @@ def same_quantity(a: tuple[float, str], b: tuple[float, str]) -> bool:
 
 
 # How quantities are written in papers and said in sentences, put the one way the units above are read.
-_A_CLOCK = re.compile(r"\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s?(?:[AP]\.?M\b\.?|[ap]\.m\.)|\b(?:at|by|until|till|from|before|after|around) "
-                      r"(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s?[ap]m\b|\b(?:1[0-2]|0?[1-9]):[0-5]\d\s?[ap]m\b")
+_A_CLOCK = re.compile(r"\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s?(?:[AP]\.?M\b\.?|[ap]\.m\.)|\b(?i:at|by|until|till|from|before|after|around|it['’]?s) "   # ("At 1 pm." was one picomolar, and not to be trusted)
+                      r"(?:(?:1[0-2]|0?[1-9])(?::[0-5]\d)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s?[ap]m\b|\b(?:1[0-2]|0?[1-9]):[0-5]\d\s?[ap]m\b|"
+                      r"^\W*(?:1[0-2]|0?[1-9])\s?[ap]m\b(?=\W*$|[.,;!?]| (?:tonight|today|tomorrow|this|on|at)\b)|"
+                      # ("At ten PM.": ten picomolar, and "I couldn't check this, so don't trust it", 2027-01-01)
+                      r"\b(?:[Oo]ne|[Tt]wo|[Tt]hree|[Ff]our|[Ff]ive|[Ss]ix|[Ss]even|[Ee]ight|[Nn]ine|[Tt]en|[Ee]leven|[Tt]welve)(?:[ -](?:oh[ -])?[a-z]+(?:[ -][a-z]+)?)?\s(?:[AP]\.?M\b\.?|[ap]\.m\.)")
 _PER_POWER = re.compile(r"(?<=[A-Za-zµμ])\s?[·.⋅∙*]?\s?\b([mµμu]?[Ll])\s?(?:\^?\s?[-−–⁻]\s?[1¹])(?!\d)")
 _A_MASS = r"(?:(?:milli|micro|nano|kilo)?grams?|mg|µg|μg|ug|ng|g)"
 _A_VOLUME = r"(?:(?:milli|micro)?lit(?:er|re)s?|[mµμu]?[Ll])"
@@ -2005,8 +2132,10 @@ _AN_AMOUNT = rf"(?:{_A_MASS}|(?:milli|micro|nano|pico)?moles?|[mnpuµμ]?mol)"
 # "50 milligrams of kanamycin per liter", "... for every liter", "... to each liter", "50 milligrams a liter": one
 # strength, however it is worded; the last three came out of the model's memory unchecked (an audit, 2026-12-22).
 _EACH = r"(?:(?:in|into|to|for|with|per) )?(?:each|every)"
+# (What it is a milligram of has no amount of its own in it: "2 micrograms of plasmid at 250 nanograms per microliter" was 2 micrograms per
+# microliter, and a right "eight microliters" wasn't said, until 2027-01-01.)
 _OF_X_PER = re.compile(rf"(?P<n>\d|\b(?:{_NUM_WORD}))\s*(?P<mass>{_AN_AMOUNT})"
-                       rf"(?: of (?P<x>(?:[\w'-]+ ){{1,4}}?)(?:per|in (?:a|one)|{_EACH})| (?:an?|{_EACH})) "
+                       rf"(?: of (?P<x>(?:(?!at |(?:\d[\d.,]*|{_NUM_WORD}) ?{_AN_AMOUNT}\b)[\w'-]+ ){{1,4}}?)(?:per|in (?:a|one)|{_EACH})| (?:an?|{_EACH})) "
                        rf"(?P<vol>{_A_VOLUME})\b", re.I)
 # The volume first: "For each liter of LB, add 50 milligrams of kanamycin", "To 500 mL of LB, add 25 mg".
 _THEN = (r"(?: of (?:[\w'-]+ ){0,3}?[\w'-]+)?,?"
@@ -2055,16 +2184,34 @@ def _power_of_ten(m: re.Match) -> str:
 _A_HALF = re.compile(r"(?:(\d) ?| )(?:½|1/2(?= (?:(?:milli|micro|nano)(?:grams?|molar)|[mnuµμ]?[Mg])\b))")
 
 
+# "Half a gram", "quarter of a gram", "three quarters of a milligram", "a tenth of a gram", "one and a quarter grams", "a gram and a half"
+_ONE_OF_IT = rf"(?:{_AN_AMOUNT}|(?:milli|micro|nano)molar)\b"
+_PART_OF_ONE = re.compile(
+    rf"(?<![\w.,/-])(?:(?P<n>\d{{1,3}}|{_NUM_WORD}) and )?(?:(?:(?P<many>an?|one|two|three|[1-3])[ -])?(?P<half>half|quarters?)(?: of)?|"
+    rf"(?P<some>an?|one|two|three|four|[1-9])[ -](?P<part>thirds?|fifths?|tenths?|hundredths?) of)(?: (?:an?|one|1))? (?={_ONE_OF_IT})", re.I)
+_ONE_AND_A_PART = re.compile(rf"\b(?:an?|one|1) ({_ONE_OF_IT}) and a (half|quarter)\b(?! (?:of )?(?:an? )?(?:{_ONE_OF_IT}|{_A_VOLUME}\b))", re.I)
+
+
+def _part_of_one(m: re.Match) -> str:
+    many, part = (m["many"] or m["some"] or "a").lower(), (m["half"] or m["part"]).lower()
+    share = (1.0 if many in ("a", "an", "one") else float(many if many.isdigit() else _phrase_value(many))) / _PARTS[part.rstrip("s")]
+    return f"{float(_phrase_value(m['n']) if m['n'] and not m['n'].isdigit() else m['n'] or 0) + share:.6g} "
+
+
+def _parts_of_one(t: str) -> str:
+    return _ONE_AND_A_PART.sub(lambda m: f"{1.5 if m[2].lower() == 'half' else 1.25} {m[1]}", _PART_OF_ONE.sub(_part_of_one, t))
+
+
 def as_units(text: str) -> str:
     """"30 g of sugar per liter", "mg L-1", "**50** mg/mL", "half a milligram per mL" -> as the units are read
     here; and nine in the evening is not nine picomolar."""
     t = _A_CLOCK.sub(" ", text.replace("**", "").replace("__", ""))
+    t = _BENCH_UNIT.sub(_at_the_bench, t)
     t = _FOOTNOTE.sub("", _POWER_OF_TEN.sub(_power_of_ten, t))
     t = re.sub(r"\bmcg\b", "µg", t)
     t = _PER_POWER.sub(r"/\1", t)
     t = _A_HALF.sub(lambda m: f"{m[1]}.5" if m[1] else " 0.5", t)
-    t = re.sub(rf"\b(half|(?:three|a) quarters? of) an? (?={_AN_AMOUNT}\b|(?:milli|micro|nano)molar\b)",
-               lambda m: {"h": "0.5 ", "t": "0.75 ", "a": "0.25 "}[m[1][0].lower()], t, flags=re.I)
+    t = _parts_of_one(t)
     t = re.sub(rf"\ban? (?={_AN_AMOUNT} (?:per|an?) {_A_VOLUME}\b)", "1 ", t, flags=re.I)
     t = _OF_X_PER.sub(lambda m: f"{m['n']} {m['mass']} per {m['vol']} {m['x'] or ''}", t)
     t = _PER_X.sub(lambda m: m[0] if _AMOUNT_BEFORE.search(m.string, max(0, m.start() - 24), m.start()) else
@@ -2130,6 +2277,40 @@ def lab_quantities(text: str) -> set[tuple[float, str]]:
     """{(value, unit code)} for every number with a lab unit (concentration, volume, mass,
     amount, length, weight, fold): what a chat answer must not invent."""
     return {(value, code) for value, code, _ in _located(normalize(as_units(text)).lower())}
+
+
+_ALL_OF_IT = re.compile(r"\b(?:up to|(?:total|final)(?: volume)?(?: of| is)?|make (?:it|that) up to|to (?:a )?(?:total|final)(?: volume)? of)(?: (?:the|a|about|exactly))? $")
+
+
+def is_the_whole(text: str, at: int) -> bool:
+    """Is the volume that begins there what everything together is brought up to?"""
+    return _ALL_OF_IT.search(text[:at]) is not None
+
+
+_SO_MANY_OF_SO_MUCH = re.compile(r"(?<![\w.])(\d{1,4}) (?:[a-z]+ )?[a-z]+s (?:of|at|with|each with|get|gets|hold|take|need|,) (\d+(?:\.\d+)? (?:milli|micro|nano)?(?:lit(?:er|re)|gram)s?)\b(?! ?(?:per|/))")
+
+
+def counted_out(text: str) -> set[tuple[float, str]]:
+    """96 milliliters, for "8 flasks of 12 milliliters": what those are together, which the model takes in its head."""
+    return {(float(m[1]) * value, code) for m in _SO_MANY_OF_SO_MUCH.finditer(normalize(as_units(text)).lower()) for value, code in lab_quantities(m[2])}
+
+
+def together(text: str) -> set[float]:
+    """What their amounts come to when they are put together, two of a kind or all: ten milliliters of glycerol and ten of water are 20."""
+    kinds: dict[str, list[tuple[float, float]]] = {}
+    read = normalize(as_units(text)).lower()
+    for value, code, at in _located(read):
+        kind, size = measure(code)
+        if at >= 0 and is_the_whole(read, at):
+            continue   # ("bring it up to 50 mL": what they come to already)
+        if kind in ("vol", "mass"):
+            kinds.setdefault(kind, []).append((value * size, size))
+    found = set()
+    for all_ in kinds.values():
+        if 2 <= len(all_) <= 8:
+            for some in (*itertools.combinations(all_, 2), all_):
+                found |= {round(sum(v for v, _ in some) / size, 9) for _, size in some}
+    return found
 
 
 def written_quantities(text: str) -> set[tuple[float, str]]:

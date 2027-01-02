@@ -287,7 +287,12 @@ class WhereYouAre(unittest.TestCase):
 
 class ScreenText(unittest.TestCase):
     def test_signs_the_font_lacks_are_spelled(self):
-        self.assertEqual(protocols.screen_text("Add 5 µL at 95°C"), "Add 5 uL at 95 deg C")
+        for cue, there in (("Add 5 µL at 95°C", "Add 5 uL at 95 deg C"), ("Add 5 \u03bcL at 95 \u2103", "Add 5 uL at 95 deg C"),
+                           ("2 × 10⁶ cells, 10⁻⁶ M", "2 x 10^6 cells, 10^-6 M"), ("1·5 mL, or 1½ volumes", "1.5 mL, or 1 1/2 volumes"),
+                           ("50\u00a0µL, 50\u202fµL", "50 uL, 50 uL"), ("keep it at −20 °C, ±1", "keep it at -20 deg C, +/-1"), ("≤ 5 min, ≥ 95%", "<= 5 min, >= 95%"),
+                           ("α-tubulin, ΔG, 5 mM β-ME", "alpha-tubulin, DeltaG, 5 mM beta-ME"), ("5′→3′ in TE™, Bjørn’s café", "5'->3' in TE, Bj?rn's cafe"),
+                           ("🧪 Mix\u200b it", "Mix it"), ("37 º C", "37 deg C"), ("pH ≠ 7", "pH not 7"), ("2⅛ mL of ∼50", "2 1/8 mL of ~50")):
+            self.assertEqual(protocols.screen_text(cue), there)
 
     def test_a_long_cue_is_cut_at_a_word(self):
         cut = protocols.screen_text("word " * 60)

@@ -186,6 +186,7 @@ INTERNAL = frozenset({
     "note_leave",        # "no", to going on with one
     "abilities",         # this list itself
     "repeat",            # "say that again": the last answer once more
+    "at_once",           # acid in an eye, phenol on a hand, a sleeve on fire: what to do, before anything else (safety.at_once)
     "not_done",          # what was asked in the same breath and isn't done: said, never left out
     "note_delete",       # taking a note out again, which Puck can't: it says where that's done
     "hold_on",           # "just a second", to a question of Puck's: it waits

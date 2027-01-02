@@ -746,20 +746,20 @@ def _print_forms(name: str) -> list[tuple[str, str]]:
 
 
 _PAUSE = {"pause": ("Pausing the print on {}.", "pause the print on {}")}
-_PRINTER = dict(forms=_print_forms, says=_PAUSE, its_words=r"\bpause\b", acts="pause a print",
+_PRINTER = dict(forms=_print_forms, says=_PAUSE, its_words=r"\bpause\b", acts="pause or stop a print",
                 never="I don't start prints.")
 # (the names: what a scientist calls them by, and as a recognizer may write them)
 KINDS = (
     Kind("opentrons", "your OT-2", OT2, what="an Opentrons OT-2, the pipetting robot",
-         names=("opentrons", "open trons", "open tron", "ot-2", "ot 2", "ot2", "ot two", "o t 2", "o t two", "robot",
+         names=("opentrons", "open trons", "open tron", "ot-2", "ot 2", "ot2", "ot two", "o t 2", "o t two", "oh tee 2", "robot",
                 "liquid handler", "pipetting robot"),
-         reads="check how it is and what it ran last", acts="switch its deck lights",
+         reads="check how it is and what it ran last", acts="stop a run or switch its deck lights",
          never="I don't start runs on it.", forms=_lights_forms, its_words=r"\blights?\b",
          says={"lights_on": ("Turning on {}'s lights.", "turn on {}'s lights"),
                "lights_off": ("Turning off {}'s lights.", "turn off {}'s lights")},
          address="its IP address (port 31950 is assumed)", halts="halts:OT2"),
     Kind("prusalink", "your Prusa printer", PRUSA, what="a filament 3D printer",
-         names=("prusa", "prusa printer", "mk4", "mk 4", "filament printer", "fdm printer"),
+         names=("prusa", "prusa printer", "mk4", "mk 4", "mark 4", "filament printer", "fdm printer"),
          parts=("bed", "heat bed", "heatbed", "nozzle", "hotend", "hot end", "extruder"),
          reads="check how it is and how far along a print is",
          starts="start a print you put in its queue, once you tell me the bed is clear", halts="halts:Prusa",

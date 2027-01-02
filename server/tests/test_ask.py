@@ -428,6 +428,17 @@ class TheBodyItNeeds(quick.Case):
             got = await ask.answer(ctx, asked, "My iPhone")
             self.assertEqual(got["say"], ask.NEEDS_A_BODY_SAID, asked)
 
+    async def test_walk_me_through_what_isnt_kept_here_is_explained(self):
+        """"That one needs your watch", and said to the watch: "I don't have a protocol for miniprep." (2027-01-01)"""
+        gel = types.SimpleNamespace(title="Pouring a gel")
+        for asked, kept, said in (("walk me through a miniprep", (None, []), "First you spin it down."), ("talk me through making piranha", (None, []), "First you spin it down."),
+                                  ("start the miniprep protocol", (None, []), "There are no protocols on here yet."), ("walk me through pouring a gel", (gel, []), ask.NEEDS_A_BODY_SAID),
+                                  ("walk me through the gel one", (None, [gel, gel]), ask.NEEDS_A_BODY_SAID)):
+            ctx = FakeCtx(replies=["First you spin it down."])
+            with mock.patch.object(ask.protocols, "find", lambda *_, **__: kept), mock.patch.object(ask.protocols, "all_protocols", lambda *_, **__: []):
+                got = await ask.answer(ctx, asked, "the dashboard", page=True)
+            self.assertEqual(got["say"], said, asked)
+
 
 class WhatPuckAskedThem(quick.Case):
     """"Do you mean: My tomatoes are Moneymaker? Say yes, and I'll forget it." -- "Yes" -- "Forgotten.", said the model, and

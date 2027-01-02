@@ -430,9 +430,18 @@ _ASKS_IT = re.compile(r"\b(?:what(?:'?s|'?d|'?re)?|why(?:'?d|'?s)?|where(?:'?s|'
 # A project may be called what a thing in the lab is.
 _IN_THE_LAB = re.compile(r"\b(?:actual|real|physical|device|instrument|machine|hardware|absorbance|scan\w*|wells?|samples?|bench|gels?|pcr|cultures?|incubat\w+|centrifuge|spin\w*)\b")
 _THE_TESTS = re.compile(r"\b(?:the|my|those|these) tests\b")
+# "Did the tests for mycoplasma pass?" was told how the last build's went (a review, 2027-01-01). Of something, they are a build's only
+# where that is a project there is (X), or a place where code is.
+_TESTS_OF_SOMETHING = re.compile(r"\btests\b(?: (?:for|of|on|in|with|against)|(?: \w+){1,2} (?:for|of)) (?!(?:X|it|that|this|them|once|real|good|me|us|now|"
+                                 r"(?:(?:the|my|our|that|this) )?(?:(?:new|old|last|latest|current|other|whole) )?(?:box|tiiny|tiny|laptop|computer|server|ci|"
+                                 r"github|main|branch|version|code|build|project|repo|commit))\b)")
 _OF_THEIRS = re.compile(r"\b(?:projects|repos|repositories|codebases|code (?:things|stuff|bits|projects))\b")
 _WHAT_IS_HERE = re.compile(r"\b(?:what|which|list|name|show|read|how many)\b.*\b(?:my|mine|i|i'?ve|we|here|there|you|they called|this (?:box|machine|computer|thing)|the (?:box|machine|computer|tiiny|tiny))\b")
 _FOR_SOMETHING = re.compile(r"\b(?:need|use|should|recommend|best|good|funded|grants?|research|science|school|students?|ideas?|popular|famous|github)\b")
+
+
+def _the_tests(words: str, s: str) -> bool:
+    return _THE_TESTS.search(words) is not None and _TESTS_OF_SOMETHING.search(s) is None
 
 
 def _to_be_told(s: str, name: str) -> Command | None:
@@ -444,7 +453,7 @@ def _to_be_told(s: str, name: str) -> Command | None:
         ends.append(s)
     if not any(_OF_CODE.search(e) or _ITS_TESTS.search(e) for e in ends):
         got = [b for b in builds.read() if any(name and re.search(r"\bX\b", e) and b.project == name or
-                                               _THE_TESTS.search(e) and _SAYS_TESTS.search(b.command) for e in ends)]
+                                               _the_tests(e, s) and _SAYS_TESTS.search(b.command) for e in ends)]
         if not any(time.time() - b.over < JUST_NOW_S for b in got):
             return None
     never = re.search(rf"\b(?:don'?t|no need to|never mind|stop) (?:{_SAY_WHEN}|telling)", s) is not None
@@ -477,7 +486,7 @@ def loosely(text: str) -> Command | None:
         return None
     s, name = _naming(s)
     of_code = (_OF_CODE.search(s) or _ITS_TESTS.search(s)) is not None
-    if not name and not of_code and not _THE_TESTS.search(s):
+    if not name and not of_code and not _the_tests(s, s):
         there = _OF_THEIRS.search(s) and _WHAT_IS_HERE.search(s) and not _FOR_SOMETHING.search(s) and not _IN_GENERAL.search(s)
         return Command("project_list") if there and names() else None
     if _IN_GENERAL.search(s):
@@ -543,6 +552,15 @@ def as_they_named_it(cmd: Command | None, asked: str) -> Command | None:
     if cmd.kind == "build_tell" and not cmd.label and not cmd.place:   # (nor is what they want to do then left out)
         cmd = _as_said(replace(cmd, place=_task(s, named)), asked)
     return replace(cmd, text=named, called="") if named and cmd.text != named else cmd
+
+
+def asked_as(cmd: Command) -> str:
+    """What Puck will tell them of, in the words it is asked for and offered in: "remind me to call Mira when the stitchcraft build is
+    done". (Offered was "tell me when the build is done", as the model had put it, and done was the other: a review, 2027-01-01.)"""
+    its = f"the {aloud(cmd.text)} build" if cmd.text else "the build"
+    if cmd.label == "never":
+        return f"don't tell me when {its} is done"
+    return f"remind me to {cmd.place} when {its} is done" if cmd.place else f"tell me when {its} is done"
 
 
 # ...and right behind Puck's words about one, about that one.

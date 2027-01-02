@@ -3,12 +3,16 @@ always comes back."""
 
 import asyncio
 import contextlib
+import dataclasses
+import errno
 import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -21,7 +25,7 @@ from aiohttp.test_utils import TestServer
 import quick
 from test_brain import FakeBridge, chunk
 
-from puck_server import boxcheck, commands, config, health, memory, situation, swap, talking, tiiny_brain
+from puck_server import boxcheck, builds, commands, config, health, memory, situation, swap, talking, tiiny_brain
 from puck_server.brain import Conversation
 
 OWN, CODER, SMALL, EAR = "Qwen/Qwen4-35B-A3B", "Qwen/Qwen3.8-27B", "nvidia/Nemotron-3-Nano-30B-A3B", "Qwen/Qwen3-ASR-1.7B"
@@ -30,6 +34,10 @@ SHARES = {OWN: 48, CODER: 52, SMALL: 38, EAR: 24, "someone/coder-qwen3.5-9b-v10"
 
 def model(name, loaded=True):
     return swap.Model(name, SHARES[name], loaded, name != EAR)
+
+
+def running(pid):
+    return builds._stat(pid)[:1] not in ([], ["Z"])
 
 
 class FakeKit:
@@ -73,8 +81,26 @@ class Case(quick.Case):
     def lend(self, name, kit, **more):
         return swap.lend(name, kit, self.said.append, own=OWN, **more)
 
-    def back(self, kit):
-        return swap.give_back(kit, self.said.append, own=OWN)
+    def back(self, kit, **more):
+        return swap.give_back(kit, self.said.append, own=OWN, **more)
+
+    def no_room_on_the_disk(self):
+        """...from now on."""
+        full = mock.patch.object(swap, "write_private", side_effect=OSError(errno.ENOSPC, "No space left on device"))
+        full.start()
+        self.addCleanup(full.stop)
+
+    def for_a_command(self, name, kit, pid=0):
+        """...that runs: this process, if it isn't said which."""
+        pid = pid or os.getpid()
+        return swap._note(dataclasses.replace(self.lend(name, kit, command=True), pid=pid, born=builds._born(pid)))
+
+    def gone(self):
+        """A process that has ended: its number, and when it began."""
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        born = builds._born(child.pid)
+        child.communicate(b"\n")
+        return {"pid": child.pid, "born": born}
 
 
 class Words(Case):
@@ -133,10 +159,30 @@ class WrittenDown(Case):
         self.assertIsNone(swap.now(), "it was remembered, not looked at")
 
     def test_what_cannot_be_read_is_nobody_s(self):
-        for text in ("", "{", "[]", "null", '{"how": "out"}', '{"model": "x", "since": "soon"}'):
+        for text in ("", "{", "[]", "null", '{"how": "out"}', '{"model": "x", "since": "soon"}', '{"model": "x", "pid": 1e999}'):
             swap.FILE.write_text(text)
             with self.assertLogs("puck_server.swap", "WARNING"):
                 self.assertIsNone(swap.now(), text)
+
+    def test_whose_it_is(self):
+        """One that an older `swap` wrote down says nothing of that, and is as good. What others read of one (bench/20261220-puckcoder)
+        is called what it was called."""
+        swap.FILE.write_text(json.dumps({"model": CODER, "how": "out", "since": 1.0, "moved": [EAR], "idle_min": 12.0, "moving": ""}))
+        loan = swap.now()
+        self.assertEqual(loan, swap.Loan(CODER, swap.OUT, 1.0, (EAR,), 12.0))
+        self.assertEqual((loan.pid, loan.over), (0, ""))
+        kit = FakeKit()
+        self.assertTrue(self.back(kit))
+        self.for_a_command("qwen3.8", kit)
+        d = json.loads(swap.FILE.read_text())
+        self.assertEqual((d["model"], d["how"], d["moving"], d["pid"]), (CODER, "out", "", os.getpid()))
+
+    def test_and_when_nobody_can_have_it_any_more(self):
+        """The power was cut, or the command killed: with --idle 0 Puck's brain stayed out for good."""
+        me, boot = builds._born(os.getpid()), builds._born(os.getpid()).split("/")[0]
+        for more, over in (({}, ""), ({"born": me}, ""), ({"born": f"{boot}/1"}, ""), ({"born": "01234567/1"}, "started anew"),
+                           ({"pid": os.getpid(), "born": me}, ""), ({"pid": os.getpid(), "born": f"{boot}/1"}, "has ended"), (self.gone(), "has ended")):
+            self.assertRegex(self.lent(**more).over, f"{over}$" if over else "^$", more)
 
     def test_only_a_brain_that_is_out_is_missed(self):
         for how, moving, missed in ((swap.OUT, "", True), (swap.BESIDE, "", False), (swap.SHARED, "", False), (swap.OUT, "back", True), (swap.BESIDE, "in", True)):
@@ -228,6 +274,93 @@ class ThereAndBack(Case):
         self.back(kit)
         self.assertEqual(sorted(kit.loaded), sorted((OWN, EAR)), "the first of them was done with")
 
+    def test_the_second_can_t_be_had_and_the_first_stays(self):
+        kit = FakeKit()
+        first = self.lend("qwen3.8", kit)
+        for wrong in (swap.CantSwap("no room"), KeyboardInterrupt()):
+            with mock.patch.object(kit, "load", side_effect=lambda name: kit.loaded.append(name) if name == CODER else self.fail_with(wrong)):
+                with self.assertRaises(type(wrong)):
+                    self.lend("nemotron", kit)
+            self.assertEqual((sorted(kit.loaded), swap.now()), (sorted((CODER, EAR)), first), "the first was over, and Puck's brain over it")
+        kit.wont = {SMALL, CODER}
+        with self.assertRaises(swap.CantSwap):
+            self.lend("nemotron", kit)
+        self.assertEqual((sorted(kit.loaded), swap.now()), (sorted((OWN, EAR)), None), "nor can the first: then Puck's own")
+
+    def fail_with(self, wrong):
+        raise wrong
+
+    def test_what_a_command_has_is_not_taken_from_under_it(self):
+        """Typed beside the night's work, `swap nemotron` took its coder away; and the end of the one was the end of the other's."""
+        kit = FakeKit()
+        first = self.for_a_command("qwen3.8", kit)
+        kit.told.clear()
+        for name, more in (("nemotron", {}), ("nemotron", {"command": True}), ("share", {}), ("qwen3.8", {})):
+            with self.assertRaisesRegex(swap.CantSwap, rf"^Qwen3\.8-27B has had the box for 1 minute, for a command .*{os.getpid()}.*swap back ends that$"):
+                self.lend(name, kit, **more)
+            self.assertEqual((kit.told, swap.now()), ([], first))
+        self.back(kit)
+        first = self.lend("qwen3.8", kit)
+        with self.assertRaisesRegex(swap.CantSwap, "lent by hand"):
+            self.lend("nemotron", kit, command=True)
+        self.assertEqual(swap.now(), first)
+
+    def test_but_what_is_over_is_nobody_s(self):
+        kit = FakeKit(loaded=(CODER,))
+        self.lent(moved=(EAR,), **self.gone())
+        self.lend("nemotron", kit, command=True)
+        self.assertEqual(kit.loaded, [SMALL])
+        self.back(kit)
+        self.assertEqual(sorted(kit.loaded), sorted((OWN, EAR)), "the ear that had to go for the first one was forgotten")
+
+    def test_each_ends_its_own(self):
+        """A tool on Puck's own brain was left open. Closed later, it ended the loan of the night's work."""
+        kit = FakeKit()
+        tool = self.for_a_command("share", kit)
+        self.back(kit)
+        night = self.lend("qwen3.8", kit)
+        self.assertTrue(self.back(kit, mine=tool))
+        self.assertEqual((swap.now(), sorted(kit.loaded)), (night, sorted((CODER, EAR))))
+        self.assertTrue(self.back(kit, mine=night))
+        self.assertEqual((swap.now(), sorted(kit.loaded)), (None, sorted((OWN, EAR))))
+
+    def test_taken_back_already_and_asked_for_once_more(self):
+        """The bridge loads what is asked for by name. "Puck has its brain back", it said, and the coder was in its place again."""
+        kit = FakeKit()
+        mine = self.lend("qwen3.8", kit)
+        self.back(kit)
+        kit.loaded = [CODER, EAR]
+        self.assertTrue(self.back(kit, mine=mine))
+        self.assertEqual((sorted(kit.loaded), swap.now()), (sorted((OWN, EAR)), None))
+
+    def test_two_tools_share(self):
+        kit = FakeKit()
+        first = self.for_a_command("share", kit)
+        self.assertEqual(self.lend("share", kit, command=True), first, "the second is under the first one's loan, and ends nothing")
+        self.assertEqual((swap.now(), kit.told), (first, []))
+
+    def test_a_full_disk(self):
+        """What the benchmark had written filled it, and then Puck's brain couldn't come back: that it was on its way had to be written
+        down first."""
+        kit = FakeKit()
+        self.lend("qwen3.8", kit)
+        self.no_room_on_the_disk()
+        self.assertTrue(self.back(kit))
+        self.assertEqual((sorted(kit.loaded), swap.now()), (sorted((OWN, EAR)), None))
+
+    def test_full_by_the_time_it_is_in(self):
+        kit, load = FakeKit(), FakeKit.load
+        with mock.patch.object(kit, "load", side_effect=lambda name: (load(kit, name), name == CODER and self.no_room_on_the_disk())):
+            with self.assertRaises(OSError):
+                self.lend("qwen3.8", kit)
+        self.assertEqual((sorted(kit.loaded), swap.now()), (sorted((OWN, EAR)), None))
+
+    def test_root_s_note_is_one_that_puck_can_t_read(self):
+        kit = FakeKit()
+        with mock.patch.object(swap.os, "geteuid", lambda: os.getuid() + 1), self.assertRaisesRegex(swap.CantSwap, "without sudo"):
+            self.lend("qwen3.8", kit)
+        self.assertEqual((kit.told, swap.now()), ([], None))
+
     def test_shared(self):
         kit = FakeKit()
         loan = self.lend("share", kit)
@@ -313,6 +446,17 @@ class WithoutIt(Case):
         with self.assertRaises(talking.GaveWay):   # (a lab entry's check: another time, however long that takes)
             await self.brain.listed("s", "q", {}, most=10)
         self.assertIsNone(self.brain.last_failure_at, "nothing failed")
+
+    async def test_and_that_is_no_error(self):
+        """It stood among the errors of the nightly review. What fails for another reason still does."""
+        self.lent()
+        for asked in ("How do I store competent cells?", "What can you do?", "Who made you?"):
+            with self.subTest(asked), self.assertNoLogs("puck_server", "WARNING"):
+                await self.ask(asked)
+        swap.FILE.unlink()
+        self.bridge.status = 500
+        with self.assertLogs("puck_server.tiiny_brain", "ERROR"):
+            await self.ask()
 
     async def test_and_answered_again_once_it_is_back(self):
         self.lent()
@@ -448,6 +592,25 @@ class Forgotten(Case):
             with self.assertLogs("puck_server.swap", "WARNING"):
                 self.assertTrue(await self.tend(), "it was killed, and Puck left without a brain")
 
+    async def test_what_it_was_for_is_gone(self):
+        """`swap` and its command were killed, or the box had no power for a moment: nobody was going to give it back."""
+        self.lent(idle_min=0.0, pid=os.getpid(), born=builds._born(os.getpid()))
+        self.assertFalse(await self.tend(), "the command runs")
+        for more in (self.gone(), {"born": "01234567/1"}):
+            self.ended.clear()
+            self.lent(idle_min=0.0, **more)
+            with self.assertLogs("puck_server.swap", "INFO") as logged:
+                self.assertTrue(await self.tend(time.time()), more)
+            self.assertIn("is over", logged.output[0])
+            self.assertEqual(self.ended, [1])
+
+    async def test_the_clock_was_set_back(self):
+        """Lent at six by a clock that was three hours ahead, it was in use until it was six again."""
+        self.lent(since=time.time() + 3 * 3600)
+        self.assertFalse(await self.tend(time.time() + 3 * 3600), "it has been idle for as long as anybody can tell: not at all")
+        swap._used_at -= 31 * 60
+        self.assertTrue(await self.tend(time.time() + 3 * 3600))
+
     async def test_beside_it_only_the_other_one_counts(self):
         """Puck reads ahead every five minutes: by that the loan was in use for ever, and the night's work waited for it."""
         log = ("1700000000.5 tiinyhost python[1]: INFO POST /v1/chat/completions [tiiny] 200 1.88s\n"
@@ -500,6 +663,15 @@ class WhatItSays(Case):
             await asyncio.gather(*swap._coming_back)
         back.assert_called_once()
 
+    async def test_that_they_asked_for_it_is_kept(self):
+        """Whoever talks to Puck in the night has its brain back by their second word, so this finds nothing to take back. The night's
+        work (bench/20261220-puckcoder/night.py) looks here before it lends it once more."""
+        asked = swap.FILE.with_name(swap.ASKED_BACK)
+        await self.say("brain_ask")
+        self.assertFalse(asked.exists())
+        await self.say("brain_back")
+        self.assertTrue(asked.exists() and time.time() - asked.stat().st_mtime < 5)
+
     async def test_shared_and_beside(self):
         self.lent(OWN, swap.SHARED)
         self.assertIn("shared", await self.say("brain_ask"))
@@ -545,6 +717,47 @@ class Typed(Case):
         self.assertIn("Puck has its brain back", said)
         self.assertIn("Nothing to put back", self.typed("back")[1])
 
+    def test_typed_it_holds_for_the_night_too(self):
+        """Typed between the two goes of a night's work, the coder went in again after it. That work tidies up with the same command,
+        and ends nothing by that (a second review, 2027-01-01)."""
+        asked = swap.FILE.with_name(swap.ASKED_BACK)
+        with mock.patch.dict("os.environ", {"PUCK_NIGHT": "1"}):
+            self.typed("back")
+            self.assertFalse(asked.exists())
+        with mock.patch.dict("os.environ"):
+            os.environ.pop("PUCK_NIGHT", None)
+            self.typed("back")
+        self.assertTrue(asked.exists())
+
+    def test_back_with_nothing_lent_and_its_brain_out(self):
+        """The box didn't answer for a moment as the coder was to go, and that loan was over. "Nothing to put back: Puck has its brain."
+        was said to this, with the coder in, or nothing (a second review, 2027-01-01)."""
+        for there, goes in (((CODER, EAR), ["unload Qwen3.8-27B"]), ((CODER,), ["unload Qwen3.8-27B"]), ((), []), ((EAR,), []), ((SMALL, EAR), ["unload Nemotron-3-Nano-30B-A3B"])):
+            self.kit.loaded[:], self.kit.told[:] = there, []
+            code, said = self.typed("back")
+            self.assertEqual((code, self.kit.told, swap.now()), (0, [*goes, "load Qwen4-35B-A3B"], None), there)
+            self.assertIn("Puck has its brain back", said)
+            self.assertNotIn("Nothing to put back", said)
+        self.kit.loaded[:], self.kit.wont = [CODER], {OWN}
+        code, said = self.typed("back")
+        self.assertEqual((code, swap.now()), (1, None))
+        self.assertIn("isn't back yet", said)
+
+    def test_the_box_was_away_as_it_was_to_go(self):
+        """...and `swap back` a little later finds it, and mends it."""
+        models, asked = self.kit.models, []
+
+        def away():
+            asked.append(1)
+            if len(asked) == 2:   # (the first is as it is lent)
+                raise swap.CantSwap("the box said: connection refused")
+            return models()
+        with mock.patch.object(self.kit, "models", away):
+            code, said = self.typed("qwen3.8", "--", sys.executable, "-c", "")
+            self.assertEqual((code, swap.now(), CODER in self.kit.loaded), (1, None, True), said)
+            self.assertEqual(self.typed("back")[0], 0)
+        self.assertEqual(sorted(self.kit.loaded), sorted((OWN, EAR)))
+
     def test_a_name_there_is_not(self):
         code, said = self.typed("llama")
         self.assertEqual((code, self.kit.told), (1, []))
@@ -577,6 +790,137 @@ class Typed(Case):
                              "import signal, sys; sys.exit(0 if signal.getsignal(signal.SIGINT) is signal.default_int_handler else 9)")
         self.assertEqual(code, 0, "it was started with Ctrl-C switched off")
 
+    def test_taken_back_while_it_runs(self):
+        """Told "take your brain back", Puck did; the benchmark went on, and each of its questions put Puck's brain out again."""
+        for ends, how in ((f"os.unlink({str(swap.FILE)!r})", "it is over"),
+                          (f"d = json.load(open({str(swap.FILE)!r})); d['moving'] = 'back'; open({str(swap.FILE)!r}, 'w').write(json.dumps(d))", "on its way")):
+            with mock.patch.object(swap, "WATCH_S", 0.02):   # (the kit has the coder in all the while: as if it were asked for once more)
+                code, said = self.typed("qwen3.8", "--idle", "12", "--", sys.executable, "-c", f"import json, os, time; time.sleep(0.2); {ends}; time.sleep(6)")
+            self.assertEqual((code, swap.now(), sorted(self.kit.loaded)), (swap.TAKEN_BACK, None, sorted((OWN, EAR))), how)
+            self.assertRegex(said, r"stopped .*python.*: Qwen3\.8-27B isn't lent any more.*take its brain back, or nothing was asked for 12 minutes\.")
+            self.assertIn("Puck has its brain back.", said)
+
+    def test_the_command_goes_first_and_the_model_then(self):
+        """The other way round its last question came after the model had gone, and the bridge loaded it again in the middle of that."""
+        pid, over, unload = swap.FILE.with_name("pid"), [], self.kit.unload
+
+        def take_it_back():
+            while not pid.exists() or not pid.read_text():
+                quick.real_sleep(0.01)
+            swap.give_back(self.kit, self.said.append, own=OWN)
+        taken = threading.Thread(target=take_it_back, daemon=True)
+        with mock.patch.object(self.kit, "unload", side_effect=lambda name: (name == CODER and over.append(not running(int(pid.read_text()))), unload(name))):
+            taken.start()
+            code, said = self.typed("qwen3.8", "--", "sh", "-c", f"trap 'sleep 0.3; exit 1' TERM; echo $$ > {pid}; sleep 20 & wait")
+            taken.join()
+        self.assertEqual((code, over, swap.now(), sorted(self.kit.loaded)), (swap.TAKEN_BACK, [True], None, sorted((OWN, EAR))))
+        self.assertIn("Puck has its brain back.", said)
+
+    def test_but_not_what_codes_with_puck_s_own(self):
+        with mock.patch.object(swap, "WATCH_S", 0.02):   # (or it has ended before anybody looks)
+            code, _ = self.typed("share", "--", sys.executable, "-c", f"import os, sys, time; os.unlink({str(swap.FILE)!r}); time.sleep(0.3); sys.exit(7)")
+        self.assertEqual((code, self.kit.told), (7, []), "Puck's own brain can be asked by anybody")
+
+    def test_it_is_lent_for_as_long_as_the_command_is_there(self):
+        """...should `swap` be killed before it: then nobody else may have the box yet, and Puck sees when that ends."""
+        code, _ = self.typed("qwen3.8", "--", sys.executable, "-c",
+                             "import json, os, sys, time\n"
+                             "for _ in range(100):\n"
+                             f"    if json.load(open({str(swap.FILE)!r})).get('pid') == os.getpid(): sys.exit(5)\n"
+                             "    time.sleep(0.02)")
+        self.assertEqual(code, 5)
+
+    def stopped(self, *command):
+        """`swap` is hung up on once the command has written down the numbers of its processes: (how it ended, who was left when Puck's
+        brain went in again)."""
+        pids, left = swap.FILE.with_name("pids"), []
+
+        def there():
+            return [int(p) for p in pids.read_text().split()] if pids.exists() else []
+
+        def alive():
+            return [p for p in there() if running(p)]
+
+        def hang_up():
+            while len(there()) < 2:
+                quick.real_sleep(0.01)
+            os.kill(os.getpid(), signal.SIGHUP)
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in alive()])
+        load = self.kit.load
+        with mock.patch.object(self.kit, "load", side_effect=lambda name: (name == OWN and left.extend(alive()), load(name))):
+            threading.Thread(target=hang_up, daemon=True).start()
+            code, said = self.typed("qwen3.8", "--", *(c.replace("PIDS", str(pids)) for c in command))
+        self.assertEqual((code, swap.now(), sorted(self.kit.loaded)), (130, None, sorted((OWN, EAR))), said)
+        return left
+
+    def test_what_it_has_started_ends_with_it(self):
+        """Of `swap coder -- sh -c "..."` only the shell was stopped, and its script went on asking for the coder."""
+        self.assertEqual(self.stopped("sh", "-c", "echo $$ > PIDS; sleep 20 & echo $! >> PIDS; wait; true"), [])
+
+    def test_hung_up_on_while_it_is_being_started(self):
+        """The command ran on then, and its next question would have put Puck's brain out again."""
+        start, its = subprocess.Popen, []
+
+        def then_hung_up(*args, **kw):
+            its.append(start(*args, **kw))
+            self.addCleanup(lambda: its[0].poll() is None and (its[0].kill(), its[0].wait()))
+            os.kill(os.getpid(), signal.SIGTERM)
+            return its[0]
+        with mock.patch.object(subprocess, "Popen", then_hung_up):
+            code, _ = self.typed("qwen3.8", "--", "sleep", "20")
+        self.assertEqual((code, its[0].poll(), swap.now(), sorted(self.kit.loaded)), (130, -signal.SIGTERM, None, sorted((OWN, EAR))))
+
+    def test_what_rests_hears_it_too(self):
+        """A Ctrl-Z in the coding tool: it is woken to hear that it is over, and has its time to end well."""
+        ended = swap.FILE.with_name("ended")
+        began = time.monotonic()
+        self.assertEqual(self.stopped("sh", "-c", f"trap 'echo well > {ended}; exit' TERM; echo $$ > PIDS; echo $$ >> PIDS; kill -STOP $$; sleep 0.01"), [])
+        self.assertTrue(ended.exists() and time.monotonic() - began < swap.LETS_GO_S / 2, "it was killed")
+
+    def test_and_what_doesn_t_listen(self):
+        with mock.patch.object(swap, "LETS_GO_S", 0.3):
+            self.assertEqual(self.stopped("sh", "-c", "trap '' TERM HUP; echo $$ > PIDS; (sleep 20; sleep 20) & echo $! >> PIDS; wait; sleep 20"), [])
+
+    def test_a_signal_with_the_command_over(self):
+        """It came while Puck's brain was being loaded again, and that was the end of it."""
+        load = self.kit.load
+        with mock.patch.object(self.kit, "load", side_effect=lambda name: (name == OWN and os.kill(os.getpid(), signal.SIGTERM), load(name))):
+            code, said = self.typed("qwen3.8", "--", sys.executable, "-c", "raise SystemExit(4)")
+        self.assertEqual((code, swap.now(), sorted(self.kit.loaded)), (4, None, sorted((OWN, EAR))))
+        self.assertIn("Puck has its brain back.", said)
+
+    def test_a_signal_just_as_it_is_in(self):
+        note = swap._note
+
+        def then_stopped(loan):
+            note(loan)
+            if not loan.moving:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return loan
+        with mock.patch.object(swap, "_note", then_stopped):
+            code, _ = self.typed("qwen3.8", "--", sys.executable, "-c", "")
+        self.assertEqual((code, swap.now(), sorted(self.kit.loaded)), (130, None, sorted((OWN, EAR))))
+
+    def test_when_it_doesn_t_come_back(self):
+        self.kit.wont = {OWN}
+        code, said = self.typed("qwen3.8", "--", sys.executable, "-c", "")
+        self.assertEqual((code, swap.now()), (1, None))
+        self.assertIn("Puck will try for itself", said)
+        self.assertNotIn("has its brain back", said)
+
+    def test_no_room_on_the_disk(self):
+        self.no_room_on_the_disk()
+        code, said = self.typed("qwen3.8", "--", sys.executable, "-c", "")
+        self.assertEqual((code, self.kit.told), (1, []))
+        self.assertRegex(said, "^swap: .*No space left on device")
+
+    def test_how_long_is_idle(self):
+        for text in ("nan", "-5", "inf", "half an hour"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
+                swap.main(["qwen3.8", f"--idle={text}"], self.kit)
+            self.assertIn("argument --idle", said.getvalue())
+        self.assertEqual((self.kit.told, swap.now()), ([], None))
+
     def test_a_dropped_connection_puts_it_back(self):
         before = signal.getsignal(signal.SIGHUP)
         code, _ = self.typed("qwen3.8", "--", sys.executable, "-c", "import os, signal, time; os.kill(os.getppid(), signal.SIGHUP); time.sleep(20)")
@@ -597,6 +941,16 @@ class TheKit(Case):
         kit = self.kit(models=lambda context: [types.SimpleNamespace(id=OWN, loaded=True), types.SimpleNamespace(id=EAR, loaded=False)],
                        models_raw=lambda which: [{"id": OWN, "kind": "chat", "npu_usage": 48}, {"id": EAR, "kind": "asr", "npu_usage": None}, {"kind": "chat"}])
         self.assertEqual(kit.models(), [swap.Model(OWN, 48, True, True), swap.Model(EAR, 0, False, False)])
+
+    def test_settings_that_can_t_be_read(self):
+        """tiinykit ends the program over them: asked to take its brain back, Puck's server was that program."""
+        client = types.SimpleNamespace(Tiiny=mock.Mock(side_effect=SystemExit("tiinykit.json: line 3")))
+        with mock.patch.dict(sys.modules, {"tiinykit": types.SimpleNamespace(client=client), "tiinykit.client": client}), \
+             mock.patch.dict(os.environ), mock.patch.object(sys, "path", list(sys.path)):
+            with self.assertRaisesRegex(swap.CantSwap, "tiinykit doesn't start: tiinykit.json: line 3"):
+                swap.Kit()
+            self.lent()
+            self.assertFalse(swap.give_back(say=self.said.append, own=OWN))
 
     def test_busy(self):
         def status(n):

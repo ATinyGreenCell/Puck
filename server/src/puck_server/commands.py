@@ -24,6 +24,7 @@ from .quickparse import _SMALL, NUMBER_AHEAD, detect, normalize, sane, trimmed
 
 MAX_TIMER_S = 24 * 3600
 MAX_LABEL_CHARS = 32
+MAX_TASK_CHARS = 48   # (what a timer is for, "to check the gel and stop the print": three lines on the watch)
 
 
 @dataclass(frozen=True)
@@ -817,15 +818,21 @@ _VAGUE = {"stupid", "damn", "annoying", "running", "current", "active", "last", 
 _LABEL_STOP_WORDS = r"(?:a|an|the|my|our|and|set|start|then|to|for|is|was|on|in|of|with|it|that|this)"
 
 
-def _label(raw: str) -> str:
-    label = _FILLER_LABEL.sub("", raw.strip(" ,.-'"))
+def _label(raw: str, most: int = MAX_LABEL_CHARS) -> str:
+    label = _FILLER_LABEL.sub("", " ".join(raw.split()).strip(" ,.-'"))
     label = re.sub(r"\s+(?:please|now|for me|puck|thanks|thank you)$", "", label).strip()
     if label in _NOT_LABEL or re.fullmatch(r"(?:[\d.\s]|and\b)+", label):
         return ""
     if all(w in _VAGUE for w in label.split()):
         return ""
-    words = label.split()[:5]
-    return " ".join(words)[:MAX_LABEL_CHARS].strip()
+    # (all of it where it fits: "Remind me in ten minutes to check the gel and stop the print." was "check the gel and stop", a
+    # review, 2027-01-01. Of more than that, what comes before its last "and")
+    if len(label) > most:
+        label = " ".join(label.split()[:5])[:most] if most == MAX_LABEL_CHARS else label[:most + 1].rpartition(" ")[0]
+        if most > MAX_LABEL_CHARS and (m := re.match(r"(.{12,}?) (?:and|or|then|but|so|before|after|when|if|until)\b(?!.* (?:and|then)\b)", label)):
+            label = m[1]
+        label = re.sub(r"(?: (?:and|or|then|when|if|to|the|a|an|my|our|of|for|in|on|at|from|with))+$", "", label)
+    return label.strip()
 
 
 def _strip_durations(label: str) -> str:
@@ -856,26 +863,34 @@ def _label_before_timer(text: str) -> str:
     return _label(_strip_durations(m["l"]))
 
 
+# "Remind me to check the gel in ten minutes and wash the membrane.": of both (not "... and then we'll see")
+_AND_TO = re.compile(r",?(?: and| then)+ (?!(?:how|what|why|when|where|who|which|whether|if|is|are|was|were|do|does|did|can|could|will|would|"
+                     r"should|has|have|i|we|you|he|she|it|they|i'm|we're|it's|that's|there|there's|here|let|let's|the|a|an|my|our|your|his|her|"
+                     r"their|this|that|these|those|no|not|again|also|every|each|in|at|on|by|for|before|after|maybe|so|or|please|thanks|"
+                     r"remind|tell|then|\d\S*|\w+ed)\b)[a-z]+ [^.!?]*", re.I)
+
+
 def _timer_label(text: str, start: int, end: int) -> str:
     """Name for a timer: 'for the gel', 'called PCR', 'to check the plates', or 'a gel timer'."""
     before, after = text[:start], text[end:]
-    for pattern in (r"^\s*(?:timer\s+|alarm\s+)?(?:called|named|labell?ed|for)\s+(?P<l>.+)$",  # ...5 min for the gel
-                    r"^\s*(?:,\s*)?to\s+(?P<l>.+)$",                                      # in 5 min to flip
-                    rf"^ and (?:then )?{_TELL_ME} me to (?P<l>.+)$"):                     # 5 min and remind me to flip
+    for pattern, most in ((r"^\s*(?:timer\s+|alarm\s+)?(?:called|named|labell?ed|for)\s+(?P<l>.+)$", MAX_LABEL_CHARS),  # ...5 min for the gel
+                          (r"^\s*(?:,\s*)?to\s+(?P<l>.+)$", MAX_TASK_CHARS),                    # in 5 min to flip
+                          (rf"^(?: timer| alarm)?(?: and| then)* {_TELL_ME} me to (?P<l>.+)$", MAX_TASK_CHARS)):   # 5 min and remind me to flip
         m = re.search(pattern, after)
         if m:
-            label = re.sub(r"\b(?:timer|alarm)\b", "", m["l"]).strip()
-            if (label := _label(label)):
+            # (not in what is to be done: "Remind me in ten minutes to cancel the timer." was "cancel the")
+            label = m["l"] if most > MAX_LABEL_CHARS else re.sub(r"\b(?:timer|alarm)\b", "", m["l"]).strip()
+            if (label := _label(label, most)):
                 return label
     # "remind me in 2 hours that the gel is done"
     m = re.search(rf"\b{_TELL_ME} me\b", before) and re.match(
         r"\s+that (?:(?:i|we)(?:'ve)? (?:need|have|want|got|ought) to |(?:i|we) (?:should|must) )?(?P<l>.+?)"
         r"(?:(?:'?s| is| are| will be| should be) (?:done|ready|finished|over|up|due|through))?\s*$", after)
-    if m and (label := _label(m["l"])):
+    if m and (label := _label(m["l"], MAX_TASK_CHARS)):
         return label
     m = re.search(r"\b(?:remind|alert|ping|tell|wake|buzz|nudge) me to (?P<l>.+?)\s+"
                   r"(?:in|after|(?:(?:and|then|so) )*(?:set|start) (?:a|the) (?:timer|alarm) (?:for|in))\s*$", before)
-    if m and (label := _label(m["l"])):
+    if m and (label := _label(m["l"] + (more[0] if (more := _AND_TO.match(after)) else ""), MAX_TASK_CHARS)):
         return label
     m = re.search(r"\b(?:called|named|labell?ed)\s+(?P<l>.+?)\s+(?:for|of)?\s*$", before) or \
         re.search(r"\b(?:timer|alarm|countdown) for (?P<l>.+?) (?:for|in)\s*$", before) or \
@@ -990,6 +1005,9 @@ _PLAINLY = [(re.compile(p), r) for p, r in (
      r"(?P<what> (?:for|to|called) .+)?$",
      r"set a timer for \g<d>\g<what>"),
     (rf"^remind me about (?P<what>(?:the |my )?[\w' -]{{1,30}}) in (?P<d>{_D})$", r"set a timer for \g<d> for \g<what>"),
+    # (the gel was lost the other way round, without a word: a review, 2027-01-01)
+    (rf"^{_TELL_ME} me in (?P<d>{_D}) about (?P<what>(?!(?:it|this|that|them|what|how)\b)(?:the |my )?[\w' -]{{1,30}})$",
+     r"set a timer for \g<d> for \g<what>"),
     (rf"^time (?:(?:this|it|that|me) )?(?:for )?(?P<d>{_D})(?: for me)?$", r"set a timer for \g<d>"),
     (rf"^time (?P<d>{_D})(?P<what> for .+)$", r"set a timer for \g<d>\g<what>"),
     (rf"^time (?P<what>(?:the|my) [\w' -]{{1,30}}) for (?P<d>{_D})$", r"set a timer for \g<d> for \g<what>"),
@@ -1089,6 +1107,16 @@ _AND_MORE = re.compile(rf"(?!.*\b{_TIMER_NOUN}$){_A_THING_MORE}(?: [\w'.-]+){{0,
                        r"(?:set|start|restart|run|make) (?:it|that|them|1|one)\b")
 
 
+_ON_A_MACHINE = re.compile(r"^ on (?:(?:the|my|our) )?(?P<label>(?!.*\b(?:not|but|instead|rather)\b)[\w' .-]+?)(?=(?: (?:please|now|for me|puck|thanks|thank you))*$)")
+
+
+def _on_a_machine(after: str) -> bool:
+    """"Stop the timer on the cycler.": Puck's own for it, where that is a machine of theirs (a review, 2027-01-01: what ran on the
+    cycler was to be stopped). On any other one it is that machine's."""
+    from . import machines   # (it makes its commands with this module)
+    return (m := _ON_A_MACHINE.match(after)) is not None and bool(machines.named_in(m["label"]))
+
+
 def _parse_cancel(s: str) -> Command | None:
     several = [_parse_cancel(f"cancel the {name} timer".replace("  ", " ")) for name in _names_to_cancel(s)]
     if several and all(several):
@@ -1099,7 +1127,10 @@ def _parse_cancel(s: str) -> Command | None:
     if not m:
         return None
     what = _CANCEL_WHAT.match(m["what"])
-    after = _CANCEL_AFTER.match(m["after"])
+    after = m["after"]
+    if _on_a_machine(after):   # ("The gel timer on the Prusa" has a name of its own)
+        after = _ON_A_MACHINE.sub("" if what and what["label"] else r" for \g<label>", after)
+    after = _CANCEL_AFTER.match(after)
     if not what or not after:
         return None
     raw = (what["label"] or "").strip()
@@ -1320,7 +1351,7 @@ def _parse_set(s: str) -> Command | None:
             r"\b(?:timers?|countdowns?) (?:for|called|named) (?P<l>.+)$", s)) else "")
         if i == _REMIND_FORM:
             rm = re.search(r"\bme to (?P<l>.+)$", s)
-            label = _label(rm["l"]) if rm else ""
+            label = _label(rm["l"], MAX_TASK_CHARS) if rm else ""
             return Command("timer_ask", label=label, text=IN_HOW_LONG)
         if _SO_MANY.search(s):
             return Command("timer_multi")
@@ -1344,13 +1375,21 @@ _NOT_TIME = re.compile(r"\bhow many (?!(?:more )?(?:hours?|hrs?|minutes?|mins?|s
                        r"\bhow much (?!(?:more )?time\b|longer\b|more\b|is\b|'s\b|of (?:the|my|our) |do\b|have\b|has\b)[a-z]")
 
 
+# "Two thirds of my 300 mils is gone, how much is left?", "half my media is gone how much is left": "No timers running." (2027-01-01)
+_TAKEN_AWAY = re.compile(r"\b(?:gone|used|spill(?:ed|t)|lost|took|taken|poured|ate|eaten|threw|drank|gave|broke|dropped|half|halves|thirds?|quarters?|fifths?|tenths?|percent)\b|%|"
+                         # ("How much is left if I take 250 microliters 6 times from a 2 milliliter tube?": "No timers running.", 2027-01-01)
+                         r"\bif (?:i|we|you) (?:take|use|pour|remove|add|give|need|throw|pipette|aliquot|put|load)\b|\d ?(?:mikes?|mils?|[mu\u00b5]?l|[mu\u00b5]?g|kg|(?:milli|micro|nano)?(?:lit(?:er|re)s?|grams?)|kilos?|plates|tubes|tips)\b|"
+                         r"\b(?:in|of) (?:the|my|our|that|this) (?:bottles?|tubes?|flasks?|jars?|bag|box|tank|beaker|carboy|aliquots?|stock|media|medium|agar|buffer|ethanol|enzyme)\b")
+_ABOUT_TIME = re.compile(r"\b(?:time|hours?|hrs?|minutes?|mins?|seconds?|secs?|longer|wait\w*|until|till)\b")
+
+
 def _is_timer_question(t: str) -> bool:
     if re.fullmatch(r"(?:(?:how much|how many minutes) (?:longer|more time)|(?:and )?(?:the )?time left|how long (?:left|to go)|"
                     r"how many timers (?:are (?:there|running|on|going)|do i have(?: running)?|have i got)|"
                     r"(?:is|are) there (?:a|any) timers? (?:running|on|going|set)|"
                     r"when(?:'?s| is) (?:the |my )?(?:[\w'-]+ )?(?:timer|alarm) (?:done|up|over|finished|going off|due))", _POLITE_END.sub("", t)):
         return True
-    if not (_TIMER_WORD.search(t) or (_HOW_LONG_LEFT.search(t) and not _NOT_TIME.search(t))):
+    if not (_TIMER_WORD.search(t) or (_HOW_LONG_LEFT.search(t) and not _NOT_TIME.search(t) and not (_TAKEN_AWAY.search(t) and not _ABOUT_TIME.search(t)))):
         return False
     return not _ADVICE.search(t) and bool(_QUERY.search(t))
 
@@ -2077,7 +2116,7 @@ _WHISPER_ON = [re.compile(p) for p in (
 )]
 _WHISPER_OFF = [re.compile(p) for p in (
     rf"(?:turn|switch|shut) off {_WHISPERING}{_FOR_NOW}|(?:(?:turn|switch|shut) )?{_WHISPERING} off{_FOR_NOW}",
-    r"(?:you (?:can|may|should) )?(?:stop|quit|end|exit|leave|cancel|disable|deactivate|finish|drop|(?:get|come|go) out of|no more|"
+    r"(?:you (?:can|may|should) )?(?:stop|quit|end|exit|leave(?!.* to (?:me|us)\b)|cancel|disable|deactivate|finish|drop|(?:get|come|go) out of|no more|"
     rf"no|enough(?: of| with)?) {_WHISPERING}{_FOR_NOW}",
     r"(?:don'?t|do not|you (?:don'?t|do not) (?:have|need) to(?: be)?|you needn'?t|(?:there'?s )?no need to|no need for|no need for the) "
     rf"whisper(?:ing)?{_FOR_NOW}",
@@ -2094,16 +2133,32 @@ _OUT_LOUD = re.compile(
 # "Normal voice mode is on.", in a whisper (2026-12-30). So the rest goes by its words, in whatever order they come: each has to be
 # about how Puck speaks, or nothing at all (_BESIDE_IT), and together they say which way. Of 80 ways to ask for it, written by somebody
 # who hadn't seen the patterns, those above took 27. First what is several words, as one:
+_SWEARING = (r"(?:god ?)?damn(?:ed|it)?|(?:mother)?fucking|freaking|frigging|bloody|stupid|annoying|creepy|silly|dumb|weird|infernal|"
+             r"idiotic|shitty|crappy|awful|terrible|horrible|ridiculous|constant|endless|eternal|incessant|whole|entire")
 _AS_ONE = [(re.compile(rf"(?<![\w'])(?:{said})(?![\w'])"), word) for said, word in (
     (r"a gain", "again"),
+    # (a fourth look, 2027-01-01: "Stop whispering immediately.", "Normal voice, you idiot.", "Can't you talk normally?", "Cut the whispering.", "I'm sick of your whispering.")
+    (r"immediately|instantly|(?:right )?this (?:instant|minute|second)|(?<= )today$|you (?:\w+ )?(?:idiot|moron|dummy|fool|bastard|asshole|dumbass|jerk|(?:stupid|dumb) (?:thing|machine|watch|robot|puck))|"
+     r"(?:why )?(?:can|could)n?'?t you(?: just)?|^no i (?:just |already )?said|would it kill you to|(?:is it|how) (?:(?:so|that|this|really) )?hard(?: is it)?(?: for you)? to|i (?:just |already )?(?:said|asked for)", ""),
+    (r"(?:don'?t|do not|stop|quit) (?:be|being|talk|talking|speak|speaking)(?: (?:so|that|this|too))? (?:quiet|quietly|softly|soft|low|silent)(?: any ?more)?|sound normal(?:ly)?|switch (?:back )?to normal", "normal voice"),
+    (r"(?:cut(?: out)?|knock off|lay off|skip|forget(?: about)?|spare me|(?:can|stop|quit|give) it(?: a rest)? with|shut up with|that(?:'?s| is) (?:it|all) (?:for|with)|that will do with|(?:don'?t|do not) keep|"
+     r"(?:i'?m|we'?re|i am|we are) (?:so |really |just )?(?:sick and tired|sick|tired|fed up|done|finished|through) (?:with|of)|(?:i|we) (?:really )?(?:hate|can'?t stand)|(?:i'?ve|we'?ve|i have|we have) had enough of)"
+     r"(?= (?:(?:the|this|that|your|all) ){0,2}whisper)|not(?= whisper(?:ing)? any ?more)", "stop"),
+    (r"(?:not|(?:don'?t|do not) (?:answer|talk|speak|say|read|tell)(?: (?:to|me|it|that|this))*) in a whisper", "stop whispering"),
+    (r"give ((?:(?:the|this|that|your) )?whispering) a rest", r"stop \1"),
+    (r"(?<=whispering )(?:nonsense|business|stuff|crap|bullshit)|(?<=whisper )time", ""),
+    (r"(?:isn'?t|is not|is no longer|no longer) (?:needed|necessary|required)(?: any ?more)?", "stop"),
+    (rf"(?:{_SWEARING})(?= (?:the |this |that |your )?(?:whisper|quiet|normal|voice))|for (?:today|tonight|(?:one|1) day|the (?:day|night))$|^(?:once (?:more|again|and for all)|if you (?:don'?t mind|please|would|could)) |(?<= )(?:at once|once and for all)$|"
+     r"(?:instead of|rather than|and not) (?:the |a |that |this |your )?whisper(?:ing|s)?|(?:has|needs|have|need) to(?= stop\b)|(?:i asked for|i(?:'?d| would)? prefer)(?= your)", ""),
+    (r"no(?= (?:the |this |that |your )?whisper)", "stop"),
     # (as it was heard: "whisk her", "no more whisper ring", "quick whispering", "turn of the whisper mode", "speak allowed")
     (r"whisk(?:er|ers|ed)? (?:her|ring)|whisper (?:ring|rings|her)|whiskering|wh?isperring|wisper(?:ing)?", "whispering"),
     (r"quick(?= (?:the |this |that |your )?whisper)", "quit"), (r"(?<=turn )of(?= )|(?<=switch )of(?= )", "off"),
     (r"(?<=speak )allowed|(?<=talk )allowed|(?<= it )allowed|out allowed|a loud", "aloud"),
     # ("No, leave whisper mode on.": that is no end of it)
     (r"(?:leave|keep|have) (?:(?:the|your|this|that) )?(?:whisper(?:ing|s)?(?: mode)?|it|that) (?:on|going|running)", "kept"),
-    (r"for (?:crying out loud|(?:god|heaven|goodness|pete)'?s sake)|(?:oh )?my (?:god|goodness|gosh)|for the \w+ time|"
-     r"or whatever(?: (?:it'?s|that'?s|you) (?:called|call it))?|or something|i (?:already )?(?:told|asked) you(?: to)?|i said|i think|"
+    (r"for (?:crying out loud|(?:god|heaven|goodness|pete|christ|fuck|pity)'?s? sake)|(?:oh )?my (?:god|goodness|gosh)|for the \w+ time|"
+     r"or whatever(?: (?:it'?s|that'?s|you) (?:called|call it))?|or something|i (?:just |already )?(?:told|asked) you(?: to)?|i think|"
      r"(?:is it|would it be) possible(?: for you)? to|(?:are|were) you able to|(?:do|would|will) you mind|(?:how|what) about|"
      r"why (?:don'?t|can'?t|won'?t) you|do (?:it|that|so)|(?:can|could|may) (?:i|we) (?:have|get|hear)|it'?s (?:fine|okay|ok|safe) to", ""),
     (r"(?:too|so|that|less|as) loud(?:ly)?", "softer"),   # (that is the other way)
@@ -2112,10 +2167,11 @@ _AS_ONE = [(re.compile(rf"(?<![\w'])(?:{said})(?![\w'])"), word) for said, word 
      r"(?:your |the )?(?:voice|vocal (?:cords?|chords?)) (?:back )?on(?: again)?|"
      r"put back (?:your |the )?voice|(?:your |the )?voice (?:(?:of|from|like|you had) )+before", "normal voice"),
     (r"out loud|loudly", "aloud"),
-    (r"keep (?:it|that|(?:your|the) (?:voice|noise|volume)) down|(?:keep|be|being|stay|staying) (?:(?:so|that|this|too) )?(?:quiet|silent|soft|hushed)|"
+    (r"keep (?:it|that|(?:your|the) (?:voice|noise|volume)) down|(?:keep|be|stay) (?:(?:so|that|this|too) )?(?:quiet|silent|soft|hushed)", "hush"),
+    (r"(?:being|staying) (?:(?:so|that|this|too) )?(?:quiet|silent|soft|hushed)|"
      r"(?:(?:quiet|silent|silence|stealth|secret|library|inside|indoor|soft|low|hushed|private|sneaky|ninja|sleepy)(?:[- ]whisper)?) (?:mode|voice|thing|talk|talking|speech|time)", "hushed"),
     (r"(?:don'?t|do not|needn'?t|no longer) (?:have|need|got)(?: to)?|no need (?:to|for)|needn'?t|no (?:more|longer)|not any ?more|"
-     r"cut (?:it|that|this) out|knock (?:it|that) off|get(?:ting)? rid of|(?:is|are) (?:over|done|finished)|un(?=-?whisper)", "stop"),
+     r"cut (?:it|that|this) out|knock (?:it|that) off|get(?:ting)? rid of|(?:is|are) (?:over|done|finished)(?! (?:there|here))|un(?=-?whisper)", "stop"),
     (r"un-?whisper", "stop whisper"),
     (r"how you (?:used to )?(?:sound(?:ed)?|were|talked|spoke)(?: (?:before|like|normally|usually|earlier))*|"
      r"(?:the way|how) you (?:(?:normally|usually|always|actually|used to|did|do) )*(?:talk|speak|sound)(?:ed)?(?: (?:before|normally|usually))*|"
@@ -2129,30 +2185,97 @@ _ENDED = frozenset("stop stopped stopping quit quitting end ending ended exit ex
                    "done finish finished over kill lose ditch scrap undo without out".split())
 _AS_USUAL = frozenset("normal normally regular regularly usual usually full real own everyday default original old ordinary proper properly "
                       "standard aloud loud audible audibly".split())
+_TALKING_WORDS = frozenset("voice voices talk talking speak speaking speech say aloud".split())
+_OF_A_THING = frozenset("it its it's that that's i i'm my motor".split())
 _ITS_VOICE = frozenset("voice voices talk talking speak speaking speech say volume loudness tone mode mood modes motor mold mod mo".split())
 _BESIDE_IT = frozenset("a an the your you you're you've i i'm i'd i'll we we're us me my it it's that that's this to in on with for of at up and or but so just "
                        "please puck hey hi ok okay now again back go going get getting put set turn turning switch change return use using start be being can "
                        "could may might should would will want wanna need like let let's already no oh sorry mean thing one once still all altogether "
                        "completely entirely right away thanks thank come actually rather instead hello well then there here anymore any more longer really ahead "
-                       "finally seriously hear miss give enable activate engage enter resume restore bring make louder hardly barely must ugh argh damn hell heck things answer answers from have raise allowed 1 um uh er erm hmm".split())   # ("your everyday one")
+                       "finally seriously hear miss shut yes immediately instantly give enable activate engage enter resume restore bring make louder hardly barely must ugh argh damn hell heck yeah yep doing things answer answers from have raise allowed 1 um uh er erm hmm".split())   # ("your everyday one")
+# The same words say the opposite, too: "Hush, stop.", "Stop talking, whisper.", "Drop your voice to a whisper." Those ended it, and so did "Will it be
+# loud?" and "Use the full volume." (113 sentences of a review's, 2027-01-01). So how they stand to each other counts as well. " . " is a pause.
+_KIND = r"(?:mode|mood|motor|mold|mod|mo|voice|thing|talk|talking|speech|tone)"
+_HUSH, _LOUD = rf"(?:{'|'.join(sorted(_WHISPERED))})", rf"(?:{'|'.join(sorted(_AS_USUAL))})"
+_TO_HUSH = r"(?:whisper|whiskers?|whimper|murmur|mumble|hush|shush)"   # (these may be an order: "Stop it, whisper.")
+_THE_HUSH = rf"(?:(?:(?:the|your|this|that|all|any|no) )+{_HUSH}|(?!{_TO_HUSH}\b(?! {_KIND}\b)){_HUSH})(?: {_KIND})*\b(?! on(?: \.|$))"
+_FROM_NOW = r"(?: (?:it|that|this|now|please|already|with|of|for|me|again|altogether|completely|entirely|right|away|anymore|okay|ok))*(?= (?:\.|and|in)(?: |$)|$)"
+# What is to end is the whispering: "stop it with the whispering", "I don't need that anymore, the quiet talking", "stop talking in a whisper",
+_ENDS_WHISPERING = re.compile(
+    rf"\b(?:{'|'.join(sorted(_ENDED - {'over', 'leave'}))}|leave(?! (?:it|yourself) {_HUSH}\b(?! {_KIND}\b))(?!.* to (?:me|us)\b)|(?:i'm|we're|get) over|over with)"
+    r"(?: (?:it|that|this|with|of|be|being|all|any|the|anymore|now|already|please|just|from|altogether))*(?: you to)?(?:"
+    rf"(?: \.(?= (?:(?:the|your|this|that|all|no) |whispering\b)))? {_THE_HUSH}| (?:use|using|put|putting)(?: on)?(?: {_THE_HUSH}| a {_HUSH}\b)|"
+    rf" (?:talk|speak|say|answer)(?:ing|s)?(?: (?:to|me|it|that|this|things))* (?:in|with) (?:(?:a|the|your|this|that) )*{_HUSH}\b)|"
+    # ..."no need to whisper", "the whisper mode, turn it off", "whisper mode over"
+    rf"\b(?:stop(?: you)?(?: to)?|quit|end|cancel|drop|kill|lose|ditch|scrap|undo|exit|without) {_TO_HUSH}\b(?! (?:it|that|this)\b)|"
+    rf"{_THE_HUSH}(?: \.)?(?: (?!(?:over|{_HUSH}|{_LOUD}|{'|'.join(sorted(_ITS_VOICE))})\b)[\w'-]+){{0,7}} "
+    rf"(?:off|stop|stopped|done|finished|enough|ended|end|out|quit|cancel|drop|lose|kill|ditch|scrap|undo){_FROM_NOW}|"
+    rf"(?:(?:^|\b(?:turn|switch|shut) (?:it|that|this) )off|^(?:kill|end|cancel|disable|drop|stop|quit) (?:it|that|this)|^(?:cancel|end|disable|exit|deactivate)|^(?:that's |that is )?enough)(?: (?:please|now))* \. {_THE_HUSH}(?!.* on\b)|{_THE_HUSH} over{_FROM_NOW}|^whisper \. (?:turn|switch|shut) (?:it|that|this) off\b")
+_THE_OTHER_WAY = re.compile(
+    rf"(?:^(?!whisper)|\. |\b(?:and|so|but|just|please|now|then|(?:you|i|we) can|(?:can|could|will|would) you) ){_TO_HUSH}(?: mode)?"
+    r"(?: (?:now|from|up|please|puck|it|that|this|to|me|again|for|then|on|a|bit))*(?= \.|$)|"
+    r"\b(?:to|in|into|with|over|at|use|start|begin|enter|enable|activate|engage|(?:turn|switch) on|leave (?:it|that|yourself)|keep it) "
+    rf"(?:(?:a|the|your|this|that) )*{_HUSH}\b|\bleave .*{_HUSH} .*\bto (?:me|us)\b|\b{_HUSH}(?: {_KIND})? on(?= \.|$)|"
+    r"\b(?:say|hear|read|tell) (?:\w+ )?over\b|\bover (?:again|there|here)\b")
+# "Will it be loud?", "Use the full volume.", "I have to give my own talk now.", "Say the original again.", "Should I use the standard mode?"
+_NOT_ITS_VOICE = re.compile(
+    r"\b(?:it|that|this|they|these|those|there|i|we|he|she)(?:'\w+)? (?:(?!you\b)\w+ ){0,3}be (?:loud|normal|audible)\b(?! again)|"
+    r"\b(?:normal|usual|regular|standard|full) volume (?:for|in|of|per)\b|^(?:(?:use|take|add|just) )*(?:the |a )?usual volume$|^i'?m (?:\w+ ){0,3}(?:aloud|out loud)$|"   # (so much of a liquid; and "I'm doing things out loud.")
+    r"(?:^|\b(?:use|take|add|need) )(?:the |a )?full volume\b(?! (?:again|back|voice))|\bin full$|"
+    r"\b(?:own|full|real|original|standard|(?:an?|my|our|his|her|their) (?:usual|regular|normal|proper|old|ordinary|default)) talk\b(?! (?:back|again|mode))|"
+    rf"\bsay (?:me )?(?:the|a) {_LOUD}\b(?! (?:voice|speech|tone|volume|loudness|mode|talk))|"
+    r"\b(?:(?:should|shall|must|do) (?:i|we)|(?:can|could|may) i) (?!(?:please )?(?:have|get|hear)\b)(?!.*\b(?:your?|voice|talk\w*|speak\w*)\b).*\b(?:volume|mode)\b")
+# It may be meant so, and it may be about their own voice: "Can I talk normally?", "That's my normal voice.", "I can stop whispering."
+_THEIR_OWN = re.compile(
+    r"\bmy (?:\w+ ){0,2}(?:voice|speech|volume|tone)\b|\bi have (?:an?|my|aloud)\b|^have you\b|"
+    r"\b(?:(?:can|could|should|shall|may|might|must|do|did|would|will) i|i(?:'?ll|'?m going to| will| can| could| should| may| might| must| have to|(?:'?d| would)(?! like)))\b"
+    rf"(?!.*\byour\b)(?: (?!(?:you|say)\b)[\w']+){{0,3}}? (?:(?:talk|talking|speak|speaking|say|use|be|go|get|switch|change) (?:(?!\.)\S+ ){{0,4}}?{_LOUD}|"
+    rf"(?:stop |not |keep )*(?:the |this )?{_HUSH})\b|"
+    rf"\bi (?:stop|stopped|not|don'?t want|do not want|shouldn'?t|mustn'?t) (?:to )?{_TO_HUSH}\b(?! {_KIND})|\bi stopped {_HUSH}\b")
+# ...or about anything: "No loud voice.", "Standard mode.", "Say that properly.", "It can be loud again." ("Say it properly, in your normal voice." isn't.)
+_ABOUT_WHAT = re.compile(
+    rf"^(?!.*\byour {_LOUD}\b).*(?:"
+    r"\bno (?:\w+ ){0,2}(?:voices?|speech|volume|tone|talking|speaking)\b|(?<!your )\b(?:standard|default) mode\b(?! (?:back|again))|\bsay (?:it|that|this) proper(?:ly)?\b|"
+    r"\b(?:(?:can|could|should|may|might|must|will|would|do) (?:it|that|this|they|there)|(?:it|that|this)(?:'?s|'?ll|'?d| will| can| could| should| may| might| must| would))\b"
+    rf"(?: (?!you\b)[\w']+){{0,4}} {_LOUD}\b)")
 # ("Can you, like, not whisper?", "You must not whisper anymore." "You're not whispering." is no wish)
 _RATHER_NOT = re.compile(r"\b(?:(?:can|could|would|will|must|should|please|want|rather|prefer|try)\b.*\b(?:not|never)|don'?t|do not|mustn'?t|shouldn'?t)\b"
                          r"(?: \w+){0,3}? whisper")
 # ("Once I'm home, normal voice.", "At five, stop whispering.": not now)
 _UNDER_A_CONDITION = re.compile(r"\W*(?:(?:and|but|so|okay|ok|oh|well|no|only|just|maybe|then|starting|from)\W+)*(?:when(?:ever)?|once|if|after|before|as soon as|until|till|unless|later|"
-                      r"tomorrow|tonight|next|not (?:now|yet|today|until|till|before|while|when|at|in|here)|during|while|as long as|(?:at|in|by|around|past) (?:\w+[ -]){0,2}"
+                      r"tomorrow|tonight|next|not (?:now|yet|today|until|till|before|while|when|at|in(?! a whisper)|here)|during|while|as long as|(?:at|in|by|around|past) (?:\w+[ -]){0,2}"
                       r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|half|noon|midnight|an?|few|couple|minutes?|hours?))\b", re.I)
 # What they think of its whispering, and then that it is to stop: "This whispering is driving me nuts, cut it out."
-_ITS_WHISPERING = re.compile(r"\b(?:you|you'?re|your|this|that|the|all)(?: (?:\w+ ){0,2}|\W+)whisper", re.I)
-_CUT_IT_OUT = re.compile(r"(?:(?:so|and|please|just|now|really|seriously|(?:will|would|can|could) you(?: please)?|you (?:can|need to|have to)) )*"
+_ITS_WHISPERING = re.compile(r"\b(?:you(?:'?re)?(?: \w+){0,3}?|(?:your|this|that|the)(?: (?!(?:is|are|was|were)\b)\w+)?)\W+whisper|\bwhisper mode(?:'?s| is)\b|\bis whisper mode\b|^\W*whisper mode (?:again|still)\b|"
+                             r"(?:\b(?:puck|it)(?:'?s| is)|^\W*is)(?: (?:still|again|always|now))* whispering\b", re.I)
+# ...and that they mind it: with a mere "Stop." behind it, "I need you to whisper." and "You're whispering, good." are no wish for the voice
+_THEY_MIND_IT = re.compile(
+    r"\b(?:still|again|always|you keep|enough|hate|sick of|tired of|annoy\w*|creep\w*|weird|stupid|silly|dumb|ridiculous|awful|terrible|horrible|useless|getting old|nuts|crazy|"
+    r"insane|mad|nerves|sucks|can'?t|cannot|barely|hardly|nobody can|too (?:quiet|soft)\w*|(?:god ?)?damn\w*|bloody|\w*fucking|whatever)\b|"
+    r"\b(?:are|do|must|will|would|why)(?: (?!hear\b)\w+){0,2} you(?: (?!hear\b)\w+){0,3} whisper|\bis (?:this |that |the )?whisper mode\b|\b(?:what'?s|what is|why)(?: it)?(?: all)?(?: with)? (?:the|this|your) whisper", re.I)
+_THEY_LIKE_IT = re.compile(r"\b(?:like|love|enjoy|nice|good|great|cool|fine|cute|perfect|lovely|thanks|thank you|i can hear)\b|(?<!don't )(?<!dont )(?<!do not )\b(?:want|need|prefer)\b", re.I)   # ("I like your whispering. Stop.": that is the conversation)
+_CUT_IT_OUT = re.compile(r"(?:(?:so|and|then|please|just|now|really|seriously|(?:will|would|can|could) you(?: please)?|you (?:can|need to|have to)) )*"
                          r"(?:(?:cut|knock) (?:it|that|this) (?:out|off)|(?:give|put) (?:it|that|this) (?:a rest|to rest)|make (?:it|that|this) (?:stop|go away)|"
-                         r"(?:stop|quit) (?:it|that|this|doing (?:it|that|this)|with (?:it|that|this))|(?:it|that|this) (?:has to|needs to|must) stop)"
-                         r"(?: (?:now|please|already|right now|will you|would you|okay|ok|puck|at once))*")
+                         r"(?:stop|quit)(?: (?:it|that|this|doing (?:it|that|this)|with (?:it|that|this)))?|(?:turn|switch|shut) (?:it|that|this) off|(?:it|that|this) (?:has to|needs to|must) stop)"
+                         r"(?: (?:now|then|please|already|right now|will you|would you|okay|ok|puck|at once))*")
 _TURNED_ROUND = re.compile(r"\b(?:don'?t|do not|not|never|nor|won'?t|can'?t|cannot|isn'?t|shouldn'?t)\b")
+# ("You don't have to stop whispering.", "No need to turn off whisper mode.": that ended it)
+_NEED_NOT_END = re.compile(r"\b(?:(?:don'?t|do not|doesn'?t|didn'?t) (?:have|need|want|got)(?: you)?(?: to)?|needn'?t|no need(?: for you)? to) "
+                           r"(?:stop|quit|end|leave|exit|drop|cancel|finish|disable|(?:turn|switch|shut)\b.*\boff)\b")
+# Told, and it may be a wish, or not: "You're still talking out loud.", "That's your normal voice.", "I can hear your real voice." It is asked back.
+_MERELY_TOLD = re.compile(
+    r"(?:^|\. )(?:stop )*(?:(?:you'?re|you are|are you|were you|should you)(?: (?:still|already|just|now|really|suddenly|be|not))* (?:talk|speak|us|back|in|on)|"
+    r"(?:that'?s|that is|this is|it'?s|it is)(?: (?:still|already|just|now|really|not))* (?:your|a|the) .*voice|"
+    r"i (?:can |could )?(?:still |already )?(?:hear|heard|hearing)\b.*\byour?\b)|"
+    r"\b(?:let me|(?:i|we)(?:'?d)? (?:want|need|have|got|like|love|prefer)(?: to)?|hear me) (?:talk|speak)")
+# ("I want to talk out loud.", "I like your normal voice.", "Hey, that's your normal voice.": what is asked in front of it is taken off, and the rest was a wish)
+_TOLD_OF_A_VOICE = re.compile(r"(?:(?:hey|no|yes|yeah|well|oh|okay|ok|so|and|but|hmm|ah)\s+)*(?:(?:i|we)(?:'?d)? (?:want|need|have|like|love|prefer)(?: to)? (?:talk|speak)|"
+                              r"i (?:like|love) your|(?:that'?s|that is|this is|it'?s) your)\b")
 _MOST_WORDS = 30
 # ("What's in LB? Read it out loud." is about the answer)
 _IT_OUT_LOUD = re.compile(rf"(?:(?:can|could|would|will) you )?(?:say|read|tell me)(?: (?:it|that|this))? (?:out loud|aloud){_FOR_NOW}")
 _NOT_LIKE_THAT = re.compile(r"\s*(?:no|nope|stop|enough|quit|wait|don'?t)\s*[,.!;:\u2014-]+\s*(?=\w)", re.I)   # "No, whisper."
+_STOP_WHISPERING = re.compile(r"^(?P<stop>\W*(?:stop|quit|enough))\s*[,.!;:\u2014-]+\s*(?=(?:(?:the|this|that|your) )?whispering\b)", re.I)   # ("Stop. Whispering.")
 _WHISPER_ASK = re.compile(
     r"(?P<why>why|how come)(?: (?:are|do|did) you| you(?:'?re| are))(?: (?:still|always|even|now))* (?:whisper(?:ing)?|in whisper mode)"
     r"(?: (?:to me|that|now|right now|at the moment))*|(?P<why2>why) is whisper mode (?:still )?on|"
@@ -2366,13 +2489,18 @@ _BLACKOUT_OFF = re.compile(rf"(?:(?:(?:turn|switch|shut) off|disable|exit|leave|
                            rf"{_BLACKOUT} off|(?:back to |go back to |switch to )?normal (?:screen|display|mode|colou?rs?)"
                            r"(?: mode)?|(?:go |switch )?back to normal|(?:turn|switch) the colou?rs? back on")
 _LIGHT = r"(?:flash ?light|torch)"
-_FLASHLIGHT_ON = re.compile(rf"(?:(?:turn on|switch on|turn|switch|give me|i need|be|use)(?: on)? (?:(?:the|a|an|your|my) )?)?"
+_FLASHLIGHT_ON = re.compile(rf"(?:(?:turn on|switch on|turn|switch|give me|get me|i need|be|use|put on|(?:put|flip|click)(?=.* on$)|on(?! the\b))(?: on)? "
+                            rf"(?:(?:the|a|an|your|my|that|this) )?)?"
                             rf"(?:(?P<c1>white|red) )?{_LIGHT}"
                             rf"(?: (?:in )?(?P<c2>white|red))?(?: on| mode)?|(?:(?:turn|switch)(?: on)?|give me) (?:a |the |my |your )?"
                             r"(?P<c3>white|red) light(?: on)?|(?:the |a )?(?P<c4>white|red) light on")
 _FLASHLIGHT_ON = re.compile("(?:" + _FLASHLIGHT_ON.pattern + ")|(?:" + '(?:so|well|okay|ok|and|then|but)? ?(?:he|it|that|this)? ?(?:did|said|says|is|was)? ?white flashlight' + ")", _FLASHLIGHT_ON.flags)   # learned: fix 20261222-0442-1
 _FLASHLIGHT_OFF = re.compile(rf"(?:(?:turn off|switch off|stop|kill|end|cancel) (?:the |your )?)(?:{_LIGHT}|light)|"
                              rf"(?:turn|switch) (?:the |your )?(?:{_LIGHT}|light) off|"
+                             # ("Shut off the flashlight", "turn that flashlight off": not understood, found by the night's own practice)
+                             rf"(?:(?:turn|switch|shut|put|flip|click) (?:off|out)|stop|kill|cut|douse|end|cancel|disable|off(?: with)?|no more) "
+                             rf"(?:(?:the|your|my|that|this) )?(?:(?:red|white) )?{_LIGHT}|"
+                             rf"(?:turn|switch|shut|put|flip|click) (?:(?:the|your|my|that|this) )?(?:(?:red|white) )?{_LIGHT} (?:off|out|away)|"
                              rf"(?:{_LIGHT}|lights?) off|(?:that'?s|ok(?:ay)?,? that'?s) enough light")
 
 # "Turn off the lights.", "Turn them back on.": which ones, only the conversation knows (Session._that_light).
@@ -2795,6 +2923,7 @@ def parse_whisper(text: str) -> Command | None:
     """Whisper mode: Command("whisper_on"), Command("whisper_off"), Command("whisper_ask", label="why", "what", "how" (to end it) or ""),
     Command("whisper_back", label="on" or "off"): whether a whisper is answered in one, Command("whisper_louder", level=15 or
     -15, 30 or -30 for a lot)."""
+    text = _STOP_WHISPERING.sub(r"\g<stop> ", text, count=1)
     text = _NOT_LIKE_THAT.sub("", text, count=1) if _NOT_LIKE_THAT.match(text) else text
     s = _WHISPER_MISHEARD.sub("whisper mode", _POLITE_END.sub("", _strip_lead(_clean(text))))
     if (m := _WHISPER_BACK.fullmatch(s)) and (m["no"] or m["when"]):   # ("whisper back" is only: whisper)
@@ -2830,8 +2959,12 @@ _WHAT_DO_I_SAY = re.compile(r"(?:then |so )?what (?:do|should|must|can|would) i 
 _ITS_NORMAL_VOICE = re.compile(r"\byour (?:normal|regular|usual|real|full|old) voice\b|\b(?:you|your)\b.{0,20}\b(?:whisper(?:ing)?|(?:talk|speak)(?:ing)? normally)\b", re.I)
 
 
-def out_loud(text: str, alone: bool = True) -> bool:
-    """While Puck whispers: "normal voice", "you can talk normally again". alone: nothing else was asked with it."""
+def out_loud(text: str, alone: bool = True, sure: bool = True) -> bool:
+    """While Puck whispers: "normal voice", "you can talk normally again". alone: nothing else was asked with it. sure: not also where it may be
+    meant, by its words, and may be about something else: "Can I talk normally?" """
+    text = _PLEASE_TOO.sub("", text)
+    if _TOLD_OF_A_VOICE.match(_clean(strip_wake(text))):
+        return not sure and len(text.split()) <= _MOST_WORDS and "?" not in text and _about_its_voice(text, alone, sure=False) is True
     for said in (text, *_undressed(text, True)):
         s = _POLITE_END.sub("", _strip_lead(_clean(said)))
         if _OUT_LOUD.fullmatch(_NORMAL_VOICE_MISHEARD.sub("normal voice", s)) or alone and _IT_OUT_LOUD.fullmatch(s):
@@ -2840,19 +2973,50 @@ def out_loud(text: str, alone: bool = True) -> bool:
         return about_whispering.kind == "whisper_off"   # ("You're not whispering.", "Don't whisper back.")
     text = strip_wake(text)
     if not (pieces := [p for p in (_PIECES.split(text) if alone else [text]) if p.strip(" .,!?")]) or len(text.split()) > _MOST_WORDS or \
-            any(_UNDER_A_CONDITION.match(p) for p in pieces):
+            any(_UNDER_A_CONDITION.match(p) and not _AT_ONCE.search(p.strip(" .,!")) for p in pieces):
         return False
+    if alone and len(pieces) > 1 and _ENOUGH_TALK.fullmatch(_clean(pieces[-1])) and "whisper" in text.lower() and any(map(_THEY_LIKE_IT.search, pieces)):
+        return False
+    if alone and len(pieces) == 2 and any(_NOBODY_ELSE.fullmatch(_clean(a)) and _SPEAK_UP.fullmatch(_clean(b)) for a, b in (pieces, pieces[::-1])):
+        return True   # ("Nobody is here, speak up.")
     # ("We're out of the library, you can talk normally now.", "I can't hear you, use ...": what is only told beside it is no reason to do nothing)
-    about = [_about_its_voice(p, alone) for p in pieces]
-    if _about_its_voice(text, alone) is True or True in about and False not in about and \
+    about = [_about_its_voice(p, alone, sure) for p in pieces]
+    if _about_its_voice(text, alone, sure) is True or True in about and False not in about and \
             all(is_it is True or remarks(p) or _CUT_IT_OUT.fullmatch(_clean(p)) for p, is_it in zip(pieces, about)):
         return True
     return alone and len(pieces) > 1 and False not in about and _CUT_IT_OUT.fullmatch(_clean(pieces[-1])) is not None and \
-        any(_ITS_WHISPERING.search(p) for p in pieces[:-1])
+        any(_ITS_WHISPERING.search(p) and (not sure or _THEY_MIND_IT.search(p)) for p in pieces[:-1]) and not any(map(_THEY_LIKE_IT.search, pieces))
 
 
-_LATER = re.compile(r"(?P<wish>.{4,80}?)[\s,]+(?P<then>(?:but |and )?(?:when(?:ever)?|once|if|after|as soon as|later|tomorrow|tonight|not (?:now|yet)|(?:at|in|by|around) (?:\w+[ -]){0,2}"
+_LATER = re.compile(r"(?P<wish>.{4,80}?)[\s,]+(?P<then>(?:but |and )?(?:when(?:ever)?|(?<!\bfor )once|if|after|as soon as|later|tomorrow|tonight|not (?:now|yet)|"
+                    # (not "... in a normal voice again", "... at a normal volume": it asked to be told then)
+                    r"(?!(?:at|in) (?:an?|your|the) (?:\w+ )?(?:normal|regular|usual|full|real|proper|loud(?:er)?)\b)(?:at|in|by|around) (?:\w+[ -]){0,2}"
                     r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|half|noon|midnight|an?|few|couple|minutes?|hours?))\b.{0,120})", re.I)
+
+
+_ENOUGH_TALK = re.compile(r"(?:stop|quit)(?: (?:it|that|now|please))*")
+_NOBODY_ELSE = re.compile(r"(?:there'?s |there is )?(?:nobody|no one|noone)(?:'?s| is)?(?: else)?(?: is)? (?:here|around|left|sleeping|asleep)(?: (?:any ?more|now))?|(?:i'?m|i am|we'?re|we are) (?:all |the only one )?(?:alone|here)(?: (?:now|here))*|"
+                          r"(?:they|everybody|everyone)(?:'?s|'?re| is| are| has| have)? (?:all )?(?:gone|left|awake|up|out)(?: now)?")
+_SPEAK_UP = re.compile(r"(?:(?:you|we) can )?(?:speak|talk) up(?: (?:now|again|please))*|(?:you|we) can (?:talk|speak)(?: (?:now|again))*")
+# "No whispering over there.", "Stop whispering, you two.", "Anna, stop whispering.": that is for somebody else. And "the whispering next door", and Whisper, the speech model
+_TO_OTHERS = re.compile(r"\bwhisper\w*(?: please)?,? (?:(?:over|back|down|in) there|next door|behind (?:me|us|you)|outside|upstairs|downstairs|(?:you (?:two|three|guys|girls|boys|all|lot|people)|kids|boys|girls|guys|ladies|gentlemen|everybody|everyone|folks))\b|"
+                        r"\b(?:people|students|kids|colleagues|neighbors|they|somebody|someone|others|patients)(?:'?re| are| is)? (?:\w+ )?whispering\b|\bwhisper(?: (?:large|small|medium|turbo|tiny|base))? (?:model|container|server|service|api|transcri\w+|cpp|weights|install\w*)\b", re.I)
+_BY_NAME = re.compile(r"^\W*(?P<first>[A-Z][a-z]+), (?=\w)|, (?P<last>[A-Z][a-z]+)[.!?]*$")
+_NO_NAME = {*("god jesus christ man dude buddy mate bro please okay ok yes yeah no nope hey hi now well so oh stop enough right fine alright listen look sorry thanks seriously again normally quit turn whisper whispering "
+              "and but or if when once that it i we you just normal voice regular usual quiet louder speak talk also too first next later today tonight anyway finally honestly actually really "
+              "ugh argh ah aha hm hmm mm um uh er erm eh huh wow cool awesome excellent wonderful lovely perfect great good nice damn dammit damnit hell shit fuck jeez geez gosh whoa ouch yay shoot crap "
+              "sir madam sweetheart darling honey dear baby love friend robot computer machine watch assistant done true correct exactly absolutely sure certainly definitely indeed quickly immediately").split()}
+
+
+def to_others(text: str) -> bool:
+    named = _BY_NAME.search(strip_wake(text))
+    return _TO_OTHERS.search(text) is not None or named is not None and (said := (named["first"] or named["last"]).lower()) not in _NO_NAME and \
+        re.fullmatch(f"{_WAKE_CLEAR}|{_WAKE_WORDY}|{_WAKE_ONLY_ALONE}", said) is None
+
+
+_IF_YOU_PLEASE = r"if you (?:don'?t mind|please|would|could)"
+_AT_ONCE = re.compile(rf"^once (?:more|again|and for all)\b|\b(?:at once|once and for all|for (?:today|tonight|(?:one|1) day))$|^{_IF_YOU_PLEASE}\b", re.I)
+_PLEASE_TOO = re.compile(rf"^\W*{_IF_YOU_PLEASE}\b\W+|\W+{_IF_YOU_PLEASE}\W*$", re.I)
 
 
 def out_loud_later(text: str) -> bool:
@@ -2860,13 +3024,15 @@ def out_loud_later(text: str) -> bool:
     text = strip_wake(text).strip(" .,!")
     if len(text.split()) > _MOST_WORDS or "?" in text or parse_whisper(text) is not None:   # ("Don't whisper when I whisper.")
         return False
+    if _AT_ONCE.search(text):
+        return False   # ("Once and for all, stop whispering.", "Normal voice at once.", "That's enough whispering for tonight.")
     first, _, rest = text.partition(",")
     wishes = [rest] if rest and _UNDER_A_CONDITION.match(first) else [m["wish"]] if (m := _LATER.fullmatch(text)) else []
-    return any(out_loud(wish) for wish in wishes)
+    return any(out_loud(wish, sure=False) for wish in wishes)
 
 
 _HOW_IT_IS = re.compile(r"(?:i'?m|i am|i was|i have|i'?ve|we'?re|we are|it'?s|it is|that'?s|this is|there'?s|nobody|no one|everyone|everybody|you'?re|you sound|you look|"
-                        r"i forgot|i (?:can'?t|cannot|don'?t|didn'?t|couldn'?t) (?:\w+ )?(?:remember|hear|understand|know|catch|get|have to))\b")
+                        r"(?:i|we|they)(?: just| all)? left|they'?re|they are|(?:the |my |our )?\w+ (?:is|are) (?:over|gone|done|finished)|i forgot|i (?:can'?t|cannot|don'?t|didn'?t|couldn'?t) (?:\w+ )?(?:remember|hear|understand|know|catch|get|have to))\b")
 
 
 def remarks(words: str) -> bool:
@@ -2878,32 +3044,52 @@ def remarks(words: str) -> bool:
 
 
 _PIECES = re.compile(r"[.,;:!?]+\s+|\s+(?:so|because|since|and so|but)\s+", re.I)
+_AT_A_PAUSE = re.compile(r"[.,;:!?]+\s+")
 
 
-def _about_its_voice(words: str, alone: bool = True) -> bool | None:
-    """True: nothing in it but that Puck is to have its voice again, or to stop whispering. False: that it is not to. None: something else."""
-    s = _NORMAL_VOICE_MISHEARD.sub("normal voice", _clean(strip_wake(words)))
-    if _OUT_LOUD.fullmatch(_POLITE_END.sub("", _strip_lead(s))):
-        return True
-    turned = _TURNED_ROUND.search(s) is not None
+def _as_one(words: str) -> str:
+    s = _NORMAL_VOICE_MISHEARD.sub("normal voice", _clean(words))
     for said, word in _AS_ONE:
-        s = said.sub(word, s)
-    if turned and (still := _TURNED_ROUND.search(s)) is not None:
-        s = s[:still.start()] + s[still.end():]   # ("Don't talk normally yet.")
-    else:
-        turned = False
+        s = " ".join(said.sub(word, s).split())   # ("use your damn voice": a blank too many, and the next one didn't see it)
+    return s
+
+
+def _about_its_voice(words: str, alone: bool = True, sure: bool = True) -> bool | None:
+    """True: nothing in it but that Puck is to have its voice again, or to stop whispering. False: that it is not to. None: something else."""
+    plain = _NORMAL_VOICE_MISHEARD.sub("normal voice", _clean(strip_wake(words)))
+    if _OUT_LOUD.fullmatch(bare := _POLITE_END.sub("", _strip_lead(plain))):
+        return None if sure and _TOLD_OF_A_VOICE.match(plain) else True
+    s, turned = _as_one(strip_wake(words)), False
+    if _TURNED_ROUND.search(plain) is not None and (still := _TURNED_ROUND.search(s)) is not None:
+        s, turned = s[:still.start()] + s[still.end():], True   # ("Don't talk normally yet.")
     said = {w.strip(".:-'") for w in s.split()} - {"", "yet"}
     if said - _WHISPERED - _ENDED - _AS_USUAL - _ITS_VOICE - _BESIDE_IT:
         return None
     hushed, ended, usual = said & _WHISPERED, said & _ENDED, said & _AS_USUAL
-    if turned and hushed and not ended and not usual:
-        return True if _RATHER_NOT.search(_clean(strip_wake(words))) else None
+    if hushed and _NEED_NOT_END.search(plain):
+        return False
     # ("Stop talking out loud." is no wish for it. "Read it, out loud, please." is one only where nothing else is asked)
     its_voice = usual and (said & _ITS_VOICE or "aloud" in usual) and not (ended or hushed) and (alone or "again" in said or usual - {"aloud", "loud"})
-    return not turned if hushed and ended or its_voice else None
+    not_to = turned and hushed and not ended and not usual and _RATHER_NOT.search(plain) is not None
+    if not (not_to or hushed and ended or its_voice):
+        return None
+    if turned and not not_to:
+        return False
+    spoken = " . ".join(_as_one(p) for p in _AT_A_PAUSE.split(strip_wake(words)) if p.strip(" .,!?"))
+    if its_voice and _NOT_ITS_VOICE.search(bare):
+        return None
+    if hushed and ended and not (plainly := _ENDS_WHISPERING.search(spoken)) and _THE_OTHER_WAY.search(spoken):
+        return None
+    # ("Bring it up to the full volume." may be a flask, and "Put it back in normal mode." a stirrer: a review, 2027-01-01)
+    a_thing = its_voice and said & _OF_A_THING and not said & (_TALKING_WORDS | {"you", "your"})
+    return None if sure and (a_thing or _THEIR_OWN.search(spoken) or its_voice and (_ABOUT_WHAT.search(spoken) or _MERELY_TOLD.search(plain)) or hushed and ended and not plainly) else True
 
 
 _ONE_THEN_ANOTHER = re.compile(r"[.,;:!?]+\s+(?:(?:and|also|oh|but|then|plus)\b[\s,]+)*|\s+(?:and|but|then)\s+(?:(?:also|then)\s+)?", re.I)
+
+
+_IN_ITS_VOICE = re.compile(r"\s+(?:in|with) (?:your|a) (?:normal|regular|usual|full|real|own) (?:speaking )?voice(?: (?:please|this time|again|now))*[.! ]*$", re.I)
+_TO_BE_SAID = re.compile(r"\W*(?:(?:please|now|and|ok|okay|(?:can|could|would|will) you(?: please)?)\W+)*(?:repeat|read|say|tell|answer|give|explain|do|try)\b", re.I)
 
 
 def beside_its_voice(text: str) -> str | None:
@@ -2916,6 +3102,8 @@ def beside_its_voice(text: str) -> str | None:
     for m in reversed(seams):
         if _about_its_voice(text[:m.start()], alone=False) and not _UNDER_A_CONDITION.match(text[m.end():]):   # ("Normal voice, but not now.")
             return text[m.end():]
+    if (m := _IN_ITS_VOICE.search(text)) is not None and _TO_BE_SAID.match(text):
+        return text[:m.start()]   # ("Repeat that in your normal voice.")
     for m in seams:
         # ("What's the difference between your whisper and your normal voice?" has nothing behind its "and" that is to be done)
         if _about_its_voice(text[m.end():], alone=False) and not (m[0][0].isspace() and re.match(r"(?:your|the|an?|my|his|her|their|its)\b", text[m.end():], re.I)):
@@ -3667,6 +3855,8 @@ _P_FOR = re.compile(r"^(?:run|start|begin|open|do|follow|load|use|pull up|bring 
 # "walk me through the heat shock transformation": unmistakable without the word.
 _P_THROUGH = re.compile(r"^(?:walk|take|step|guide|talk)\s+me\s+through\s+"
                         r"(?:the|a|an|my)?\s*(?P<name>.{2,70}?)(?:\s+" + _WORD + r")?\s*$")
+# ...and where none of that name is kept here, it is the explanation they want. ("I don't have a protocol for miniprep.")
+EXPLAINED = re.compile(r"\b(?:walk|take|step|guide|talk) me through\b(?!.*\bprotocol\b)", re.I)
 _P_BARE = re.compile(r"^(?:run|start|begin|open|do|follow|load)\s+(?:the|a|an|my)?\s*" + _WORD + r"\s*$")
 # The (?!.*\bstep) matters: "what protocol step am I on" is a question about where you are, and
 # without it Puck read out all twenty-four titles instead of answering.
@@ -3823,12 +4013,12 @@ def _a_step_by_the_way(text: str, after_step: bool = False) -> Command | None:
     centrifuge is loud." went to the model, while "Repeat that, ..." was read (2026-12-22)."""
     if (m := _THEN_THE_STEP.fullmatch(text)) is not None and (cmd := _a_step(m["step"], False, after_step)) is not None:
         before, named = m["before"], re.search(r"\bstep\b", m["step"], re.I)
-        if _MOVES_ON.fullmatch(before) or _SEAM.search(before) is None and _leads_up(before, False) and (
+        if _MOVES_ON.fullmatch(before) or not _plain_seams(before) and _leads_up(before, False) and (
                 named or _ABOUT_US.match(before)):
             return cmd
     if (m := _THE_STEP_FIRST.fullmatch(text)) is not None and (cmd := _a_step(m["step"], False, after_step)) is not None:
         why, named = m["why"], m["mark"] != "," and re.search(r"\bstep\b", m["step"], re.I)
-        if _MOVES_ON.fullmatch(why) or _SEAM.search(why) is None and "?" not in why and (
+        if _MOVES_ON.fullmatch(why) or not _plain_seams(why) and "?" not in why and (
                 named and _leads_up(why, False) or
                 cmd.kind == "protocol_repeat" and (w := _why(text)) is not None and w.start() <= m.start("mark")):
             return cmd
@@ -4061,6 +4251,13 @@ _ABOUT_THE_BED = re.compile(r"\b(?:clear(?:ed|ing)?|empt(?:y|ied))\b")
 _ABOUT_THE_PLATE = re.compile(r"\b(?:plates?|tubes?|strips?|lid|cover|loaded|sealed)\b|\b(?:is|are) (?:it|they) (?:all )?in\b")
 _ABOUT_STARTING = re.compile(r"\b(?:start|print|run) (?:it|that|the print)\b")
 _BEGINS_WITH_YES = re.compile(r"(?:(?:oh|um|uh|well|so|okay|ok)\s+)*(?:yes|yeah|yep|yup|sure)\b")
+# ("Yes, I'm in the library.", "Yes, I'm at the museum." And not "Yes, I left the library.", "Yes, class is over.", "Yes, I'm not in the library any more.")
+_NO_LONGER_THERE = re.compile(r"(?:(?:i|we|they|everybody|everyone)(?:'?ve| have)? (?:just |all )?left|out of|over|finished|gone|(?:not|no longer) (?:in|at) .* any ?more|no longer (?:in|at))\b")
+_BUT_STILL = re.compile(r"\b(?:but|isn'?t|aren'?t|haven'?t|hasn'?t|when|once|if|until|till|after|before|still)\b")
+_BUT_NOT_NOW = re.compile(r"\b(?:but|not|no|don'?t|isn'?t|never|later|when|once|if|until|till|after|before|wait|soon|minutes?|seconds?|moment|tomorrow|tonight|hour|bit|next|keep|leave|stay|and|still|maybe|"
+                          r"library|seminar|meeting|lecture|class(?:room)?|church|theat(?:er|re)|cinema|museum|gallery|concert|opera|(?:in|at) (?:an?|the|this) (?:talk|exam|funeral|ceremony|service|recording|reading room|waiting room|play|movie|show)|"
+                          r"(?:on|in) (?:the|a|my) (?:train|bus|plane|tram|subway|metro|flight|night shift)|(?:in|to) bed|hospital|studying|reading|recording|working|sleeping|asleep|quiet|quietly|down)\b")
+_SWEARS = re.compile(rf"\b(?:{_SWEARING}|hell|you (?:idiot|moron|stupid \w+|dumb \w+)|for (?:god|christ|heaven|fuck|goodness)'?s? sakes?|jesus(?: christ)?|already|exactly|absolutely|finally)\b")
 _WORDS_IN_AN_ANSWER = 24   # longer than this, it is talk, not an answer
 
 
@@ -4077,9 +4274,14 @@ def _answers_to(kind: str, what: str) -> tuple[re.Pattern, tuple[str, ...]]:
         name = rf"(?:the )?{re.escape(re.sub('^turn on ', '', whole))}(?: skill)?"
         said.append(("named", rf"(?:turn|switch) on {name}|(?:turn|switch) {name} on"))
     elif whole and kind not in _ITS_OWN:   # a guess, as it was offered: "dim the screen"
-        verb = re.escape(whole.split(" ")[0])
+        verb = re.escape(whole.split(" ")[0]) if kind != "whisper_off" else "(?:stop|quit)"   # (offered as "whisper mode off", too)
         said += [("no", rf"(?:don't|do not) (?:{re.escape(whole)}|{verb}(?: {_THAT_ONE})?)"),
                  ("named", re.escape(whole)), ("act", rf"{verb} {_THAT_ONE}")]
+        if kind == "whisper_off":   # ("Yes, stop." ended the conversation, and it went on whispering; "Yes, normal voice." was asked once more: a
+            # review, 2027-01-01. A lone "Stop." stays Puck's own here as well: "bare" maps to nothing.)
+            said += [("act", r"(?:(?:use|in|with|back to) )?(?:your |the |a )?normal voice|(?:(?:talk|speak) (?:to me )?)?(?:normally|out loud|aloud)|speak up"),
+                     ("act", r"(?:turn|switch|shut|knock) (?:it|that|this) off|cut (?:it|that|this) out"),
+                     ("bare", verb), ("", r"i want you to|i'd like you to|(?:like|as) i said|i (?:already |just )?said (?:that|so|it)(?: already)?")]
         if kind == "machine_act":   # behind a stop/skip/go-on question (puckos.Asked): its own verb is the act, after a
             # yes ("Yes, stop!") or as the act in full ("Stop the run."). A lone "Stop." stays Puck's own and isn't a yes
             # here (its "bare" group maps to nothing): what runs is said by freezing._after_a_stop.
@@ -4120,6 +4322,10 @@ def answer_to_offer(text: str, kind: str, what: str = "") -> str:
         if kind in A_START and ((_ABOUT_THE_BED if kind == "machine_print_go" else _ABOUT_THE_PLATE).search(said) or
                                 not asked and _ABOUT_STARTING.search(said)):
             return "unsure"
+        if kind == "whisper_off" and not asked and (yes := _BEGINS_WITH_YES.match(said)) is not None and \
+                (_BUT_NOT_NOW.search(said, yes.end()) is None or _NO_LONGER_THERE.search(said, yes.end()) is not None and _BUT_STILL.search(said, yes.end()) is None) and \
+                (out_loud(rest := said[yes.end():].strip(), sure=False) or "whisper" not in rest and remarks(_SWEARS.sub(" ", rest))):
+            return "yes"   # ("Yes, stop the damn whispering.", three times over, and then: "Okay, I'll leave it.")
         # ("Yes, but ...": what comes behind it is about the offer. "Yes, how much filament is that?" is a question.)
         return "unsure" if _BEGINS_WITH_YES.match(said) and not asked else ""
     # "That's the one." is a yes to "Did you mean ...?" and to nothing else. "Thanks, that's it." is how people stop:
@@ -4217,7 +4423,7 @@ _OF_TWO_ORDERS = _OF_AN_ORDER | {"then", "set", "start", "cancel", "stop", "kill
 
 def order_in_an_entry(sentence: str) -> tuple[Command | None, str]:
     """The order about a timer that this sentence of a lab entry is, or begins with, and the words of it."""
-    cmd, begins = parse(sentence), _AND_THEN.split(sentence, maxsplit=1)[0]
+    cmd, begins = parse(sentence, left=False), _AND_THEN.split(sentence, maxsplit=1)[0]   # (what is left of it is written down)
     if begins != sentence and (cmd is None or cmd.then is None) \
             and orders_a_timer_while_dictating(begins, parse(begins)) \
             and _GIVES_AN_ORDER.match(_strip_lead(_clean(begins))):   # (not "A timer for ten minutes, then we washed")
@@ -4397,10 +4603,47 @@ _REMIND_ME_WHAT = re.compile(r"^((?:\W*(?:hey|ok|okay|so|and|puck|please|(?:can|
                              r"(?:is|are|was|were|did|does|has) (?:the|my|there|i|we|you|it|that|this|any))\b)", re.I)
 
 
-def parse(text: str) -> Command | None:
+# "That's enough, whisper mode." turned it on, and "okay that's enough, blackout mode" the screen off: only the second half was read (2027-01-01).
+# (Not "Stop, whisper mode.", which asks for it, nor "That's it, whisper mode!")
+_ENOUGH_OF_IT = r"(?:that'?s (?:quite |really )?enough|(?:that'?ll|that will) do|enough(?: (?:of|with)(?: (?:that|this|it)\b)?)|enough(?= (?:whispering|blackout|black|(?:the |your |that |this )?\w+ mode))|(?:turn|switch) (?:it|this|that) off|(?:stop|quit|end|leave|exit|drop) (?:it|this|that)|no more|i'?m done|we'?re done)"
+_A_MODE = r"(?:(?:with|of) )?(?:the |your |that |this )?(?P<mode{n}>whisper(?:ing)?|blackout|black[ -]?out|dark)(?: mode)?"
+_MODE_IS_OVER = re.compile(rf"^\W*(?:(?:okay|ok|all ?right|puck|hey|so|well|please|now|no)\W+)*(?:{_ENOUGH_OF_IT}(?: now)?\W+{_A_MODE.format(n=1)}|"
+                           rf"{_A_MODE.format(n=2)}\W+{_ENOUGH_OF_IT})(?:\W+(?:please|now|already|puck|thanks|thank you))*\W*$", re.I)
+
+
+def _a_mode_is_over(text: str) -> Command | None:
+    if (m := _MODE_IS_OVER.match(text.replace("’", "'"))) is None or text.rstrip().endswith("?"):
+        return None
+    return Command("whisper_off") if (m["mode1"] or m["mode2"]).lower().startswith("whisper") else Command("screen_mode", label="normal")
+
+
+def parse(text: str, left: bool = True) -> Command | None:
     """A command in what was said, or None for anything the model should answer. Several, asked for in one breath, come
-    one behind the other (Command.then), in the order they were said."""
+    one behind the other (Command.then), in the order they were said. left: a stop in it that isn't done is said to be left."""
     text = _REMIND_ME_WHAT.sub(r"\1", sane(text))
+    cmd = _parse_all(text)
+    if not left:
+        return cmd
+    from .machines import stop_words   # (it makes its commands with this module)
+    if (right := stop_words.put_right(text)) != text and (cmd is None or any(c.kind == "not_done" for c in parts(cmd)) or stop_words.one_is_left(right, cmd)):
+        both = _parse_all(right)   # ("Cancel the timer and also stop Bronzino.": only the timer, and without a word. A review, 2027-01-01)
+        if any(c.kind == stop_words.FREEZE for c in parts(both)):
+            text, cmd = right, both
+    return with_what_is_left(text, cmd)
+
+
+def with_what_is_left(text: str, cmd: Command | None) -> Command | None:
+    """...and that a stop in it isn't done, where that is so (stop_words.one_is_left)."""
+    from .machines import stop_words   # (it makes its commands with this module)
+    if cmd is None or not stop_words.one_is_left(text, cmd):
+        return cmd
+    done = parts(cmd)
+    return _in_turn([*(c for c in done if c.kind not in _ASKS_BACK), Command("not_done", text=LEFT_OUT), *(c for c in done if c.kind in _ASKS_BACK)])
+
+
+def _parse_all(text: str) -> Command | None:
+    if (over := _a_mode_is_over(text)) is not None:
+        return over
     from . import reminders   # (it makes its commands with this module)
     if (cmd := reminders.told_behind(text)) is not None:   # ("I need to order agar tomorrow. Remind me at nine.")
         return cmd
@@ -4504,6 +4747,19 @@ def _took_it_along(cmd: Command, bare: Command) -> bool:
     return was != now and not (cmd.kind.startswith("timer_") and was[0] == f"{now[0]} again")   # ("to check it again")
 
 
+def _only_asked(text: str) -> bool:
+    """Is it only asked whether to ("We should stop Jacques, okay?")?"""
+    from .machines import stop_words   # (it makes its commands with this module)
+    return text.rstrip().endswith("?") and not stop_words._SMOKES_OR_BURNS.search(text) and \
+        any(stop_words.is_none(_clean(piece), "?") for piece in re.split(r"[.!?,;:]+", text))
+
+
+def _a_plan(text: str) -> bool:
+    """Is a stop in it for later ("I need to stop Jacques before I leave today.")?"""
+    from .machines import stop_words
+    return stop_words.is_a_plan(text)
+
+
 def parse_one(text: str) -> Command | None:
     """What a sentence asks for when it is read as one request: a routine's steps, say, are one each."""
     text = _REMIND_ME_WHAT.sub(r"\1", sane(text))
@@ -4512,6 +4768,8 @@ def parse_one(text: str) -> Command | None:
     cmd = _parse_whole(text)
     for bare in _undressed(text, cmd is not None):
         asked = _parse_whole(bare)
+        if asked is not None and (asked.kind in ("machine_freeze", "machine_kill") or asked.text == "pause") and (_a_plan(text) or _only_asked(text)):
+            continue
         if asked is not None and (cmd is None or _took_it_along(cmd, asked)):
             cmd = replace(asked, label="unsure") if asked.kind == "forget_last" else asked   # (no undoing it: it asks)
     if cmd == Command("about_firmware", text="updates") and _FOR_THEM.search(text):
@@ -4561,7 +4819,7 @@ SAY_IT_THEN = {"note_that": "Now say make a note of that, and I will.",
 def points_behind(question: str) -> str:
     """"What does ethanol boil at? Make a note of that.": which of POINTS stands behind what the model is asked, or "".
     Its answer isn't there yet to be noted, and nothing said that no note was made (an audit, 2026-12-22)."""
-    end = max((seam.end() for seam in _SEAM.finditer(question)), default=0)
+    end = max((seam.end() for seam in _plain_seams(question)), default=0)
     cmd = parse_pointing(question[end:]) if end else None
     return cmd.kind if cmd is not None else ""
 
@@ -4608,6 +4866,7 @@ _BEGINS = (r"(?:set|start|make|put|cancel|stop|delete|remove|clear|kill|turn|swi
            r"(?:report|file) an?(?:other)? bug|"
            r"volume|brightness|louder|quieter|dim|brighten|lower|raise|increase|decrease|reduce|mute|unmute|"
            r"pause|resume|print|run|begin|restart|get rid of|walk me through|let me know (?:how|what)|"
+           r"freeze|unfreeze|halt|abort|end|emergency|blank|measure|"   # (_of_a_machine)
            r"go to|skip|next|repeat|say|speak|talk|change|open|read|look|search|google|find|explain|"
            r"whisper(?:ing)?|(?:back to |use )?(?:your |the )?(?:normal|regular|usual|full|inside) voice|"
            r"calculate|convert|"
@@ -4625,9 +4884,9 @@ _NOT_BEHIND = "".join(rf"(?<!\b{word})" for word in (
     "to", "that", "the", "a", "an", "and", "or", "you", "i", "we", "they", "should", "not", "don't", "can", "could",
     "would", "will", "say", "says", "said", "please", "just", "also"))
 _SEAM = re.compile(
-    r"(?:(?P<mark>(?<!\.[a-z])[.!?;]+)\s+|\s*,\s*|\s+(?=(?:and|then|also|plus|so)\b))"
-    rf"(?P<thought>(?:(?:oh|um+|uh+|well|but)[\s,.!]+){{0,2}}(?:(?:{_SECOND_THOUGHT})\b[\s,.!;:-]+){{1,5}})?"
-    r"(?:(?:and|then|also|plus|but|so|oh|now)[\s,]+|(?:okay|ok|um+|uh+|er+|well|right|all right|alright|great|cool|"
+    r"(?:(?P<mark>(?<!\.[a-z])[.!?;]+)\s+|\s*,\s*|\s+(?=(?:(?:oh|um+|uh+)\s+)?(?:and|then|also|plus|so)\b))"   # ("Add gloves to my list oh and what time is it?")
+    rf"(?P<thought>(?:(?:oh|um+|uh+|well|but)[\s,.!]+){{0,2}}(?:(?!no (?:whisper|(?:your |the )?(?:normal|regular|usual|full|real) voice))(?:{_SECOND_THOUGHT})\b[\s,.!;:-]+){{1,5}})?"
+    r"(?:(?:and|then|also|plus|but|so|oh|now)[\s,]+|(?<=\?\s)if not[\s,]+|(?:okay|ok|um+|uh+|er+|well|right|all right|alright|great|cool|"
     rf"perfect|thanks|thank you|hey)\b[\s,.!]+){{0,5}}(?={_POLITELY}(?:{_BEGINS}|(?P<long>{_SO_LONG})))|"
     rf"(?P<bare>{_NOT_BEHIND}\s+)(?P<no>(?:(?:{_INSTEAD}|sorry|actually)\s+){{1,2}})?(?={_PLAIN_ORDER})", re.I)
 # Asked of Puck, though it is no command of its own: something to tell or look up, or a question.
@@ -4730,7 +4989,7 @@ def _why(text: str) -> re.Match | None:
     why = re.sub(r"^(?:that|this) one\b", "it", m["why"])
     if _SAID_WRONG.fullmatch(why) and re.search(r"\bnote\W*$", text[:m.start()], re.I):
         return m
-    if _NO_REASON.search(why) or _SEAM.search(why) or why.rstrip().endswith("?") and not _CAN_YOU.match(text):
+    if _NO_REASON.search(why) or _plain_seams(why) or why.rstrip().endswith("?") and not _CAN_YOU.match(text):
         return None
     return m
 
@@ -4752,10 +5011,60 @@ _SOMEBODY_DID = re.compile(r"\b(?:i|we|you|they|he|she)\b(?!(?:'?m|'re| am| are)
                            r"ready) to\b))|" + _WHO +
                            r" (?:\w+ed|ran|took|put|made|did|spun|poured|let|left|went|got|began|will|would|can|"
                            r"should|must|has to|needs to|is going to)\b", re.I)
-_SOMEBODY_SHOULD = re.compile(_WHO + r"(?:'?ll| (?:should|must|will|would|can|could|may|might|shall))\b|"
+# (not "the gel ran well": "we'll" without its mark is another word, and "..., and add gloves to my to-do list" was only noted, 2027-01-01)
+_SOMEBODY_SHOULD = re.compile(_WHO + r"(?: (?:should|must|will|would|can|could|may|might|shall)|'ll)\b|\b(?:you|they)'?ll\b|"
                               r"\b(?:needs?|wants?|have|has|had|going|"
                               r"about|supposed|remember|forget|forgot|try|trying|us|you|(?<!remind )me|them|him|her) to \w",
                               re.I)
+
+
+# Something to be done, in what they ask about, plan, note or want to be reminded of: what stands behind its "and" is part of it. "Look
+# up how to change the filament and pause the Prusa." paused it, and "Make a note to clean the deck and stop the robot." stopped
+# that (a review, 2027-01-01).
+_TO_BE_DONE = re.compile(
+    r"\b(?:to|(?:how|when|if|why|whether|that|down,?|this,?) (?:i|we|you)(?: should)?(?: (?:always|usually|first|then|just|only))?) "
+    r"(?!(?:the|a|an|my|our|your|his|her|their|this|that|these|those|it|them|me|us|him|am|are|was|were|have|had|did|got|ran|put|cut|set|"
+    r"left|lost|went|came|took|\w+ed|\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|work|home|lunch|know)\b)[a-z]+\b", re.I)
+_TO_DO_AS_WELL = re.compile(r"(?:then )?(?:stop|pause|cancel|kill|resume|freeze|unfreeze|halt|abort|hold|end|turn|switch|start|print|run|blank|"
+                            r"measure)\b", re.I)
+# ("I want to start a timer for five minutes and stop Jacques.": that is asked of Puck, and no plan)
+_ASKED_OF_PUCK = re.compile(r"\W*" + _POLITELY + r"(?:(?:i|we)(?:'?d| would)? (?:like|love|need|want|have) (?:(?:for )?you )?to )?", re.I)
+
+
+def _part_of_a_plan(before: str, seam: re.Match, piece: str) -> bool:
+    said = re.split(r"[.!?]\s+", before)[-1]   # (not "Make a note to clean the deck! Something broke, then pause the print.")
+    return not seam["mark"] and re.search(r"\b(?:and|then)\b", seam[0], re.I) is not None and _TO_DO_AS_WELL.match(piece) is not None and \
+        _TO_BE_DONE.search(said, _ASKED_OF_PUCK.match(said).end()) is not None and not _for_now(piece)
+
+
+def _for_now(piece: str, sure: bool = False) -> bool:
+    """"Look up how to clean the deck and stop the robot, it's on fire!": that is for now, wherever it stands. (Not "... and stop the robot
+    from hitting it", or "... before it hits the rack".)"""
+    from .machines import stop_words
+    said = re.sub(r"\b(?:from \w+ing|before|when(?:ever)?|if|once|until|till|unless|in case)\b.*", "", piece.lower())
+    return bool(stop_words.IS_WRONG.search(said) or not sure and stop_words.HAPPENS.search(said)) and \
+        (cmd := parse_one(piece)) is not None and cmd.kind.startswith("machine_")
+
+
+def _its_time_is_said(cmd: Command, before: str) -> bool:
+    """"Remind me to check the gel in ten minutes": whatever comes now is no part of that any more. (Not "... in ten minutes to check the gel".)"""
+    said = _clean(before)
+    if re.search(rf"\b{_TELL_ME} me to\b", said) is None:
+        return False
+    if cmd.kind == "reminder_set":
+        return bool(cmd.place) and said.endswith(_clean(cmd.place))
+    return cmd.kind == "timer_set" and bool(cmd.label) and bool(d := _durations(said)) and d[-1].end == len(said)
+
+
+def _time_behind_both(cmd: Command, order: Command | None, both: Command | None, seam: re.Match, piece: str) -> bool:
+    """"Remind me to check the gel and note the time in ten minutes.": one reminder, and when. (It asked in how long, and left the rest: a
+    review, 2027-01-01.)"""
+    if (cmd.kind, cmd.text) != ("timer_ask", IN_HOW_LONG) or not cmd.label or both is None or both.then is not None or \
+            order is not None and order.kind.startswith(("timer_", "reminder_")):
+        return False
+    return not re.search(r"[.!?;]", seam["mark"] or "") and _AND_TO.match(" and " + _clean(piece)) is not None and (
+        both.kind == "reminder_set" or both.kind == "timer_set" and
+        re.search(r"\b(?:in|after) (?!.*\b(?:in|after|for)\b)[\w\s.-]+\W*$", piece, re.I) is not None)
 
 
 _HOLD_ON = re.compile(r"\W*(?:(?:no|oh|ok|okay|so|um+|uh+|and|but|puck)\W+)*(?:wait|hold on|hang on)(?: (?:a|one|just a) "
@@ -4836,7 +5145,7 @@ def tells(text: str) -> bool:
 def _told(before: str, seam: re.Match, piece: str, note: bool) -> bool:
     """Can `piece` be the rest of what `before` tells, and no order? ("I'm loading the gel and set a timer" is one, and
     so is "I just loaded the gel, set a timer" -- but not in a note.)"""
-    if _READ_OUT.search(before):
+    if _READ_OUT.search(before) or _part_of_a_plan(before, seam, piece):
         return True
     if seam["mark"] or re.search(r"\b(?:so|okay|ok|all right|alright)\b", seam[0], re.I) or \
             not note and not re.search(r"\band\b", seam[0], re.I) or \
@@ -4924,14 +5233,46 @@ def _asked_twice(cmd: Command, order: Command | None, piece: str, so_far: str) -
     return both is not None and both.kind == cmd.kind
 
 
+# "Put gloves on the list and remind me tomorrow to water the plants": the gloves were gone, without a word (2027-01-01). Alone it is the model's to ask
+# about: "the list" may be another one. Beside an order it is the one that Puck keeps, and it says so.
+_ON_THE_LIST = re.compile(_TODO_LEAD + r"(?:add|put|write|stick|pop|jot)\s+(?!(?:it|that|this|them|those|these)\b)(?P<item>(?:(?!\b(?:to|on|onto|in)\b).)+?)\s+(?:to|on(?:to)?|in)\s+the\s+list"
+                          r"(?:\s+(?:too|also|as well))?[\s.,!]*$", re.I)
+_NAMES_MY_LIST = re.compile(rf"\b(?:to|on(?:to)?|in)\s+{_MY_LIST}", re.I)
 _ADD_MORE = re.compile(r"\W*(?:also )?(?:add (?!(?:it|that|this|them)\b)|put (?=.* on (?:it|there|my)\b))"
                        r"(?P<item>[^\W\d][^\d.,;:!?]{1,40}?)(?: (?:to|on) (?:it|there|my (?:to[- ]?do )?list))?"
                        r"(?: (?:also|too|as well|please))*\W*", re.I)
 
 
+_MAY_BE_A_MACHINES = re.compile(_POLITELY + r"(?P<do>freeze|unfreeze|halt|abort|end|emergency|blank|measure)\b", re.I)
+
+
+def _plain_seams(text: str) -> list[re.Match]:
+    """Where the next thing begins, without what needs a second look (_of_a_machine)."""
+    return [m for m in _SEAM.finditer(text) if _MAY_BE_A_MACHINES.match(text, m.end()) is None]
+
+
+def _of_a_machine(seam: re.Match, before: str, behind: str, read) -> bool:
+    """"Set a timer for five minutes and freeze Jacques." (the timer alone was set: a review, 2027-01-01) But "..., mix it and freeze
+    everything" is done with tubes, and "..., and measure DNA" may be the next step of what they write down."""
+    if (m := _MAY_BE_A_MACHINES.match(behind)) is None:
+        return True
+    do = m["do"].lower()
+    if not (re.search(r"[.!?]", seam["mark"] or "") or do not in ("blank", "measure") and (
+            do == "emergency" or re.search(r"\b(?:and|then|also|plus)\b", seam[0], re.I) or
+            # (behind a comma alone, where a whole order is in front: not "Write this down, freeze Jacques.")
+            (first := read(before)) is not None and first.kind in _CAN_FOLLOW and first.kind not in (*_RUNS_ON, *POINTS))) or \
+            (cmd := read(behind)) is None or not cmd.kind.startswith("machine_"):
+        return False
+    from . import machines
+    return do in ("blank", "measure") or bool(machines.named_in(behind)) or \
+        re.search(r"\b(?:emergency|print(?:ers?|s|ing)?|robots?|machines)\b", behind, re.I) is not None
+
+
 def _seams(text: str, read) -> list[re.Match]:
     """Where one thing they ask for may end and the next begin."""
-    seams = list(_SEAM.finditer(text))[:6]
+    found = list(itertools.islice(_SEAM.finditer(text), 12))
+    seams = [m for at, m, end in zip([0, *(m.end() for m in found)], found, [*(m.start() for m in found[1:]), len(text)])
+             if _of_a_machine(m, text[at:m.start()], text[m.end():end], read)][:6]
     kept: list[re.Match] = []
     for seam, end in zip(seams, [*(m.start() for m in seams[1:]), len(text)]):
         before, behind = text[kept[-1].end() if kept else 0:seam.start()], text[seam.end():end]
@@ -4981,6 +5322,11 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
     orders = [begun or read(pieces[0]), *(
         read("can you " + p if can_you and p.rstrip().endswith("?") and not _QUESTION_START.match(_clean(p)) else p)
         for p in pieces[1:])]
+    if any(o is not None for o in orders):
+        orders = [Command("todo_add", text=m["item"].strip()) if o is None and (m := _ON_THE_LIST.match(p)) is not None else o for o, p in zip(orders, pieces)]
+    if _only_asked(text):   # ("We should stop Jacques. Do you agree?")
+        orders = [None if o is not None and (o.kind in ("machine_freeze", "machine_kill") or (o.kind, o.text) == ("machine_act", "pause")) and
+                  _only_asked(p + "?") else o for o, p in zip(orders, pieces)]
     undo = orders[0] is None and _UNDO.match(_strip_lead(_clean(pieces[0])))   # (parse_followup, stop_and_more)
     done, left_out, twice, no_timer, skipped, loose, at, cmd = [], False, False, False, False, False, 0, orders[0]
     for n, (seam, piece, order) in enumerate(zip(seams, pieces[1:], orders[1:]), 1):
@@ -5004,13 +5350,22 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                     order = replace(order, label=cmd.label)
                 left_out, twice, skipped, at, cmd = left_out or order is None, True, False, starts[n], order
                 continue
-        if seam["bare"] is not None and cmd == Command("timer_set", seconds=cmd.seconds) and order is not None and \
+        # (cmd: "The gel is done, remind me to order agar set a timer for ten minutes" begins with none, and got no answer at all)
+        if seam["bare"] is not None and cmd is not None and cmd == Command("timer_set", seconds=cmd.seconds) and order is not None and \
                 order.text == IN_HOW_LONG:
             cmd, twice = replace(cmd, label=order.label), True   # ("... for five minutes remind me to flip the gel")
             continue
         if cmd is not None and order is not None and not _ONE_MORE.search(piece) and \
                 (one := _one_of_two(cmd, order, both, before)) is not None:
             twice, cmd = twice or one is not both, one
+            continue
+        if cmd is not None and _time_behind_both(cmd, order, both, seam, piece):
+            cmd, twice = both, True
+            continue
+        if cmd is not None and cmd.kind.startswith(("timer_", "reminder_")) and order is not None and \
+                order.kind in ("machine_freeze", "machine_kill") and _for_now(piece, sure=True):
+            done.append(cmd)   # ("Remind me in ten minutes to check the gel and stop Jacques, he's stuck!")
+            at, cmd = starts[n], order
             continue
         if cmd is not None and cmd.kind != "stop" and (order is not None or cmd.kind not in _RUNS_ON) and \
                 _said_again(cmd, order, piece, before):
@@ -5059,7 +5414,9 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                 continue
             return replace(cmd, then=Command("not_done", text=SAY_IT_THEN[order.kind]))
         if cmd is None or cmd.kind in _SEARCHES:   # a question for the model, or a remark, and then an order
-            asked = cmd is not None or _asks_puck(before) and not re.search(
+            # (not "My list says check the gel and stop the print.")
+            its = _part_of_a_plan(before, seam, piece) or _READ_OUT.search(before) is not None and not _asks_puck(before) and not _for_now(piece)
+            asked = cmd is not None and not its or _asks_puck(before) and not re.search(
                 rf"\b(?:{_INSTEAD}|{_DROP_IT})\b", seam["thought"] or "", re.I) and (   # ("Is it done? No. Set ...")
                 seam["mark"] or not (piece.rstrip().endswith("?") or told)) and not (
                 order == Command("timer_query") and re.search(rf"\b{_TIMER_NOUN}\b", before, re.I))
@@ -5073,10 +5430,17 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
                 continue
             if apart and not (asked or done) and n == len(seams) and order.kind in ("protocol_start", "stop"):
                 return order   # ("The gel is running. Open the miniprep protocol.", "That's enough, stop.")
+        elif (cmd.kind.startswith("timer_") or cmd.kind == "protocol_start") and order is not None and _part_of_a_plan(before, seam, piece) and (
+                order.kind.startswith("machine_") or order.kind == "timer_cancel" and _its_time_is_said(cmd, before)):
+            # ("Set a ten minute timer to check the gel and stop Jacques.", "Walk me through how to open it and stop the print.". It may be
+            # either in "Remind me to check the gel in ten minutes and stop Jacques.", and so they are told)
+            left_out = left_out or _its_time_is_said(cmd, before)
+            continue
         elif both is None or both.kind != cmd.kind or cmd.kind not in _RUNS_ON and not (
                 # (what a timer is for ends with the sentence, and a question is no part of it)
                 (cmd.kind.startswith("timer_") and cmd.label or cmd.kind in ("reminder_set", "reminder_ask") and cmd.text) and
-                re.search(r"\bto (?!\d)\w", before) and not (
+                # ("I need you to cancel the gel timer and stop Jacques." is no timer for stopping him: a review, 2027-01-01)
+                re.search(r"\bto (?!\d)\w", before[_ASKED_OF_PUCK.match(before).end():]) and not _its_time_is_said(cmd, before) and not (
                     seam["mark"] or piece.rstrip().endswith("?") and _QUESTION_START.match(_clean(piece)))):
             if order is not None and order.kind != "stop" and \
                     (seam["thought"] or seam["bare"] is not None or
@@ -5110,6 +5474,8 @@ def in_one_breath(text: str, first=None, means=None) -> Command | None:
             alone = all(an_order(o, p) and not re.search(r"[.!?;]\s+\w", p) for o, p in zip(orders[n:], pieces[n:]))
             if now and clear and alone and (
                     not told if cmd.kind in _RUNS_ON else order.kind in ("note", "remember", "unremember") or
+                    # ("Remind me at 5 to water the plants and add gloves to my list": nobody is to be reminded of that)
+                    order.kind == "todo_add" and _NAMES_MY_LIST.search(piece) is not None or
                     order.kind.startswith("timer_") and order.kind != "timer_cancel"):
                 done.append(cmd)
                 at, cmd = starts[n], order

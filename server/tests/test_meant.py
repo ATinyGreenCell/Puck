@@ -103,6 +103,21 @@ class HowItSounds(unittest.TestCase):
             self.assertIsNotNone(got, said)
             self.assertEqual(got[3], offer, said)
 
+    def test_and_it_may_stand_before_the_name_or_behind_it(self):
+        """"Off, blackout mode." was asked back as blackout mode, and "Flashlight, enough." would have been as flashlight on."""
+        for said, kind, offer in (("Off, blackout mode.", "screen_mode", "back to normal colours"), ("Off. Blackout.", "screen_mode", "back to normal colours"),
+                                  ("On, blackout mode.", "screen_mode", "blackout mode"), ("Off, please, red flashlight.", "flashlight", "flashlight off"),
+                                  ("Oh, off, whisper mode.", "whisper_on", "whisper mode off"), ("No, off, whisper mode.", "whisper_on", "whisper mode off"), ("Off off, whisper mode.", "whisper_on", "whisper mode off"),
+                                  ("I want it off, whisper mode.", "whisper_on", "whisper mode off"), ("Oh, off, blackout mode.", "screen_mode", "back to normal colours"),
+                                  ("Off, whisper mode.", "whisper_on", "whisper mode off"), ("Flashlight, enough.", "flashlight", "flashlight off"),
+                                  ("Flashlight, now stop.", "flashlight", "flashlight off"), ("Come on, flashlight.", "flashlight", "flashlight on"),
+                                  ("Come on, turn the flashlight off.", "flashlight", "flashlight off"), ("Hold on, no flashlight.", "flashlight", "flashlight off"),
+                                  ("It's so dark in here, the flashlight.", "flashlight", "flashlight on"),
+                                  # (off is something else there)
+                                  ("We turned the lights off, blackout mode please.", "screen_mode", "blackout mode"), ("Watch out, whisper mode.", "whisper_on", "whisper mode"),
+                                  ("Turn it off, blackout mode.", "screen_mode", "back to normal colours")):
+            self.assertEqual(meant._offer_for(said, kind), offer, said)
+
     def test_two_kinds_that_sound_alike_are_refused(self):
         """"what business ID are you on" sounds as much like the firmware question as the network
         one, so Puck asks rather than answering the wrong one."""

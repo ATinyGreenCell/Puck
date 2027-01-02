@@ -315,7 +315,8 @@ _STAND_DOWN = re.compile(r"stand down|(?:stop|halt) (?:all (?:of )?)?(?:the |my 
 _STAND_UP = re.compile(r"stand up|carry on with (?:the|my) machines|you can act again")
 # (the printer is the one that is printing: "Pause the printer." went to the model, which said that it had -- a review,
 # 2026-12-22)
-_THE_PRINT = r"(?:the|my|that|this) (?:print(?: job)?|(?:3d |three d )?printer)"
+# ("our print", "the current print", and "stop print", as it is said in a hurry: a review, 2027-01-01)
+_THE_PRINT = r"(?:(?:the|my|our|that|this) )?(?:(?:current|running|whole|3d|three d) )*(?:print(?: job)?|printer)"
 _PAUSE_PRINT = re.compile(rf"pause {_THE_PRINT}|pause (?:the )?printing")
 _CANCEL = r"(?:stop|cancel|abort|end|kill)"
 _CANCEL_PRINT = re.compile(rf"{_CANCEL} {_THE_PRINT}|{_CANCEL} printing(?: it| that| this)?")
@@ -355,11 +356,22 @@ def _status_forms(name: str, kind: str) -> list[str]:
              rf"(?:running|printing|going))",
              # (after a freeze: "Did Jacques stop?" went to the model, which can't see him)
              rf"(?:is|are) {n} (?:still )?(?:paused|stopped|frozen|moving|standing(?: still)?|held)(?: now)?",
-             rf"(?:did|has|have) {n} (?:really )?(?:stop(?:ped)?|pause[d]?|fr[eo]eze|frozen|finish(?:ed)?)(?: yet| now| moving| printing| running)?",
+             # (and "Have Jacques pause." is no question)
+             rf"(?:(?:did|has) {n} (?:really )?(?:stop|pause|freeze|finish)|(?:did|has|have) {n} (?:really )?(?:stopped|paused|frozen?|finished))"
+             rf"(?: yet| now| moving| printing| running)?",
              rf"(?:check on|check|look at|status of|any news from) {n}",
              rf"{n}(?:'?s|')? status",
              rf"what(?:'?s| is) {n} (?:printing|running|making|doing|up to)",
-             rf"how(?:'?s| is) (?:the print on|the run on) {n}", *_wellness_forms(n)]
+             rf"how(?:'?s| is) (?:the print on|the run on) {n}",
+             # How long it still takes: "When's the Branzino done?" went to the model, which can't see it (2027-01-01). Not "how long does
+             # Jacques take", nor "... for a plate": that is about what it does.
+             rf"when(?:'?s| is|'?ll| will) {n} (?:be )?(?:done|finished|ready|free|through|over)(?: with (?:it|this|that|the (?:print|run)))?",
+             rf"when (?:will|does) {n} finish", rf"(?:is|are) {n} (?:nearly|almost|about|close to|anywhere near) (?:done|finished|ready|there|through|being done)",
+             rf"how much (?:longer|more time) (?:(?:does|will) {n} (?:still )?(?:need|take|be)|(?:on|for|with) {n})",
+             rf"how (?:long|much (?:longer|time)) (?:will {n} (?:still )?(?:take|need|be)|does {n} (?:still (?:need|have)|need still|have to go))(?: still)?",
+             rf"(?:when(?:'?s| is|'?ll| will)|is|how long (?:until|till|before)) (?:the|my) (?:print|run) on {n} (?:is |be )?(?:still going|done|finished|over|through|ready)",
+             rf"how (?:long|much)(?: time)? (?:is |does )?(?:left (?:on|for|of) )?(?:the|my) (?:print|run) on {n}(?: (?:have|got|still need))?(?: left)?",
+             *_wellness_forms(n)]
     if kind in PRINTERS:   # (only a printer's: "how long left on the incubator" is a timer's question)
         forms.append(rf"how long (?:is )?left on {n}(?:'s print)?")
     return forms
@@ -404,13 +416,19 @@ def _part_asked_about(said: str, known: list["Machine"]) -> commands.Command | N
     return None
 
 
-def _can_forms(name: str, kind: str = "") -> list[str]:
+# What its kind is called, and is something else when it is said without "the": a method, and two planets. "What can I do with
+# PCR?" was told what Puck does on the cycler (a review, 2027-01-01).
+_SOMETHING_ELSE = frozenset({"pcr", "saturn", "mars"})
+
+
+def _can_forms(name: str, kind: str = "", own: bool = True) -> list[str]:
     """Asked what Puck can do with a machine: "Do you have control of my OpenTrons?" got the model's "No, I don't have
-    control of your Opentrons" (2026-12-21), which it can't know either way."""
-    n = rf"(?:the |my )?{name}{_KIND_WORD}"
+    control of your Opentrons" (2026-12-21), which it can't know either way. own: it is a name of its own, not its kind's."""
+    the = r"(?:the |my |our )" if name in _SOMETHING_ELSE and not own else r"(?:(?:the|my|our|your) )?"
+    n = rf"{the}{name}{_KIND_WORD}"
     # What drives an instrument is Puck's own too: "What can we do with the new nanodrop driver?" was looked up online, and what
     # came was Thermo's software (2026-12-31). A computer is none: what one can do with the box, or on a laptop, is anybody's guess.
-    ours = [] if kind in ("box", "computer") else _driver_forms(name)
+    ours = [] if kind in ("box", "computer") else _driver_forms(name, the)
     return [*ours,
             rf"(?:do you have|have you got) (?:control|access|a connection) (?:of|over|to|with) {n}",
             rf"(?:can|could) you (?:control|operate|run|reach|see|talk to|access|use|check) {n}",
@@ -422,28 +440,37 @@ def _can_forms(name: str, kind: str = "") -> list[str]:
             rf"what (?:can|could) you do (?:with|on|to|for) {n}"]
 
 
-_DRIVER = r"(?:driver|integration|hook[ -]?up|connection)"
+_DRIVER = r"(?:drivers?|integration|hook[ -]?up|connection)"
 _OURS = r"(?:my|our|your|puck'?s)"
 _ANY_CODE = rf"(?:{_DRIVER}|support|code|software)"   # ("the NanoDrop software" may be its maker's: these only as ours)
 
 
-def _driver_forms(name: str) -> list[str]:
+def _driver_forms(name: str, the: str = r"(?:(?:the|my|our|your) )?") -> list[str]:
     """...as "we" or "I", and as what was written for it: "our NanoDrop driver", "the driver we wrote for the NanoDrop"."""
-    n = rf"(?:(?:the|my|our|your) )?{name}{_KIND_WORD}"
+    n, its = rf"{the}{name}{_KIND_WORD}", rf"{name}{_KIND_WORD}(?:'?s)?"
     wrote = r"(?:that |which )?(?:we|i|you)(?:'?ve| have)? (?:just |recently )?(?:wrote|written|made|built|did)"
-    made = (rf"(?:(?:(?:the|this|that) )?(?:new )?{name}{_KIND_WORD}(?:'?s)? {_DRIVER}|"
-            rf"{_OURS} (?:(?:new|own|latest) )*{name}{_KIND_WORD}(?:'?s)? {_ANY_CODE}|"
-            rf"(?:(?:the|this|that|{_OURS}) )?(?:new )?{_ANY_CODE} {wrote} (?:for|to) {n}|"
-            rf"(?:(?:the|this|that|{_OURS}) )?(?:new )?{_DRIVER} (?:for|to|of|with) {n})")
-    does = r"(?:do|offer|handle|manage|add|give (?:me|us)|let (?:me|us|you) do)"
-    return [rf"what (?:all )?(?:can|could) (?:we|i) (?:now |actually )?do (?:now )?(?:with|on) {n}(?: now)?",
-            rf"what (?:all )?(?:can|could) (?:you|we|i) (?:now |actually )?do (?:now )?with {made}(?: now)?",
-            rf"what (?:all )?(?:does|can|could|will) {made} (?:actually )?{does}(?: now)?",
-            # (and told to say it: "remind me what the driver we wrote for the cycler lets me do")
-            rf"(?:(?:remind|show) me )?what (?:all )?(?:you|we|i) (?:can|could) (?:now |actually )?do (?:now )?(?:with|on) (?:{n}|{made})(?: now)?",
-            rf"(?:(?:remind|show) me )?what (?:all )?{made} (?:can |could )?(?:actually )?(?:{does}|does|offers|handles|covers?|adds|gives (?:me|us)|lets (?:me|us|you) do)",
-            rf"what(?:'?s| is) {made} (?:good )?for", rf"(?:(?:tell me|what do you know) )?about {made}",
-            rf"(?:no,? )?(?:(?:i|we) (?:mean|meant) )?{made}"]   # ("No, I mean the driver we wrote for the NanoDrop")
+    new = r"(?:(?:new|own|latest) )*"
+    made = (rf"(?:(?:(?:the|this|that) )?{new}{its} {new}{_DRIVER}|"
+            rf"{_OURS} {new}{its} {new}{_ANY_CODE}|"
+            rf"(?:(?:the|this|that|{_OURS}) )?{new}{its} {new}{_ANY_CODE} {wrote}|"
+            rf"(?:(?:the|this|that|{_OURS}) )?{new}{_ANY_CODE} {wrote} (?:for|to) {n}|"
+            rf"(?:(?:the|this|that|{_OURS}) )?{new}{_DRIVER} (?:for|to|of|with) {n})")
+    now = r"(?: now)?(?: that (?:it|he|she)(?:'?s| is| has) [^.?!]{1,40})?"   # ("... now that it's connected")
+    # (and told to say it: "remind me what the driver we wrote for the cycler lets me do")
+    what = r"(?:(?:(?:remind|show|tell) me|(?:i(?:'?d like| want) to )?know) )?what (?:all |else |things )?"
+    could = r"(?:now |actually |even )?do (?:now )?"
+    may = (rf"{what}(?:(?:can|could) (?:you|we|i) {could}|(?:you|we|i) (?:can|could) {could}|(?:are|am|is) (?:you|we|i) able to do )(?:with|on)")
+    does = (r"(?:can |could )?(?:actually )?(?:do(?:es)?(?: for (?:us|me))?|offers?(?: (?:us|me))?|(?:handle|manage|add|support|cover|know)s?|"
+            r"have|has|gives? (?:me|us)|lets? (?:me|us|you) do)")
+    # (the name of it three times and no more: it is long, and made for every name of every machine)
+    return [rf"{may} {n}(?: through you)?{now}", rf"{what}(?:can|could) {n} do(?: for (?:us|me))?{now}",
+            rf"(?:{may} |what(?:'?s| is) new (?:in|with|about) |how do (?:i|we) use |(?:(?:tell me|what do you know) )?(?:more )?about |"
+            rf"(?:explain|describe) |what (?:can|does) it do |"   # ("No, I mean the driver we wrote for the NanoDrop")
+            rf"(?:no,? )?(?:(?:i|we)(?:'?m| am| was|'re| are)? (?:mean|meant|talking about|asking about) )?){made}{now}",
+            rf"(?:{what}(?:(?:features |functions |commands |things )?(?:does|do|can|could|will) )?|what(?:'?s| is| are) |how (?:does|do) )"
+            rf"{made} (?:{does}|good for|for|capable of|able to do|work){now}",
+            rf"{made} what (?:does|can) it do",   # ("Our NanoDrop driver, what does it do?")
+            rf"(?:do (?:we|you) have|have (?:we|you) got|did (?:we|you) write|is there) (?:a|an|our own|any) {_DRIVER} for {n}(?: in (?:you|puck))?"]
 
 
 def _names_for(machine: "Machine", known: list["Machine"]) -> tuple[str, ...]:
@@ -451,6 +478,11 @@ def _names_for(machine: "Machine", known: list["Machine"]) -> tuple[str, ...]:
     if sum(k.kind == machine.kind for k in known) != 1:
         return machine.names
     return machine.names + tuple(n for n in known_kinds()[machine.kind].names if n not in machine.names)
+
+
+def every_name(machine: "Machine") -> tuple[str, ...]:
+    """What it is called here, as heard: its own names, and its kind's where it is the only one of it."""
+    return _names_for(machine, read())
 
 
 # All the Puck sticks together are the Puck net: what their owner calls them (2026-12-23). "How's the Puck net?" "What's on
@@ -479,15 +511,19 @@ def _start_forms(name: str) -> list[str]:
     n = rf"(?:the |my )?{name}{_KIND_WORD}"
     return [rf"(?:start|begin) (?:a |the |my )?print(?:ing)?(?: job)? (?:on|with) {n}|{n},? (?:start|begin) "
             rf"(?:a |the )?print(?:ing)?|start {n}|start printing (?:on|with) {n}",
-            rf"(?:print|start printing|begin printing|start|send) (?P<what>.+?) (?:on|to|with) {n}"]
+            # ("Start a timer on the Prusa." looked for a print of that name: a review, 2027-01-01)
+            rf"(?:print|start printing|begin printing|start|send) (?P<what>(?!(?:(?:an?|the|my|new|lab|another) )*"
+            rf"(?:timer|alarm|reminder|note|entry|search|run|protocol)s?\b).+?) (?:on|to|with) {n}"]
 
 
 def _stop_forms(name: str) -> list[str]:
     """Stopping what Puck is in the middle of on a machine (panel.Job), whatever that is: "stop the NanoDrop". Every machine
     with a panel has it by itself: it went to the language model, which can stop nothing, while the lamp flashed on."""
-    n = rf"(?:the |my )?{name}"
-    return [rf"(?:{_CANCEL}|halt) {n}(?: now)?|{_CANCEL} what(?:ever)? {n} is doing|{n},? stop|tell {n} to stop",
-            rf"{_CANCEL} (?:the |that |this )?(?:\S+ )?(?:on|of|with) {n}"]
+    n, soon = rf"(?:the |my )?{name}", stop_words._SOON   # ("... immediately": "I can't do that", a review, 2027-01-01)
+    # (what is on it. Not "the timer on the cycler", which ran on)
+    its = r"(?:(?!(?:timers?|clock|alarms?|countdown|reminders?|notes?|entry|music|beeping|search|order|next|for)\b)\S+ ){0,2}"
+    return [rf"(?:(?:{_CANCEL}|halt) {n}(?:(?:'?s|')? (?:run|protocol|program|job|pcr))?|{_CANCEL} what(?:ever)? {n} is doing|{n},? stop|tell {n} to stop){soon}",
+            rf"{_CANCEL} (?:the |that |this )?{its}(?:on|of|with) {n}{soon}"]
 
 
 # Each machine's names stand in patterns of their own, and seven machines come to about 550 of them: more than Python keeps
@@ -587,6 +623,8 @@ def parse(text: str) -> commands.Command | None:
             for pattern, action in _act_forms(esc, machine.kind):
                 if hit := _compiled(pattern).fullmatch(said):
                     return commands.Command("machine_act", label=machine.id, text=action, called=_sample(hit))
+            if name not in said:   # (the rest have it in them, and there are some dozens for every name)
+                continue
             if (adapter := _adapter(machine.kind)) is not None and hasattr(adapter, "runs"):   # (protocols of its own: runs.py)
                 if any(_compiled(p).fullmatch(said) for p in runs.list_forms(esc)):
                     return commands.Command("machine_runs", label=machine.id)
@@ -604,9 +642,9 @@ def parse(text: str) -> commands.Command | None:
                                                 text=hit.groupdict().get("what") or "")
             if any(_compiled(p).fullmatch(said) for p in _status_forms(esc, machine.kind)):
                 return commands.Command("machine_status", label=machine.id)
-            if any(_compiled(p).fullmatch(said) for p in _can_forms(esc, machine.kind)):
+            if any(_compiled(p).fullmatch(said) for p in _can_forms(esc, machine.kind, name in machine.names)):
                 return commands.Command("machine_can", label=machine.id)
-    return None
+    return stop_words.pausing(said, known, text)
 
 
 # "Home Jacques' axes", "start the run on the OT-2", "set the incubator to 40 degrees": something for a machine to do.
@@ -639,6 +677,8 @@ def cannot(text: str) -> commands.Command | None:
     hit = re.fullmatch(_ASKED.replace("NAMES", names), said)
     if hit is None or re.search(known_kinds()[whose[hit["name"]].kind].its_words, said):
         return None
+    if re.match(r"(?:stop|pause|cancel|abort|resume|unpause|continue)\b", said) and stop_words._held([whose[hit["name"]]]):
+        return None   # ("Stop Jacques in an hour.": not like that, but it is never "I can't stop him" -- a review, 2027-01-01)
     return commands.Command("machine_can", label=whose[hit["name"]].id, text="asked")
 
 
@@ -648,12 +688,13 @@ def cannot(text: str) -> commands.Command | None:
 # writes a name it doesn't know as a word it does -- "Jacques" was heard as "Jack" on the box, and the model, asked
 # how "Jack" was doing, answered with another machine's numbers from earlier in the conversation (2026-12-20).
 _SOUNDS = [(r"ques?$", "k"), (r"cq", "k"), (r"ck", "k"), (r"ph", "f"), (r"gh", ""), (r"th", "t"), (r"sch", "sk"),
-           (r"sh", "s"), (r"ch(?=[rl])", "k"), (r"t?ch", "j"), (r"c(?=[eiy])", "s"), (r"c", "k"), (r"q", "k"),
+           (r"zh", "j"), (r"sh", "s"), (r"ch(?=[rl])", "k"), (r"t?ch", "j"), (r"c(?=[eiy])", "s"), (r"c", "k"), (r"q", "k"),
            (r"x", "ks"),
            (r"dg", "j"), (r"g(?=[eiy])", "j"), (r"z", "s"), (r"wh", "w"), (r"^kn", "n"), (r"mb$", "m")]
 _FOLD = str.maketrans("bdgvz", "ptkfs")   # (said with the voice or without, a recognizer mixes them up)
 
 
+@lru_cache(maxsize=2048)
 def sounds(words: str) -> str:
     """"Jacques" and "Jack" are both "jk"; "Branzino" and "Bronzino" "prnsn"."""
     s = re.sub(r"[^a-z0-9]", "", words.lower())
@@ -685,6 +726,7 @@ _LAB_TALK_FILE = Path(__file__).with_name("lab_talk.txt")     # (bench words no 
 _LEAST_WORDS = 10_000   # (fewer, and the list didn't load: then nothing at all is matched by its sound)
 _ordinary: frozenset[str] | None = None
 _known: frozenset[str] | None = None
+_names: frozenset[str] = frozenset()
 # What people say that no dictionary has ("the cent of ya" was taken for a name):
 _SPOKEN = frozenset("ya yah yeah yep yup nope nah uh um er erm hmm mm mhm huh gonna wanna gotta kinda sorta lemme dunno "
                     "ok okay yo hey hiya cuz cos coz y'all ain't".split())
@@ -721,11 +763,17 @@ def ordinary_words() -> frozenset[str]:
 def known_words() -> frozenset[str]:
     """The ordinary words and the names a recognizer knows -- Jake, Saturday, Prussia: what it writes when it heard
     them, and so never a machine's name heard wrong. Empty when either list can't be read."""
-    global _known
+    global _known, _names
     if _known is None:
         ordinary, names = ordinary_words(), _read_words(_NAMES_FILE)
+        _names = frozenset(names)
         _known = frozenset(ordinary | names) if len(ordinary) >= _LEAST_WORDS and len(names) >= 1000 else frozenset()
     return _known
+
+
+def names_of_people() -> frozenset[str]:
+    """Of the known words, those that are a name, whatever else they are: "jock"."""
+    return _names if known_words() else frozenset()
 
 
 def _name_like(words: str, heard: bool = False) -> bool:
@@ -794,9 +842,38 @@ def _shouted_like(heard: str, whole: str, *, m: Machine) -> bool:
     return len(key) >= 2 and _name_like(heard) and _name_like(whole) and key in {sounds(name) for name in _spoken_names(m)}
 
 
+def _called_out(heard: str, front: str, *, m: Machine) -> bool:
+    """...and the same with more said around it, one word and what stands in front of it: "stop jax" is Jacques too. Of the words that are ordinary
+    ones as well only a name, where it is said like one: "Stop Jock!", and not "Stop the jock", "Stop the press"."""
+    key, theirs = sounds(heard), {sounds(name) for name in _spoken_names(m)}
+    if heard not in known_words():
+        return key in theirs or key[:-1] in theirs and key.endswith("s")
+    return _shouted_like(heard, "", m=m) or key in theirs and heard in names_of_people() and not _ARTICLE.match(m.called.lower()) and \
+        not re.search(r"\b(?:the|an?|my|our) *$", front.lower())
+
+
+_NO_MORE = re.compile(r"(?:(?:no|oh|hey|please|stop|now)\b ?)*")   # ("Stop Bronzino, no, no!")
+
+
+def _says_more(words: str, m: Machine, known: list[Machine]) -> bool:
+    """Is a name in these words, as it is or heard wrong, and something else beside it? Then they are no name, whatever they
+    sound like: "the Prusa soon" has the sounds of Branzino, which stood still for "Stop the Prusa soon.", as it did for
+    "Did Branzino stop?" and "Stop Branzino in an hour." (a review, 2027-01-01)."""
+    said = [w.removesuffix("'s") for w in _ARTICLE.sub("", words.lower()).split()]
+    parts = [(" ".join(said[i:k]), " ".join(said[:i] + said[k:])) for i in range(len(said)) for k in range(i + 1, len(said) + 1) if k - i < len(said)]
+    whole = sounds(" ".join(said))
+    if whole in {sounds(name) for name in _spoken_names(m)} and not any(sounds(part) == whole for part, _ in parts):
+        return False   # ("the pressa mini" is the Prusa Mini, where there is a Prusa as well. "Branzino in" a minute sounds no other than Branzino)
+    beside = [rest for part, rest in parts if part in _names_for(m, known) or _sounds_like(part, m=m)]
+    if beside:
+        return not any(_NO_MORE.fullmatch(rest) for rest in beside)
+    return any(part in _names_for(k, known) or _sounds_like(part, m=k) for part, _ in parts for k in known if k is not m)
+
+
 _MARK = "SLOTMARK"   # (where a name goes in a pattern: each place a group of its own, a pattern may name it twice)
 
 
+@lru_cache(maxsize=512)   # (they were made again for the first name that was heard wrong, 0.2 s: as _compiled)
 def _slotted(pattern: str) -> re.Pattern:
     count = iter(range(1, 100))
     return re.compile(re.sub(_MARK, lambda _: f"(?P<slot{next(count)}>[a-z0-9][a-z0-9' -]{{0,29}}?)", pattern))
@@ -815,6 +892,10 @@ def _slot(hit: re.Match) -> tuple[str, str]:
     return "", ""
 
 
+def _heard_wrong(hit: re.Match | None, m: Machine, known: list[Machine], like=_sounds_like) -> bool:
+    return hit is not None and like(*_slot(hit), m=m) and not _says_more(_slot(hit)[1], m, known)
+
+
 def sounds_like(text: str) -> tuple[commands.Command, str] | None:
     """When nothing took a sentence: (the machine command it would be, had a machine's name been heard right, and
     that command as it would be said), when the name in it sounds like exactly one machine's. Asked of what is left
@@ -826,33 +907,33 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
     if not said or len(said) > 160 or not known:
         return None
     found: dict[str, tuple[commands.Command, str]] = {}
-    acting = not standing_down()
+    acting, no_stop = not standing_down(), stop_words.is_none(said, text) or stop_words.is_a_plan(text) or \
+        stop_words._states(said) and stop_words._NOT_NOW.search(said) is not None   # ("The Prusa caught fire last year.": "freeze the Prusa?")
     for m in known:
         # (a stop isn't offered, it is done: "Stop Jack!" The other machine that sounds like it stands still for it too)
-        for kind, pattern in stop_words._one_forms(_MARK, m.kind).items() if stop_words._held([m]) else ():
+        for kind, pattern in stop_words._one_forms(_MARK, m.kind).items() if stop_words._held([m]) and not no_stop else ():
             hit = _slotted(pattern).fullmatch(said)
-            if hit is not None and (_sounds_like(*_slot(hit), m=m) or kind == stop_words.FREEZE and
-                                    _shouted_like(*_slot(hit), m=m)):
+            if _heard_wrong(hit, m, known) or kind == stop_words.FREEZE and _heard_wrong(hit, m, known, _shouted_like):
                 found.setdefault(m.id, (commands.Command(kind, label=m.id), f"{stop_words.OFFERED[kind]} {m.called}"))
         # (an act is offered only where a yes would get it done: never on a machine Puck may only look at, nor while
         # it stands down -- the review found both offered, then refused after the yes)
         says = known_kinds()[m.kind].says
         for pattern, action in _act_forms(_MARK, m.kind) if acting and m.may("act") else []:
             hit = _slotted(pattern).fullmatch(said) if action in says else None   # (not "cancel": no act)
-            if hit is not None and _sounds_like(*_slot(hit), m=m):
+            if _heard_wrong(hit, m, known):
                 found.setdefault(m.id, (commands.Command("machine_act", label=m.id, text=action),
                                         says[action][1].format(m.called)))
         for pattern in _stop_forms(_MARK) if known_kinds()[m.kind].has_panel else ():
             hit = _slotted(pattern).fullmatch(said)   # ("Stop the Simply Amp!" went to the language model, which can stop nothing)
-            if hit is not None and _sounds_like(*_slot(hit), m=m):
+            if _heard_wrong(hit, m, known):
                 found.setdefault(m.id, (commands.Command("machine_act", label=m.id, text="cancel"), f"stop {m.called}"))
         for pattern in _status_forms(_MARK, m.kind):
             hit = _slotted(pattern).fullmatch(said)
-            if hit is not None and _sounds_like(*_slot(hit), m=m):
+            if _heard_wrong(hit, m, known):
                 found.setdefault(m.id, (commands.Command("machine_status", label=m.id), f"how {m.called} is"))
         for pattern in _can_forms(_MARK, m.kind):
             hit = _slotted(pattern).fullmatch(said)
-            if hit is not None and _sounds_like(*_slot(hit), m=m):
+            if _heard_wrong(hit, m, known):
                 found.setdefault(m.id, (commands.Command("machine_can", label=m.id), f"what I can do with {m.called}"))
     stops = [cmd.label for cmd, _ in found.values() if cmd.kind == stop_words.FREEZE]
     if stops:
@@ -862,10 +943,39 @@ def sounds_like(text: str) -> tuple[commands.Command, str] | None:
     return next(iter(found.values()))
 
 
+def _names_in(words: str, known: list[Machine]) -> list[tuple[int, int, Machine]]:
+    """Where in these words (_heard) which machine is named, from and to: by a name of its own, or by its kind's where it is the
+    only one of it. A name inside a longer one is none: "the Prusa Mini" was the Prusa as well (a review, 2027-01-01)."""
+    found = [(*hit.span(), m) for m in known for n in _names_for(m, known) for hit in re.finditer(rf"(?<!\w){re.escape(n)}(?!\w)", words)]
+    return [(at, to, m) for at, to, m in found if not any(a <= at and to <= b and (a, b) != (at, to) for a, b, _ in found)]
+
+
 def named_in(text: str) -> list[Machine]:
-    """The machines a sentence names, each once: by a name of its own, or by its kind's where it is the only one of it."""
-    known, words = read(), _heard(text)
-    return [m for m in known if any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", words) for n in _names_for(m, known))]
+    """The machines a sentence names, each once."""
+    known = read()
+    named = {m.id for _, _, m in _names_in(_heard(text), known)}
+    return [m for m in known if m.id in named]
+
+
+def time_left_on(text: str, timers: list[str]) -> commands.Command | None:
+    """"How long until Jacques is done?", "How much time is left on the print?": how that machine is, where none of these timers goes
+    by its name. ("No timers running.", it said of a robot at work: a review, 2027-01-01.)"""
+    heard, running = _heard(text), {w for name in timers for w in re.findall(r"\w+", name.lower())}
+    if commands._TIMER_WORD.search(heard):
+        return None
+    known = [m for m in read() if m.kind not in ("computer", "box")]
+    named = [m for m in known if any(k.id == m.id for k in named_in(text))]
+    if not named:   # ("How long does Bronzino have left?" was told of the timers, and "... on the resin print?" of every printer: a review, 2027-01-01)
+        words = re.findall(r"[a-z0-9']+", heard)
+        words += [f"{a} {b}" for a, b in zip(words, words[1:])]
+        named = [m for m in known if any(name.endswith(" printer") and name.removesuffix("er") in words for name in _names_for(m, known)) or
+                 any(w not in running and _sounds_like(w, m=m) and not _says_more(w, m, known) for w in words)]
+    if len(named) == 1:
+        its = {w for name in every_name(named[0]) for w in re.findall(r"\w+", name)} - {"the", "my"}
+        return None if running & its else commands.Command("machine_status", label=named[0].id)
+    if re.search(r"\bprint(?:er|ing)?\b", heard) and "print" not in running and any(m.kind in PRINTERS for m in known) and not named:
+        return commands.Command("machine_all", text="printing")
+    return None
 
 
 # How a machine is right now, behind its name: "is the PCR box free", "robot still pipetting??", "pcr done yet". (PCR is a
@@ -888,13 +998,11 @@ def how_one_is(text: str, its_status: bool = False) -> str:
     known, words = read(), _heard(text)
     if _NOT_RIGHT_NOW.search(words):
         return ""
-    found = {}
-    for m in known:
-        ends = [hit.end() for n in _names_for(m, known) for hit in re.finditer(rf"(?<!\w){re.escape(n)}(?!\w)", words)]
-        if ends:
-            found[m.called] = words[max(ends):].lstrip()
-    called, rest = next(iter(found.items())) if len(found) == 1 else ("", "")
-    return called if its_status or _RIGHT_NOW.match(rest) else ""
+    found: dict[str, int] = {}
+    for _, to, m in _names_in(words, known):
+        found[m.called] = max(to, found.get(m.called, 0))
+    called, to = next(iter(found.items())) if len(found) == 1 else ("", len(words))
+    return called if its_status or _RIGHT_NOW.match(words[to:].lstrip()) else ""
 
 
 def prompt_rule() -> str:
@@ -1230,7 +1338,7 @@ def _net_lines(known: list[Machine], explained: bool = False) -> list[str]:
 
 
 def can_say(m: Machine) -> str:
-    """"Jacques is your OT-2: I can check how it is and what it ran last, and switch its deck lights. I don't start
+    """"Jacques is your OT-2: I can check how it is and what it ran last, and stop a run or switch its deck lights. I don't start
     runs on it." From its kind (kinds.py) and its scopes: never more than its driver really does."""
     k = known_kinds()[m.kind]
     can = k.reads
@@ -1450,6 +1558,23 @@ def _which(ask_which, cmd: commands.Command, names: dict[str, str]) -> None:
         ask_which(choices, list(names)[:4])   # (those it names aloud: "the second one")
 
 
+def asked_as(m: Machine, action: str) -> str:
+    """An act, in the words it is asked for and offered in: "pause the print on the Prusa"."""
+    said = known_kinds()[m.kind].says.get(action)
+    return said[1].format(m.called) if said else action
+
+
+def cant_act(m: Machine, action: str) -> str:
+    """Why Puck doesn't do that on this machine now, out loud, or "" if it may."""
+    if action not in getattr(_adapter(m.kind), "ACTS", {}):
+        return f"That isn't something I can do on {m.called}."
+    if not m.may("act"):
+        return f"I may only look at {m.called}, not change anything on it. You can let me act on it with tools/puck."
+    if action == "pause" and frozen(m.id):
+        return f"{m.said} is frozen already. Say resume to let it go on."
+    return why_not_now(m)
+
+
 async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, show=None,
                doing=None, heard=None, ask_which=None, offer=None) -> AsyncIterator[str]:
     under_way = [a for a in _STARTS.values() if m is None or a.m.id == m.id]
@@ -1512,14 +1637,8 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
         m = busy[0]
     action = cmd.text
     adapter = _adapter(m.kind)
-    if action not in getattr(adapter, "ACTS", {}):
-        yield f"That isn't something I can do on {m.called}."
-        return
-    if not m.may("act"):
-        yield f"I may only look at {m.called}, not change anything on it. You can let me act on it with tools/puck."
-        return
-    if why := why_not_now(m):
-        yield f"{m.said} is frozen already. Say resume to let it go on." if action == "pause" and frozen(m.id) else why
+    if why := cant_act(m, action):
+        yield why
         return
     if hasattr(adapter, "asks"):   # (what can't be taken back is done on a yes: puckos.Asked)
         try:
@@ -1569,8 +1688,7 @@ async def _act(cmd: commands.Command, known: list[Machine], m: Machine | None, s
         log.info("machine %s: %s (%s, %.1f s)", m.id, action, "done" if reading.ok else "not done",
                  time.monotonic() - started)
         return reading
-    said = known_kinds()[m.kind].says.get(action)
-    act = Act(m, f"pause the print on {m.called}" if m.kind in PRINTERS and action == "pause" else said[1].format(m.called) if said else action, do)
+    act = Act(m, asked_as(m, action), do)
     with _announcing(act, doing):   # (said before it is done, with a moment to say "stop" in: Act)
         yield (f"{cmd.called[:1].upper()}{cmd.called[1:]}. " if cmd.called else "") + \
             known_kinds()[m.kind].says.get(action, ("Doing that on {}.",))[0].format(m.called)

@@ -3,41 +3,71 @@
 //     node dashboard.js APP_JS BASE_URL TOKEN ACTS_URL < SCENARIO
 // The scenario is the body of an async function (page): what somebody at the page does and sees. What it returns is
 // printed, as JSON.
+// SLOWER=90 in the environment: each answer comes that much later (ms), as it may at GitHub. A test that only passes at home
+// waits for a while somewhere, instead of for what it is waiting for:
+//     SLOWER=90 .venv/bin/python tests/run.py test_pages test_dash_chat
 'use strict';
 const fs = require('fs'), vm = require('vm');
 const { Ev, Target, Node, Element, doc } = require('./dom.js');
 const [appFile, base, token, acts] = process.argv.slice(2);
 const scenario = fs.readFileSync(0, 'utf8');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), SLOWER = Number(process.env.SLOWER) || 0;
 
 const root = new Element('div');
 root.setAttribute('id', 'app'); doc.body.append(root);
 
-// ── the window's address: going where it already is does nothing, as in a browser ──
+// ── the window's address: going where it already is does nothing, as in a browser; and the way back ──
 const win = new Target(), visited = [];
-let hash = (/\/\/ start at: (\S+)/.exec(scenario) || ['', ''])[1];
+const been = [{ hash: (/\/\/ start at: (\S+)/.exec(scenario) || ['', ''])[1], state: null }];
+let here = 0;
+const moved = () => setImmediate(() => win.fire(new Ev('hashchange')));
+const on = (entry) => { been.splice(here + 1, been.length, entry); here++; };
 const location = {
   origin: base,
-  get href() { return `${base}/dash/${hash}`; },
-  get hash() { return hash; },
+  get href() { return `${base}/dash/${been[here].hash}`; },
+  get hash() { return been[here].hash; },
   set hash(v) {
     const to = v && !String(v).startsWith('#') ? `#${v}` : String(v);
     visited.push(to);
-    if (to === hash) return;
-    hash = to; setImmediate(() => win.fire(new Ev('hashchange')));
+    if (to === been[here].hash) return;
+    on({ hash: to, state: null }); moved();
   },
 };
-const put = (_state, _title, to) => { hash = String(to).slice(String(to).indexOf('#')); visited.push(hash); };   // (and says nothing)
-const history = { replaceState: put, pushState: put };
+const part = (to) => { if (to !== undefined) visited.push(String(to).slice(String(to).indexOf('#'))); return to === undefined ? been[here].hash : visited[visited.length - 1]; };
+const kept = (state) => (state === undefined ? null : structuredClone(state));
+const history = {   // (neither of the two says anything)
+  get state() { return been[here].state; },
+  replaceState: (state, _title, to) => { been[here] = { hash: part(to), state: kept(state) }; },
+  pushState: (state, _title, to) => on({ hash: part(to), state: kept(state) }),
+};
+function go(by) {
+  const from = been[here].hash, to = here + by;
+  if (!been[to]) return;
+  here = to;
+  if (been[here].hash !== from) moved();
+}
 doc.follow = (href) => { location.hash = href; };
 
 // ── the network, which a scenario may slow down, cut, or watch ──
 // (gone: Puck is, and `tailscale serve` is there and answers for it, with nothing in it; out: the sign-in has run out)
 // (orders: how many of what isn't a mere look are on their way right now)
-const net = { down: false, gone: false, out: false, before: null, after: null, asked: [], sent: [], open: 0, orders: 0 };
+// (cut(): every connection there is breaks off now, in the middle of its answer perhaps, and Puck sees it go)
+// (most: a browser keeps six connections to one address, and what is asked beyond them waits for one of them)
+const flying = new Set();
+const net = { most: 6, busy: 0, down: false, gone: false, out: false, before: null, after: null, asked: [], sent: [], open: 0, orders: 0,
+  cut: () => { for (const c of flying) c.abort(new TypeError('network error')); flying.clear(); } };
 async function pageFetch(path, init = {}) {
-  net.open++;
-  try { return await fetched(path, init); } finally { net.open--; }
+  const c = new AbortController(), up = () => c.abort(init.signal.reason);
+  if (init.signal) { if (init.signal.aborted) up(); else init.signal.addEventListener('abort', up); }   // (given up by the page, wherever it is on its way)
+  const over = new Promise((_, no) => c.signal.addEventListener('abort', () => no(c.signal.reason)));
+  flying.add(c); net.open++;
+  const here = async () => {
+    while (net.busy >= net.most) await sleep(5);
+    c.signal.throwIfAborted();
+    net.busy++;
+    try { return await Promise.race([fetched(path, { ...init, signal: c.signal }), over]); } finally { net.busy--; }
+  };
+  try { return await Promise.race([here(), over]); } finally { net.open--; }
 }
 async function fetched(path, init) {
   const method = init.method || 'GET';
@@ -46,10 +76,12 @@ async function fetched(path, init) {
   if (net.down) throw new TypeError('Failed to fetch');
   if (net.gone) return new Response(null, { status: 502 });
   if (net.out && path !== '/api/v1/login') return new Response('{"error": "sign in"}', { status: 401 });
-  if (net.before) await net.before(method, path);
+  const instead = net.before && await net.before(method, path);
+  if (instead instanceof Response) return instead;   // (what a scenario has Puck say)
   const order = method === 'GET' ? 0 : 1;
   let r;
   net.orders += order;
+  if (SLOWER) await sleep(SLOWER);
   try { r = await fetch(base + path, { ...init, headers: { ...init.headers, Origin: base, Authorization: `Bearer ${token}` } }); } finally { net.orders -= order; }
   if (net.after) await net.after(method, path);
   return r;
@@ -101,11 +133,18 @@ Object.assign(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2, all: [] });
 
 const copied = [];   // what was put on the clipboard
 let hurry = 1;       // (how much faster the page's own waits of a second and more go by)
+let read = 1;        // (and those of half a second and more, just while a question comes up: page.sure)
 let wide = false;    // (a phone, unless a scenario says page.widen())
+let words = '', wordsIn = null;   // what is picked out with the mouse, or a finger, and where
+// Everything is in view, under the tabs, unless a scenario says where it is: page.lies((el) => [top, height], or nothing).
+let lies = () => undefined;
+const SCREEN = 800, usually = (el) => (el.tagName === 'NAV' ? [66, 45] : el.classList.contains('redbar') ? [116, 130] : [260, 200]);
+doc.lies = (el) => lies(el) || usually(el);
 const browser = {
   navigator: { clipboard: { writeText: async (words) => { copied.push(words); } } },
   document: doc, Node, Element, location, history, fetch: pageFetch, EventSource, TextDecoder, URLSearchParams,
-  console, setTimeout: (f, ms, ...a) => setTimeout(f, ms >= 1000 ? ms / hurry : ms, ...a), clearTimeout, setInterval, clearInterval, devicePixelRatio: 1, AbortSignal, crypto: globalThis.crypto,
+  console, setTimeout: (f, ms, ...a) => setTimeout(f, ms >= 1000 ? ms / hurry : ms >= 500 ? ms / read : ms, ...a), clearTimeout, setInterval: (f, ms, ...a) => setInterval(f, ms >= 1000 ? ms / hurry : ms, ...a), clearInterval, devicePixelRatio: 1,
+  AbortSignal, AbortController, crypto: globalThis.crypto, innerHeight: SCREEN, getSelection: () => ({ isCollapsed: !words, anchorNode: wordsIn || main(), toString: () => words }),
   matchMedia: (q) => ({ matches: !(wide && /max-width/.test(q)) }), requestAnimationFrame: () => 0,   // (reduced motion, and nothing is drawn)
   addEventListener: (t, f) => win.addEventListener(t, f), removeEventListener: (t, f) => win.removeEventListener(t, f),
 };
@@ -114,20 +153,25 @@ vm.createContext(browser);
 
 const main = () => doc.querySelector('main');
 const page = {
-  copied, net, visited, doc, win, EventSource, Ev, sleep, main, TextEncoder, hurry: (n) => { hurry = n; },
+  copied, net, visited, history, doc, win, EventSource, Ev, sleep, main, TextEncoder, hurry: (n) => { hurry = n; },
   $: (selector, inside = doc) => inside.querySelector(selector), $$: (selector, inside = doc) => inside.querySelectorAll(selector),
   text: (el = main()) => (el ? el.textContent : ''),
   toast: () => (doc.querySelector('.toast') || { textContent: '' }).textContent,
-  at: () => hash,
+  at: () => location.hash,
   widen: () => { wide = true; },
+  lies: (where) => { lies = where; },
   brought: () => doc.brought.map((el) => el.textContent),   // what was brought into view, one after the other: its words
   go: async (to) => { location.hash = to; await sleep(30); },
+  back: () => go(-1), forward: () => go(1),
+  scroll: () => main().dispatchEvent(new Ev('wheel', { deltaY: 100 })),
+  pickOut: (some, inside = null) => { words = some; wordsIn = inside; },
   button: (words, inside = doc) => inside.querySelectorAll('button').find((b) => b.textContent.trim() === words),
   type: (box, words) => { box.focus(); box.value = words; box.dispatchEvent(new Ev('input')); },
   press: (el, key) => el.dispatchEvent(new Ev('keydown', { key })),
   touch: (el) => el.dispatchEvent(new Ev('pointerdown', { button: 0, clientX: 1, clientY: 1 })),   // a finger comes down, and goes up again:
   letGo: (el) => { el.dispatchEvent(new Ev('pointerup')); el.dispatchEvent(new Ev('click', { detail: 1 })); },
   ready: async (el) => { await page.until(() => !el.classList.contains('new')); return el; },   // (one that has just come up takes nothing yet)
+  sure: async (el) => { read = 20; el.click(); read = 1; (await page.ready(el)).click(); },   // what asks first: touched, its question read, and touched again
   hold: async (el, ms = 900) => { page.touch(await page.ready(el)); await sleep(ms); page.letGo(el); },
   set: (el, value) => { el.value = value; el.dispatchEvent(new Ev('input')); el.dispatchEvent(new Ev('change')); },   // a slider let go, a list picked from
   file: (name, bytes) => ({ name, size: bytes.length, text: async () => new TextDecoder().decode(bytes),   // (Blob.text(): always as UTF-8)

@@ -25,7 +25,7 @@ import test_realtime  # noqa: E402
 from test_freeze import Bench  # noqa: E402
 from test_realtime import ClosableWS, Mic, Recorder  # noqa: E402
 
-from puck_server import bodies, commands, freezing, machines  # noqa: E402
+from puck_server import ask, bodies, commands, freezing, machines  # noqa: E402
 from puck_server.machines import alerts, freeze, stop_words  # noqa: E402
 from puck_server.session import Session  # noqa: E402
 
@@ -755,6 +755,23 @@ class Asked(Talk):
         said = " ".join(await self.say(s, "Is everything still paused?"))
         self.assertIn("are paused", said)
         self.assertIn("I froze them just now", said)
+
+
+class Gone(Talk):
+    async def test_a_stop_that_had_nothing_to_stop_is_taken_back_all_the_same(self):
+        """Typed "stop it" freezes at once, looks what was running, and lets go again when nothing was. Whoever closed the page in
+        between left everything frozen, and was never told (a second review, 2027-01-01)."""
+        await self.robot(run="")
+        settled = freeze.FREEZER.settled
+
+        async def slowly(within_s):
+            await asyncio.sleep(2 * ask.STILL_THERE_S)
+            return await settled(within_s)
+        self.conversation()
+        began = time.monotonic()
+        with mock.patch.object(freeze.FREEZER, "settled", slowly), self.assertRaises(ask.Gone):
+            await ask.answer(self.ctx, "stop it", "the dashboard", lambda: time.monotonic() - began < 0.2, page=True)
+        self.assertFalse(freeze.FREEZER.on)
 
 
 class Beside(Talk):

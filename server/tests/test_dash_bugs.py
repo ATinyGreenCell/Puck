@@ -1,10 +1,13 @@
 """The bug list on the dashboard: read, added to, ticked off, taken from; and an exchange that is flagged goes on it."""
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import pages  # noqa: E402,F401  (finds node)
@@ -79,6 +82,43 @@ class OnThePage(blind.TalkedTo):
         """, at="#/puck")
         self.assertIn("I can't fix that one myself. It took too long.", seen)
         self.assertTrue(bugs.read()[0].done)
+
+
+class TheBenchmark(blind.TalkedTo):
+    """How many of its own old bugs a model mends (bench/20261220-puckcoder), on the Nightly tab."""
+    HELPERS, note, texts = blind.WordsBeingWritten.HELPERS, blind.WordsBeingWritten.note, blind.WordsBeingWritten.texts
+    at_the_page = blind.WordsBeingWritten.at_the_page
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.results = Path(folder.name)
+        here = mock.patch.dict(os.environ, {"PUCK_BENCH_DIR": folder.name})
+        here.start()
+        self.addCleanup(here.stop)
+
+    def run_of(self, name, rows, about=None):
+        (self.results / name).mkdir()
+        for i, row in enumerate(rows):
+            (self.results / name / f"t{i:03d}.json").write_text(row if isinstance(row, str) else json.dumps({"id": f"t{i:03d}", "shape": "lab maths", **row}))
+        if about is not None:
+            (self.results / name / "ABOUT").write_text(about)
+
+    async def test_who_it_was_and_what_counts(self):
+        fixed, not_yet = {"outcome": "fixed"}, {"outcome": "not fixed"}
+        self.run_of("tiiny_old", [fixed, not_yet, {"outcome": "void: its test doesn't fail as it is"}, {}, "[1]", "{"])
+        self.run_of("tiiny_new-2tries", [{**fixed, "tries": [not_yet, fixed]}, {**fixed, "tries": [fixed]}, {**not_yet, "tries": []}], json.dumps({"label": "Coder, 2 tries"}))
+        self.run_of("work", [fixed])
+        self.run_of("odd", [{**fixed, "tries": {"0": 1}}], "[]")
+        runs = {r["run"]: r for r in (await self.get("/api/v1/bench"))[1]["runs"]}
+        self.assertEqual({k: (r["called"], r["fixed"], r["tasks"], r["first"]) for k, r in runs.items()},
+                         {"tiiny_old": ("tiiny_old", 1, 2, 1), "tiiny_new-2tries": ("Coder, 2 tries", 2, 3, 1), "odd": ("odd", 1, 1, 1)})
+        said = await self.at_the_page("""
+          await page.until(() => page.text().includes('Coder, 2 tries: 2 of 3 fixed, 1 of them at the first try'));
+          return page.text();
+        """, at="#/nightly")
+        self.assertIn("tiiny_old: 1 of 2 fixed", said)
 
 
 if __name__ == "__main__":

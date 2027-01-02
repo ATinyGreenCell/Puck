@@ -471,7 +471,10 @@ class Conversations(quick.Case):
         self.assertEqual(await self.ask("Tris base"), ["Weigh out 121 grams, using 121.14 grams per mole for Tris base."])
 
     async def test_model_arithmetic_is_not_spoken(self):
-        said = await self.ask("What's the final concentration if I add 2 µL of 10 mM dNTPs to 50 µL?",
+        # (it isn't asked any more where everything is added to something plain: formulas.how_strong)
+        self.assertEqual(await self.ask("What's the final concentration if I add 2 µL of 10 mM dNTPs to 50 µL?"), ["0.385 millimolar."])
+        self.convo.messages.clear()
+        said = await self.ask("What's the final concentration if I add 2 µL of 10 mM dNTPs to 50 µL of my dNTP stock?",
                               model="That gives about 0.385 millimolar.")
         self.assertEqual(said, [CANT_GUESS])
         self.assertEqual(self.convo.messages[-1]["content"], CANT_GUESS)
@@ -504,9 +507,12 @@ class Conversations(quick.Case):
                          ["Use 1 milliliter of stock, plus 9 milliliters of diluent."])
 
     async def test_a_dilution_question_with_one_concentration_is_not_guessed(self):
-        said = await self.ask("If I mix 5 µL of 10 µM primer with 45 µL water, what's the concentration?",
+        said = await self.ask("If I mix 5 µL of 10 µM primer with 45 µL water, what's the concentration?")
+        self.assertEqual(said, ["1 micromolar."])  # was asked for "the mass ... or its molecular weight"
+        self.convo.messages.clear()
+        said = await self.ask("If I mix 5 µL of 10 µM primer with 45 µL of my primer mix that already has some, what's the concentration?",
                               model="That makes 1 micromolar.")
-        self.assertEqual(said, [CANT_GUESS])  # was asked for "the mass ... or its molecular weight"
+        self.assertEqual(said, [CANT_GUESS])
 
 
 if __name__ == "__main__":

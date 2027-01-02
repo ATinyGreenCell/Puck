@@ -6,7 +6,30 @@ import re
 
 from test_audit_blind_numbers import THE_MODEL, Talk
 
+from puck_server import quickparse
 from puck_server.brain import Conversation
+
+
+class APartOfOne(Talk):
+    """"A tenth of a mil" was one milliliter, and "one and three quarter liters" a quarter of one (a third look, 2027-01-01)."""
+
+    async def test_is_that_much(self):
+        await self.each((
+            ("how much 1 molar tris for a tenth of a mil at 50 millimolar", "Use 5 microliters of stock, plus 95 microliters"),
+            ("how much 50 millimolar stock do i need for a fifth of a mil at 5 millimolar", "Use 20 microliters of stock, plus 180 microliters"),
+            ("i dissolved 50 milligrams of nacl in a tenth of a mil what molarity is that", "8.56 molar"),
+            ("how much agarose for a tenth of a liter at one percent", "Weigh out 1 gram"),
+            ("how much nacl for one and three quarter liters at 1 molar", "Weigh out 102 grams"),
+            ("i dissolved 5 grams of nacl in a tenth of a liter what molarity is that", "856 millimolar"),
+            ("how much nacl for a liter and three quarters at 1 molar", "Weigh out 102 grams"),
+            ("how much agarose for half a liter at one percent", "Weigh out 5 grams"),
+        ))
+
+    def test_as_it_is_read(self):
+        for said, its in (("a tenth of a mil", {(0.1, "mL")}), ("two thirds of a liter", {(0.666667, "L")}), ("two and a quarter liters", {(2.25, "L")}), ("a mil and a half", {(1.5, "mL")}), ("three and a half mils", {(3.5, "mL")}),
+                          ("50 milligrams per mil", {(50.0, "mg/mL")}), ("2 milligrams a mil", {(2.0, "mg/mL")}), ("25 mls", {(25.0, "mL")}), ("a quarter of 2 liters", {(2.0, "L")}), ("2 mil hela cells", set()), ("seed 2 mil hek293 cells in 10 mils", {(10.0, "mL")}), ("5 mil of cells", {(5.0, "mL")}), ("take 3 mils hela cells", {(3.0, "mL")}),
+                          ("5 mils and a third tube", {(5.0, "mL")}), ("the fifth of a liter flasks", {(1.0, "L")})):
+            self.assertEqual(quickparse.lab_quantities(said), its, said)
 
 
 class WhichNumberIsTheStocks(Talk):
@@ -291,7 +314,8 @@ class AnotherAmount(Talk):
         # "For 10 X in 1 liter: use 200 milliliters of stock", to somebody who has a 10X
         await self.after(self.TAE, ("What if I have 10X?", "From 10 X: use 100 milliliters of stock, plus 900"),
                          ("And with 10X?", "From 10 X: use 100 milliliters of stock, plus 900"))
-        await self.after(self.TRIS, ("What if I use 0.5 M?", "From 0.5 molar: use 50 milliliters of stock"))
+        await self.after(self.TRIS, ("What if I use 0.5 M?", "From 0.5 molar: use 50 milliliters of stock"), ("And from 0.5 M?", "From 0.5 molar: use 50 milliliters of stock"),
+                         ("And from 100 mL?", None), ("No, make that 250 mL.", "use 12.5 milliliters of stock"))   # (100 milliliters of the stock, that is)
         await self.after("How much 1 M IPTG do I add to 500 mL of culture for 1 mM?",
                          ("And with 100 mM?", "From 100 millimolar: add 5.05 milliliters of stock to your 500"))
         self.convo = Conversation()
@@ -777,9 +801,9 @@ class AskedInEveryWay(Talk):
             (strength, much, per), (name, mole) = self.lot.choice(STRENGTHS), self.lot.choice(SALTS)
             v = self.one("500 mL|1 liter|20 milliliters")
             grams = much * _amounts(v, "liter")[0] * (mole if per == "mol" else 1)
-            await self.hold(way.format(F=strength, V=v, N=name), lambda said: "eigh out" in said and
+            await self.hold(way.format(F=strength, V=v, N=name), lambda said: ("eigh out" in said or per != "mol") and
                             _close(_amounts(said.partition(", using")[0], "gram")[0], grams))
-        self.judge(.4)      # (percent and grams per liter "of NaCl" may be of a stock they have: the model asks)
+        self.judge(.4)      # (percent "of NaCl" may be of a stock they have: the model asks. So many grams per liter make so many grams: third.py, 2027-01-01)
 
     async def test_the_parts_of_a_dilution_in_any_order(self):
         for _ in range(200 * self.ROUNDS):

@@ -267,7 +267,7 @@ class AsEver(Case):
     def test_it_gives_way_to_puck(self):
         r = self.build("sh", "-c", "nice; cat /proc/self/oom_score_adj")
         nice, first = map(int, r.stdout.split())
-        self.assertEqual((nice, first), (os.nice(0) + build.NICE, build.GOES_FIRST))
+        self.assertEqual((nice, first), (min(19, os.nice(0) + build.NICE), build.GOES_FIRST))   # (19 is the most: the night's tests begin at 15)
 
     def test_in_a_terminal(self):
         t = Terminal(self, 'test -t 0 && test -t 1 && echo a tty; stty size; printf "\\033[31mred\\033[0m\\n"; '
@@ -363,7 +363,8 @@ class AsEver(Case):
         self.assertEqual((self.folder / "after").read_text(), (self.folder / "before").read_text())
 
     def test_the_window_gets_another_size(self):
-        t = Terminal(self, f"exec {sys.executable} -c \"import os, signal; size = lambda *_: print(*os.get_terminal_size(1), *os.get_terminal_size(0), flush=True); "
+        # (os.write, for print can't be begun again in the middle of one: the signal came then, beside many other tests, 2026-12-31)
+        t = Terminal(self, f"exec {sys.executable} -c \"import os, signal; size = lambda *_: os.write(1, '{{}} {{}} {{}} {{}}\\n'.format(*os.get_terminal_size(1), *os.get_terminal_size(0)).encode()); "
                            "signal.signal(signal.SIGWINCH, size); size(); [signal.pause() for _ in range(9)]\"")
         t.read(until=b"101 33 101 33")
         fcntl.ioctl(t.line, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 132, 0, 0))
@@ -688,7 +689,8 @@ class HowItEnds(Case):
                 (self.folder / "went").touch()
                 self.until(lambda: self.last().how != RUNS)
                 b = self.last()
-                self.assertEqual((b.how, b.code, b.gone, b.lines, b.tell), (FAILED, 4, False, ("ready", "got nothing:", "the end"), "long"))
+                said = tuple(line for line in b.lines if "read error" not in line)   # (a word more from some shells: the box's sh is bash)
+                self.assertEqual((b.how, b.code, b.gone, said, b.tell), (FAILED, 4, False, ("ready", "got nothing:", "the end"), "long"))
 
     def test_at_rest_when_the_connection_goes(self):
         t = self.at_the_prompt()
@@ -1146,6 +1148,7 @@ class Settings(unittest.TestCase):
             self.assertEqual(environment.theirs().get("EDITOR"), subprocess.run(["sh", "-c", f"tr '\\0' '\\n' < /proc/{os.getpid()}/environ | sed -n s/^EDITOR=//p"],
                                                                                capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}).stdout.strip() or None)
 
+    @unittest.skipUnless((SRC.parent / "box").is_dir(), "what box-install puts on the box isn't here")   # (nor in the night's copy of Puck)
     def test_what_is_typed_on_the_box(self):
         """Its wrappers: Python at once, and no shell that would change the environment."""
         for name in ("build", "swap"):

@@ -50,7 +50,7 @@ _ABOUT = [(re.compile(rf"(?:{about})\b", re.I | re.S), said) for about, said in 
     (r"remind|snooze|wake|tell|let|"
      r".*\b(?:timers?|alarms?|reminders?|countdown|clock|seconds?|minutes?|mins?|hours?)", _TIMER),
     (r".*\b(?:flash)?lights?", _LIGHT),
-    (r"(?!.*(?:lit(?:er|re)s?|[mnuµ]l)\b)"   # (that is another volume)
+    (r"(?!.*(?:lit(?:er|re)s?|[mnuµμ]l)\b)"   # (that is another volume)
      r".*\b(?:volume|sound|louder|quieter|mute|brightness|brighter|dim|dimmer|screen)|"
      r"turn (?:it|that|yourself) (?:up|down)",
      "I haven't changed anything: say louder, quieter, brighter or dimmer."),

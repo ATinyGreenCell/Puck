@@ -451,12 +451,15 @@ def _as_asked(said: str, kind: str, phrasing: str, offer: str) -> str:
             return re.sub(r"\d+", numbers[0], offer)
         offer = ""
     clause = next((c for c in re.split(r"[.,;:!?]", s) if _words(c) & _words(phrasing)), s)
-    rest = s[s.index(clause) + len(clause):]
+    before, rest = s[:s.index(clause)], s[s.index(clause) + len(clause):]
     clause = clause.strip()
     denied, ends = _NOT.search(clause), _ENDS.search(clause)
     if kind in _ON_OR_OFF:
         on, off = _ON_OR_OFF[kind]
-        after = re.search(r"\b(?:it|that) (on|off|out)\b|^\W*(?:(?:please|now)\W+)?(on|off|out)\b|\bno more\b", rest)
+        after = re.search(r"\b(?:it|that) (on|off|out)\b|^\W*(?:(?:please|now)\W+)?(on|off|out|away|stop|enough)\b|\bno more\b", rest)
+        if after is None and not (denied or ends or _STARTS.search(clause)):   # ("Off, blackout mode." was offered as blackout mode)
+            # (and nothing else in front of it: "We turned the lights off, blackout mode please." was offered as the way out of it)
+            after = re.search(r"^\W*(?:(?:okay|ok|hey|puck|turn|switch|shut|get|it|that|this|all|please|just|now|right|no|oh|um|so|and|can|could|would|will|you|i|we|want|need|should|be|s|stop)\W+)*(on|off|out|stop|enough)\W+(?:\1\W+)*(?:(?:please|now)\W+)?$", before)
         if after is not None:     # "The light, turn it off."
             return "" if _NOT.search(rest[:after.start()]) else on if "on" in after.groups() else off
         if _HOW_IT_IS.search(clause) or denied and (ends or _STARTS.search(clause)):   # (asked to leave it as it is)

@@ -16,18 +16,22 @@ class Target {
   constructor() { this._on = new Map(); }
   addEventListener(type, fn, options) {
     if (!this._on.has(type)) this._on.set(type, []);
-    this._on.get(type).push({ fn, once: !!(options && options.once) });
+    this._on.get(type).push({ fn, once: !!(options && options.once), first: !!(options && options.capture) });
   }
   removeEventListener(type, fn) { this._on.set(type, (this._on.get(type) || []).filter((x) => x.fn !== fn)); }
-  fire(ev) {   // here only: what a window or an EventSource does
-    for (const x of [...(this._on.get(ev.type) || [])]) { if (x.once) this.removeEventListener(ev.type, x.fn); x.fn.call(this, ev); }
-    if (typeof this['on' + ev.type] === 'function') this['on' + ev.type](ev);
+  fire(ev, first) {   // here only: what a window or an EventSource does (first: only those that hear of it on its way down, or only the others)
+    for (const x of [...(this._on.get(ev.type) || [])]) if (first === undefined || x.first === first) { if (x.once) this.removeEventListener(ev.type, x.fn); x.fn.call(this, ev); }
+    if (!first && typeof this['on' + ev.type] === 'function') this['on' + ev.type](ev);
   }
-  dispatchEvent(ev) {   // here, and up through everything it is in
+  dispatchEvent(ev) {   // here, and up through everything it is in; before that down to here, for who wants to hear of it first
     ev.target = ev.target || this;
-    for (let n = this; n; n = n.parentNode || (n === page ? doc : null)) {
-      ev.currentTarget = n; n.fire(ev);
-      if (!ev.bubbles || ev._stopped) break;
+    const up = [];
+    for (let n = this; n; n = n.parentNode || (n === page ? doc : null)) up.push(n);
+    for (const n of [...up].reverse()) { if (ev._stopped) break; ev.currentTarget = n; n.fire(ev, true); }
+    for (const n of up) {
+      if (ev._stopped) break;
+      ev.currentTarget = n; n.fire(ev, false);
+      if (!ev.bubbles) break;
     }
     return !ev.defaultPrevented;
   }
@@ -134,13 +138,17 @@ class Element extends Node {
   blur() { if (doc.activeElement === this) doc.activeElement = doc.body; }
   select() {}
   setPointerCapture() {}
-  scrollIntoView() { doc.brought.push(this); }
+  scrollIntoView(how = {}) { doc.brought.push(this); doc.how = how; }
   click() {   // (a link that isn't stopped is followed: to a place on this page, that is all it does)
     if (this.disabled) return;
     const go = this.dispatchEvent(new Ev('click', { clientX: 1, clientY: 1 })), link = this.closest('a[href^="#"]');
     if (go && link && doc.follow) doc.follow(link.getAttribute('href'));
   }
-  getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: 200 }; }
+  // (where it is on the screen is for dashboard.js to say; what isn't shown is nowhere)
+  getBoundingClientRect() {
+    const shown = this.isConnected && !this.closest('[hidden]'), [top, height] = !shown ? [0, 0] : doc.lies ? doc.lies(this) : [0, 200];
+    return { left: 0, top, width: shown ? this.clientWidth : 0, height, bottom: top + height };
+  }
   getContext() {   // (a canvas nobody looks at)
     const nothing = () => undefined;
     return new Proxy({}, { set: (t, k, v) => { t[k] = v; return true; },
@@ -180,7 +188,7 @@ class Element extends Node {
 const page = new Element('html');
 const doc = new Target();
 Object.assign(doc, {
-  documentElement: page, body: new Element('body'), activeElement: null, visibilityState: 'visible', brought: [],
+  documentElement: page, body: new Element('body'), activeElement: null, visibilityState: 'visible', brought: [], how: null, lies: null,
   createElement: (tag) => new Element(tag), createTextNode: (words) => new Text(String(words)),
   getElementById: (id) => page.querySelector(`#${id}`),
   querySelector: (s) => page.querySelector(s), querySelectorAll: (s) => page.querySelectorAll(s),

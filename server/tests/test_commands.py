@@ -84,6 +84,18 @@ class Parsing(unittest.TestCase):
                 self.assertIsNotNone(cmd)
                 self.assertEqual((cmd.kind, cmd.seconds, cmd.label), (kind, seconds, label))
 
+    def test_the_flashlight_however_they_switch_it(self):
+        """Five of twelve rewordings weren't understood, in the night's own practice (2027-01-01)."""
+        for said in ("Shut off the flashlight.", "Shut the flashlight off.", "Turn that flashlight off.", "Turn off that flashlight.", "Cut the flashlight.",
+                     "Off, flashlight.", "Put out the torch.", "Put the flashlight away.", "Can you shut off the red flashlight, please?", "Disable the flashlight."):
+            self.assertEqual((parse(said).kind, parse(said).label.lower()), ("flashlight", "off"), said)
+        for said, label in (("Turn that flashlight on.", "white"), ("On, flashlight.", "white"), ("Put on the flashlight.", "white"), ("Put the red flashlight on.", "red"),
+                            ("Get me the flashlight.", "white")):
+            self.assertEqual((parse(said).kind, parse(said).label), ("flashlight", label), said)
+        for said in ("Don't shut off the flashlight.", "Did you shut off the flashlight?", "Shut off the flashlight in the microscope room.", "Put the flashlight",
+                     "Put the flashlight on my shopping list.", "Write on the flashlight.", "On the flashlight.", "Cut the light exposure in half.", "Shut off the light."):
+            self.assertNotEqual(getattr(parse(said), "kind", ""), "flashlight", said)
+
     def test_a_stutter_is_the_same_word_said_twice(self):
         """"White, white flashlight" could not be read at all, so it was guessed at, and Puck offered the
         red one instead -- to a scientist who had just had the red one on (2026-12-17)."""

@@ -64,7 +64,10 @@ function when(iso) {
   if (s < 0 && s > -86400) return `in ${span(-s)}`;
   return d.toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
-const dayName = (day) => new Date(day + 'T12:00').toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const dayName = (day) => {
+  const d = new Date(day + 'T12:00');
+  return isNaN(d) ? String(day) : d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+};
 
 function dots(share, n = 20, kind = '') {
   const lit = Math.round(Math.max(0, Math.min(1, share || 0)) * n);
@@ -75,26 +78,47 @@ const chip = (words, kind = '') => h('span', { class: `chip ${kind}` }, words);
 
 // ── talking to Puck ──
 class Refused extends Error { constructor(status, message, data) { super(message); this.status = status; this.data = data || {}; } }
+// A mere look that gets no answer is given up after this long, and that is said: the page stood there empty for as long as one
+// cared to wait (2027-01-01). Asking all of the machines takes 12 s at most. What does something is waited for, as ever.
+const LOOK_WITHIN_MS = 20000;
+const looking = new Set();   // (the looks that are on their way: the red button lets go of them)
+let signIns = 0;   // (how many there were: a "sign in" for something that was asked before the last one came too late to be about it)
 async function call(method, path, body, within, told) {
-  const init = { method, credentials: 'same-origin', headers: {} };
-  if (within) init.signal = AbortSignal.timeout(within);
+  if (within || method !== 'GET') return asked(method, path, body, typeof within === 'number' && within ? AbortSignal.timeout(within) : within, told);
+  for (;;) {
+    const look = new AbortController(), late = setTimeout(() => look.abort(), LOOK_WITHIN_MS);
+    looking.add(look);
+    let why;
+    try { return await asked(method, path, body, look.signal); } catch (e) { why = e; } finally { clearTimeout(late); looking.delete(look); }
+    // (One that the red button let go of says nothing about Puck, and is asked again once the stop is through. "Puck isn't answering: is the box on?"
+    // stood on the overview for eight seconds, for somebody who had just pressed Freeze.)
+    if (!look.letGo) throw why;
+    for (const since = Date.now(); red.sending; await new Promise((r) => setTimeout(r, 50))) if (Date.now() - since > LOOK_WITHIN_MS) throw why;
+  }
+}
+async function asked(method, path, body, signal, told) {
+  const init = { method, credentials: 'same-origin', headers: {} }, then = signIns;
+  if (signal) init.signal = signal;
   if (method !== 'GET') { init.headers['X-Puck'] = '1'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
   let r;
   try { r = await fetch(path, init); } catch (e) { throw new Refused(0, "Puck isn't answering: is the box on?"); }
   let data = null;
   const byTheLine = told && (r.headers.get('Content-Type') || '').startsWith('application/x-ndjson');
   try { data = await (byTheLine ? asItComes(r.body, told) : r.json()); } catch (e) { data = null; }
-  if (byTheLine && !data) throw new Refused(0, "Puck's answer broke off: ask again?");
+  if (!data && r.ok) throw new Refused(0, "Puck's answer broke off: ask again?");
   // (`tailscale serve` is there when Puck isn't, and answers for it: a 502 with nothing in it, which Puck never said)
   if (!data && r.status >= 502 && r.status <= 504) throw new Refused(0, "Puck isn't answering: is it restarting?");
-  if (r.status === 401 && path !== '/api/v1/login') { signedOut(); throw new Refused(401, 'sign in'); }
+  if (r.status === 401 && path !== '/api/v1/login') { if (then === signIns) signedOut(); throw new Refused(401, 'sign in'); }
+  // (an answer that had begun can't be refused any more by its status: its last line says it)
+  if (byTheLine && (data.busy || data.error)) throw new Refused(data.busy ? 503 : 500, data.error || data.say, data);
   if (!r.ok) throw new Refused(r.status, (data && data.error) || `Puck said ${r.status}`, data);
   return data;
 }
 const get = (path) => call('GET', path);
-const post = (path, body, told) => call('POST', path, body, 0, told);
-// An answer while it is being written (dash/chat.py): a line of JSON for each sentence, given to told(), and then all of
-// it, which is what comes back; null when it ended before that.
+const post = (path, body) => call('POST', path, body);
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (x) => x.toString(16).padStart(2, '0')).join('');
+// An answer while it is being written (dash/chat.py): a line of JSON for each sentence, given to told(), one without words
+// now and then while there is nothing to say yet, and then all of it, which is what comes back; null when it ended before that.
 async function asItComes(body, told) {
   const words = new TextDecoder(), from = body.getReader();
   let rest = '', whole = null;
@@ -103,7 +127,7 @@ async function asItComes(body, told) {
     rest += done ? '' : words.decode(value, { stream: true });
     for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) {
       const line = JSON.parse(rest.slice(0, i));
-      if (typeof line.sentence === 'string') told(line.sentence); else whole = line;
+      if (typeof line.sentence === 'string') told(line.sentence); else if (line.going_on) told(null); else whole = line;
     }
     if (done) return whole;
   }
@@ -159,22 +183,32 @@ async function doing(button, work, said, refused) {
     if (button) { button.disabled = false; button.classList.remove('busy'); }
   }
 }
-// Something that can't be undone asks twice: the first touch turns it amber and says what it will do.
+// Something that can't be undone asks twice: the first touch turns it amber and says what it will do. Only a question that has
+// been read is answered: one that has just come up takes nothing yet (and is dim as long, app.css). Two touches in a row, or Enter
+// held down, had deleted things for good before anybody saw what was asked (2027-01-01). Each such touch has it wait anew.
+const ASKS_NEW_MS = 800, ASKS_MS = 5000;
 function sure(label, warning, act, kind = 'small') {
-  let armed = 0;
-  const b = h('button', { class: `btn ${kind}`, type: 'button' }, label);
+  let asks = 0, fresh = 0;
+  const b = h('button', { class: `btn ${kind}`, type: 'button', 'aria-live': 'polite' }, label);   // (what it asks is read out: until 2027-01-01 the whole page was such a place)
+  const over = () => {
+    clearTimeout(asks); clearTimeout(fresh); asks = 0;
+    b.textContent = label; b.classList.remove('new'); if (!/amber/.test(kind)) b.classList.remove('amber');
+  };
+  let early = false;   // (a finger that came down before the question could be read, and goes up after)
+  b.addEventListener('pointerdown', () => { early = b.classList.contains('new'); });
+  b.addEventListener('keydown', () => { early = false; });
   b.addEventListener('click', async () => {
-    if (!armed) {
-      armed = setTimeout(() => { armed = 0; b.textContent = label; b.classList.remove('amber'); }, 5000);
-      b.textContent = warning; b.classList.add('amber'); return;
-    }
-    clearTimeout(armed); armed = 0; b.textContent = label; b.classList.remove('amber');
-    await act(b);
+    const soon = early; early = false;
+    if (asks && !soon && !b.classList.contains('new')) { over(); await act(b); return; }
+    clearTimeout(asks); clearTimeout(fresh);
+    b.textContent = warning; b.classList.add('amber', 'new');
+    fresh = setTimeout(() => b.classList.remove('new'), ASKS_NEW_MS); asks = setTimeout(over, ASKS_MS);
   });
+  b.addEventListener('keydown', (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); });
   return b;
 }
-function switchFor(on, onchange) {
-  const s = h('button', { class: 'switch', role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false' });
+function switchFor(on, onchange, name = null) {   // (name: for who can't see what stands beside it)
+  const s = h('button', { class: 'switch', role: 'switch', type: 'button', 'aria-checked': on ? 'true' : 'false', 'aria-label': name });
   s.addEventListener('click', () => onchange(s.getAttribute('aria-checked') !== 'true', s));
   return s;
 }
@@ -198,22 +232,27 @@ function sent(key, words) {   // (and the box for them is empty again: the one o
   const box = boxOf(key);
   if (box && box.value === words) box.value = '';
 }
-// Draws something again, and gives the keyboard back to the box that had it.
+// Draws something again, and gives the keyboard back to the box that had it, or to the row of a list.
 function redrawn(draw) {
-  const had = document.activeElement, key = had && had.dataset && had.dataset.draft, at = key && [had.selectionStart, had.selectionEnd];
+  const had = document.activeElement, key = had && had.dataset && had.dataset.draft, at = key && [had.selectionStart, had.selectionEnd], row = had && had.dataset && had.dataset.pick;
   draw();
+  const again = row && !had.isConnected && [...document.querySelectorAll('[data-pick]')].find((x) => x.dataset.pick === row);
+  if (again) again.focus({ preventScroll: true });
   const box = key && !had.isConnected && boxOf(key);
   if (!box) return;
   box.focus();
   if (at[0] !== null) box.setSelectionRange(...at);   // (a box for numbers has no such thing)
 }
+// What adds something goes with an id, the same one until it has arrived: neither the browser, which sends a request again by
+// itself when the connection breaks before the answer, nor a second touch after that adds it twice (2027-01-01).
+function addOnce(path, key, text) { const x = drafts.get(key) || {}; x.id = x.id || newId(); return post(path, { text, id: x.id }); }
 // Words for something that isn't there any more (changed or taken out by voice, or on another page): kept as something
 // new, or given up.
 function homeless(key, said, keep, path, kept, done) {
   const area = writing(h('textarea', {}), key, drafts.get(key)), go = h('button', { class: 'btn small', type: 'button' }, keep);
   go.addEventListener('click', async () => {
     const words = area.value;
-    if (await doing(go, () => post(path, { text: words }), kept)) { settled(key, words); done(); }
+    if (await doing(go, () => addOnce(path, key, words), kept)) { settled(key, words); done(); }
   });
   return h('div', { class: 'entry' }, h('div', { class: 'small amber', text: said }), area, h('div', { class: 'tools' }, go,
     h('button', { class: 'btn quiet small', type: 'button', onclick: () => { drafts.delete(key); done(); } }, 'Never mind')));
@@ -320,6 +359,9 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') for (const p of pollers) p.wake(); else for (const p of pollers) p.sleep();
 });
 
+// (drawn again every few seconds, words that were picked out to be copied were let go)
+const pickedIn = (el) => { const s = getSelection(); return !!s && !s.isCollapsed && el.contains(s.anchorNode); };
+
 // ── asking again, only while the page is in view ──
 const pollers = new Set();
 function every(ms, fn) {
@@ -361,7 +403,12 @@ async function redPress() {
       red.words = "I can't reach Puck! Stop them by hand. I'm still trying."; drawRed();
     }
   };
-  while (!over && Date.now() - since < RED_TRIES_MS) { go(); await new Promise((r) => setTimeout(r, RED_AGAIN_MS)); }
+  // (a browser keeps six connections to one address at most: with six looks that hung, the stop waited behind them for 19 s. It needs one of them: the
+  // oldest looks make room, and three may go on, beside what the Live page listens to and the bar's own look. With no answer, all of them make room.)
+  for (let may = 3; !over && Date.now() - since < RED_TRIES_MS; may = 0) {
+    for (const look of [...looking].slice(0, Math.max(0, looking.size - may))) { look.letGo = true; look.abort(); }
+    go(); await new Promise((r) => setTimeout(r, RED_AGAIN_MS));
+  }
   red.sending--;
   if (!over) { over = true; red.words = "Puck never got that stop. Stop them by hand!"; drawRed(); }
   redLook();
@@ -510,11 +557,16 @@ function inline(text) {
 }
 function markdown(text) {
   const box = h('div', { class: 'md' }), lines = String(text || '').split('\n');
-  let list = null, para = [], code = null;
+  let list = null, para = [], code = null, indented = null;   // (four spaces in front: code as well, line by line)
   const flush = () => { if (para.length) { box.append(h('p', {}, inline(para.join(' ')))); para = []; } list = null; };
   for (const line of lines) {
     if (code) { if (line.startsWith('```')) { box.append(h('pre', { text: code.join('\n') })); code = null; } else code.push(line); continue; }
     if (line.startsWith('```')) { flush(); code = []; continue; }
+    if (/^ {4}.*\S/.test(line)) {
+      if (!indented) { flush(); box.append(indented = h('pre')); }
+      indented.append(`${indented.firstChild ? '\n' : ''}${line.slice(4)}`); continue;
+    }
+    indented = null;
     const hd = /^(#{1,3})\s+(.*)$/.exec(line);
     if (hd) { flush(); box.append(h(`h${hd[1].length}`, {}, inline(hd[2]))); continue; }
     const li = /^\s*(?:[-*]|\d+\.)\s+(.*)$/.exec(line);
@@ -539,13 +591,18 @@ let panels = [], panelsAt = 0;
 const places = () => PLACES.flatMap((p) => (p[0] === 'readings' ? [...panels.map((m) => [`machine/${m.id}`, m.title]), p] : [p]));
 
 function drawNav(nav, here) {
+  const had = nav.contains(document.activeElement);
   fill(nav, places().map(([id, name]) => h('button', {
-    type: 'button', class: id === here ? 'here' : '', 'data-place': id, onclick: () => { location.hash = `#/${id}`; } },
+    type: 'button', class: id === here ? 'here' : '', 'data-place': id, 'aria-current': id === here ? 'page' : null, onclick: () => goTo(`#/${id}`) },
     name, id === 'puck' && waitingFixes ? h('span', { class: 'count', title: 'fixes waiting for the watch', text: waitingFixes }) : null)));
   const at = $('.here', nav);   // (on a phone there is room for three or four of them: the one you are on is one of those)
   if (at) requestAnimationFrame(() => at.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  if (had) onTab(nav);
 }
+// (the keyboard stays on the tabs when it was on one of them: it fell back to the top of the page at each)
+function onTab(nav) { const at = $('.here', nav); if (at) at.focus({ preventScroll: true }); }
 function frame(here) {
+  const had = !!document.activeElement && !!document.activeElement.closest('nav');
   clear(app);
   const mini = h('canvas', { 'aria-hidden': 'true' });
   const nav = h('nav', { 'aria-label': 'Places' });
@@ -560,14 +617,16 @@ function frame(here) {
   const main = h('main');
   app.append(h('header', { class: 'top' }, mini, h('div', { class: 'brand' }, 'Puck', h('small', { text: 'dashboard' })),
     h('div', { class: 'spacer' }), redButton(), h('button', { class: 'btn quiet small', type: 'button', onclick: signOut }, 'Sign out')), nav, redPlace(), main);
+  if (had) onTab(nav);
   drawRed(); redLook();
   new Cloud(mini, 220);
   return main;
 }
 
 async function signOut() { try { await post('/api/v1/logout'); } catch (e) { /* signed out either way */ } leave(); }
-const leave = () => { drafts.clear(); bench.clear(); looks.clear(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
+const leave = () => { drafts.clear(); bench.clear(); looks.clear(); finds.clear(); forgetTalk(); signedOut(); };   // (on purpose: nothing that was typed is there for the next one)
 function signedOut() {   // (by Puck, a sign-in that ran out: what was being written is there again after the next one)
+  if (!signed && $('.login', app)) return;   // (a refusal that comes late: the token is being typed)
   signed = false;
   clearTimeout(red.timer); red.told = null; red.words = '';
   if (stopView) { stopView(); stopView = null; }
@@ -581,50 +640,147 @@ function signedOut() {   // (by Puck, a sign-in that ran out: what was being wri
     e.preventDefault();
     const token = input.value.trim(); if (!token) return input.focus();
     const ok = await doing(go, () => post('/api/v1/login', { token }));
-    if (ok) { input.value = ''; signed = true; route(); }
+    if (ok) { input.value = ''; signed = true; signIns++; route(); }
   });
   app.append(form);
   new Cloud($('canvas', form), 520);
   input.focus();
 }
 
-async function route() {
-  if (stopView) { stopView(); stopView = null; }
+// What the address says is put on the page. Within a place it may be for the view that is there already, which has the page as it
+// is and opens only what is new: stopView.takes(the rest of the address, show, anew), true if it did. anew: all of it from the start.
+let standing = '', link = null;   // the place that is on the page; the link that was followed last, until it has led somewhere
+async function route(anew = false) {
   const [place = 'overview', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
-  const view = VIEWS[place] ? place : 'overview';
+  const view = Object.hasOwn(VIEWS, place) ? place : 'overview';
   if (signed === null) {
     try { await get('/api/v1/whoami'); signed = true; } catch (e) { if (e.status === 401) return; signed = true; }
   }
-  const main = frame(view === 'machine' ? `machine/${rest[0] || ''}` : view);
   // (a link with a broken escape in it, "#/notebook/%E0%A4%A", threw here and left the page empty: it is taken as it
   // is, and the view says what it makes of it -- the audit, 2026-12-21)
-  const words = (part) => { try { return decodeURIComponent(part); } catch (e) { return part; } };
-  stopView = VIEWS[view](main, rest.map(words)) || null;
+  const words = (part) => { try { return decodeURIComponent(part); } catch (e) { return part; } }, at = rest.map(words);
+  // (show: what a link asked for, or the way back to what had been opened here, is brought into view. A place that is only opened
+  // stays at its top; and the way back to it leads to its list, not to the newest that stood below it unasked: listed)
+  const led = link && link.to === location.hash ? link.show : null, was = history.state || {};
+  const show = led || (was.opened || was.find !== undefined ? opening() : null);
+  link = null;
+  if (led) history.replaceState({ opened: true }, '');
+  if (stopView && stopView.takes && standing === view && stopView.takes(at, show || (was.listed ? null : opening()), anew)) return;
+  if (stopView) { stopView(); stopView = null; }
+  standing = view;
+  const main = frame(view === 'machine' ? `machine/${rest[0] || ''}` : view);
+  stopView = VIEWS[view](main, at, show) || null;
 }
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => route());
 // Going where the address already is changes nothing in a browser, and a click on it did nothing: on an entry a search
-// found of the day that is open, on the reading that was open before a Qubit's were taken in (2026-12-22).
-const goTo = (to) => { if (location.hash === to) route(); else location.hash = to; };
-// What is picked from a list beside it (the notebook's days, the night's reports, the readings) opens without the page being
-// drawn again: that put it back at its top, and on a phone, where it opens below the list, a day that was touched seemed to
-// do nothing at all, however often (the user's recording, 2026-12-31). There it is brought into view as well.
-const nowAt = (to) => { if (location.hash !== to) history.pushState(null, '', to); };
-const onAPhone = () => matchMedia('(max-width: 760px)').matches;
-const calmly = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
-const bringUp = (el) => { if (el && onAPhone()) el.scrollIntoView({ block: 'start', behavior: calmly() }); };
-// ...and what a link asked for (an entry that was found, the day of a reading), once it is there.
-let followed = '';
-const arrived = (el) => { if (followed === location.hash) bringUp(el); followed = ''; };
-const markHere = (list, key) => { for (const row of list.querySelectorAll('[data-pick]')) row.classList.toggle('here', row.dataset.pick === key); };
+// found of the day that is open, on the reading that was open before a Qubit's were taken in (2026-12-22), on the tab of a
+// page that had nothing on it because Puck had been restarting (2027-01-01). A tab's own button draws all of it anew.
+const goTo = (to) => { if (location.hash === to) route(true); else location.hash = to; };
 document.addEventListener('click', (e) => {
-  const link = e.target.closest('a[href^="#"]');
-  if (!link || e.ctrlKey || e.metaKey || e.shiftKey) return;
-  followed = link.getAttribute('href');
-  if (followed === location.hash) route();
+  const a = e.target.closest('a[href^="#"]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  link = { to: a.getAttribute('href'), show: opening() };
+  if (link.to === location.hash) route();
 });
 
+// ── where the page goes ──
+// One rule, for every tab and every screen: what was just opened is brought into view if it isn't, once, and never under somebody
+// who has gone on meanwhile: who has touched or scrolled anything, picked out words, or written. (On a phone it opens below its
+// list, and comes to the top.) Until 2027-01-01 it was a phone's alone, where it came up under whoever was writing by then; and
+// on a wide screen a day far down the list opened where nobody saw it.
+let moves = 0;
+for (const by of ['pointerdown', 'touchmove', 'wheel', 'keydown', 'input']) document.addEventListener(by, () => { moves++; }, { capture: true, passive: true });
+// At the touch: what it gives is called with what was opened, once that is there (and with which part of it is to be seen).
+const opening = () => { const n = ++moves; return (el, part = el) => { if (el && n === moves) { moves++; bringUp(el, part); } }; };
+const onAPhone = () => matchMedia('(max-width: 760px)').matches;
+const calmly = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+// (the lower edge of what stays at the top: the tabs, and the red bar while there is one)
+const lid = () => Math.max(0, ...[...document.querySelectorAll('nav, .redbar')].map((x) => x.getBoundingClientRect().bottom));
+const seen = (el) => { const { top } = el.getBoundingClientRect(); return top > lid() - 12 && top < window.innerHeight - 80; };
+function bringUp(el, part = el) {
+  if (!onAPhone() && seen(el)) return;
+  const on = part.closest('.card'), over = on ? part.getBoundingClientRect().top - on.getBoundingClientRect().top : 0;   // (the first entry of a day: with the day's name over it)
+  part.style.scrollMarginTop = `${Math.round(Math.min(lid() + 12 + (over < 90 ? over : 0), window.innerHeight - 160))}px`;   // (a red bar with three machines is half a phone)
+  part.scrollIntoView({ block: part === el ? 'start' : 'nearest', behavior: calmly() });
+}
+
+// ── a list, and what is picked from it ──
+// The notebook's days, the night's reports, the readings: what is picked opens beside the list, and on a phone below it, without
+// the page being drawn again. (That put it back at its top, and a day that was touched on a phone seemed to do nothing at all,
+// however often, 2026-12-31.) Its row lights up, and its dot breathes until it is there (app.css); it is
+// asked for once, however often it is touched meanwhile. What stood there makes room for it after a moment: nobody is to read
+// one sample's numbers under another's name. If it can't be had, that is said there, and touching it again asks again.
+//   load(key)        what it is, from Puck
+//   draw(key, what)  puts it there
+//   say(key, words)  puts only its name there, and these words
+// (The address is the new one a moment before the page is: who has just gone elsewhere isn't called back by what comes then.)
+const stillAt = (place) => location.hash.split('/')[1] === place;
+const nowAt = (to) => { if (location.hash === to) history.replaceState({ opened: true }, ''); else history.pushState({ opened: true }, '', to); };
+const MAKES_ROOM_MS = 400;
+function picking(list, pane, { load, draw, say }) {
+  let key = '', shown = null, as = '', coming = null;   // what is picked; what stands there, and as what it came; what is on its way
+  const mark = () => {
+    for (const row of list.querySelectorAll('[data-pick]')) {
+      const here = row.dataset.pick === key;
+      row.classList.toggle('here', here); row.classList.toggle('coming', here && !!coming);
+      if (here) row.setAttribute('aria-current', 'true'); else row.removeAttribute('aria-current');
+    }
+  };
+  function fetched(k, anew) {
+    const it = coming = { k };
+    mark();
+    return it.done = comes(it, k, anew);
+  }
+  async function comes(it, k, anew) {
+    const room = shown === k ? 0 : setTimeout(() => {   // (as high as it was: the list above it stays where it is)
+      if (coming !== it) return;
+      pane.style.minHeight = `${pane.getBoundingClientRect().height}px`;
+      shown = null; say(k, h('p', { class: 'dim' }, 'Opening…'));
+    }, MAKES_ROOM_MS);
+    try {
+      const what = await load(k), now = JSON.stringify(what);
+      if (coming !== it) return;   // (another one was picked meanwhile: this one's words don't take its place)
+      if (anew || shown !== k || as !== now) { draw(k, what); shown = k; as = now; }   // (the same again: words picked out in it stay picked out)
+    } catch (e) {
+      if (coming !== it || e.status === 401) return;
+      if (shown === k) missed(e); else { shown = null; say(k, h('p', { class: 'amber' }, e.message)); }
+    } finally {
+      clearTimeout(room);
+      if (coming === it) { coming = null; pane.style.minHeight = ''; mark(); }
+    }
+  }
+  return {
+    mark,
+    async pick(k, show = null, what = () => [pane], changed = false) {   // (what of it is to be seen; changed: an answer that is on its way may be from before that)
+      key = k;
+      await (changed || !coming || coming.k !== k ? fetched(k, changed) : coming.done);
+      if (show && key === k) show(...what());
+    },
+    again: () => (key && shown === key ? fetched(key, true) : null),   // (it was changed from here)
+    shows: () => shown,
+    drop() { coming = null; key = ''; shown = null; pane.style.minHeight = ''; mark(); },   // (something else stands there now)
+  };
+}
+// A row of such a list: picked by a touch, by Enter, or by the space bar, as any button is.
+const pickable = (key, pick, props, ...kids) => h('div', { tabindex: '0', 'data-pick': key, onclick: () => pick(key),
+  onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); pick(key); } }, ...props }, ...kids);
+
 function card(title, ...kids) { return h('section', { class: 'card' }, title ? h('h2', { text: title }) : null, ...kids); }
-function fail(where, e) { fill(where, h('p', { class: 'amber' }, e.message)); }
+// A look that failed behind something that was done: that is said still. ("Noted." was gone within a millisecond, and it read as if the
+// note was lost.)
+function missed(e) {
+  const t = $('.toast'), just = t ? t.textContent : '';
+  if (!just.endsWith(e.message)) toast(t && !t.classList.contains('amber') ? `${just} ${e.message}` : e.message, 'amber');
+}
+// Why something isn't there, in its place and under its name, and a button to ask for it again. What is there already stays, and
+// that is said in passing: one look that failed had taken all of the days off the page.
+function fail(where, e) {
+  if (e.status === 401) return;   // (signed out: the page is gone)
+  const kids = [...where.children], name = kids[0] && kids[0].tagName === 'H2' ? kids[0] : null, was = kids.find((x) => x.classList.contains('failed'));
+  if (kids.some((x) => x !== name && x !== was)) return missed(e);
+  if (was && was.firstChild.textContent === e.message) return;   // (said already: the button stays the same one, under a finger perhaps)
+  fill(where, name, h('div', { class: 'failed split' }, h('p', { class: 'amber grow', role: 'alert' }, e.message), h('button', { class: 'btn small', type: 'button', onclick: () => route(true) }, 'Try again')));
+}
 
 // ── overview ──
 function overview(main) {
@@ -687,6 +843,7 @@ function overview(main) {
       frozen() ? chip(redSays() === 'Your machines are frozen' ? 'machines frozen' : 'freeze is on', 'bad') : chip(s.standing_down ? 'standing down' : `${s.machines ?? '?'} machines`, s.standing_down ? 'warn' : ''),
       waitingFixes ? chip(`${waitingFixes} fix${waitingFixes > 1 ? 'es' : ''} waiting on the watch`, 'warn') : null,
       s.reached_from_away ? chip('reachable from away') : chip('home only', 'off'));
+    if (pickedIn(grid)) return;
     fill(slots.brain, h('h2', { text: 'Brain' }), kv(
       'model', b.model || '—', 'where', b.place || '—', 'last answered', b.worked_s_ago === null ? 'not yet' : `${span(b.worked_s_ago)} ago`,
       'last trouble', b.failed_s_ago === null ? 'none' : `${span(b.failed_s_ago)} ago`,
@@ -753,11 +910,15 @@ function byPuck(p) {
     p.notes.map(([what, x]) => h('div', { class: 'small' }, h('b', { class: what === 'To check' ? 'amber' : 'teal', text: `${what}: ` }), x)));
 }
 const entryWords = (e) => [e.puck ? byPuck(e.puck) : null, h('div', { class: 'pre', text: own(e) })];
-function notebookView(main, [asked]) {
-  let day = asked, left = false;
+// What was looked for, and the entry they went on to from there: the way back brings both again. (Words, so they are in this
+// page's memory only. The browser's own, which it writes down, has nothing but the number.)
+const finds = new Map();   // its id -> {words, hit: "day/index"} (a number counted from 0 again after the page was loaded anew, and Back led to another search)
+function notebookView(main, [asked, nth], show) {
+  let day = asked, left = false, days = [], all = false, opened = 0;   // (opened: how many times something was, here)
+  if (nth !== undefined && !show) show = opening();   // (an entry that was found, its link opened in a tab of its own)
   const list = h('div', { class: 'days' }), pane = h('div', { class: 'stack result' });
   const search = h('input', { type: 'search', placeholder: 'Find in the notebook', 'aria-label': 'find in the notebook' });
-  const hits = h('div', { class: 'small hits' });   // (on a phone what is found stands below everything else: how many, and the way there)
+  const hits = h('div', { class: 'small hits', 'aria-live': 'polite' });   // (what is found may stand out of sight, on a phone below everything else: how many, and the way there; and what went wrong)
   const box = writing(h('textarea', { placeholder: 'A new entry, now (as "note that ..." does)', 'aria-label': 'new entry' }), 'entry');
   const add = h('button', { class: 'btn', type: 'button' }, 'Note it');
   addTo(main, h('h1', { text: 'Notebook' }), h('div', { class: 'cols' },
@@ -765,54 +926,79 @@ function notebookView(main, [asked]) {
     h('div', { class: 'stack' }, card('New entry', box, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow small dim', text: 'Goes into today, with the time.' }), add)), pane)));
   add.addEventListener('click', async () => {
     const typed = box.value, text = typed.trim(); if (!text) return box.focus();
-    const r = await doing(add, () => post('/api/v1/notebook/entries', { text }), 'Noted.');
+    const show = opening(), then = [opened, search.value], still = () => !left && stillAt('notebook') && opened === then[0] && search.value === then[1];
+    const r = await doing(add, () => addOnce('/api/v1/notebook/entries', 'entry', text), 'Noted.');
     if (!r) return;
     sent('entry', typed);
     if (left) return;
-    if (r.day !== day && $('[data-draft]', pane)) return loadDays();   // (an entry being changed stays where it is)
-    day = r.day; nowAt(`#/notebook/${day}`);
+    // (who has opened another day by now, or looks for something, stays there; so does an entry that is being changed)
+    if (!still() || (r.day !== day && $('[data-draft]', pane))) return loadDays();
+    nowAt(`#/notebook/${r.day}`); day = r.day;
     await loadDays();
-    const entries = await showDay(day);   // (and on a phone it is brought into view: the last one of its day, which may be a long one)
-    if (entries && !left && onAPhone()) entries[entries.length - 1].scrollIntoView({ block: 'nearest', behavior: calmly() });
+    if (still()) open(day, show, () => [pane, [...pane.querySelectorAll('.entry')].pop()], true);   // (the last one of its day, which may be a long one)
   });
   let found = 0;
-  const look = async () => {   // (true once what was found is there)
-    const q = search.value.trim(); clear(hits); if (!q) { if (day) showDay(day); else clear(pane); return false; }
+  const look = async () => {   // (true once what was found is there, or that it couldn't be looked for)
+    const q = search.value.trim(); clear(hits); if (!q) { if (day) it.pick(day); else clear(pane); return false; }
+    const slow = setTimeout(() => { if (search.value.trim() === q) fill(hits, h('span', { class: 'dim', text: 'Looking…' })); }, MAKES_ROOM_MS);
+    const mine = () => !left && search.value.trim() === q;   // (not typed on since: a shorter word finds more, and its answer came after the one asked for last)
     try {
       const r = await get(`/api/v1/notebook/search?q=${encodeURIComponent(q)}`), n = `${r.found.length}${r.found.length >= 100 ? '+' : ''}`;
-      if (search.value.trim() !== q) return false;   // (typed on since: a shorter word finds more, and its answer came after the one asked for last)
-      fill(pane, card(`Found ${n}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry' },
-        h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}`, class: 'teal', text: `${f.day} ${f.heading}` })), entryWords(f))) :
+      if (!mine()) return false;
+      it.drop(); clear(hits);
+      fill(pane, card(`Found ${n}`, r.found.length ? r.found.map((f) => h('div', { class: 'entry', 'data-hit': `${f.day}/${f.index}` },
+        h('div', { class: 'when' }, h('a', { href: `#/notebook/${f.day}/${f.index}`, class: 'teal', text: `${f.day} ${f.heading}`, onclick: () => wentOn(q, f) })), entryWords(f))) :
         h('p', { class: 'empty', text: 'Nothing has those words.' })));
-      if (onAPhone()) fill(hits, r.found.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => bringUp(pane) }, `${n} found: show`) : h('span', { class: 'dim', text: 'Nothing has those words.' }));
-    } catch (e) { fail(pane, e); }
+      if (onAPhone() || !seen(pane)) fill(hits, r.found.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => bringUp(pane) }, `${n} found: show`) : h('span', { class: 'dim', text: 'Nothing has those words.' }));
+    } catch (e) {
+      if (!mine() || e.status === 401) return false;
+      it.drop(); fill(pane, card(`“${q}”`, h('p', { class: 'amber' }, e.message)));
+      fill(hits, h('div', { class: 'split' }, h('span', { class: 'amber grow', text: e.message }), h('button', { class: 'btn quiet small', type: 'button', onclick: look }, 'Look again')));
+    } finally { clearTimeout(slow); }
     return true;
   };
+  const wentOn = (q, f) => { const id = newId(); finds.set(id, { words: q, hit: `${f.day}/${f.index}` }); history.replaceState({ find: id }, ''); };
+  function backTo(show) {   // (to what had been looked for here, when that is where the way back leads)
+    const was = finds.get((history.state || {}).find);
+    if (!was) return false;
+    search.value = was.words;
+    look().then((there) => { if (there && show) show([...pane.querySelectorAll('[data-hit]')].find((x) => x.dataset.hit === was.hit) || pane); });
+    return true;
+  }
   search.addEventListener('input', () => { clearTimeout(found); found = setTimeout(look, 250); });
   search.addEventListener('keydown', async (e) => {
     if (e.key !== 'Enter' || !search.value.trim()) return;
     clearTimeout(found);
-    if (await look() && !left && onAPhone()) { search.blur(); bringUp(pane); }   // (the keyboard goes as well)
+    const show = opening();
+    if (await look()) { if (onAPhone() || !seen(pane)) search.blur(); show(pane); }   // (a phone's keyboard goes as well)
   });
-  async function pick(d) {
+  const it = picking(list, pane, {
+    load: (d) => get(`/api/v1/notebook/day/${d}`), draw: drawDay, say: (d, words) => fill(pane, card(dayName(d), words)) });
+  const entry = (n) => () => [(n !== undefined && pane.querySelector(`[data-nth="${Number(n)}"]`)) || pane];
+  function open(d, show, what, changed) {
     clearTimeout(found); search.value = ''; clear(hits);
-    day = d; nowAt(`#/notebook/${d}`); markHere(list, d);
-    await showDay(d);
-    if (d === day && !left) bringUp(pane);
+    day = d; opened++;
+    if (days.length && ![...list.querySelectorAll('[data-pick]')].some((row) => row.dataset.pick === d)) drawDays();
+    return it.pick(d, show, what, changed);
   }
-  const dayRow = (d) => h('div', { class: `row dot${d.day === day ? ' here' : ''}`, tabindex: '0', 'data-pick': d.day,
-    onclick: () => pick(d.day), onkeydown: (e) => { if (e.key === 'Enter') pick(d.day); } },
+  const pick = (d) => { nowAt(`#/notebook/${d}`); open(d, opening()); };
+  const dayRow = (d) => pickable(d.day, pick, { class: 'row dot', role: 'button' },
     h('div', { class: 'grow' }, d.day, h('div', { class: 'tiny dim', text: `${d.entries} entr${d.entries === 1 ? 'y' : 'ies'}${d.history ? ` · ${d.history} earlier version${d.history > 1 ? 's' : ''}` : ''}` })));
-  async function loadDays(all = false) {
+  function drawDays() {   // (the last two weeks, and the one that is open)
+    const some = days.filter((d, i) => all || i < 14 || d.day === day);
+    redrawn(() => fill(list, days.length ? [some.map(dayRow), some.length < days.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => { all = true; drawDays(); } }, `All ${days.length} days`) : null] :
+      h('p', { class: 'empty', text: 'No notes yet.' })));
+    it.mark();
+  }
+  async function loadDays() {
     try {
-      const r = await get('/api/v1/notebook/days'), shown = all ? r.days : r.days.slice(0, 14);
-      const newest = !day && !left && r.days.length > 0;
-      if (newest) day = r.days[0].day;
-      const more = r.days.length > shown.length ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => loadDays(true) }, `All ${r.days.length} days`) : null;
-      fill(list, r.days.length ? [shown.map(dayRow), more] : h('p', { class: 'empty', text: 'No notes yet.' }));
+      ({ days } = await get('/api/v1/notebook/days'));
+      const newest = !day && !left && stillAt('notebook') && days.length > 0;
+      if (newest) day = days[0].day;
+      drawDays();
       // (shown here, under its own address: going there drew the page again, and took what had been typed on it by then
       // -- or whoever had gone somewhere else meanwhile)
-      if (newest) { history.replaceState(null, '', `#/notebook/${day}`); if (!search.value.trim()) showDay(day); }
+      if (newest) { history.replaceState({ listed: true }, '', `#/notebook/${day}`); if (!search.value.trim()) it.pick(day); }
     } catch (e) { fail(list, e); }
   }
   // This day's drafts, each by the entry it is about: the one whose words are still the same, or else (changed since) the
@@ -829,20 +1015,16 @@ function notebookView(main, [asked]) {
     }
     return [by, alone];
   }
-  async function showDay(d) {   // (gives back its entries, as they stand on the page)
-    try {
-      const r = await get(`/api/v1/notebook/day/${d}`);
-      if (d !== day) return null;   // (another day was picked meanwhile: this one's words don't take its place)
-      const [by, alone] = changing(d, r.entries);
-      const entries = card(dayName(d), alone.map((key) => homeless(key, `The entry of ${drafts.get(key).heading} you were changing isn't there any more. What you wrote:`,
-        'Note it', '/api/v1/notebook/entries', 'Noted, as a new entry of today.', () => { showDay(d); loadDays(); })),
-      r.entries.length ? r.entries.map((e) => entryView(d, e, by.get(e))) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
-      const history = h('details', {}, h('summary', { text: 'Earlier versions' }));
-      history.addEventListener('toggle', () => { if (history.open) showHistory(d, history); });
-      redrawn(() => fill(pane, entries, card(null, history)));
-      return r.entries.length ? entries.querySelectorAll('.entry') : null;
-    } catch (e) { if (d !== day) return null; if ($('[data-draft]', pane)) toast(e.message, 'amber'); else fail(pane, e); return null; }
+  function drawDay(d, r) {
+    const [by, alone] = changing(d, r.entries);
+    const entries = card(dayName(d), alone.map((key) => homeless(key, `The entry of ${drafts.get(key).heading} you were changing isn't there any more. What you wrote:`,
+      'Note it', '/api/v1/notebook/entries', 'Noted, as a new entry of today.', () => { showDay(d); loadDays(); })),
+    r.entries.length ? r.entries.map((e) => entryView(d, e, by.get(e))) : h('p', { class: 'empty', text: 'Every entry of this day was taken out.' }));
+    const history = h('details', {}, h('summary', { text: 'Earlier versions' }));
+    history.addEventListener('toggle', () => { if (history.open) showHistory(d, history); });
+    redrawn(() => fill(pane, entries, card(null, history)));
   }
+  const showDay = (d) => { if (it.shows() === d) it.again(); };   // (it was changed from here. When another one stands there by now, that is left alone)
   // New words for an entry of theirs. Puck's lines on top stay (the file has them in one); and where Puck put them there
   // just now, while the words were being changed here, that is no other change.
   async function rewrite(d, e, words) {
@@ -856,7 +1038,7 @@ function notebookView(main, [asked]) {
   }
   function entryView(d, e, draft) {
     const text = h('div', { class: 'pre', text: own(e) });
-    const node = h('div', { class: 'entry' }, h('div', { class: 'when', text: e.heading }), e.puck ? byPuck(e.puck) : null, text);
+    const node = h('div', { class: 'entry', 'data-nth': e.index }, h('div', { class: 'when', text: e.heading }), e.puck ? byPuck(e.puck) : null, text);
     const tools = h('div', { class: 'tools' });
     function open(key) {
       const x = drafts.get(key), area = writing(h('textarea', {}), key, x);
@@ -907,8 +1089,14 @@ function notebookView(main, [asked]) {
         sure("Delete all of this day's", 'Sure? None can come back', async (b) => { if (await doing(b, () => post(`/api/v1/notebook/day/${d}/history/delete`, { all: true }), 'Deleted for good.')) { showHistory(d, into); loadDays(); } })));
     } catch (e) { fail(into, e); }
   }
-  Promise.all([loadDays(), day ? showDay(day) : null]).then(() => { if (!left) arrived(pane); });   // (both: the days stand above it on a phone)
-  return () => { left = true; };
+  const back = backTo(show);
+  Promise.all([loadDays(), day && !back ? it.pick(day) : null]).then(() => { if (show && !left && !back) show(...entry(nth)()); });   // (both: the days stand above it on a phone)
+  return Object.assign(() => { left = true; }, {
+    takes([d, n], show, anew) {
+      if (anew || !d || !days.length) return false;   // (the tab's own button; or the days never came, and all of it is asked for again)
+      if (backTo(show)) { day = d; it.mark(); } else open(d, show, entry(n));
+      return true;
+    } });
 }
 
 // ── memory ──
@@ -1063,7 +1251,7 @@ function settingsView(main) {
     let s;
     try { s = await get('/api/v1/settings'); } catch (e) {
       if (Date.now() < until && tuned.isConnected) return setTimeout(() => load(until), 2000);   // (Puck restarts, and isn't back yet)
-      return fail(tuned, e);
+      return fail(fill(tuned, h('h2', { text: 'Tuning' })), e);   // (how it was before says nothing about a Puck that isn't back)
     }
     restart = s.restart;
     const waiting = s.tunables.some((t) => t.waiting && t.takes === 'restart');
@@ -1084,7 +1272,7 @@ function settingsView(main) {
         el.setAttribute('aria-checked', on ? 'true' : 'false');
         const r = await doing(null, () => post('/api/v1/settings/only-me', { on }));
         if (r) { toast(r.said); el.setAttribute('aria-checked', r.on ? 'true' : 'false'); } else el.setAttribute('aria-checked', on ? 'false' : 'true');
-      });
+      }, 'Only answer me');
       if (!s.only_me.available || !s.only_me.known) sw.disabled = !s.only_me.on;
       fill(only, h('div', { class: 'split' }, h('h2', { class: 'grow', text: 'Only answer me' }), sw), h('p', { class: 'small dim', text: s.only_me.said }),
         h('p', { class: 'tiny faint', text: 'Measured weak so far: it can still answer someone else, and miss you.' }));
@@ -1144,7 +1332,7 @@ function settingsView(main) {
         drafts.delete(key); stand(t.value); fill(preview); toast(e.message, 'amber');   // (nor is what was proposed before still there to save)
       }
     };
-    if (t.kind === 'switch') control = switchFor(t.value, (on) => { stand(on); propose(on); });
+    if (t.kind === 'switch') control = switchFor(t.value, (on) => { stand(on); propose(on); }, t.name);
     else {
       control = h('input', { type: 'number', min: String(t.low), max: String(t.high), value: String(t.value), style: { width: '110px' }, 'aria-label': t.name });
       control.addEventListener('change', () => propose(Number(control.value)));
@@ -1169,7 +1357,7 @@ function machinesView(main) {
       const sw = switchFor(!m.standing_down, async (may) => {   // on: it may (it was the other way round, "Puck may act on them" beside a switch that was off)
         const r = await doing(null, () => post('/api/v1/machines/stand-down', { on: !may }), may ? 'Puck may act on your machines again.' : 'Puck stands down: it acts on none of your machines.');
         if (r) stand(r.standing_down);
-      });
+      }, 'Puck may act on your machines');
       const title = h('h2'), says = h('div', { class: 'small dim' });
       const stand = (down) => {   // (all three by what Puck answered: only the switch was, under a heading that said the opposite)
         const frozen = red.told ? red.told.on : m.frozen;
@@ -1317,7 +1505,7 @@ function machineView(main, [id = '']) {
       light();
       own = [row, about];
     } else if (f.type === 'switch') {
-      own = switchFor(values[f.id], (on, el) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); set(on); });
+      own = switchFor(values[f.id], (on, el) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); set(on); }, f.label);
     } else {
       const box = h('input', { type: 'text', inputmode: f.type === 'text' ? null : 'decimal', placeholder: f.hint, maxlength: f.most || 200,
         'aria-label': f.label, autocomplete: 'off', spellcheck: 'false' });
@@ -1363,12 +1551,12 @@ function machineView(main, [id = '']) {
     }
   }
   async function ask(c, button, withThis) {
-    const with_ = withThis || given(c);
+    const with_ = withThis || given(c), show = opening();
     const r = await doing(button, () => post(`${at}/do`, { do: c.id, with: with_, ...(c.sure ? { sure: true } : {}) }), null, () => look());
     if (!r) { able(); return; }
     askedOf.set(id, { job: r.job.id, control: c.id, given: with_ });
     follow(r.job);
-    result.scrollIntoView({ block: matchMedia('(max-width: 760px)').matches ? 'start' : 'nearest', behavior: 'smooth' });
+    if (!gone) show(result);
   }
 
   // -- what is being done, and what came of it --
@@ -1585,7 +1773,11 @@ function todoView(main) {
   const add = h('button', { class: 'btn', type: 'button' }, 'Add');
   const list = card(null);
   main.append(h('h1', { text: 'To-do' }), h('div', { class: 'stack' }, card(null, h('div', { class: 'split' }, h('div', { class: 'grow' }, box), add)), list, remindersCard()));
-  const go = async () => { const typed = box.value, text = typed.trim(); if (!text) return box.focus(); if (await doing(add, () => post('/api/v1/todo', { text }), 'Added.')) { sent('todo', typed); load(); } };
+  const go = async () => {
+    if (add.disabled) return;   // (it is on its way: Enter twice had put it on the list twice)
+    const typed = box.value, text = typed.trim(); if (!text) return box.focus();
+    if (await doing(add, () => addOnce('/api/v1/todo', 'todo', text), 'Added.')) { sent('todo', typed); load(); }
+  };
   add.addEventListener('click', go); box.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   async function load() {
     try {
@@ -1608,8 +1800,8 @@ function logsView(main) {
   const dayPick = h('select', { 'aria-label': 'day' }), words = h('input', { type: 'search', placeholder: 'words', 'aria-label': 'words' });
   const levels = h('div', { class: 'chips' }), streams = h('div', { class: 'chips' }), lines = h('div', { class: 'log' });
   const info = h('div', { class: 'tiny faint' });
-  let follow = true, offered = '', asking = '';
-  const followSw = switchFor(true, (on, el) => { follow = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); });
+  let follow = true, offered = '', asking = '', stands = '';   // (stands: what was asked for when what stands there came)
+  const followSw = switchFor(true, (on, el) => { follow = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); }, 'follow');
   main.append(h('h1', { text: 'Log' }), card(null, h('div', { class: 'split' }, h('div', { style: { width: '150px' } }, dayPick), streams, levels, h('div', { class: 'grow', style: { 'min-width': '150px' } }, words),
     h('span', { class: 'small dim', text: 'follow' }), followSw), info, lines));
   const pills = (into, values, key) => fill(into, values.map((v) => {
@@ -1636,35 +1828,40 @@ function logsView(main) {
       dayPick.value = r.day;
       info.textContent = `${r.matched} line${r.matched === 1 ? '' : 's'}${r.matched > r.lines.length ? `, the newest ${r.lines.length} shown` : ''} · Puck keeps ${r.kept_days} days`;
       const atEnd = lines.scrollTop + lines.clientHeight >= lines.scrollHeight - 30;
+      stands = mine;
       fill(lines, r.lines.length ? r.lines.map((l) => h('div', { class: `line ${l.level}` }, h('span', { class: 'at', text: l.at }), h('span', { class: 'lvl', text: l.level.toLowerCase() }),
         h('span', { class: 'msg' }, h('span', { class: 'from', text: `${l.from.replace(/^puck_server\./, '')} ` }), l.message))) : h('p', { class: 'empty', text: 'No lines like that.' }));
       if (atEnd || !lines.dataset.seen) { lines.scrollTop = lines.scrollHeight; lines.dataset.seen = '1'; }
-    } catch (e) { if (mine === asking) fail(lines, e); }
+    } catch (e) {
+      if (mine !== asking) return;
+      if (stands === mine) info.textContent = `${e.message} Below is how it was.`;
+      else { stands = ''; clear(info); fail($('.failed', lines) ? lines : clear(lines), e); }   // (not one level's lines under another's name)
+    }
   }
-  return every(4000, () => { if (follow || !lines.dataset.seen) load(); });
+  return every(4000, () => { if ((follow || !lines.dataset.seen) && !pickedIn(lines)) load(); });
 }
 
 // ── nightly ──
-function nightlyView(main, [day]) {
+function nightlyView(main, [asked], show) {
   const list = h('div', { class: 'days' }), pane = card(null), bench = card('Benchmark: Puck drafting its own fixes');
   pane.classList.add('result');
   main.append(h('h1', { text: 'Nightly' }), h('div', { class: 'cols' }, h('div', { class: 'stack' }, card('Reports', list)), h('div', { class: 'stack' }, pane, bench)));
-  async function show() {
-    const d = day;
-    try { const rep = await get(`/api/v1/reports/${d}`); if (d === day) fill(pane, h('h2', { text: `What Puck got wrong · ${d}` }), markdown(rep.markdown)); } catch (e) { if (d === day) fail(pane, e); }
-  }
-  const pick = async (d) => { day = d; nowAt(`#/nightly/${d}`); markHere(list, d); await show(); if (d === day) bringUp(pane); };
+  const name = (d) => h('h2', { text: `What Puck got wrong · ${d}` });
+  const it = picking(list, pane, { load: (d) => get(`/api/v1/reports/${d}`), draw: (d, rep) => fill(pane, name(d), markdown(rep.markdown)), say: (d, words) => fill(pane, name(d), words) });
+  const pick = (d) => { nowAt(`#/nightly/${d}`); it.pick(d, opening()); };
+  let listed = false;
   get('/api/v1/reports').then((r) => {
-    day = day || r.days[0];
-    fill(list, h('h2', { text: 'Reports' }), r.days.length ? r.days.map((d) => h('div', { class: `row dot${d === day ? ' here' : ''}`, tabindex: '0', 'data-pick': d,
-      onclick: () => pick(d), onkeydown: (e) => { if (e.key === 'Enter') pick(d); } }, h('div', { class: 'grow', text: d }))) :
+    listed = true;
+    fill(list, r.days.length ? r.days.map((d) => pickable(d, pick, { class: 'row dot', role: 'button' }, h('div', { class: 'grow', text: d }))) :
       h('p', { class: 'empty', text: 'No reports yet.' }));
-    if (day) show().then(() => arrived(pane)); else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
+    const day = asked || r.days[0];
+    if (day) it.pick(day, show); else fill(pane, h('p', { class: 'empty', text: 'The nightly review writes one each night.' }));
   }).catch((e) => fail(list, e));
   get('/api/v1/bench').then((r) => fill(bench, h('h2', { text: 'Benchmark: Puck drafting its own fixes' }), r.runs.length ? r.runs.map((run) => h('div', { class: 'stack' },
-    h('h3', { text: `${run.run}: ${run.fixed} of ${run.tasks} fixed` }), dots(run.tasks ? run.fixed / run.tasks : 0, 30),
+    h('h3', { text: `${run.called}: ${run.fixed} of ${run.tasks} fixed${run.first < run.fixed ? `, ${run.first} of them at the first try` : ''}` }), dots(run.tasks ? run.fixed / run.tasks : 0, 30),
     run.shapes.map((s) => h('div', { class: 'row dot' }, h('div', { class: 'grow' }, s.shape, h('span', { class: 'small dim', text: `  ${s.fixed}/${s.tasks}` })), dots(s.tasks ? s.fixed / s.tasks : 0, 12))))) :
     h('p', { class: 'empty', text: 'No benchmark results on this machine.' }))).catch((e) => fail(bench, e));
+  return Object.assign(() => {}, { takes: ([d], show, anew) => { if (anew || !d || !listed) return false; it.pick(d, show); return true; } });
 }
 
 // ── readings (the NanoDrop's): each spectrum drawn in Puck's own dots ──
@@ -1768,8 +1965,8 @@ async function tableText(file) {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { return new TextDecoder('windows-1252').decode(bytes); }
 }
 
-function readingsView(main, [machine, day, stem]) {
-  const list = h('div', { class: 'days readings' }), chartCard = card(null), info = card(null);
+function readingsView(main, asked, show) {
+  const list = h('div', { class: 'days readings' }), chartCard = card(null), info = card(null), pane = h('div', { class: 'stack' }, chartCard, info);
   chartCard.classList.add('result');
   // The Qubit has no network: its readings come off its USB drive (Data, then the USB icon) as a CSV, taken in here.
   const file = h('input', { type: 'file', accept: '.csv,text/csv', 'aria-label': "the Qubit's CSV" });
@@ -1778,26 +1975,26 @@ function readingsView(main, [machine, day, stem]) {
   takeIn.addEventListener('click', async () => {
     const f = file.files && file.files[0]; if (!f) return file.click();
     if (f.size > 900000) { toast('That file is too big to be a Qubit\'s.', 'amber'); return; }
-    const r = await doing(takeIn, async () => post('/api/v1/readings/qubit/import', { csv: await tableText(f), name: f.name }));
+    const show = opening(), then = picked, r = await doing(takeIn, async () => post('/api/v1/readings/qubit/import', { csv: await tableText(f), name: f.name }));
     if (!r) return;
     toast(r.added ? `${r.added} new reading${r.added === 1 ? '' : 's'} from the Qubit${r.already ? ` (${r.already} already here)` : ''}.` : `Nothing new: all ${r.already} were already here.`);
     fill(importSaid, r.problems.map((x) => h('div', { class: 'amber tiny', text: x })));
     file.value = '';
-    const fresh = await get('/api/v1/readings'); all = fresh.readings;
-    if (r.readings.length) picked = r.readings[0].id;
-    drawList(); showPicked();
+    try { all = (await get('/api/v1/readings')).readings; } catch (e) { addTo(importSaid, h('div', { class: 'amber tiny', text: `The list is as it was before: ${e.message}` })); }
+    if (!r.readings.length || left || !stillAt('readings') || picked !== then) return drawList();   // (who has picked another one by now stays with it)
+    nowAt(`#/readings/${r.readings[0].id}`); open(r.readings[0].id, show);
   });
   addTo(main, h('h1', { text: 'Readings' }), h('div', { class: 'cols' },
     h('div', { class: 'stack' }, card('Add Qubit readings', h('p', { class: 'tiny dim', text: "On the Qubit: Data, then the USB icon. Then pick the .CSV from its drive here: only readings not here already are added." }),
-      file, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow' }), takeIn), importSaid), card('Readings', list)),
-    h('div', { class: 'stack' }, chartCard, info)));
-  let all = [], picked = machine && day && stem ? `${machine}/${day}/${stem}` : null, compare = [], wide = false, chart = null;
+      file, h('div', { class: 'split', style: { 'margin-top': '8px' } }, h('div', { class: 'grow' }), takeIn), importSaid), card('Readings', list)), pane));
+  const idOf = ([machine, day, stem]) => (machine && day && stem ? `${machine}/${day}/${stem}` : null);
+  let all = [], picked = idOf(asked), compare = [], wide = false, chart = null, listed = false, left = false;
   const got = new Map();
   const one = async (id) => { if (!got.has(id)) got.set(id, await get(`/api/v1/readings/${id}`)); return got.get(id); };
   const canvas = h('canvas', { class: 'spectrum', 'aria-label': 'the spectrum' });
   const readout = h('div', { class: 'tiny dim readout', text: 'Point at the curve for a value.' });
   const legend = h('div', { class: 'legend' });
-  const range = switchFor(false, async (on, el) => { wide = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); draw(); });
+  const range = switchFor(false, async (on, el) => { wide = on; el.setAttribute('aria-checked', on ? 'true' : 'false'); draw(); }, 'whole spectrum');
   canvas.addEventListener('mousemove', (e) => {
     if (!chart) return;
     const nm = chart.at(e.offsetX); if (nm < chart.x0 || nm > chart.x1) return;
@@ -1811,60 +2008,62 @@ function readingsView(main, [machine, day, stem]) {
       .map((r, k) => [r, { ...((wide && r.wide) || r.curve), rgb: SERIES[k] }]);
   }
   function draw() { const r = got.get(picked); chart = spectrumChart(canvas, shown().map(([, s]) => s), (r && r.marks) || undefined); }
-  function toggle(id) {
+  async function toggle(id, button) {
     if (id === picked) return;
+    const beside = picked;
+    // (one that can't be had is no reason to take away the curves that are there)
+    if (!compare.includes(id) && !await doing(button, async () => { const c = (await one(id)).curve; if (!c || !(c.y || []).length) throw new Error('That one has no curve to compare.'); return true; })) return;
+    if (beside !== picked || left) return;   // (another one was picked meanwhile)
     compare = compare.includes(id) ? compare.filter((x) => x !== id) : [...compare, id].slice(-3);
-    showPicked(); drawList();
+    redraw();
   }
+  const redraw = () => { drawList(); if (it.shows() === picked) drawPicked(); };   // (one that is still on its way is drawn with them when it comes)
   function drawList() {
-    const rows = []; let last = null;
+    const rows = [], shownOne = all.find((r) => r.id === picked); let last = null;
     for (const r of all) {
       if (r.day !== last) { rows.push(h('h3', { text: dayName(r.day) })); last = r.day; }
       const inCmp = compare.includes(r.id), here = r.id === picked, qubit = r.instrument === 'qubit';
-      const add = here || qubit || (got.get(picked) && got.get(picked).instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
-        onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id); } }, inCmp ? '−' : '+');
+      const add = here || qubit || (shownOne && shownOne.instrument === 'qubit') ? null : h('button', { class: `btn quiet small${inCmp ? ' here' : ''}`, type: 'button', title: inCmp ? 'out of the comparison' : 'compare with the one shown',
+        onclick: (e) => { e.stopPropagation(); sparks(e.clientX, e.clientY, inCmp ? '' : 'amber'); toggle(r.id, e.currentTarget); } }, inCmp ? '−' : '+');
       const [value, unit] = cameTo(r);
-      rows.push(h('div', { class: `row dot${here ? ' here' : ''}${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}`, tabindex: '0',
-        onclick: () => pick(r.id), onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) pick(r.id); } },
+      rows.push(pickable(r.id, pick, { class: `row dot${qubit ? ' qubit' : ''}${r.notes.length && !qubit ? ' warn' : ''}` },
         h('div', { class: 'grow' }, h('div', {}, h('b', { text: value }), h('span', { class: 'small dim', text: `${unit ? ` ${unit}` : ''} ${kindOf(r)}` })),
           h('div', { class: 'tiny dim', text: (qubit ? [r.time.slice(0, 5), 'Qubit', r.sample || null] :
             [r.time.slice(0, 5), r.sample || null, r.read_at, r.r280 != null ? `260/280 ${r.r280.toFixed(2)}` : null, r.r230 != null ? `260/230 ${r.r230.toFixed(2)}` : null, r.corrected ? 'corrected' : null]).filter(Boolean).join(' · ') })),
         add));
     }
-    fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure", or use its tab here.' }));
+    redrawn(() => fill(list, rows.length ? rows : h('p', { class: 'empty', text: 'No readings yet: at the NanoDrop, say "blank", then "measure", or use its tab here.' })));
+    it.mark();
   }
-  async function pick(id) {
-    picked = id; compare = []; nowAt(`#/readings/${id}`);
-    drawList(); await showPicked();
-    if (id === picked) bringUp(chartCard);
+  const called = (id) => { const r = all.find((x) => x.id === id); return r ? [r.sample || null, dayName(r.day), r.time].filter(Boolean).join(' · ') : id; };
+  const it = picking(list, pane, { load: one, draw: () => drawPicked(), say: (id, words) => { chart = null; fill(chartCard, h('h2', { text: called(id) }), words); clear(info); } });
+  function open(id, show) {
+    if (id !== picked) compare = [];
+    picked = id; drawList();
+    return it.pick(id, show, () => [chartCard]);
   }
-  async function showPicked() {
-    if (!picked) { fill(chartCard, h('p', { class: 'empty', text: 'Pick a reading.' })); clear(info); return; }
-    const id = picked;
-    try {
-      await Promise.all([picked, ...compare].map(one));
-      if (id !== picked) return;   // (another one was picked meanwhile, and is on its way)
-      const r = got.get(picked), sm = r.summary || {};
-      if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
-      fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip', style: { '--c': `rgb(${s.rgb})` } },
-        `${x.sample || `${x.day} ${x.time.slice(0, 5)}`} · ${cameTo(x)[0]}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
-      fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${cameTo(r)[0]} `, h('span', { class: 'small dim', text: `${cameTo(r)[1]} ${kindOf(r)}`.trim() })),
-        h('div', { class: 'split' }, h('span', { class: 'tiny dim', text: `${r.sample ? `${r.sample} · ` : ''}${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` }),
-          namer(r, (now) => { for (const x of all) if (x.id === now.id) Object.assign(x, now); drawList(); showPicked(); }))),
-        r.wide ? h('label', { class: 'split tiny dim' }, 'whole spectrum', range) : null), canvas, readout, legend);
-      draw();
-      const blank = sm.blank_at ? new Date(sm.blank_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : null;
-      const its = Array.isArray(sm.rows) ? sm.rows.flat() :   // (a protein's, a culture's, a whole spectrum's: worked out where it was read)
-        ['260/280', r.r280 != null ? r.r280.toFixed(2) : '—', '260/230', r.r230 != null ? r.r230.toFixed(2) : '—', 'A260 (10 mm)', r.a260_10mm != null ? r.a260_10mm.toFixed(3) : '—'];
-      fill(info, h('h2', { text: 'This reading' }), kv(...its, sm.base_nm ? 'baseline taken off' : null, sm.base_nm ? `at ${sm.base_nm} nm` : null, 'read at', r.read_at || '—',
-        sm.a260_1mm !== undefined ? 'A260 at 1 mm' : null, sm.a260_1mm, sm.ratio_used !== undefined ? 'paths\' ratio used' : null, sm.ratio_used,
-        sm.ratio_measured ? 'ratio measured here' : null, sm.ratio_measured ? Number(sm.ratio_measured).toFixed(3) : null,
-        'blank from', blank && r.buffer ? `${blank}, ${r.buffer}` : blank, 'exposure', sm.integration_ms ? `${sm.integration_ms} ms` : null),
-        r.notes.map((n) => h('p', { class: 'amber small', text: n })),
-        r.corrected ? h('p', { class: 'amber small', text: `Corrected ${r.corrected.on || ''}: ${r.corrected.why || ''} It was ${fmtNg(r.corrected.was && r.corrected.was.ng_ul)} ng/µL.` }) : null,
-        h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn small', href: r.csv, download: '' }, 'The raw spectrum (CSV)'),
-          h('a', { class: 'btn quiet small', href: `#/notebook/${r.day}` }, 'That day in the notebook')));
-    } catch (e) { fail(chartCard, e); }
+  const pick = (id) => { nowAt(`#/readings/${id}`); open(id, opening()); };
+  function drawPicked() {
+    const r = got.get(picked), sm = r.summary || {};
+    if (r.instrument === 'qubit') { compare = []; showQubit(r, sm); return; }
+    fill(legend, shown().map(([x, s], k) => h('span', { class: 'chip', style: { '--c': `rgb(${s.rgb})` } },
+      `${x.sample || `${x.day} ${x.time.slice(0, 5)}`} · ${cameTo(x)[0]}`, k ? h('button', { class: 'x', type: 'button', title: 'out of the comparison', onclick: () => toggle(x.id) }, '×') : null)));
+    fill(chartCard, h('div', { class: 'split' }, h('div', { class: 'grow' }, h('h2', {}, `${cameTo(r)[0]} `, h('span', { class: 'small dim', text: `${cameTo(r)[1]} ${kindOf(r)}`.trim() })),
+      h('div', { class: 'split' }, h('span', { class: 'tiny dim', text: `${r.sample ? `${r.sample} · ` : ''}${dayName(r.day)}, ${r.time} · read at ${r.read_at || '?'}` }),
+        namer(r, (now) => { for (const x of all) if (x.id === now.id) Object.assign(x, now); redraw(); }))),
+      r.wide ? h('label', { class: 'split tiny dim' }, 'whole spectrum', range) : null), canvas, readout, legend);
+    draw();
+    const blank = sm.blank_at ? new Date(sm.blank_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : null;
+    const its = Array.isArray(sm.rows) ? sm.rows.flat() :   // (a protein's, a culture's, a whole spectrum's: worked out where it was read)
+      ['260/280', r.r280 != null ? r.r280.toFixed(2) : '—', '260/230', r.r230 != null ? r.r230.toFixed(2) : '—', 'A260 (10 mm)', r.a260_10mm != null ? r.a260_10mm.toFixed(3) : '—'];
+    fill(info, h('h2', { text: 'This reading' }), kv(...its, sm.base_nm ? 'baseline taken off' : null, sm.base_nm ? `at ${sm.base_nm} nm` : null, 'read at', r.read_at || '—',
+      sm.a260_1mm !== undefined ? 'A260 at 1 mm' : null, sm.a260_1mm, sm.ratio_used !== undefined ? 'paths\' ratio used' : null, sm.ratio_used,
+      sm.ratio_measured ? 'ratio measured here' : null, sm.ratio_measured ? Number(sm.ratio_measured).toFixed(3) : null,
+      'blank from', blank && r.buffer ? `${blank}, ${r.buffer}` : blank, 'exposure', sm.integration_ms ? `${sm.integration_ms} ms` : null),
+      r.notes.map((n) => h('p', { class: 'amber small', text: n })),
+      r.corrected ? h('p', { class: 'amber small', text: `Corrected ${r.corrected.on || ''}: ${r.corrected.why || ''} It was ${fmtNg(r.corrected.was && r.corrected.was.ng_ul)} ng/µL.` }) : null,
+      h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn small', href: r.csv, download: '' }, 'The raw spectrum (CSV)'),
+        h('a', { class: 'btn quiet small', href: `#/notebook/${r.day}` }, 'That day in the notebook')));
   }
   function showQubit(r, sm) {
     chart = null;
@@ -1883,14 +2082,14 @@ function readingsView(main, [machine, day, stem]) {
       h('div', { class: 'split', style: { 'margin-top': '10px' } }, h('a', { class: 'btn quiet small', href: `#/notebook/${(sm.imported || '').slice(0, 10) || r.day}` }, 'The import in the notebook')));
   }
   get('/api/v1/readings').then((r) => {
-    all = r.readings;
-    if (!picked && all.length) { picked = all[0].id; }
-    drawList(); showPicked().then(() => arrived(chartCard));
+    all = r.readings; listed = true;
+    if (picked || all.length) open(picked || all[0].id, show); else { drawList(); fill(chartCard, h('p', { class: 'empty', text: 'Pick a reading.' })); }
   }).catch((e) => fail(list, e));
   let resized = 0;
   const onResize = () => { clearTimeout(resized); resized = setTimeout(draw, 120); };
   window.addEventListener('resize', onResize);
-  return () => window.removeEventListener('resize', onResize);
+  return Object.assign(() => { left = true; window.removeEventListener('resize', onResize); }, {
+    takes: (at, show, anew) => { if (anew || !idOf(at) || !listed) return false; open(idOf(at), show); return true; } });
 }
 
 // ── conversations, live: each exchange as the nightly review sees it, as it happens ──
@@ -2071,9 +2270,12 @@ function conversationsView(main, [day]) {
 
 // ── voice: the voice tuner (voice-tuner/, served here by dash/voice.py from Puck's own files), framed ──
 function voiceView(main) {
+  const tuner = h('iframe', { class: 'tuner', src: '/dash/voice/', title: "Puck's voice tuner", allow: 'cross-origin-isolated; autoplay' });
   main.append(h('h1', { text: 'Voice' }),
     h('p', { class: 'small dim', text: 'Shape a voice by ear. It is spoken here, in this browser, by the very model Puck speaks with. "Give it to Puck" keeps it among Puck\'s voices, and Puck speaks with it from then on.' }),
-    h('iframe', { class: 'tuner', src: '/dash/voice/', title: "Puck's voice tuner", allow: 'cross-origin-isolated; autoplay' }));
+    tuner);
+  // (touched again, its tab leaves it alone once it is there: it would fetch the model anew)
+  return Object.assign(() => {}, { takes: () => { const at = tuner.contentDocument; return !!at && !!at.getElementById('speak'); } });
 }
 
 // ── bench: what is growing, and what it was made on ──
@@ -2128,92 +2330,182 @@ function benchView(main) {
 // It posts to /api/v1/chat (ask.py's own path, behind the dashboard's door) and shows each sentence of the reply as it is
 // written; recent history on open is the one live conversation, read from /api/v1/conversations. One continuous
 // conversation, voice and text.
+//
+// What was typed goes once, is kept once and is shown once, wherever they are by then. So what is being answered is the page's and
+// not the tab's, its box is empty from the moment it goes, and it has an id, by which Puck knows it again (ask.Once): an answer
+// that is lost on its way is fetched, and nothing is done a second time unless they send it again. (2027-01-01: after a look at
+// another tab it was in its box again as if it had never gone, and was sent once more; an order whose answer got lost was
+// carried out twice.)
+const talk = {
+  now: null,       // what is being answered: {id, text, typed, said: [its sentences so far], got: all of it, note: what is the matter, failed: why there is no answer}
+  left: [],        // what ended while the tab wasn't open, and what failed while other words were in the box
+  back: null,      // {id, text}: what is in the box again though it may have got to Puck
+  changed: null,   // draws one of them, while the tab is open
+};
+const AGAIN_S = [1, 2, 4, 8, 15];   // (so long after each time that no answer came)
+const SILENT_MS = 25000;   // (not a line for so long, not even that Puck is still at it: that connection is gone)
+const LONG = 3;            // (so many lines without a word, one at once and then one every ten seconds: it takes long, and can be let go)
+const forgetTalk = () => { Object.assign(talk, { now: null, left: [], back: null }); };
+async function answered(x) {
+  const mine = () => talk.now === x, changed = () => { if (talk.changed) talk.changed(x); };
+  Object.assign(x, { said: [], got: null, note: '', failed: '', waits: 0 });
+  talk.now = x; changed();
+  for (let tries = 0; ; tries++) {
+    const line = x.line = new AbortController();
+    let silent = 0, n = 0;
+    const heard = () => { clearTimeout(silent); silent = setTimeout(() => line.abort(), SILENT_MS); };
+    heard();
+    try {
+      // (again: only its answer. Whether it is asked once more, when Puck knows nothing of it, is for them to say)
+      x.got = await call('POST', '/api/v1/chat', { text: x.text, id: x.id, stream: true, again: tries > 0 || !!x.follows }, line.signal, (sentence) => {
+        heard(); x.note = '';
+        if (sentence) { if (!n++) x.said = []; x.said.push(sentence); x.waits = 0; } else x.waits++;   // (it comes from its first sentence on)
+        if (mine()) changed();
+      });
+      break;
+    } catch (e) {
+      if (!mine()) return;   // (signed out meanwhile, or let go)
+      if (e.status || tries === AGAIN_S.length) return notAnswered(x, e, tries);
+      x.note = "Puck isn't answering. I'm still trying to get its answer."; changed();
+    } finally { clearTimeout(silent); }
+    await new Promise((r) => setTimeout(r, AGAIN_S[tries] * 1000));
+    if (!mine()) return;
+  }
+  if (!mine()) return;
+  talk.now = null; x.note = '';
+  if (talk.changed) changed(); else talk.left.push(x);
+}
+// Its words are in the box again, to be sent once more; when there are others in it by now it stays where it is, and says why.
+// (Without an answer nobody knows whether it got to Puck: sent again as it is, it goes under the same id.)
+function notAnswered(x, e, tries) {
+  const why = e.data && e.data.busy ? e.data.say : e.message, unsure = !e.status || (e.status === 401 && tries > 0), box = boxOf('chat');
+  talk.now = null; x.note = ''; x.same = unsure ? x.id : null;
+  if ((drafts.get('chat') || { text: '' }).text.trim()) { x.failed = why; talk.left.push(x); } else {
+    x.gone = true; talk.back = unsure ? { id: x.id, text: x.text } : null;
+    drafts.set('chat', { text: x.typed }); if (box) box.value = x.typed;
+  }
+  if (talk.changed) talk.changed(x);
+  if (e.status !== 401) toast(why, 'amber');
+}
+
 function chatView(main) {
-  const thread = h('div', { class: 'thread' });
+  const thread = h('div', { class: 'thread', 'aria-live': 'polite' });
   const box = writing(h('textarea', { rows: '1', placeholder: 'Text Puck…', 'aria-label': 'your message', enterkeyhint: 'send' }), 'chat');
   const send = h('button', { class: 'btn send', type: 'button' }, 'Send');
   main.append(h('h1', { text: 'Chat' }), h('div', { class: 'chat' }, thread, h('div', { class: 'ask' }, h('div', { class: 'grow' }, box), send)));
-  let busy = false;
   const nearBottom = () => thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 48;
-  const toBottom = (force) => { if (force || nearBottom()) requestAnimationFrame(() => { thread.scrollTop = thread.scrollHeight; }); };
-  const grow = () => { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight || 46, Math.round((window.innerHeight || 600) * 0.4)) + 'px'; };
+  const toBottom = () => { thread.scrollTop = thread.scrollHeight; };
+  const grow = () => { box.style.height = 'auto'; box.style.height = Math.min((box.scrollHeight || 44) + 2, Math.round((window.innerHeight || 600) * 0.4)) + 'px'; };   // (and its edge: two pixels too low, it had a scrollbar)
+  const stands = new Map();   // one of talk's -> its parts as they stand here: {you, note, puck}
+  let known = false, closed = false;   // (known: what was said before is there, or there is nothing)
 
-  function bubble(role, text, who) {
-    const ph = thread.querySelector('.empty'); if (ph) ph.remove();
-    const b = h('div', { class: `bubble ${role}` }, who ? h('span', { class: 'who', text: who }) : null, h('span', { class: 'said', text }));
-    thread.append(b);
-    return b;
+  const bubble = (role, text) => h('div', { class: `bubble ${role}` }, h('span', { class: 'who', text: role === 'you' ? 'You' : 'Puck' }), h('span', { class: 'said', text }));
+  const whole = (got) => (got.sentences && got.sentences.length ? got.sentences.join(' ') : got.say) || '…';
+  function greet() {   // (while nothing else stands there)
+    const is = $('.empty', thread), want = known && !$('.bubble', thread);
+    if (is && !want) is.remove();
+    if (!is && want) thread.append(h('p', { class: 'empty', text: 'Say hello — it is the same Puck you talk to on your watch.' }));
   }
-  const words = (got) => (got.sentences && got.sentences.length ? got.sentences.join(' ') : got.say) || '…';
-  function reply(got, b) {   // (b: the bubble its first sentences are in already)
-    if (b) { b.querySelector('.said').textContent = words(got); b.classList.remove('writing'); } else b = bubble('puck', words(got), 'Puck');
-    // anything else a watch would get (a card, say): named, never dropped on the floor and never crashing the page
-    for (const [k, v] of Object.entries(got)) {
-      if (!['say', 'sentences', 'busy'].includes(k) && v && typeof v === 'object') b.append(h('div', { class: 'tiny faint', text: `(${k} — on your watch)` }));
+  function off(x) { const p = stands.get(x); if (p) for (const el of [p.you, p.puck]) if (el) el.remove(); stands.delete(x); }
+  function puts(p, el) { if (p.puck) p.puck.replaceWith(el); else thread.append(el); p.puck = el; }
+  function draw(x) {   // one of them, as far as it has got
+    const follow = nearBottom();   // (as it was before there was more: whoever reads further up stays there, and who reads along sees each sentence)
+    if (x.gone) { off(x); grow(); box.focus(); } else {
+      let p = stands.get(x);
+      if (!p) { stands.set(x, p = { you: bubble('you', x.text), note: h('div', { class: 'tiny amber note' }), says: '', puck: null }); p.you.append(p.note); thread.append(p.you); }
+      const long = !x.got && x.waits >= LONG, says = x.failed || x.note || (long ? 'Puck is still thinking.' : '');
+      if (p.says !== says) {   // (as long as it says the same its buttons stay the same ones: under a finger perhaps)
+        p.says = says;
+        const choice = (words, act) => h('button', { class: 'btn quiet small', type: 'button', onclick: act }, words);
+        fill(p.note, says, x.failed ? h('div', { class: 'split' }, choice('Send again', () => sendAgain(x)), choice('Never mind', () => { drop(x); greet(); })) :
+          says && !x.note ? h('div', { class: 'split' }, choice('Never mind', () => letGo(x))) : null);
+      }
+      const words = x.got ? whole(x.got) : x.said.join(' ');
+      if (x.failed) { if (p.puck) p.puck.remove(); p.puck = null; } else if (!words) {
+        if (!p.puck) puts(p, h('div', { class: 'bubble puck thinking', 'aria-label': 'Puck is thinking' }, h('i'), h('i'), h('i')));
+      } else {   // the first sentence takes the place of the dots, the next go behind it
+        if (!p.puck || p.puck.classList.contains('thinking')) puts(p, bubble('puck', words));
+        const said = $('.said', p.puck), had = said.textContent;   // (only what is new: what was picked out of it stays picked out)
+        if (!words.startsWith(had)) said.textContent = words; else if (words !== had) said.append(words.slice(had.length));
+        p.puck.classList.toggle('writing', !x.got);
+      }
+      // anything else a watch would get (a card, say): named, never dropped on the floor and never crashing the page
+      if (x.got) for (const [k, v] of Object.entries(x.got)) {
+        if (!['say', 'sentences', 'busy'].includes(k) && v && typeof v === 'object') p.puck.append(h('div', { class: 'tiny faint', text: `(${k} — on your watch)` }));
+      }
+      if (x.got) readyAt = Date.now();
     }
+    greet(); atWork();
+    if (follow) toBottom();
   }
   // While they type, Puck's brain reads everything but the question, so that the answer begins about two seconds sooner.
   // (Read once it stays read for a while; after an answer it reads on by itself, ask.py.)
   let readyAt = 0;
   const ready = () => {
-    if (busy || Date.now() - readyAt < 10000) return;
+    if (talk.now || Date.now() - readyAt < 10000) return;
     readyAt = Date.now();
     post('/api/v1/chat/ready', {}).catch(() => {});   // (only sooner: without it the answer comes all the same)
   };
 
-  async function sendIt() {
-    if (busy) return;
-    const typed = box.value, text = typed.trim();
+  function go(typed, id) { answered({ id: id || newId(), text: typed.trim(), typed }); toBottom(); }
+  const oneByOne = () => toast('Puck is still answering: one at a time.', 'amber');
+  function sendIt() {
+    const typed = box.value, text = typed.trim(), back = talk.back;
+    if (talk.now) return text ? oneByOne() : undefined;
     if (!text) return box.focus();
-    busy = true; send.disabled = true; send.classList.add('busy');
-    const you = bubble('you', text, 'You'); toBottom(true);
-    const think = h('div', { class: 'bubble puck thinking', 'aria-label': 'Puck is thinking' }, h('i'), h('i'), h('i'));
-    thread.append(think); toBottom(true);
-    let b = null;
-    const told = (sentence) => {   // the first takes the place of the dots, the next go behind it
-      if (b) b.querySelector('.said').textContent += ` ${sentence}`;
-      else { think.remove(); b = bubble('puck', sentence, 'Puck'); b.classList.add('writing'); }
-      toBottom();
-    };
-    try {
-      const got = await post('/api/v1/chat', { text, stream: true }, told);
-      think.remove(); reply(got, b); toBottom(true);
-      readyAt = Date.now();
-      sent('chat', typed); grow();   // (the box is empty again, only now it has gone through)
-    } catch (e) {
-      think.remove(); you.remove(); if (b) b.remove();  // (it didn't go through: not left standing as said, and the words stay to try again)
-      if (e.status === 401) return;  // (signed out: signedOut() takes the page over)
-      toast(e.data && e.data.busy ? e.data.say : e.message, 'amber');
-      box.focus();
-    } finally {
-      busy = false; send.disabled = false; send.classList.remove('busy');
-    }
+    talk.back = null; drafts.delete('chat'); box.value = ''; grow();
+    go(typed, back && back.text === text ? back.id : null);
+  }
+  const atWork = () => { send.disabled = !!talk.now; send.classList.toggle('busy', !!talk.now); };
+  const drop = (x) => { talk.left = talk.left.filter((y) => y !== x); off(x); };
+  function letGo(x) {   // (one that goes round and round: nothing else could be asked before it was over, and a page loaded again took it up again)
+    talk.now = null; x.line.abort(); drop(x); greet(); atWork();
+    post('/api/v1/chat/stop', { id: x.id }).catch(() => {});   // (if that doesn't get there: nobody follows it any more, and Puck gives it up by itself)
+  }
+  function sendAgain(x) {
+    if (talk.now) return oneByOne();
+    drop(x);
+    go(x.typed, x.same);
   }
   send.addEventListener('click', sendIt);
   box.addEventListener('input', () => { grow(); if (box.value.trim()) ready(); });
   box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
-  ready();
 
   // The one live conversation (voice and text), to show on open: the non-sim one, the unified "puck" for choice.
   const pickShared = (list) => {
     const real = (list || []).filter((c) => !c.sim && (c.latest || []).length);
     return real.find((c) => c.key === 'puck') || real.sort((a, b) => (a.idle_s ?? 1e9) - (b.idle_s ?? 1e9))[0] || null;
   };
-  const greeting = 'Say hello — it is the same Puck you talk to on your watch.';
-  const seed = (msgs) => {
-    if (thread.querySelector('.bubble')) return;   // (the user already started: never wipe what they said)
-    clear(thread);
-    if (!msgs.length) thread.append(h('p', { class: 'empty', text: greeting }));
-    else for (const m of msgs) bubble(m.role === 'user' ? 'you' : 'puck', m.text, m.role === 'user' ? 'You' : 'Puck');
-    toBottom(true); grow();
-  };
-  (async () => {
-    try {
-      const shared = pickShared((await get('/api/v1/conversations')).conversations);
-      seed(shared ? shared.latest.filter((m) => m.role === 'user' || m.role === 'assistant') : []);
-    } catch (e) { seed([]); }   // (history is a nicety — an empty thread still chats)
-  })();
+  async function before() {   // what was said until now goes above what is here already
+    let r;
+    try { r = await get('/api/v1/conversations'); } catch (e) {
+      if (closed || e.status === 401) return;
+      const why = h('div', { class: 'failed split' }, h('p', { class: 'amber small grow' }, `What was said before can't be shown. ${e.message}`), h('button', { class: 'btn small', type: 'button', onclick: () => { why.remove(); before(); } }, 'Try again'));
+      return thread.prepend(why);
+    }
+    if (closed) return;
+    const shared = pickShared(r.conversations), all = shared ? shared.latest.filter((m) => m.role === 'user' || m.role === 'assistant') : [], waiting = r.asked || [];
+    const ids = new Set(all.map((m) => m.typed).filter(Boolean)), got = (id) => ids.has(id) || waiting.some((a) => a.id === id);
+    // (it had got to Puck after all: it doesn't wait in the box as if it hadn't)
+    if (talk.back && got(talk.back.id)) { if (box.value.trim() === talk.back.text) { drafts.delete('chat'); box.value = ''; } talk.back = null; }
+    // What the conversation has is shown out of it, each at its place. Only what is being answered stands here as far as it has got.
+    for (const x of [...stands.keys()]) if (x !== talk.now && ids.has(x.id)) drop(x);
+    let here = false;
+    const old = all.filter((m) => { if (m.role === 'user') here = !!talk.now && m.typed === talk.now.id; return !here; });
+    thread.prepend(...old.map((m) => bubble(m.role === 'user' ? 'you' : 'puck', m.text)));
+    known = true; greet(); grow(); toBottom();
+    // (asked from here before the page was loaded again, and not in the conversation yet)
+    for (const a of waiting) {
+      if (closed || talk.now) break;
+      if (!ids.has(a.id) && ![...stands.keys()].some((x) => x.id === a.id)) await answered({ id: a.id, text: a.text, typed: a.text, follows: true });
+    }
+  }
+  talk.changed = draw;
+  for (const x of [...talk.left, talk.now]) if (x) draw(x);
+  talk.left = talk.left.filter((x) => x.failed);   // (the others have been seen now)
+  toBottom(); ready(); before();
   requestAnimationFrame(() => box.focus());
+  return () => { closed = true; talk.changed = null; };
 }
 
 const VIEWS = { overview, chat: chatView, conversations: conversationsView, notebook: notebookView, bench: benchView, readings: readingsView, memory: memoryView, settings: settingsView, voice: voiceView,

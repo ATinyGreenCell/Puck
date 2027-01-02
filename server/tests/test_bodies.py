@@ -76,9 +76,13 @@ class WhatTheBodySays(unittest.TestCase):
         self.assertNotIn("not taken", line(ready_not="gone", ready_ms=3000))
         for junk in ("", "x" * 5000, "gone)\n00:00:00 INFO    puck: heard", 1, None, True, ["gone"], {"gone": 1}):
             self.assertEqual(line(ready_not=junk), line(), junk)
-        # Every word the watch may say has its sentence here, and none is here that it never says.
-        kotlin = Path(__file__).resolve().parents[2] / "watch/app/src/main/java/net/puck/watch/PuckClient.kt"
-        self.assertEqual(set(re.findall(r'(?:notTaken|throw NotReady|\?: NotReady)\("(\w+)"', kotlin.read_text())), set(bodies.NOT_TAKEN))
+
+    KOTLIN = Path(__file__).resolve().parents[2] / "watch/app/src/main/java/net/puck/watch/PuckClient.kt"
+
+    @unittest.skipUnless(KOTLIN.exists(), "the watch app's code isn't here")   # (on the box: the night held every fix against this failure)
+    def test_every_word_the_watch_may_say_has_its_sentence(self):
+        """And none is here that it never says."""
+        self.assertEqual(set(re.findall(r'(?:notTaken|throw NotReady|\?: NotReady)\("(\w+)"', self.KOTLIN.read_text())), set(bodies.NOT_TAKEN))
 
     def test_the_watch(self):
         b = bodies.from_hello(WATCH_HELLO)

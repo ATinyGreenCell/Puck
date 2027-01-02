@@ -43,7 +43,7 @@ p { margin: 6px 0; }
 .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
-.cols { display: grid; grid-template-columns: 280px 1fr; gap: 14px; align-items: start; }
+.cols { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; align-items: start; }
 .card { position: relative; border-radius: 22px; padding: 16px 18px; background: var(--panel);
   border: 1px solid var(--line); box-shadow: 0 0 34px rgba(94, 242, 214, .045), inset 0 1px 0 rgba(255,255,255,.03);
   backdrop-filter: blur(2px); }
@@ -55,6 +55,7 @@ p { margin: 6px 0; }
 .row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; border-bottom: 1px dashed rgba(94, 242, 214, .1); }
 .row:last-child { border-bottom: 0; }
 .row .grow { flex: 1; min-width: 0; }
+.row .grow, .md, .bypuck, .result h2, .result .tiny, .legend .chip { overflow-wrap: anywhere; }   /* (a sequence, or an address: one long word had the page wider than the phone) */
 .row.dot::before { content: ""; flex: none; width: 7px; height: 7px; margin-top: .55em; border-radius: 50%;
   background: var(--teal); box-shadow: 0 0 8px var(--teal); }
 .row.dot.off::before { background: var(--faint); box-shadow: none; }
@@ -98,6 +99,7 @@ button { font: inherit; color: inherit; }
 .btn.busy { position: relative; color: transparent !important; }
 .btn.busy::after { content: "• • •"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--teal);
   animation: blink 1s infinite steps(3); letter-spacing: 2px; }
+.btn.new:not(.hold) { opacity: .6; }   /* (its question has only just come up: it can't be answered yet) */
 nav button.here { background: rgba(94, 242, 214, .2); box-shadow: 0 0 18px rgba(94, 242, 214, .35); color: var(--text); }
 nav button .count { display: inline-block; margin-left: 6px; min-width: 18px; padding: 0 5px; border-radius: 9px;
   background: var(--amber); color: #000; font-size: 11px; font-weight: 600; text-align: center; }
@@ -118,6 +120,9 @@ nav button .count { display: inline-block; margin-left: 6px; min-width: 18px; pa
 .btn.red.pressed { background: rgba(255, 77, 94, .5) !important; box-shadow: 0 0 34px rgba(255, 77, 94, .8) !important; }
 .redbar { position: sticky; top: 116px; z-index: 3; max-width: 1148px; margin: 0 auto 12px; padding: 14px 18px; border-radius: 22px;
   background: rgba(16, 4, 6, .96); border: 1px solid rgba(255, 77, 94, .5); box-shadow: 0 0 34px rgba(255, 77, 94, .14); }
+/* (more machines than a phone held sideways has room for: the bar scrolls within itself. It stays where it is while the page
+   moves, so its lowest buttons were only to be had at the page's very end) */
+.redbar { max-height: calc(100vh - 116px); max-height: calc(100dvh - 116px); overflow-y: auto; }
 .redbar[hidden], .redbar [hidden] { display: none; }
 .redbar.bad { border-color: var(--red); box-shadow: 0 0 44px rgba(255, 77, 94, .35); }
 .redbar.calm { background: rgba(8, 10, 8, .96); border-color: rgba(255, 181, 71, .4); box-shadow: 0 0 34px rgba(255, 181, 71, .1); }
@@ -176,9 +181,16 @@ label.field { display: block; font-size: 13px; color: var(--dim); margin: 10px 0
 .days .row { cursor: pointer; padding: 8px 6px; border-radius: 12px; border-bottom: 0; }
 .days .row:hover { background: rgba(94, 242, 214, .06); }
 .days .row.here { background: rgba(94, 242, 214, .13); }
+.days .row.coming::before { animation: breathe 1.1s ease-in-out infinite; }   /* (what was picked is on its way) */
+/* Nothing there yet, and nothing said about it: the dots of a button that is at work, once it has taken a moment. */
+.days:empty::after, .card > h2:only-child::after, .thread:empty::after { content: "• • •"; display: block; padding: 10px 0; text-align: center; font-size: 14px;
+  font-weight: 400; letter-spacing: 2px; color: var(--teal); opacity: 0; animation: waits 1.2s .5s ease-in-out infinite; }
+@keyframes waits { 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .days .row.coming::before { animation: none; opacity: .55; }
+  .days:empty::after, .card > h2:only-child::after, .thread:empty::after { animation: none; opacity: .55; } }
 @media (pointer: coarse) { .days .row { user-select: none; touch-action: manipulation; } }   /* (a finger that stayed a moment picked out its words instead) */
 .hits:not(:empty) { margin-top: 8px; }
-.entry { padding: 12px 0; border-bottom: 1px dashed rgba(94, 242, 214, .12); scroll-margin: 122px 0 84px; }   /* (clear of the tabs, and of a toast) */
+.entry { padding: 12px 0; border-bottom: 1px dashed rgba(94, 242, 214, .12); scroll-margin-bottom: 84px; }   /* (clear of a toast; of what stays at the top: bringUp in app.js) */
 .entry:last-child { border-bottom: 0; }
 .entry .when { color: var(--amber); font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .bypuck { margin: 4px 0 10px; padding: 6px 0 6px 14px; border-left: 2px dotted var(--teal); }
@@ -218,7 +230,7 @@ details[open] > summary::before { content: "⌄ "; }
 
 @media (max-width: 760px) {
   body { font-size: 15px; }
-  .cols { grid-template-columns: 1fr; }
+  .cols { grid-template-columns: minmax(0, 1fr); }
   .grid { grid-template-columns: 1fr; }
   .hero { flex-direction: column; text-align: center; gap: 4px; }
   .hero canvas { width: 150px; height: 150px; }
@@ -234,7 +246,8 @@ details[open] > summary::before { content: "⌄ "; }
 canvas.spectrum { display: block; width: 100%; height: 300px; margin-top: 10px; cursor: crosshair; }
 .readout { min-height: 1.4em; margin-top: 4px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.legend .chip::before { background: var(--c, var(--teal)); box-shadow: 0 0 9px var(--c, var(--teal)); }
+.legend .chip { white-space: normal; }
+.legend .chip::before { flex: none; background: var(--c, var(--teal)); box-shadow: 0 0 9px var(--c, var(--teal)); }
 .legend .x { background: none; border: 0; color: var(--dim); cursor: pointer; font: inherit; padding: 0 0 0 4px; }
 .legend .x:hover { color: var(--amber); }
 .readings .row b { font-size: 17px; font-weight: 600; }
@@ -260,7 +273,6 @@ input[type=file]::file-selector-button { font: inherit; color: var(--teal); back
 .unit { flex-wrap: nowrap; }
 .btn.big { display: block; width: 100%; padding: 13px 18px; font-size: 18px; font-weight: 600; margin: 4px 0 8px; }
 .split.head { align-items: flex-start; }
-.result { scroll-margin-top: 122px; }
 .facts { display: contents; }   /* (its cards stand in the same grid as the card before it) */
 .value { font-size: 46px; font-weight: 600; line-height: 1.15; text-shadow: 0 0 26px rgba(94, 242, 214, .45); }
 .value small { margin-left: 8px; font-size: 17px; font-weight: 400; color: var(--dim); text-shadow: none; }
@@ -299,6 +311,7 @@ a.btn { display: inline-block; text-decoration: none; }
   border-bottom-right-radius: 6px; }
 .bubble.puck { align-self: flex-start; border-bottom-left-radius: 6px; box-shadow: 0 0 22px rgba(94, 242, 214, .05); }
 .bubble.puck .who { color: var(--teal); }
+.bubble .note:not(:empty) { margin-top: 5px; } .bubble .note .btn { color: var(--amber); }
 /* more of the answer is still being written: one of the dots goes on behind it */
 .bubble.writing .said::after { content: ""; display: inline-block; width: 7px; height: 7px; margin-left: 7px; border-radius: 50%;
   background: var(--teal); box-shadow: 0 0 8px var(--teal); animation: breathe 1.1s ease-in-out infinite; }

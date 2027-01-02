@@ -193,6 +193,11 @@ which loads its own, and takes the box back after a question that failed. With `
 needs none, timers, notes, machines and alerts. The night's work waits. After 30 minutes without a request to the box
 (`--idle MIN`) Puck takes its brain back by itself, and so it does when the connection drops with CMD running.
 
+CMD ends with the loan. When Puck takes its brain back while CMD still runs, after that half hour or because somebody said
+"take your brain back", CMD is ended first and `swap` says so (exit code 75): its next question would have loaded the model
+again, over Puck's brain. So for a coding tool that stays open over lunch, `--idle 0`. One that shares Puck's own brain
+(`swap share -- CMD`) is never ended. And while a command has the box, a second `swap` is refused, until `swap back`.
+
 A model that fits beside Puck's brain is loaded beside it, and Puck keeps its own. By the store's figures Puck's takes
 48% of the NPU's memory, and its voice and ear about 8%, which no list shows: up to 44% fits.
 
@@ -203,10 +208,11 @@ A model that fits beside Puck's brain is loaded beside it, and Puck keeps its ow
 | `swap qwen3.8` (Qwen3.8-27B, 52%) | 27 s | 25 tok/s | without its brain; back 12 s after you say so |
 
 Sharing is the one to start with: nothing has to be loaded, and it reads a coding tool's context at about 1,200 tokens a
-second, where Qwen3.8-27B reads 400. How well it writes code: of 58 bugs of Puck's own it mended 19 at the first try, and
-over 23 more it was still thinking when its 4,000 tokens ran out (`bench/20261220-puckcoder`). Until 1.47.1 it said 40 here:
+second, where Qwen3.8-27B reads 400. How well it writes code: of 58 bugs of Puck's own it mended 23 at the first try, and
+over 23 more it was still thinking when its 4,000 tokens ran out (`bench/20261220-puckcoder`). Before 1.47.1 it said 40 here:
 that run's tests had looked at the installed Puck, where the bugs were mended already, and not at the copy with the bug in it.
-No other model has been tried on them. A model keeps the last
+And 1.47.1 said 19: good answers had been thrown away over a space too many at the front of a line.
+No other model has been tried on them yet. A model keeps the last
 prompt it read and no other, so with sharing a question to Puck in between costs the coding tool that reading once more;
 beside Puck's brain each keeps its own. `tk`, beside `swap`, is the box's own command line: `tk chat "..."` puts a single
 question to whichever model is in.

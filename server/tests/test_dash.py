@@ -18,7 +18,7 @@ from unittest import mock
 from aiohttp.test_utils import TestClient, TestServer
 
 from puck_server import app as app_mod
-from puck_server import config, dash, forget, machines, memory, notebook, privlog
+from puck_server import config, dash, forget, machines, memory, notebook, privlog, todo
 from puck_server.dash import auth
 
 import quick
@@ -477,6 +477,41 @@ class Notebook(Dash):
         self.assertEqual(status, 400)
         status, _ = await self.get("/api/v1/notebook/day/2026-13-45")
         self.assertEqual(status, 400)
+
+
+class AddedOnce(Dash):
+    """The connection broke just before the answer, and the browser sent the request again by itself: one touch of "Note it"
+    had made two entries (2027-01-01)."""
+
+    WHERE = {"/api/v1/notebook/entries": lambda: [e.text for e in notebook.read_day(notebook.day_of(date.today()))[1]],
+             "/api/v1/todo": todo.open_items}
+
+    async def test_the_same_again_is_the_same_thing(self):
+        for path, there in self.WHERE.items():
+            async def add(text="Gel one is done", **more):
+                return await self.post(path, {"text": text, **more})
+            with self.subTest(path):
+                first, again = await asyncio.gather(add(id="one-touch"), add(id="one-touch"))   # (the second while the first is at it)
+                self.assertEqual((first[0], again), (200, first))
+                self.assertEqual(await add(id="one-touch"), first)
+                self.assertEqual(there(), ["Gel one is done"])
+                for more in ({"id": "another-touch"}, {}, {"text": "Gel two is done", "id": "one-touch"}):   # (none of these is)
+                    self.assertEqual((await add(**more))[0], 200)
+                self.assertEqual(there(), ["Gel one is done"] * 3 + ["Gel two is done"])
+                self.assertEqual((await add(id="../etc"))[0], 400)
+
+    async def test_one_that_failed_can_be_tried_again(self):
+        path, there = next(iter(self.WHERE.items()))
+        with mock.patch.object(notebook, "add_entry", side_effect=OSError("no space left")):
+            self.assertEqual((await self.post(path, {"text": "Gel one is done", "id": "one-touch"}))[0], 500)
+        self.assertEqual((await self.post(path, {"text": "Gel one is done", "id": "one-touch"}))[0], 200)
+        self.assertEqual(there(), ["Gel one is done"])
+
+    async def test_only_the_last_few_are_remembered(self):
+        with mock.patch.object(dash, "KEPT_ADDED", 3):
+            for n in range(5):
+                await self.post("/api/v1/todo", {"text": f"plate {n}", "id": f"touch-{n}-of-5"})
+        self.assertEqual([mark for _, _, mark, _ in self.app["dash_added"]], ["touch-2-of-5", "touch-3-of-5", "touch-4-of-5"])
 
 
 class FoundInReview(Dash):

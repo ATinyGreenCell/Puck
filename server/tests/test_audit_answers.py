@@ -105,7 +105,7 @@ class LabMathsIsMadeOfWhatTheyGave(_Answers):
         self.assertEqual(said, [CANT_GUESS])
 
     async def test_their_own_numbers_still_make_a_sum(self):
-        said, _ = await self.answer("What's 15 percent of 240?", ["That's [= 15% of 240]."])
+        said, _ = await self.answer("240 seeds, and 15 percent of them go in the cold. How many is that?", ["That's [= 15% of 240]."])   # ("What's 15 percent of 240?" is Puck's own by now)
         self.assertEqual(said, ["That's 36."])
         said, _ = await self.answer("I'm pouring twelve plates of 2% agar at 25 mL each. How much medium do I make?",
                                     ["Make [= 12 * 25] milliliters."])

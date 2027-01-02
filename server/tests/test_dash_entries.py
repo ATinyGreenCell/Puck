@@ -134,7 +134,7 @@ class OnThePage(blind.TalkedTo):
         day = self.note(THEIRS, 2)
         on_top(day)
         await self.at_the_page("""
-          const off = page.button("Take off Puck's lines", await page.until(() => entry('In short, by Puck'))); off.click(); off.click();
+          await page.sure(page.button("Take off Puck's lines", await page.until(() => entry('In short, by Puck'))));
           await page.until(() => /^Taken off/.test(page.toast()) && !page.$('.bypuck') && entry('Today I made'));
         """, at=f"#/notebook/{day}")
         self.assertEqual(self.texts(day), [THEIRS])
@@ -155,7 +155,7 @@ class OnThePage(blind.TalkedTo):
         self.assertEqual([r.text for r in reminders.waiting()], ["check the plates"])
         self.assertEqual(reminders.waiting()[0].at.hour, 10)
         await self.at_the_page("""
-          const x = page.button('×', await page.until(() => page.$$('.row').find((r) => r.textContent.startsWith('check the plates')))); x.click(); x.click();
+          await page.sure(page.button('×', await page.until(() => page.$$('.row').find((r) => r.textContent.startsWith('check the plates')))));
           await page.until(() => /Cancelled/.test(page.toast()) && page.text().includes('None waiting'));
         """, at="#/todo")
         self.assertEqual(reminders.waiting(), [])
@@ -163,7 +163,7 @@ class OnThePage(blind.TalkedTo):
     async def test_what_it_has_learned(self):
         usual.learn("MS salts", "4.26 grams per liter", blind.TODAY.date())
         await self.at_the_page("""
-          const x = page.button('Forget', await page.until(() => page.$$('.row').find((r) => r.textContent.startsWith('MS salts: 4.26 grams per liter')))); x.click(); x.click();
+          await page.sure(page.button('Forget', await page.until(() => page.$$('.row').find((r) => r.textContent.startsWith('MS salts: 4.26 grams per liter')))));
           await page.until(() => /Forgotten/.test(page.toast()) && page.text().includes('Nothing yet: how strong'));
         """, at="#/memory")
         self.assertEqual(usual.known().lines, [])

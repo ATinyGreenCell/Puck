@@ -97,7 +97,7 @@ def _finish(say: str, stock_liters: float) -> str:
 
 
 def dilution(stock: float, stock_unit: str, final: float, final_unit: str,
-             volume: float, volume_unit: str, volume_is: str = "final", assumed: str = "") -> dict:
+             volume: float, volume_unit: str, volume_is: str = "final", assumed: str = "", acid: bool = False) -> dict:
     """C1·V1 = C2·V2. `volume_is` "final": how much stock and diluent make `volume` at the final
     concentration. "stock": they have `volume` of stock; how much diluent brings it to final.
     "diluent": `volume` of diluent is in the tube; how much stock to add to it. `assumed` is said
@@ -123,7 +123,7 @@ def dilution(stock: float, stock_unit: str, final: float, final_unit: str,
         raise CalcError("The final concentration is higher than the stock, so it can't be made by diluting.")
     if ratio == 1:
         raise CalcError("That's the same concentration as the stock, so there's nothing to dilute.")
-    stock_volume, diluent, total, say = _split(volume, vu, ratio, volume_is)
+    stock_volume, diluent, total, say = _split(volume, vu, ratio, volume_is, acid)
     say = _finish(say, _liters(stock_volume, vu))
     if assumed:
         say = f"{assumed}, {say}"
@@ -131,13 +131,13 @@ def dilution(stock: float, stock_unit: str, final: float, final_unit: str,
             "dilution_factor": 1 / ratio, "say": say}
 
 
-def _split(volume: float, vu: str, ratio: float, volume_is: str) -> tuple[float, float, float, str]:
-    """(stock, diluent, total, what to do) for a dilution to `ratio` (final / stock)."""
+def _split(volume: float, vu: str, ratio: float, volume_is: str, acid: bool = False) -> tuple[float, float, float, str]:
+    """(stock, diluent, total, what to do) for a dilution to `ratio` (final / stock). acid: a strong one is never poured on (safety.py)."""
     if volume_is == "stock":
         stock_volume, total = volume, volume / ratio
         diluent = total - volume
-        say = (f"add {_volume_phrase(diluent, vu)} of diluent to your {_volume_phrase(volume, vu)}"
-               f" of stock, for {_volume_phrase(total, vu)} in total")
+        say = (f"add your {_volume_phrase(volume, vu)} of stock, slowly, to {_volume_phrase(diluent, vu)} of diluent" if acid else
+               f"add {_volume_phrase(diluent, vu)} of diluent to your {_volume_phrase(volume, vu)} of stock") + f", for {_volume_phrase(total, vu)} in total"
     elif volume_is == "diluent":
         diluent, total = volume, volume / (1 - ratio)
         stock_volume = total - volume
@@ -153,7 +153,7 @@ def _split(volume: float, vu: str, ratio: float, volume_is: str) -> tuple[float,
 
 
 def fold_dilution(factor: float, volume: float, volume_unit: str, volume_is: str = "final",
-                  ratio_said: str = "") -> dict:
+                  ratio_said: str = "", acid: bool = False) -> dict:
     """A dilution by a factor ("10-fold", "1 in 10"): no concentrations needed. `ratio_said` is a
     ratio read as that factor ("1 to 10"), said in the answer so they can check the reading."""
     vu = _unit(volume_unit)
@@ -163,7 +163,7 @@ def fold_dilution(factor: float, volume: float, volume_unit: str, volume_is: str
         raise CalcError("The volume needs to be more than zero.")
     if factor <= 1:
         raise CalcError("A dilution factor needs to be more than 1.")
-    stock_volume, diluent, total, say = _split(volume, vu, 1 / factor, volume_is)
+    stock_volume, diluent, total, say = _split(volume, vu, 1 / factor, volume_is, acid)
     lead = f"taking {ratio_said} as a {fmt(factor)}-fold dilution" if ratio_said else \
         f"for a {fmt(factor)}-fold dilution"
     say = _finish(say, _liters(stock_volume, vu))
@@ -367,6 +367,8 @@ def sentence(tool: str, result: dict) -> str:
 def said_for(args: dict, answer: str) -> str:
     """The answer, beginning with what it is for: they said more than went into it ("both 500 mL bottles", "24 reactions
     of 25 µL", a Tm "with 3 mM magnesium"), or asked for another stock."""
+    if args.get("all_of"):   # ("For all 15, 375 milliliters")
+        return f"{args['all_of']}: {answer[0].lower()}{answer[1:]}"
     if args["say_for"] == "stock":
         return f"From {fmt(args['stock'])} {_word(_unit(args['stock_unit']))}: {answer[0].lower()}{answer[1:]}"
     if "sequence" in args:

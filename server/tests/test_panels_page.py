@@ -305,7 +305,7 @@ class AnyTab(Tab):
           const b = await page.until(() => page.$('button[data-do="wipe"]'));
           b.click();
           const asked = b.textContent;
-          b.click();
+          await page.sure(b);
           await page.until(() => page.$('.result').textContent.includes('Waited.'));
           return { asked };
         """, at="#/machine/nanodrop")
@@ -464,7 +464,7 @@ class AnyTab(Tab):
                   page.type(page.$('[data-setting="s"] input'), '7');
                   await page.go('#/settings');
                   const b = await page.until(() => page.button({json.dumps(way)}));
-                  b.click(); await page.sleep(30); if (!page.$('.login')) b.click();
+                  if (b.textContent === 'Sign out') b.click(); else await page.sure(b);
                   await page.until(() => page.$('.login'));
                   page.type(page.$('.login input'), {json.dumps(self.token)});
                   page.$('.login').dispatchEvent(new page.Ev('submit'));

@@ -366,7 +366,7 @@ class SeveralTimers(FastTalk):
                 ("Set a timer for an hour and 20 minutes.", 4800, ""), ("Set a timer for 2 minutes and 30 seconds.", 150, ""),
                 ("Set a timer for one hour, 20 minutes and 30 seconds.", 4830, ""), ("Set a timer for an hour and a half.", 5400, ""),
                 ("Set a timer for half an hour and ten minutes.", 2400, ""), ("Set a 1 hour and 30 minute timer.", 5400, ""),
-                ("Remind me to take the 2 hour digest out in 2 hours.", 7200, "take the 2 hour digest"),
+                ("Remind me to take the 2 hour digest out in 2 hours.", 7200, "take the 2 hour digest out"),
                 ("Remind me to spin it for 5 minutes in 10 minutes.", None, "")):
             with self.subTest(text):
                 each = in_turn(text)
@@ -1019,10 +1019,10 @@ class TheUnitOnce(unittest.TestCase):
 
     def test_but_other_numbers_are_no_minutes(self):
         for said, *timer in (
-                ("Remind me in an hour to thaw 3 vials for the gel and 2 for the rest.", 3600, "thaw 3 vials for the"),
-                ("Remind me in 10 minutes to dilute the culture 1 in 10.", 600, "dilute the culture 1 in"),
-                ("Set a timer for 5 minutes for the gel and 10 microliters for it.", 300, "gel and 10 microliters for"),
-                ("Set a timer for 5 minutes for lanes 3 and 10 for the blot.", 300, "lanes 3 and 10 for"),
+                ("Remind me in an hour to thaw 3 vials for the gel and 2 for the rest.", 3600, "thaw 3 vials for the gel and 2 for the rest"),
+                ("Remind me in 10 minutes to dilute the culture 1 in 10.", 600, "dilute the culture 1 in 10"),
+                ("Set a timer for 5 minutes for the gel and 10 microliters for it.", 300, "gel and 10 microliters for it"),
+                ("Set a timer for 5 minutes for lanes 3 and 10 for the blot.", 300, "lanes 3 and 10 for the blot"),
                 ("Set a timer for the next 5 minutes.", 300, ""), ("Set a timer for the length of 5 minutes.", 300, ""),
                 ("Set a timer for 5 minutes and 10 for the PCR.", 310, "PCR")):
             with self.subTest(said):
@@ -1363,12 +1363,12 @@ class TheOfferGoesTheWayTheyAsked(unittest.TestCase):
 
     def test_the_light_and_blackout_mode(self):
         self.check("screen_mode", ("I don't want blackout mode anymore.", "back to normal colours"),
-                   ("Enough of the blackout mode.", "back to normal colours"),
-                   ("I'm done with blackout mode.", "back to normal colours"),
                    ("How do I turn off blackout mode?", "back to normal colours"),
                    ("You're in blackout mode, turn it off.", "back to normal colours"),
                    ("Go back to blackout mode.", "blackout mode"), ("Put yourself in blackout mode.", "blackout mode"))
-        self.check("flashlight", ("I don't need the flashlight.", "flashlight off"), ("No more flashlight.", "flashlight off"),
+        for said in ("Enough of the blackout mode.", "I'm done with blackout mode."):   # (done at once, since 2027-01-01)
+            self.assertEqual(commands.parse(said), commands.Command("screen_mode", label="normal"), said)
+        self.check("flashlight", ("I don't need the flashlight.", "flashlight off"), ("Enough of that flashlight.", "flashlight off"),
                    ("The flashlight, can you turn it off?", "flashlight off"),
                    ("You can turn the flashlight off now.", "flashlight off"),
                    ("I can't see a thing, can I have the flashlight?", "flashlight on"),

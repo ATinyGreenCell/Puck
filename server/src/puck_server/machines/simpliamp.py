@@ -1075,8 +1075,9 @@ KINDS = (Kind(
     "simpliamp", "your SimpliAmp", SIMPLIAMP, what="a PCR machine, a thermal cycler",
     names=("simpliamp", "cycler", "pcr", "pcr machine", "thermal cycler", "thermocycler"), parts=("block", "lid", "cover"),
     reads="check how the run is going, how far it is and how warm the block is",
-    acts="preheat it, run a protocol, continue a hold or stop a run from its tab, switch its heating off, run a full "
-         "diagnostic and the built-in self-tests, and keep a maintenance record",
+    acts="preheat it, continue a hold or stop a run from its tab, switch its heating off, run a full diagnostic and the "
+         "built-in self-tests, and keep a maintenance record",
+    starts="start a protocol from its tab",   # (only where Puck may: panel.Control.starts)
     forms=_forms,
     says={"off": ("Switching {} off.", "switch {} off"), "diagnose": ("Running diagnostics on {}.", "run diagnostics on {}"),
           "selftest": ("Running {}'s self-tests.", "run {}'s self-tests")},

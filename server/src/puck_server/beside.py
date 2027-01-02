@@ -112,7 +112,7 @@ _COMMA = re.compile(r",(?!\d)|\bwith\b")
 _FOR_A_BATCH = re.compile(
     r"\b(?:for|to|in|into|per|makes?|making)(?: (?:a|about|all|each|every|the|these|those|your))*\s*$")
 _ONTO = re.compile(r"\b(?:to|into|onto|before|after|next to|on top of)\b")
-_BATCH_TAKES = re.compile(r"[\d.,]+\s*[a-zµ]+(?: of(?: [\w-]+){1,3})? (?:will )?(?:takes?|needs?|requires?|gets?)\b")
+_BATCH_TAKES = re.compile(r"[\d.,]+\s*[a-zµμ]+(?: of(?: [\w-]+){1,3})? (?:will )?(?:takes?|needs?|requires?|gets?)\b")
 
 
 def _names(read: str, begin: int, end: int, places: Container[int]) -> set[str]:

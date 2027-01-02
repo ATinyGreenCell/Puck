@@ -237,6 +237,25 @@ class AskedLive(Folder, quick.Case):
                 cmd = commands.parse(said)
                 self.assertEqual((cmd.kind, cmd.label.lower()), ("machine_status", which))
 
+    def test_how_long_it_still_takes(self):
+        """Asked with "left" it was a timer's question ("No timers running.", of a printer at work), and in other words the model's (2027-01-01)."""
+        for said, which in (("when is the branzino done", "branzino"), ("When's Jacques finished?", "jacques"), ("when will the Prusa be free", "prusa"), ("When will Jacques be done with it?", "jacques"),
+                            ("when does the Prusa finish", "prusa"), ("is the branzino nearly done", "branzino"), ("Is the Prusa almost there?", "prusa"), ("how much longer does the branzino need", "branzino"),
+                            ("how much longer on the branzino", "branzino"), ("how long will the branzino take", "branzino"), ("how much time does jacques need still", "jacques"), ("how long does the Prusa still need", "prusa"),
+                            ("how long until the print on the branzino is done", "branzino"), ("is the print on the Prusa done", "prusa"), ("how long is left on the print on the Prusa", "prusa"), ("when is the run on Jacques over", "jacques")):
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertEqual((cmd and cmd.kind, cmd and cmd.label.lower()), ("machine_status", which))
+        for said in ("how long does Jacques take", "how long does the Prusa take for a benchy", "how long will Jacques take to fill a plate", "when is the Prusa done in the other lab", "when is Jacques coming back",
+                     "how much longer is the Prusa than the Branzino", "how much does the print on the Prusa cost", "is the Prusa about to be sold", "when the Prusa is done remind me to take it off", "how long will the resin take"):
+            with self.subTest(said):
+                cmd = commands.parse(said)
+                self.assertNotEqual(cmd and cmd.kind, "machine_status")
+        # (and with a name for what is running: the timer of that name)
+        self.assertEqual(commands.parse("How long has the Branzino got left?").kind, "timer_query")
+        self.assertEqual(machines.time_left_on("How long has the Branzino got left?", []), commands.Command("machine_status", label="branzino"))
+        self.assertIsNone(machines.time_left_on("How long has the Branzino got left?", ["branzino wash"]))
+
     def test_a_name_heard_wrong_in_a_status_question(self):
         cmd, _ = machines.sounds_like("What's the status on Bronzino?")
         self.assertEqual((cmd.kind, cmd.label), ("machine_status", "branzino"))
@@ -281,8 +300,8 @@ class AskedLive(Folder, quick.Case):
 
     async def test_said_as_it_is(self):
         said = [line async for line in machines.speak(commands.parse("Do you have control of my OpenTrons?"))]
-        self.assertEqual(said, ["Jacques is your OT-2: I can check how it is and what it ran last, and switch its deck "
-                                "lights. I don't start runs on it."])
+        self.assertEqual(said, ["Jacques is your OT-2: I can check how it is and what it ran last, and stop a run or switch its "
+                                "deck lights. I don't start runs on it."])
         said = [line async for line in machines.speak(commands.parse("What can you do with the resin printer?"))]
         self.assertEqual(said, ["Branzino is your resin printer: I can check how it is and how far along a print is. "
                                 "I don't start prints."], "read only: no pause")
@@ -769,7 +788,7 @@ class HeardWrongInTheConversation(InAConversation):
     async def test_asked_for_something_it_can_t_do_there_puck_says_what_it_can(self):
         self.assertEqual(" ".join(await self.turn("Home Jacques Axes.")),
                          "I can't do that on Jacques. Jacques is your OT-2: I can check how it is and what it ran "
-                         "last, and switch its deck lights. I don't start runs on it.")
+                         "last, and stop a run or switch its deck lights. I don't start runs on it.")
         self.assertEqual(self.fake.did, [])
 
     async def test_a_misheard_name_is_answered_and_an_act_waits_for_a_yes(self):

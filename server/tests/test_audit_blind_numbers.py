@@ -4,11 +4,12 @@ Each fault's test failed on the code of that day; the ones named "but..." hold t
 import json
 import types
 import unittest
+from unittest import mock
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from puck_server import labcalc, molar_masses, quickparse
+from puck_server import everyday, labcalc, molar_masses, quickparse
 from puck_server.brain import Conversation
 from puck_server.tiiny_brain import TiinyBrain
 
@@ -435,7 +436,9 @@ class HowManyThereAre(Talk):
             ("How much NaCl do I weigh for 3 x 500 mL of 1 M?", "For 500 milliliters: weigh out 29.2 grams"),
             ("How much 10X buffer do I need for both 50 µL reactions at 1X?", "For 50 microliters: use 5 microliters"),
             ("How much 10X buffer for three 50 µL reactions at 1X?", "For 50 microliters: use 5 microliters"),
-            ("How much 100 µM primer for 24 reactions of 25 µL at 0.5 µM?", "For 25 microliters: use 0.125"),
+            # (each of them alone was 0.125 microliters, which nobody can pipette: everyday.for_all, 2027-01-01)
+            ("How much 100 µM primer for 24 reactions of 25 µL at 0.5 µM?", "For all 24, 600 microliters: use 3 microliters of stock"),
+            ("I want 200 µL per well in a 96-well plate at 1X from the 10X stock.", "For all 96, 19.2 milliliters: use 1.92 milliliters of stock"),
             ("Dilute 10 mM to 1 mM in 100 µL each for ten tubes.", "For 100 microliters: use 10 microliters"),
             ("I need 100 µL at 1 mM from a 10 mM stock in triplicate.", "For 100 microliters: use 10 microliters"),
             ("How much magnesium chloride do I weigh for both 500 mL bottles at 1 M?", "Which magnesium chloride is")))
@@ -470,8 +473,6 @@ class HowManyThereAre(Talk):
              "Use 1 milliliter"),
             ("I need 50 mL of 10% PEG 8000 from a 40% stock.", _dilution("40 %", "10 %", "50 mL"),
              "Use 12.5 milliliters"),
-            ("I want 200 µL per well in a 96-well plate at 1X from the 10X stock.", _dilution("10 X", "1 X", "200 uL"),
-             "Use 20 microliters"),
             ("What do I weigh for 500, no, 250 mL of 1 M, the molecular weight is 58.44?", _weighing(250),
              "Weigh out 14.6 grams"),
             ("How much insert for 50 ng of a 5 kb vector with a 1 kb insert at 5 to 1, in a 20 µL ligation?",
@@ -570,8 +571,11 @@ class APercentageOnTop(Talk):
     """"Plus 10 percent": added to an amount as a bare 0.1, and to be weighed as 10 percent agar."""
 
     async def test_the_models_sum_gets_a_tenth_more(self):
-        self.assertEqual(await self.ask("How much master mix for 24 reactions of 20 microliters plus 10 percent?",
-                                        says="Make [= 24 * 20 + 10%] microliters."), "Make 528 microliters.")
+        with mock.patch.object(everyday, "in_all", lambda text: ""):   # (since 2027-01-01 Puck works that one out itself)
+            self.assertEqual(await self.ask("How much master mix for 24 reactions of 20 microliters plus 10 percent?",
+                                            says="Make [= 24 * 20 + 10%] microliters."), "Make 528 microliters.")
+        self.convo.messages.clear()
+        self.assertEqual(await self.ask("How much master mix for 24 reactions of 20 microliters plus 10 percent?", says="Make 5 liters."), "528 microliters, with 10 percent extra.")
 
     async def test_it_is_no_strength(self):
         await self.each(((text, None) for text in (
@@ -602,17 +606,17 @@ class TheSameInAnotherUnit(Talk):
                 self.assertNotIn("15 millimolar", said.replace("150 millimolar", ""))
 
     async def test_what_they_said_may_be_given_again_in_another_unit(self):
-        """Where the question is not one Puck converts (it is about two amounts being the same), the model may say it,
-        if the numbers check out."""
+        """Where the question is not one Puck converts ("Is 50 mg/mL the same as 50 g/L?" is, since 2027-01-01), the model may
+        say it, if the numbers check out."""
         for text, says, sum_worked_out in (
-                ("Is 50 mg/mL the same as 50 g/L?", "Yes: 50 mg/mL, which is 50 g/L.", ""),
+                ("One says 50 mg/mL and the other 50 g/L. Are they the same?", "Yes: 50 mg/mL, which is 50 g/L.", ""),
                 ("I have 0.15 molar. Is that a lot?", "That's [= 0.15 * 1000] millimolar.", "That's 150 millimolar.")):
             with self.subTest(says):
                 self.convo = Conversation()
                 self.assertEqual(await self.ask(text, says=says), sum_worked_out or says)
 
     async def test_but_a_wrong_one_is_not_said(self):
-        for text, says in (("Is 50 mg/mL the same as 50 g/L?", "No: 50 mg/mL, which is 5 g/L."),
+        for text, says in (("One says 50 mg/mL and the other 50 g/L. Are they the same?", "No: 50 mg/mL, which is 5 g/L."),
                            ("I have 0.15 molar. Is that a lot?", "That's [= 0.15 * 100] millimolar."),
                            ("I have 50 mg/mL kanamycin. What do plates need?", "Use 25 micrograms per milliliter.")):
             with self.subTest(says):
@@ -786,10 +790,15 @@ class AQuarterLiter(Talk):
                               ("one quarter of a liter", "14.6"), ("three quarters of a liter", "43.8")):
             await self.each([(f"How much NaCl for {volume} of 1 molar?", f"Weigh out {grams} grams")])
 
+    async def test_and_what_stands_in_front_of_it_counts(self):
+        """Left to the model until 2027-01-01; "one and three quarter liters" was a quarter of one: 14.6 grams of 102."""
+        await self.each([(f"How much NaCl for {volume} of 1 molar?", f"Weigh out {grams} grams") for volume, grams in (
+            ("2 and a quarter liters", "131"), ("three and a quarter liters", "190"), ("a liter and a quarter", "73"), ("one and three quarter liters", "102"))])
+
     async def test_but_only_when_it_is_all_there_is(self):
         await self.each([(f"How much NaCl for {volume} of 1 molar?", None) for volume in (
-            "2 and a quarter liters", "three and a quarter liters", "a liter and a quarter", "half a quarter liter",
-            "a quarter of the volume", "a quarter of 2 liters", "two quarter liter bottles")])
+            "half a quarter liter", "a quarter of the volume", "two quarter liter bottles")])
+        await self.each([("How much NaCl for a quarter of 2 liters of 1 molar?", "Weigh out 29.2 grams")])   # (since 2027-01-01: half a liter)
 
 
 class ALongTextFullOfNames(unittest.TestCase):

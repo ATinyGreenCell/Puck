@@ -132,13 +132,28 @@ class Freezing:
 
     def _stop_and_the_rest(self, stop: commands.Command, text: str) -> commands.Command:
         """The stop, and what else was asked for around it ("Stop Jacques. And set a timer for five minutes.")."""
-        whole = commands.parse(text)
-        its = [c for c in commands.parts(whole) if c.kind in (stop_words.FREEZE, stop_words.KILL)]
+        def stops(cmd: commands.Command | None) -> list[commands.Command]:
+            return [c for c in commands.parts(cmd) if c.kind in (stop_words.FREEZE, stop_words.KILL)]
+
+        def whose(cmd: commands.Command | None) -> set[str]:
+            return {i for c in stops(cmd) for i in stop_words.ids(c) or ("all",)}
+        whole, meant = commands.parse(text, left=False), stop_words.put_right(text)
+        if whose(whole) != whose(stop):   # ("Stop Bronzino and note that the vat is empty.", and "Emergency! Stop Jacques!", where the cry stopped the others as well)
+            tries = [(t, commands.parse(t, left=False)) for t in dict.fromkeys((meant, stop_words.orders_of(meant))) if t != text]
+            less = [t for t in tries if whose(t[1]) == whose(stop)] or [t for t in tries if stops(t[1]) and not {*stop_words.ids(stop)} <= whose(whole)]
+            text, whole = less[0] if less else (text, whole)
+        if not stops(whole) and (both := stop_words.apart(meant)) is not None:
+            text = both[1]   # ("What time is it stop Jacques", "Stop the gel timer and the Prusa.")
+            whole = commands.parse(text, left=False)
+        its = stops(whole)
         cmd = whole if its else stop
         # ("Stop Jacques and stop the Prusa!" is one stop, and answered as one)
         if len(its) == len(commands.parts(whole)) > 1 and {c.kind for c in its} == {stop.kind} and \
                 (not stop.label or all(c.label and set(stop_words.ids(c)) <= set(stop_words.ids(stop)) for c in its)):
             cmd = stop
+        elif its and all(c.label for c in its) and not (stop.label and set(stop_words.ids(stop)) <= {i for c in its for i in stop_words.ids(c)}):
+            cmd = commands.and_then(stop, whole)   # (what was heard is done, whatever the rest was taken for: a review, 2027-01-01)
+        cmd = commands.with_what_is_left(text, cmd)
         return commands.and_then(cmd, commands.Command("stop")) if self._alarm_session or self._ringing_at_wake else cmd
 
     async def _about_stopping(self, cmd: commands.Command) -> AsyncIterator[str]:

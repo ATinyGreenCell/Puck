@@ -254,9 +254,9 @@ class InAnswers(quick.Case):
         self.assertEqual(said, ["For three months that's 540 liters."])
 
     async def test_but_a_unit_they_gave_is_theirs_to_work_in(self):
-        """"What's 15 percent of 240?" is 36 percent: they gave the units, Puck did the arithmetic."""
+        """15 percent of 240 is 36 percent, said the model: they gave the units, Puck did the arithmetic."""
         self.bridge.lines = [chunk("That's [= 15 / 100 * 240] percent. "), chunk("", True, "stop")]
-        self.assertEqual(await self.ask("What's 15 percent of 240?"), ["That's 36 percent."])
+        self.assertEqual(await self.ask("And 15 percent out of 240, then?"), ["That's 36 percent."])
 
     async def test_a_percentage_is_not_vouched_for_even_with_no_numbers_in_the_question(self):
         """"What percent is my ethanol?" carries no numbers, so the unsourced filter used to drop a worked-out
@@ -296,7 +296,7 @@ class InAnswers(quick.Case):
 
     async def test_a_number_alone_after_the_answer_is_dropped(self):
         self.bridge.lines = [chunk("You'd need six plates. "), chunk("[= 500 / 96]"), chunk("", True, "stop")]
-        self.assertEqual(await self.ask("How many 96-well plates for 500 samples?"), ["You'd need six plates."])
+        self.assertEqual(await self.ask("How many 96-well plates for 500 samples with a blank on each?"), ["You'd need six plates."])   # (without the blank, Puck counts them itself)
 
     def test_the_prompts_ask_for_it(self):
         self.assertIn("[= 3 * 14]", tiiny_brain.SYSTEM_PROMPT)

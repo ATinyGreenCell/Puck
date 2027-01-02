@@ -762,7 +762,7 @@ class WhatWasDeleted(Deleting):
           card().querySelectorAll('details')[0].open = true;             // (one of the two, being read)
           page.button('Delete for good', fact).click();
           const go = await page.until(() => page.$$('button').find((b) => /^Delete these/.test(b.textContent)));
-          go.click(); go.click();
+          await page.sure(go);
           await page.until(() => /nothing of it is left/.test(page.toast()));
           await page.until(() => now().length !== 5);
           return [now(), open()];
@@ -784,7 +784,7 @@ class WhatWasDeleted(Deleting):
           const go = await page.until(() => page.$$('button').find((b) => /^Delete all of this/.test(b.textContent)));
           const shown = row('Deleting it for good') || go.closest('.row');
           const said = shown.textContent, rows = shown.querySelectorAll('.row').map((r) => r.textContent);
-          go.click(); go.click();
+          await page.sure(go);
           await page.until(() => /nothing of it is left/.test(page.toast()));
           await page.until(() => !row('Deleting it for good') && !row('The liquid nitrogen store has a code'));
           const still = page.$$('.row').map((r) => r.textContent).filter((t) => /cosmid|dewars|has a code|Prefers/.test(t));
@@ -818,11 +818,11 @@ class WhatWasDeleted(Deleting):
               const go = (words) => page.until(() => page.$$('button').find((b) => words.test(b.textContent)));
               page.button('Delete for good', await page.until(() => row('The liquid nitrogen store has a code'))).click();
               const first = await go(/^Delete these 1 for good/);
-              first.click(); first.click();
+              await page.sure(first);
               const second = await go(/^Delete all of this for good/);
               const shown = page.text().includes('Another fact was learned from that, and goes with it');
               const told = await page.until(() => /changed since it was shown/.test(page.toast()));
-              second.click(); second.click();
+              await page.sure(second);
               await page.until(() => /nothing of it is left/.test(page.toast()));
               return [shown, told];
             """, at="#/memory")
@@ -881,7 +881,7 @@ class WordsBeingWritten(TalkedTo):
         self.note("Minipreps of pUC19.", 2)
         seen = await self.at_the_page("""
           await change('Minipreps', 'Minipreps of pUC19, eluted in 30.');
-          const out = page.button('Take out', entry('Poured six gels')); out.click(); out.click();
+          await page.sure(page.button('Take out', entry('Poured six gels')));
           await page.until(() => /Taken out/.test(page.toast()) && !entry('Poured six gels'));
           const kept = boxes();
           page.button('Keep this').click();
@@ -958,7 +958,7 @@ class WordsBeingWritten(TalkedTo):
         seen = await self.at_the_page("""
           await change('Minipreps', 'Minipreps of pUC19, eluted in 30.');
           page.net.before = async (m, path) => { if (m === 'GET') throw new TypeError('no network'); };
-          const out = page.button('Take out', entry('Poured six gels')); out.click(); out.click();
+          await page.sure(page.button('Take out', entry('Poured six gels')));
           await page.until(() => /isn't answering/.test(page.toast()));
           return boxes();
         """, at=f"#/notebook/{day}")
@@ -1099,7 +1099,7 @@ class WordsBeingWritten(TalkedTo):
           page.button('Remember it', e).click();
           await page.until(() => /Kept/.test(page.toast()) && !entry("isn't there any more"));
           page.button('Change').click(); page.type(page.$('.row input'), 'Never kept.');
-          const b = page.button('Forget'); b.click(); b.click();
+          await page.sure(page.button('Forget'));
           await page.until(() => /Forgotten/.test(page.toast()) && /Nothing yet/.test(page.text()));
           return [...out, page.text().includes("isn't there any more")];
         """, at="#/memory", forget=forget)

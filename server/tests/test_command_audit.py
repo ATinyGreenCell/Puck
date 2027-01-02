@@ -172,6 +172,50 @@ class Durations(unittest.TestCase):
             self.assertTrue(commands.is_dictation_end(said), said)
 
 
+class TwoThingsInOneBreath(unittest.TestCase):
+    """Found while the sentences taken for commands were gone over (2027-01-01)."""
+
+    def orders(self, said):
+        return [(c.kind, c.label or c.text) for c in commands.parts(parse(said))] if parse(said) is not None else []
+
+    def test_what_goes_on_the_list_is_no_part_of_the_note(self):
+        """All of it was noted, or reminded of, and the gloves were on no list."""
+        for said, want in (
+                ("note that the gel ran well and add gloves to my to-do list", [("note", "The gel ran well"), ("todo_add", "gloves")]),
+                ("remember that the tips are in drawer two and add gloves to my to-do list", [("remember", "The tips are in drawer two"), ("todo_add", "gloves")]),
+                ("Remind me at 5 to water the plants and add gloves to my list.", [("reminder_set", "water the plants"), ("todo_add", "gloves")]),
+                # ("well" was read as "we'll")
+                # (what somebody wants of them is told, and "it" is what was said before)
+                ("note that Dave wants me to add gloves to my to-do list", [("note", "Dave wants me to add gloves to my to-do list")]),
+                ("remind me at 5 to check the gel and put it on my list", [("reminder_set", "check the gel and put it on my list")])):
+            self.assertEqual(self.orders(said), want, said)
+
+    def test_the_list_beside_an_order(self):
+        """"Put gloves on the list", in front of a reminder: gone without a word. By itself it is asked about."""
+        for said, want in (
+                ("Put gloves on the list and remind me tomorrow morning to water the plants.", [("todo_add", "gloves"), ("reminder_set", "water the plants")]),
+                ("set a timer for 5 minutes and put gloves on the list", [("timer_set", ""), ("todo_add", "gloves")]),
+                ("set a timer for 5 minutes and put it on the list", [("timer_set", "")]), ("put gloves on the list", [])):
+            self.assertEqual(self.orders(said), want, said)
+
+    def test_enough_of_a_mode(self):
+        """"That's enough, whisper mode." began it: only the second half was read."""
+        for said in ("That's enough, whisper mode.", "Turn this off, whisper mode.", "Whisper mode, that's enough.", "Enough with the whispering.", "I'm done with whisper mode."):
+            self.assertEqual(self.orders(said), [("whisper_off", "")], said)
+        for said in ("Okay, that's enough, blackout mode.", "Stop it, blackout mode.", "That'll do, blackout mode, thanks.", "Blackout mode, turn it off.", "Enough blackout mode."):
+            self.assertEqual(self.orders(said), [("screen_mode", "normal")], said)
+        for said, want in (("Stop, whisper mode.", "whisper_on"), ("No, whisper mode.", "whisper_on"), ("Okay, whisper mode.", "whisper_on"), ("It's bright enough, blackout mode.", "screen_mode"), ("Is that enough, whisper mode?", None)):
+            self.assertEqual(kind(said), want, said)
+        self.assertEqual(parse("It's bright enough, blackout mode.").label, "blackout")
+
+    def test_what_is_left_of_something_is_no_timer(self):
+        """"Two thirds of my 300 mils is gone, how much is left?": "No timers running." """
+        for said in ("two thirds of my 300 mils is gone how much is left", "half my media is gone, how much is left?", "how much is left of the 300 mils if a third is gone"):
+            self.assertNotEqual(kind(said), "timer_query", said)
+        for said in ("how much is left", "how much time is left", "the gel is running, how much is left?", "half the time is gone how much is left", "the timer says half is gone how much is left", "i've used 3 of the 12 minutes how much is left"):
+            self.assertEqual(kind(said), "timer_query", said)
+
+
 class ThroughTheSession(quick.Case):
     session = test_realtime.Realtime.session
     feed = test_realtime.Realtime.feed

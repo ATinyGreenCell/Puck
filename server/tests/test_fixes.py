@@ -420,10 +420,10 @@ class Night(Folder):
             self.assertEqual(_night.takes_more_than_theirs(_night.Case(like, "", "", "", like), wording), "")
 
     def test_and_a_wording_that_would_goes_back_with_why(self):
-        case = _night.Case("How quick is my ticker going?", "body", "2026-12-26", "01:12", "what's my heart rate")
-        mine = "how quick is my ticker(?: going| beating)?"
-        fix, asked, _ = self.drafting(["ADD: (?:how quick is|what is)(?: my| a)? ticker(?: going)?", f"ADD: {mine}"], case)
-        self.assertIn('It takes "how quick is a ticker going" as well', asked[1])
+        case = _night.Case("How quick is my blorp going?", "body", "2026-12-26", "12:00", "what's my heart rate")
+        mine = "how quick is my blorp(?: going| beating)?"
+        fix, asked, _ = self.drafting(["ADD: (?:how quick is|what is)(?: my| a)? blorp(?: going)?", f"ADD: {mine}"], case)
+        self.assertIn('It takes "how quick is a blorp going" as well', asked[1])
         self.assertEqual((fix.alternative, len(asked)), (mine, 2))
 
     def drafting(self, answers: list[str], case=None):

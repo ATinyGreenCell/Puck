@@ -561,13 +561,49 @@ IN_THEIR_OWN_WORDS = (
     "We're out of the library, you can talk normally now.", "For the third time, normal voice.", "Okay, enough with the whispering already.",
     "Would you please stop it with the whispering?", "I can't hear you, use your normal voice.", "No need to whisper anymore.", "Talk like a normal person.",
     "Back to how you sounded before.", "The whisper mode, turn it off.", "Can I have your real voice back?", "You may speak aloud again.",
+    # (said by somebody who is annoyed by now, and in pieces: a second review, 2027-01-01. All of them went on whispering.)
+    "Stop the damn whispering.", "Turn off the stupid whisper mode.", "Can you stop? Whispering I mean.", "Turn it off! Whisper mode!", "Turn it off, whisper mode.", "Off. Whisper mode.",
+    "Stop it. Whispering.", "Stop. Whispering. Now.", "Enough. Whispering.", "Normal voice, no whisper.", "Talk normally, no whispering.", "Talk normally for once.",
+    "You keep whispering. Stop.", "Is whisper mode still on? Then turn it off.", "The whispering has to stop.", "That's enough whispering for today.", "I asked for your normal voice.",
+    "Use your normal voice instead of whispering.", "Stop whispering, yeah?",
     "Oh my god, stop it with the whisper.", "Drop the whisper.", "Lose the whispering, please.", "I want your usual voice again.")
 NOT_TO_END_IT = (
     "Don't talk normally yet.", "Do not turn off whisper mode.", "Never stop whispering.", "Keep whispering.", "Is whisper mode still on?", "Stop the timer.",
     "Talk me through the normal protocol.", "What's the normal volume for a miniprep?", "Is it normal for the voice recorder to stop?", "Turn off the light.",
     "Turn off the volume.", "Stop talking.", "The centrifuge is too loud again.", "Switch the screen back to normal mode when the gel is done.", "Loud.",
     "How loud is a normal voice?", "My voice is back to normal.", "Quieter.", "Say that again.", "Give me the normal range for potassium.",
+    "You don't have to stop whispering.", "No need to turn off whisper mode.", "We don't need to stop whispering.", "Keep whispering, no normal voice.", "Whisper, no normal voice.",
     "I talked to a normal person on the phone.", "Be quiet.", "Stay quiet.", "What's the voice mode?", "That's enough.", "Stop.", "Done.", "Volume back to fifty.")
+# The same words, and the opposite of it, or something else altogether: all of these ended it (a review, 2027-01-01)
+THE_OTHER_WAY = (
+    "Hush, stop.", "Shush! That's enough.", "Hush now, enough.", "Stop it, shush.", "Hush, I'm done.", "Hush Puck, stop.", "Enough, keep it down.",
+    "That's enough, be quiet.", "Stop talking, whisper.", "Stop talking and whisper.", "Stop talking, just whisper.", "Enough talking out loud, whisper.",
+    "No more talking, whisper.", "Turn it off and whisper.", "I'm done, whisper.", "It's over, you can whisper.", "Stop talking, whisper from now on.",
+    "Stop talking, use your whisper voice.", "Normal voice off, whisper mode on.", "Done. Whisper mode.", "Without your voice, whisper.", "Off you go, whisper.",
+    "Drop your voice to a whisper.", "Drop to whisper mode.", "End with a whisper.", "Finish it in a whisper.", "Say it over again in a whisper.", "Say it over, whispering.",
+    "Whisper it over again.", "Leave it whispering.", "Leave it in whisper mode.", "Leave the whispering to me.", "I can hear you over the whispering.",
+    "Whispering is over there.")
+SOMETHING_ELSE = (
+    "Will it be loud?", "Would that be loud?", "It's going to be loud in here.", "I'll be loud.", "Should it be normal?", "That should be normal.",
+    "The cells look brown, would that be normal?", "Use the full volume.", "Full volume.", "Should I use the full volume?", "Should I go back to the original volume?",
+    "Should I use standard mode?", "I have my own talk now.", "I have to give my usual talk.", "Can I get the full talk?", "I'm here for the full talk.",
+    "Say it in full.", "Say the full thing again.", "Say the original again.", "Could you say the full thing?")
+# ...and these may be meant so. They are asked back.
+IT_MAY_BE_MEANT = (
+    "Can I talk normally?", "Can I speak normally to you?", "Should I say it out loud?", "I should talk out loud.", "I'll say it out loud.", "Can I use my normal voice?",
+    "Can you hear my normal voice?", "That's my normal voice.", "I have a normal voice.", "Can I stop whispering?", "I can stop whispering now.", "I don't have to whisper.",
+    "I don't want to whisper.", "Have you stopped whispering?", "No normal voice please.", "No talking out loud please.", "Say that properly.", "Standard mode.",
+    "Put it in standard mode.", "It can be loud again.", "Whisper, over.", "You're still talking out loud.", "That's your normal voice.", "Hey, that's your normal voice.",
+    "I can hear your normal voice.", "Let me talk normally.", "I want to talk out loud.", "I need to talk normally.", "I like your normal voice.", "I like your whispering. Stop.")
+# What the other three must not take with them
+STILL_A_WISH = (
+    "That's enough with the whispering.", "I don't need that anymore, the quiet talking.", "I don't need you to whisper.", "No need to be so quiet.", "Stop being so quiet.",
+    "Stop talking in a whisper.", "You can stop using that whisper voice.", "You don't have to talk to me in a whisper.", "I'm done with the whispering.", "I'm over the whispering.",
+    "Switch off whispers.", "Whisper, turn it off.", "Whispering, enough of it.", "The whisper mode, I want it off.", "Can we stop the whispering?", "Use your inside voice no more.",
+    "You can be loud again.", "Be normal again.", "I want you to be audible.", "Normal talk.", "Go back to your default mode.", "Back to full volume.", "Full volume again.",
+    "Can we go back to normal volume?", "Can I have your normal volume back?", "Say it properly in your normal voice.", "I'd say stop whispering.", "I'll say it once more, normal voice.",
+    "My talk is over, stop whispering.", "It's over, normal voice.", "The talk is over, you can talk normally.", "I can talk again.", "We can talk out loud now.", "No, normal voice.",
+    "No, no whispering.", "Answer me in full voice.", "I want it in your normal voice.", "Stop whispering and say it again.", "I can hear you, stop whispering.")
 
 
 class Sentences(unittest.TestCase):
@@ -632,10 +668,36 @@ class Sentences(unittest.TestCase):
                      "Normal saline.", "Is that a normal choice for a buffer?"):
             self.assertFalse(commands.out_loud(said), said)
 
+    def test_the_same_words_the_other_way_round(self):
+        """In a library, and it spoke up: "Stop talking, whisper." has the words of an end of it, and so has "Will it be loud?"."""
+        for said in (*THE_OTHER_WAY, *SOMETHING_ELSE):
+            self.assertFalse(commands.out_loud(said), said)
+            self.assertFalse(commands.out_loud(said, sure=False), said)   # (nor is it asked back: said again, that would do it)
+            self.assertIsNone(commands.beside_its_voice(said), said)
+        for said in IT_MAY_BE_MEANT:
+            self.assertEqual((commands.out_loud(said), commands.out_loud(said, sure=False)), (False, True), said)
+        for said in STILL_A_WISH:
+            self.assertTrue(commands.out_loud(said), said)
+        self.assertIsNone(commands.parse("Leave the whispering to me."))
+        self.assertEqual(commands.parse("Leave the whisper mode."), Command("whisper_off"))
+
+    def test_what_is_a_yes_to_stop_whispering(self):
+        """"Yes, stop." ended the conversation, and it whispered on (a review, 2027-01-01)."""
+        for offered in ("stop whispering", "whisper mode off"):
+            for said, is_it in (("Yes.", "yes"), ("Yes, stop.", "yes"), ("Yes, quit it.", "yes"), ("Stop it.", "yes"), ("Yes, normal voice.", "yes"), ("Yes, out loud.", "yes"),
+                                ("Yes, speak up.", "yes"), ("Yes, I want you to stop.", "yes"), ("Don't stop.", "no"), ("No, don't stop it.", "no"), ("Yes, whisper.", "unsure"),
+                                ("Stop.", ""), ("Don't whisper.", ""), ("Whisper it.", ""),
+                                # (each of these was asked back three times over, and then: "Okay, I'll leave it.")
+                                ("Yes, stop the damn whispering.", "yes"), ("Yes, damn it.", "yes"), ("Yes, turn it off.", "yes"), ("Yes, I'm home.", "yes"), ("Yes, like I said.", "yes"),
+                                ("Yes, but not now.", "unsure"), ("Yes, once I'm home.", "unsure"), ("Yes, in a minute.", "later"), ("Yes, I want you to whisper.", "unsure"),
+                                ("Yes, I'm in the library.", "unsure"), ("Yes, set a timer for ten minutes.", "unsure"), ("Yes, what time is it?", "")):
+                self.assertEqual(commands.answer_to_offer(said, "whisper_off", offered), is_it, (offered, said))
+
     def test_endless_ones_hold_nothing_up(self):
         for said in ("whisper " * 300, "whisper to me " * 200 + "x", "whisper because the man is " * 100, "you can talk normally again " * 100,
                      "how do i get you to go back to " * 100, "stop, and the whisper, " * 200, "normal, voice, " * 300 + "x", "for the for the " * 200,
-                     "voice back on " * 200, "keep it so quiet " * 200, "how you used to sound like before " * 100):
+                     "voice back on " * 200, "keep it so quiet " * 200, "how you used to sound like before " * 100, "the whispering " * 15, "stop it the " * 10,
+                     "i can i can say " * 7 + "aloud", "hush, please, " * 15, "stop all that the any all with the " * 4 + "whisper"):
             for asked in (commands.parse_whisper, commands.out_loud, commands.out_loud_later, commands.how_to_end_it, commands.beside_its_voice,
                           lambda said: whisper.says_its_voice_is_back(said, said)):
                 began = time.process_time()
@@ -763,7 +825,7 @@ class InAConversation(FastTalk):
         self.assertEqual(how, ["-50"])
         self.assertTrue(self.s.endpointer.always)
         self.assertEqual((await self.says("What time is it?"))[1], ["-50"])
-        self.assertEqual(await self.says("Whisper mode."), ("I'm whispering already.", ["-50"]))
+        self.assertEqual(await self.says("Whisper mode."), ("I'm whispering already. For my full voice, say normal voice.", ["-50"]))
         self.assertEqual(await self.says("Are you whispering?"), ("Yes, whisper mode is on. Say normal voice to end it.", ["-50"]))
         self.assertEqual(await self.says("Normal voice."), ("Okay, this is my normal voice again.", ["voice"]))
         self.assertFalse(self.s.endpointer.always)
@@ -937,6 +999,118 @@ class InAConversation(FastTalk):
         said, how = await self.says("I said, talk so that I hear it.")
         self.assertEqual((said, how), ("Okay, this is my normal voice again.", ["voice"]))
 
+    async def test_what_may_be_about_them_is_asked_back(self):
+        """"Can I talk normally?", in a seminar: it spoke up (a review, 2027-01-01)."""
+        OFFER = ("Did you mean: stop whispering? Say yes, and I will.", ["-50"])
+        for yes in ("Yes.", "Yes, stop.", "Yes please, stop it.", "Yes, stop whispering.", "Yes, normal voice.", "Yes, I want you to stop.", "Yes, talk normally."):
+            whisper.keep(self.s.device_id, on=True)
+            self.begin()
+            self.assertEqual(await self.says("Can I talk normally?"), OFFER)
+            self.assertTrue(whisper.on(self.s.device_id))
+            self.assertEqual(await self.says(yes), ("Okay, this is my normal voice again.", ["voice"]), yes)
+            self.assertFalse(whisper.on(self.s.device_id), yes)
+        for no in ("No.", "No, don't stop.", "Stop.", "What time is it?", "Don't."):
+            whisper.keep(self.s.device_id, on=True)
+            self.begin()
+            await self.says("That's my normal voice.")
+            await self.says(no)
+            self.assertTrue(whisper.on(self.s.device_id), no)
+        whisper.keep(self.s.device_id, on=True)
+        self.begin()
+        await self.says("Can I talk normally?")
+        self.assertEqual(await self.says("Can I talk normally?"), ("Okay, this is my normal voice again.", ["voice"]))   # (asked for again: done)
+        self.assertEqual(self.s.command_for("Can I talk normally?"), None)   # (not whispering, it is a question like any other)
+
+    async def test_swearing_at_it_helps(self):
+        """It was asked back what that means, and so was every yes of theirs, and then it whispered on (a second review, 2027-01-01)."""
+        for yes in ("Yes, stop the damn whispering.", "Yes, damn it.", "Yes, turn it off.", "Yes, I'm home."):
+            whisper.keep(self.s.device_id, on=True)
+            self.begin()
+            await self.says("That's my normal voice.")
+            self.assertEqual(await self.says(yes), ("Okay, this is my normal voice again.", ["voice"]), yes)
+
+    async def test_a_yes_that_says_where_they_are(self):
+        """"Yes, I'm at the museum.", and it spoke out loud (a fourth look, 2027-01-01)."""
+        for answer, ends in (("Yes, I'm at the museum.", False), ("Yes, I'm in a talk.", False), ("Yes, I'm on the train.", False), ("Yes, in an hour.", False), ("Yes, people are studying here.", False), ("Yes, the talk isn't over.", False),
+                             ("Yes, I left the library.", True), ("Yes, we're out of the library.", True), ("Yes, class is over.", True), ("Yes, I'm not in the library any more.", True), ("Yes, they're gone.", True), ("Yes, immediately.", True)):
+            await self.s.close()
+            self.begin()
+            whisper.keep(self.s.device_id, on=True)
+            self.s._listen_as_set()
+            self.assertIn("Say yes", (await self.says("Should I talk normally?"))[0])
+            await self.says(answer)
+            self.assertEqual(whisper.on(self.s.device_id), not ends, answer)
+
+    async def test_plain_orders_in_other_words(self):
+        """They didn't end it: 159 of 924, by somebody who wrote them without seeing the patterns (a fourth look, 2027-01-01)."""
+        for said in ("Stop whispering immediately.", "Normal voice immediately.", "Stop whispering at once.", "Once and for all, stop whispering.", "If you don't mind, normal voice.", "Stop whispering, you idiot.",
+                     "Cut the whispering.", "Knock off the whispering.", "Forget whisper mode.", "Skip the whisper.", "I'm sick of the whispering.", "I hate the whispering.", "Enough with this whispering nonsense.",
+                     "Stop the endless whispering.", "The whispering isn't needed anymore.", "Can't you talk normally?", "Can't you just stop whispering?", "Why can't you just talk normally?", "Is it so hard to talk normally?",
+                     "No, I said normal voice.", "No I said normal voice.", "I just said normal voice.", "Yes, out loud.", "Don't be so quiet.", "Stop talking so quietly.", "Don't keep whispering.", "Not in a whisper.", "Don't answer me in a whisper.",
+                     "Shut it off, whisper mode.", "Turn this off, whisper mode.", "That's enough, whisper mode.", "Kill it. Whisper mode.", "Whisper mode is still on, turn it off.", "Nobody is here, speak up.", "I'm alone, speak up.",
+                     "Normal voice, for fuck's sake.", "Use your damn voice.", "Switch back to normal.", "Ugh, normal voice.", "Perfect, now normal voice."):
+            await self.s.close()
+            self.begin()
+            whisper.keep(self.s.device_id, on=True)
+            self.s._listen_as_set()
+            _, how = await self.says(said)
+            self.assertEqual((whisper.on(self.s.device_id), how), (False, ["voice"]), said)
+
+    async def test_what_keeps_it_from_being_heard_is_no_wish_for_a_louder_whisper(self):
+        """"Okay, this is my normal voice again. Okay, I'm whispering.", each time they said it (2027-01-01)."""
+        for said in ("I can't hear you when you whisper. Normal voice.", "I can't understand your whispering. Normal voice.", "Your whispering is too quiet. Normal voice.", "Your whisper is too soft. Normal voice please."):
+            whisper.keep(self.s.device_id, on=True)
+            answer, how = await self.says(said)
+            self.assertEqual((whisper.on(self.s.device_id), how), (False, ["voice"]), said)
+            self.assertNotIn("I'm whispering", answer)
+
+    async def test_what_is_said_of_somebody_elses_whispering_leaves_its_own(self):
+        """177 of 796 such sentences ended it, out loud, and 47 before these patterns."""
+        for said in ("Somebody is whispering. Stop.", "The fan is whispering. Turn it off.", "It is whisper quiet in here. Stop.", "I need you to whisper. Stop.", "You're whispering, thanks. Stop.", "Keep the whisper mode. Stop.",
+                     "What is Whisper? Stop.", "No whispering over there.", "No whispering, you two.", "Stop whispering, you two.", "The students are whispering. Stop it.", "Use the usual volume.", "Two milliliters, the usual volume.",
+                     "Normal volume for a well?", "Anna, stop whispering.", "Stop whispering, Anna.", "The whispering next door is annoying. Stop.", "The people whispering behind me are annoying. Stop.", "What is the Whisper model? Stop.",
+                     "I want whisper mode. Stop.", "Thanks for the whispering. Stop.", "No loud voices.", "I'm sick of the students whispering.", "I'm sick of the whispering in the library.", "Nobody is here, remind me to lock up."):
+            await self.s.close()
+            self.begin()
+            whisper.keep(self.s.device_id, on=True)
+            self.s._listen_as_set()
+            await self.says(said)
+            self.assertTrue(whisper.on(self.s.device_id), said)
+
+    async def test_something_else_in_its_normal_voice(self):
+        whisper.keep(self.s.device_id, on=True)
+        await self.says("Repeat that in your normal voice.")
+        self.assertFalse(whisper.on(self.s.device_id))
+
+    async def test_what_says_the_opposite_is_left_to_the_model(self):
+        for text in ("Stop it, shush.", "Will it be loud?", "Drop your voice to a whisper."):
+            whisper.keep(self.s.device_id, on=True)
+            self.begin(replies=["All right."])
+            for _ in range(2):
+                self.assertEqual(await self.says(text), ("All right.", ["-50"]), text)
+            self.assertTrue(whisper.on(self.s.device_id), text)
+        whisper.keep(self.s.device_id, on=True)
+        self.begin()
+        self.assertEqual([c.kind for c in commands.parts(self.s.command_for("Stop talking, just whisper."))], ["stop", "whisper_on"])
+        self.assertEqual(self.s.command_for("Full volume."), Command("volume", level=100))
+
+    async def test_a_louder_whisper_from_the_model_is_never_a_first_one(self):
+        """Their watch whispers, and to this one they say that they can't hear it: it began to whisper as well (a review, 2027-01-01)."""
+        whisper.keep("another", on=True)
+        self.begin(replies=[handback.HandedBack("whisper louder")])
+        with mock.patch.object(self.s, "device_tool", side_effect=self._speaker):
+            said, how = await self.says("I can hardly make out a word of it.")
+        self.assertEqual((said, how), ("Volume 65 percent.", ["voice"]))
+        self.assertEqual((whisper.where(), whisper.step("another")), (["another"], 0))
+        whisper.keep(self.s.device_id, on=True)
+        self.begin(replies=[handback.HandedBack("whisper louder")])
+        self.assertIn("A bit louder.", (await self.says("I can hardly make out a word of it."))[0])
+        self.assertEqual(whisper.step(self.s.device_id), 1)
+
+    @staticmethod
+    async def _speaker(tool, args, **kw):
+        return "ok", {"volume": 50} if tool.endswith("status") else True
+
     async def test_asked_twice_for_something_else_it_stays_quiet(self):
         """Twice misunderstood, in a seminar: it may ask as often as it likes, and must not speak up."""
         whisper.keep(self.s.device_id, on=True)
@@ -1027,6 +1201,16 @@ class InAConversation(FastTalk):
         await self.says("Volume 50 percent.")
         self.assertIn(mock.call("self.audio_speaker.set_volume", {"volume": 50}), tools.call_args_list)
         self.assertEqual(whisper.step(self.s.device_id), 0)
+
+    async def test_full_volume_says_how_to_have_its_voice(self):
+        """It may have been meant: they were whispered at for a day (2026-12-30)."""
+        self.s.device_tool = mock.AsyncMock(return_value=("ok", {"volume": 40, "gain": 30.0}))
+        self.assertEqual((await self.says("Full volume."))[0], "Volume 100 percent.")
+        await self.says("Whisper mode.")
+        self.assertEqual((await self.says("Volume 30 percent."))[0], "Volume 30 percent.")
+        self.assertEqual((await self.says("Full volume."))[0], "Volume 100 percent. For my full voice, say normal voice.")
+        self.assertTrue(whisper.on(self.s.device_id))
+        self.assertEqual((await self.says("Full volume."))[0], "Volume 100 percent.", "once in a conversation")
 
     async def test_quiet_mode(self):
         self.assertEqual(self.s.command_for("Quiet screen.").kind, "screen_style")   # (that one names the screen)
@@ -1142,6 +1326,39 @@ class InAConversation(FastTalk):
     async def test_not_being_able_to_write_it_down_is_said(self):
         with mock.patch.object(whisper, "keep", side_effect=OSError("disk full")), self.assertLogs("puck_server.whisper", "ERROR"):
             self.assertEqual((await self.says("Whisper mode."))[0], "Sorry, I couldn't change that.")
+
+    async def test_a_full_disk_keeps_nobody_in_it(self):
+        """"Normal voice." got "Sorry, I couldn't change that.", whispered, as often as they said it (a review, 2027-01-01)."""
+        self.addCleanup(lambda: whisper._unwritten.clear())
+        NOT_KEPT = " But I couldn't write that down, so it's only until I'm restarted."
+
+        def full(made, to, really=os.replace):
+            if Path(to) == whisper.PATH:
+                raise OSError(28, "No space left on device")
+            return really(made, to)
+        await self.says("Whisper mode.")
+        with mock.patch.object(os, "replace", full), self.assertLogs("puck_server.whisper", "WARNING"):
+            self.assertEqual(await self.says("Normal voice."), ("Okay, this is my normal voice again." + NOT_KEPT, ["voice"]))
+            self.assertEqual((await self.says("What time is it?"))[1], ["voice"])
+            self.begin()   # (in the next conversation too)
+            self.assertEqual((await self.says("What time is it?"))[1], ["voice"])
+            said, how = await self.says("Whisper mode.")
+            self.assertTrue(said.startswith("Okay, I'm whispering.") and said.endswith(NOT_KEPT), said)
+            self.assertEqual(how, ["-50"])
+            self.assertEqual((await self.says("Whisper mode."))[0], "I'm whispering already. For my full voice, say normal voice.")   # (nothing new, and nothing more about the disk)
+            async def and_used(cmd, really=self.s._whisper_on):   # (and that is noted while it says so: "... But I couldn't write that down" again, now and then)
+                whisper.keep(self.s.device_id, used=1.0)
+                async for line in really(cmd):
+                    yield line
+            with mock.patch.object(self.s, "_whisper_on", and_used):
+                self.assertEqual((await self.says("Whisper mode."))[0], "I'm whispering already. For my full voice, say normal voice.")
+            for _ in range(200):   # (that it was used is noted behind the scenes, and has its file this very moment, now and then)
+                if not (left := [p.name for p in whisper.PATH.parent.glob(".whisper.*")]):
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(left, [])
+        self.assertEqual(await self.says("Normal voice."), ("Okay, this is my normal voice again.", ["voice"]))   # (there is room again)
+        self.assertEqual((whisper._unwritten, json.loads(whisper.PATH.read_text())[self.s.device_id]["on"]), ({}, False))
 
 
 class OnTheBench(InAConversation):

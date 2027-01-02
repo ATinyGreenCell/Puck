@@ -55,6 +55,8 @@ PAGE_ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embe
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
 _LINE = re.compile(r"(?s)^(\d\d:\d\d:\d\d) (\w+)\s+(\S+?): (.*)$")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ID = re.compile(r"[\w-]{8,64}", re.ASCII)   # (what the page makes up for something it sends)
+KEPT_ADDED = 50
 MOST_TEXT = 20_000            # one entry, one fact, one item
 VOICE_EVERY_S = 20.0          # one voice change from here at most this often
 MACHINES_KEPT_S = 60.0        # a machine is asked again at most this often (fresh: every FRESH_S)
@@ -239,6 +241,7 @@ class Shared:
     voice_fetching: asyncio.Lock
     readings: dict         # {"kept": (monotonic, the machines' answers)}: changed in place
     nights: dict           # {a setting for the nights: (when it was changed, what the night before ran with)}: in place
+    added: dict            # {what was added with an id of its own: its answer}, the last ones (_add_once): in place
 
 
 def _shared(app: web.Application) -> Shared:
@@ -248,7 +251,7 @@ def _shared(app: web.Application) -> Shared:
     if not isinstance(found, Shared):
         found = Shared(keys=auth.Keys(config.DATA_DIR), door=auth.Doorman(), started=time.time(),
                        forgetting=asyncio.Lock(), voice_changed={"at": float("-inf")}, voice_fetching=asyncio.Lock(),
-                       readings={}, nights={})
+                       readings={}, nights={}, added={})
         ctx.dash_shared = found
     return found
 
@@ -263,6 +266,7 @@ def add_routes(app: web.Application) -> None:
     app["dash_voice_changed"] = shared.voice_changed   # (changed in place: an app's own keys are set before it starts)
     app["dash_readings"] = shared.readings
     app["dash_nights"] = shared.nights
+    app["dash_added"] = shared.added
     for r in ROUTES:
         app.router.add_route(r.method, r.path, _guarded(r))
     app.router.add_get("/dash", _to_page)
@@ -292,6 +296,34 @@ def _text(body: dict, key: str, most: int = MOST_TEXT) -> str:
     if len(value) > most:
         raise Refused(400, f"{key}: at most {most} characters")
     return value
+
+
+def _mark(body: dict) -> str:
+    """The id that the page made up for what it sends."""
+    mark = body.get("id")
+    if not isinstance(mark, str) or not _ID.fullmatch(mark):
+        raise Refused(400, "id: 8 to 64 letters, digits, - or _")
+    return mark
+
+
+async def _add_once(request: web.Request, who: dict, body: dict, text: str, add) -> dict:
+    """Adds something once for each {id} and its words: the same again gets the answer of the first. A browser sends a request
+    again by itself when the connection breaks just before the answer, and one touch had made two entries (2027-01-01).
+    Only the last few are remembered, without their words; and one that failed isn't, so that it can be tried again."""
+    if body.get("id") is None:
+        return await add()
+    added, key = request.app["dash_added"], (who.get("session", ""), request.path, _mark(body), hash(text))
+    task = added.get(key)
+    if task is None:
+        task = added[key] = asyncio.ensure_future(add())
+        for old in list(added)[:-KEPT_ADDED]:
+            del added[old]
+    try:
+        return await asyncio.shield(task)
+    except Exception:
+        if added.get(key) is task:
+            del added[key]
+        raise
 
 
 def _day(value: str) -> date:
@@ -555,16 +587,21 @@ async def notebook_search(request, who):
     return {"q": q, "found": [{**f, **_by_puck(f["text"])} for f in await asyncio.to_thread(notebook.search, q)]}
 
 
-@route("POST", "/api/v1/notebook/entries", "A new entry, now: {text}. As if you had said \"note that ...\".",
-       writes=True)
+@route("POST", "/api/v1/notebook/entries", "A new entry, now: {text}. As if you had said \"note that ...\". With an {id} of "
+                                           "its own (8 to 64 letters, digits, - or _) it is added once, however often it "
+                                           "is sent.", writes=True)
 async def notebook_add(request, who):
-    text = _text(await _body(request), "text")
-    try:
-        path = await asyncio.to_thread(notebook.add_entry, text)
-    except (OSError, ValueError) as e:
-        raise Refused(500, f"it couldn't be written ({type(e).__name__}): nothing was lost on Puck's side")
-    log.info("dashboard: an entry added to %s", path.stem)
-    return {"day": path.stem}
+    body = await _body(request)
+    text = _text(body, "text")
+
+    async def add() -> dict:
+        try:
+            path = await asyncio.to_thread(notebook.add_entry, text)
+        except (OSError, ValueError) as e:
+            raise Refused(500, f"it couldn't be written ({type(e).__name__}): nothing was lost on Puck's side")
+        log.info("dashboard: an entry added to %s", path.stem)
+        return {"day": path.stem}
+    return await _add_once(request, who, body, text, add)
 
 
 @route("POST", "/api/v1/notebook/day/{day}/entry", "Change an entry's words: {index, sha, text}. The old version "
@@ -810,8 +847,11 @@ def _key_of(found: list, others: list[str]) -> str:
     return hashlib.sha256("\n".join(ids).encode()).hexdigest()[:24]
 
 
-@route("GET", "/api/v1/conversations", "The conversations Puck holds now (the last day's), their latest messages.")
+@route("GET", "/api/v1/conversations", "The conversations Puck holds now (the last day's), their latest messages (typed: the id "
+                                       "one came with on the Chat page). asked: what this sign-in typed there and isn't in "
+                                       "them yet, {id, text} each.")
 async def conversations(request, who):
+    from .. import ask
     out = []
     for key, convo in list((getattr(_ctx(request), "_conversations", None) or {}).items()):
         msgs = list(getattr(convo, "messages", []))
@@ -822,9 +862,10 @@ async def conversations(request, who):
         out.append({"key": key, "sim": str(key).startswith("sim"), "messages": len(msgs), "fullness": full,
                     "idle_s": round(convo.idle_seconds()) if hasattr(convo, "idle_seconds") else None,
                     "latest": [{"role": m.get("role"), "text": text_of(m.get("content"))[:4000],
-                                "marks": [k for k in ("own", "dictated", "quiet") if m.get(k)]}
+                                "marks": [k for k in ("own", "dictated", "quiet") if m.get(k)],
+                                **({"typed": m["typed"]} if m.get("typed") else {})}
                                for m in msgs[-40:] if isinstance(m, dict)]})
-    return {"conversations": out}
+    return {"conversations": out, "asked": ask.not_joined(_ctx(request), who.get("session", ""))}
 
 
 def _still_there(found: dict) -> dict:
@@ -1290,14 +1331,17 @@ async def todo_list(request, who):
     return {"items": await asyncio.to_thread(todo.items)}
 
 
-@route("POST", "/api/v1/todo", "Add to the to-do list: {text}.", writes=True)
+@route("POST", "/api/v1/todo", "Add to the to-do list: {text}. Once for each {id}, as a new entry.", writes=True)
 async def todo_add(request, who):
-    text = _text(await _body(request), "text", 500)
-    try:
-        n = await asyncio.to_thread(todo.add, text)
-    except ValueError:
-        raise Refused(400, "text: something to do")
-    return {"open": n}
+    body = await _body(request)
+    text = _text(body, "text", 500)
+
+    async def add() -> dict:
+        try:
+            return {"open": await asyncio.to_thread(todo.add, text)}
+        except ValueError:
+            raise Refused(400, "text: something to do")
+    return await _add_once(request, who, body, text, add)
 
 
 @route("POST", "/api/v1/todo/done", "Cross an open item off: {text} (as listed).", writes=True)
@@ -1468,6 +1512,20 @@ def _bench_dirs() -> list[Path]:
                                           root / "bench" / "20261220-puckcoder" / "results"]
 
 
+def _called(run: Path) -> str:
+    """What a run of the benchmark says it is (its ABOUT: which model, and how it was asked), or else its folder's name."""
+    try:
+        return str(json.loads((run / "ABOUT").read_text())["label"])[:200]
+    except (OSError, ValueError, KeyError, TypeError):
+        return run.name
+
+
+def _at_first(row: dict):
+    """What came of a model's first try: it may have looked at what the test said then, and tried again."""
+    tries = row.get("tries")
+    return tries[0].get("outcome") if isinstance(tries, list) and tries and isinstance(tries[0], dict) else row["outcome"]
+
+
 @route("GET", "/api/v1/bench", "The puckcoder benchmark: how many past fixes each model drafted right, by shape.")
 async def bench(request, who):
     def make() -> list[dict]:
@@ -1482,7 +1540,7 @@ async def bench(request, who):
                         r = json.loads(f.read_text())
                     except (OSError, ValueError):
                         continue
-                    if isinstance(r, dict):
+                    if isinstance(r, dict) and r.get("outcome") and not str(r["outcome"]).startswith("void"):   # (void: nothing was there to mend)
                         rows.append(r)
                 if not rows:
                     continue
@@ -1492,8 +1550,8 @@ async def bench(request, who):
                 outcomes: dict[str, int] = {}
                 for r in rows:
                     outcomes[str(r.get("outcome"))] = outcomes.get(str(r.get("outcome")), 0) + 1
-                out.append({"run": run.name, "tasks": len(rows), "fixed": sum(r.get("outcome") == "fixed" for r in rows),
-                            "outcomes": outcomes,
+                out.append({"run": run.name, "called": _called(run), "tasks": len(rows), "fixed": sum(r.get("outcome") == "fixed" for r in rows),
+                            "first": sum(_at_first(r) == "fixed" for r in rows), "outcomes": outcomes,
                             "shapes": [{"shape": s, "tasks": len(rs), "fixed": sum(r.get("outcome") == "fixed" for r in rs)}
                                        for s, rs in sorted(shapes.items())]})
             break

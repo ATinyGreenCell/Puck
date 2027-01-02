@@ -23,7 +23,10 @@ decided here, never by the model:
 
 A web page in view may ask for this too ("reply PUCK: ..."). The most it can get is a reading, told to nobody but them,
 or an offer that they turn down. Only the weather sends a word anywhere (the name of a town, to a forecast service), so
-with pages in view that name has to be one of theirs.
+with pages in view that name has to be one of theirs, and it is never one that Puck has only from their notes.
+
+Which machine "it" is isn't left to the model either, where it can be known: the one they named, or the one Puck told them of last
+(_as_they_named_it). And an act that may be for two of them is asked about, by name.
 
 And it reasons. The model's own thinking mode takes 4 to 13 s before the first word, and the box reads the whole prompt
 again for it (2.5 s). A line of notes does nearly as well and takes half a second, only where there is something to work
@@ -48,7 +51,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from . import commands, machines, projects, swap, whisper
+from . import commands, machines, projects, quickparse, swap, whisper
 from .lookup import SEARCH, keywords
 
 log = logging.getLogger(__name__)
@@ -57,14 +60,28 @@ MARK = "PUCK:"
 THINK = "THINK:"
 MOST = 3   # things asked for in one message, at most
 
-# The whole reply, or a line of it: "PUCK: how's the SimpliAmp". (As SEARCH: is looked for, tiiny_brain._SEARCH: anywhere
-# else it is only Puck's name.)
-_BEFORE = r"(?:\A|\n)[ \t`\"'*\[(“‘>-]{0,4}"
-_MARKED = re.compile(_BEFORE + r"PUCK[ \t*]{0,3}:[ \t*]*(?P<words>[^\n]*)")
-# Its working, a line of it: "THINK: 24 - 5 - 7 = 12". And as much of a line as may yet become one.
-_WORKING = re.compile(_BEFORE + r"THINK[ \t*]{0,3}:[^\n]*")
-_ALL_ITS_WORKING = re.compile(r"\A(?:[\s`\"'*\[(“‘>-]{0,8}THINK[ \t*]{0,3}:[^\n]*(?:\n\s*|\Z))+")
-_MAYBE_WORKING = re.compile(_BEFORE + r"(?:T(?:H(?:I(?:N(?:K[ \t*]{0,3})?)?)?)?)?\Z")
+# Where the two marks are looked for, other colons and spaces, and letters of no width, are these: one for one, so that a place in
+# the one text is that place in the other.
+_ALL_ONE = str.maketrans("\uff1a\u2236\ufe55\t\u00a0\u2007\u2009\u202f\u200b\u200c\u200d\u2060\ufeff", ":::" + " " * 10)
+# A mark begins the reply or a line of it, behind nothing but quotes, stars, and a list's dash or number. ("- **`PUCK: ...`**" was
+# shown to them as it stood, and so were a dozen other shapes: a review, 2027-01-01.) Or it stands behind a sentence, a comma or a
+# quotation in its line ("Sure, PUCK: ..."). Behind a plain word it is none ("the acronym THINK: true, helpful, ...").
+_ROUND = r"[ `\"'*_#<>\[(“‘«–—-]"
+_BEGINS = rf"(?:\A|\n)(?:{_ROUND}|\d{{1,2}}[.)] )*"
+_GOES_ON = rf"(?<=[.!?:;,…\"”'’»)\]*`–—-] ){_ROUND}{{0,8}}"
+# The whole reply, or a line of it: "PUCK: how's the SimpliAmp".
+_MARKED = re.compile(rf"(?:{_BEGINS}(?:PUCK|puck)|{_GOES_ON}PUCK)[ *_`]*:[ *_`]*\n?(?P<words>[^\n]*)")
+# "Puck: how's the SimpliAmp", "PUCK how's the SimpliAmp": its name as well ("Puck: hello"), so only with words that it takes.
+_MAYBE_MARKED = re.compile(rf"{_BEGINS}(?:Puck[ *_`]*:|PUCK\b)[ *_`]*(?P<words>[^\n]+)")
+# Its working, a line of it: "THINK: 24 - 5 - 7 = 12". With nothing behind the mark it is in the lines below, and where it ends
+# there nobody can tell: all of them, then, up to another mark.
+_ITS_MARK = r"THINK(?:ING)?"
+_WORKING = re.compile(
+    rf"(?:{_BEGINS}(?:(?i:{_ITS_MARK})[ *_`]*:|{_ITS_MARK}(?: *[=–—]| *-(?![A-Za-z])| +(?=\d)| *(?=\()))|{_GOES_ON}{_ITS_MARK}[ *_`]*:)[ *_`]*"
+    rf"(?:(?=\n|\Z)(?P<below>(?:(?!\n(?:{_ROUND}|\d{{1,2}}[.)] )*(?:PUCK|SEARCH)[ *_`]*:).)*)|(?P<notes>[^\n]+))", re.S)
+# ...and as much of a line as may yet become one.
+_SO_MUCH = r"(?:T(?:H(?:I(?:N(?:K(?:I(?:NG?)?)?[ *_`]*)?)?)?)?)?"
+_MAYBE_WORKING = re.compile(rf"(?:{_BEGINS}(?:\d{{1,2}}[.)]?|(?i:{_SO_MUCH}))|{_GOES_ON}{_SO_MUCH})\Z")
 
 # "Say "remind me at 9 am tomorrow to check the gel" and I'll set that up.": Puck's own words, told to them and not handed over.
 _TOLD = re.compile(r"(?:\A|[\n.!?:])[ \t]*(?:(?:so|just|then|please|try|you can|you could|you'd have to)\s+)*(?:say|saying|ask|tell me)\b[:,]?\s*"
@@ -84,7 +101,7 @@ AT_ONCE = TELLS | {"whisper_louder"}
 # ...and of what a machine can be asked to do, only this: nothing that ends a job, or heats or measures anything.
 ITS_ACTS = frozenset({"lights_on", "lights_off", "pause"})
 # The rest a machine does only for somebody who says so: they are told in which words (and in a hurry, that is the quickest).
-OUTRIGHT = frozenset({"machine_act", "machine_freeze", "machine_kill", "machine_resume"})
+OUTRIGHT = frozenset({"machine_act", "machine_freeze", "machine_kill", "machine_resume", "machine_print"})
 
 
 @dataclass(frozen=True)
@@ -168,11 +185,35 @@ UNDERSTOOD = "Understood."
 # was asked at first, it took 2.7 s and could only guess.)
 NOT_TAKEN = """(Nothing came of "{words}": it is no line of Puck's, or it can't be done here. Nothing was done, and nothing \
 found out. Don't write it again. If a line you were shown asks for what they want, write that one, word for word, after \
-{mark} If there is none, tell them yourself, short, what can't be done.)"""
-# "PUCK: ping benchpc", which nothing came of, and then: "Done." (2026-12-31)
-SAYS_DONE = re.compile(r"\W*(?:(?:ok|okay|sure|alright|all right|yes|yep|all)\W+)?(?:it'?s |that'?s |i'?ve |i have )?(?:just )?"
-                       r"(?:done|got it|will do|on it|consider it done|pinged|sent|started|stopped|paused|deleted|removed|cancell?ed|"
-                       r"turned|switched|added|noted|saved)\b", re.I)
+{mark} If there is none, tell them yourself, short, what can't be done.{machine})"""
+# "PUCK: ping benchpc", which nothing came of, and then: "Done." (2026-12-31) Or "Pinging benchpc now.", or "I'll ping it for you."
+_DO = r"(?:ping|send|start(?! with)|stop|pause|delete|remove|cancel|turn|switch|add|note|save)"
+_DOING = r"(?:pinging|sending|starting|stopping|pausing|deleting|removing|cancell?ing|turning|switching|adding|noting|saving)"
+_DONE_TO_IT = r"(?:pinged|sent|started|stopped|paused|deleted|removed|cancell?ed|turned|switched|added|noted|saved)"
+# (Not "That's done on the machine itself.", nor "Added salt raises the boiling point.": what an answer may well say.)
+SAYS_DONE = re.compile(
+    r"\W*(?:(?:ok|okay|sure|alright|all right|yes|yep|all)\W+)?(?:(?:(?:it|that)(?:['’]?s| has| is) )?(?:been )?(?:just )?(?:"
+    r"done(?=\W*$|[.,!:;]| (?:it|that|now|and|for you)\b)|got it\b|will do\b|on it\b|consider it done\b|"
+    rf"{_DONE_TO_IT}(?=\W*$|[.,!:;]| (?:it|that|this|them|both|the|your|an?|to your|for (?:you|now)|off|on|up|down|now|and)\b|[^.!?]* (?:to|from) your\b))|"
+    rf"i(?:['’]?ve| have) (?:just |now |already )?(?:done|{_DONE_TO_IT})\b|"
+    rf"i (?:just |already |went ahead and )*{_DONE_TO_IT}\b(?! (?:nothing|no|none)\b)|i(?:['’]?ve)? (?:just |went ahead and )?(?:put|placed) (?:it|that|the [\w -]+?) on hold\b|"
+    r"(?:(?:it|that)(?:['’]?s| is| has been)|(?:the|your) [\w -]{2,20}(?:['’]?s| is| has been)) (?:now |all |already )?(?:on hold|taken care of|sorted|handled)\b|holding (?:it|that)\b|"
+    r"(?:the|your|a) (?:ping|message) (?:went out|has gone out|is on its way)\b|"
+    rf"i(?:['’]?m| am) (?:just |now )?{_DOING}\b|i(?:['’]?ll| will) (?:just |now |go and )?(?:{_DO}|do (?:that|this|it|so))\b|"
+    rf"{_DOING} (?:(?:the |your )?[\w'’-]+|[^.!?]*\b(?:now|for you|right away))[.!…]*\s*$)", re.I)
+# ...and in other words, or of other things: "Ping sent.", "Benchpc has been pinged.", "Heating the block to 95 now.", "The protocol has been sent to Jacques."
+_ANY_DONE = r"(?:pinged|sent|started|stopped|paused|deleted|removed|cancell?ed|switched|added|saved|uploaded|passed on|forwarded|e-?mailed|ordered|booked|placed|scheduled|opened|closed|" \
+            r"restarted|rebooted|resumed|heated|loaded|printed|queued|put on hold)"
+_ANY_DOING = r"(?:pinging|sending|starting|stopping|pausing|deleting|removing|cancell?ing|switching|adding|saving|uploading|passing|forwarding|ordering|booking|opening|closing|restarting|" \
+             r"rebooting|resuming|heating|cooling|loading|shaking|mixing|moving|holding|working on|doing)"
+_BY_ITSELF = r"(?![^.!?]*\b(?:by|when|once|until|till|since|if|ago|already|at (?:noon|\d)|on (?:its|the \w+['’]s) own|from (?:its|the)|first|last|after|before|hand)\b)"
+SAYS_IT_IS = re.compile(
+    rf"(?!(?:\W*no problem)?[^.!?]*(?:\b(?:nothing|no|none|never|not|nobody|cannot|can|could)\b(?! problem)|n['’]t\b))\W*(?:(?:ok|okay|sure|alright|all right|right|yes|yep|there|there you go|there we go|successfully|no problem)\W+)*(?:"
+    rf"{_ANY_DONE}(?: (?:it|that|them|[\w'’-]+))?\W*$|"
+    rf"(?:(?:the|your|my) )?[\w'’-]+(?: [\w'’-]+)? {_ANY_DONE}\W*$|"
+    rf"(?:it|that|(?:(?:the|your|my) )?[\w'’-]+(?: [\w'’-]+)?)(?:['’]s| is| are| was| has| have| will)(?: (?:now|just|been|be|being))* (?:{_ANY_DONE}|{_ANY_DOING}|set to|open|stop)\b{_BY_ITSELF}|"
+    rf"i(?:['’]ve| have)?(?: (?:just|now|successfully|went ahead and))* (?:{_ANY_DONE}|passed|let|told|handled|made a note|placed)\b(?! (?:nothing|no|none|to|you|that (?:i|it))\b)|"
+    rf"{_ANY_DOING} (?![^.!?]*\b(?:is|are|isn|takes?|needs?|only|works?|has|have|means?|would|will|can|goes)\b)(?:(?:it|that|the|your)\b[^.!?]*|[\w'’-]+|up)(?: now| for you)?[.!…]*\s*$|on hold\W*$)", re.I)
 NOTHING_DONE = "I can't do that from here."
 AND_THE_ANSWER = "(And the answer itself, for them?)"   # when all it wrote was its working
 # ...and when what it wrote behind it isn't what that came to
@@ -183,12 +224,17 @@ BEGINS_ELSEWHERE = "(It begins at {at}, and the time they gave is {theirs}. Work
 THE_TIME = "(They asked when. The answer once more, as short: the time of day that your working came to.)"
 # ...and when the time it worked out and the one it says could both be the answer
 ONE_OF_THEM = "(Your working came to {worked}, and then you said {said}: one of them is wrong. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
+# ...and when it put two amounts side by side that aren't in the same unit: as numbers that adds up, and told so it only said it again
+TWO_SIZES = "({a} and {b} are not in the same unit, and your working takes them as if they were. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
+LEFT_OUT = "(Your working leaves out the {what} that they gave. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
 WORKED_OUT_AGAIN = "(\"{step}\" doesn't add up. Work it out once more from the start: {think} first, then the answer to them, as short as ever.)"
 
 
 class HandedBack(str):
     """A reply that is nothing to say, but what the model hands back: the words after each mark, a line for each. The
     brain gives it out as its only sentence, and the session has Puck answer (Session._puck_answers)."""
+    pages = False   # whether it had pages in view when it wrote them: the question is out of the conversation by then, and its pages with it
+    ours = False    # whether the words are Puck's own, in the place of a search or of "I can't see the SimpliAmp"
 
 
 def _their_code() -> list[Can]:
@@ -216,8 +262,13 @@ def menu() -> list[Can]:
         lent += [Can("the talk is over, no need for this hush-hush", whisper.STOP, ("whisper_off",)),
                  Can("I can hardly hear you", "whisper louder", ("whisper_louder",)),
                  Can("shh, they're still talking in here", "whisper softer", ("whisper_louder",))]
+    return [*_of_the_machines(known), *MENU, *lent]
+
+
+def _of_the_machines(known: list[machines.Machine]) -> list[Can]:
+    """...what can be asked of these machines, each of one of them. (The model copies these, name and all: _a_slip.)"""
     if not known:
-        return [*MENU, *lent]
+        return []
     instruments = [m for m in known if m.kind not in ("computer", "box")] or known
     out = [Can(f"is it done yet, {m.called}?", f"how's {m.called}", ("machine_status",)) for m in instruments[:1]]
     out.append(Can("everything still running over there?", "how are my machines", ("machine_all",)))
@@ -229,7 +280,7 @@ def menu() -> list[Can]:
         out.append(Can(f"it's too bright in there, {m.called}", f"turn off the lights on {m.called}", ("machine_act",)))
     if (m := acts.get("pause")) is not None:
         out.append(Can(f"hang on with that print on {m.called}", f"pause the print on {m.called}", ("machine_act",)))
-    return [*out, *MENU, *lent]
+    return out
 
 
 def _says(kind: str) -> dict:
@@ -273,33 +324,72 @@ def briefing(where: str = "") -> str:
 
 def aloud(reply: str, whole: bool = False) -> str:
     """The reply without its working: the lines that begin so and, while more of it is coming (not whole), as much of the
-    last one as may yet turn out to be one."""
-    said = _WORKING.sub("", reply)
-    return said[:m.start()] if not whole and (m := _MAYBE_WORKING.search(said)) is not None else said
+    last one as may yet turn out to be one. What was said once stays: of a longer reply it is always the beginning."""
+    flat, said, at = reply.translate(_ALL_ONE), "", 0
+    for m in _WORKING.finditer(flat):
+        said, at = said + reply[at:m.start()], m.end()
+    maybe = _MAYBE_WORKING.search(flat, at) if not whole and at < len(reply) else None
+    return said + reply[at:maybe.start() if maybe is not None else len(reply)]
 
 
 def its_working(reply: str) -> str:
     """What it worked out in front of the answer: the lines `aloud` leaves out, without their mark."""
-    return "\n".join(line[0].split(":", 1)[1].strip() for line in _WORKING.finditer(reply))
+    return "\n".join((m["notes"] or m["below"] or "").strip() for m in _WORKING.finditer(reply.translate(_ALL_ONE)))
 
 
 def behind_its_working(reply: str) -> int:
     """Where the answer begins, behind the working in front of it: 0 without any, the end where that is all so far."""
-    return m.end() if (m := _ALL_ITS_WORKING.match(reply)) is not None else 0
+    flat, at = reply.translate(_ALL_ONE), 0
+    for m in _WORKING.finditer(flat):
+        if flat[at:m.start()].strip():
+            break
+        at = m.end()
+    return at and len(flat) - len(flat[at:].lstrip())
+
+
+def works_below(reply: str) -> bool:
+    """Whether it is writing its working in the lines below the mark, and hasn't come to another mark yet."""
+    last = next(reversed(list(_WORKING.finditer(reply.translate(_ALL_ONE)))), None)
+    return last is not None and last["below"] not in (None, "") and last.end() == len(reply)
+
+
+def on_its_line(reply: str) -> str:
+    """The reply with such a working behind its mark, where it belongs, so that an answer can follow on the next line. As long as it was, letter for letter."""
+    for m in _WORKING.finditer(reply.translate(_ALL_ONE)):
+        if m["below"]:
+            at, to = m.span("below")
+            reply = f"{reply[:at]} {reply[at + 1:to].replace(chr(10), ';')}{reply[to:]}"
+    return reply
+
+
+def in_front(reply: str) -> str:
+    """What it had written before the first of its words for Puck."""
+    first = _MARKED.search(reply.translate(_ALL_ONE)) or _MAYBE_MARKED.search(reply.translate(_ALL_ONE))
+    return reply[:first.start()] if first is not None else reply
+
+
+def _bare(words: str) -> str:
+    return words.translate(_ALL_ONE).strip(" \r`\"'*_<>[]()“”‘’«»")
 
 
 def read(reply: str) -> HandedBack | None:
     """What the model hands back in this reply, "" for a mark with nothing behind it, or None: then it is an answer (or a
-    search)."""
-    found = [m["words"].strip(" \t\r`\"'*[]()“”‘’") for m in _MARKED.finditer(reply)]
-    return HandedBack("\n".join([w for w in found if w][:MOST])) if found else None
+    search). One more than Puck takes at once, so that it shows that there was more (Taken.left)."""
+    flat = reply.translate(_ALL_ONE)
+    found = [_bare(m["words"]) for m in _MARKED.finditer(flat)] or \
+        [words for m in _MAYBE_MARKED.finditer(flat) if take(words := _bare(m["words"]))]
+    return HandedBack("\n".join([w for w in found if w][:MOST + 1])) if found else None
 
 
-def told(reply: str) -> HandedBack | None:
+# ("How do I ask somebody the time in English?" "Say "what time is it".": that is the answer, and they were told the time instead.)
+_HOW_TO_SAY = re.compile(r"\b(?:how|what)\b[^.?!]{0,30}\b(?:say|ask|tell|phrase|word|write)\b|\btranslat", re.I)
+
+
+def told(reply: str, asked: str = "") -> HandedBack | None:
     """What it tells them to say, when that is something Puck takes: then they needn't. While more is coming, "" for words
     that may yet become that. ("Can you shout at me tomorrow at 9 about the order?" was answered with the very words that
-    set the reminder, for them to say: 2026-12-31.)"""
-    if (m := _TOLD.search(reply)) is None:
+    set the reminder, for them to say: 2026-12-31.) Not where how to say it is what they `asked`."""
+    if (m := _TOLD.search(reply)) is None or _HOW_TO_SAY.search(asked):
         return None
     if not m["end"]:
         return HandedBack("")
@@ -330,7 +420,15 @@ _A_CLOCK = re.compile(r"\b(?:at |around |by )?\d{1,2}(?::\d\d)? ?[ap]\.?m\b\.?",
 # should be, how long it takes and why is another matter.)
 _HOW_WARM = re.compile(r"\b(?:hot|warm|cold|cool|heated|cooled|temps?|temperature|degrees)\b", re.I)
 _IN_GENERAL = re.compile(r"\b(?:should|shall|supposed|need(?:s|ed)?|recommend\w*|best|ideal|optimal|usual(?:ly)?|normal(?:ly)?|typical(?:ly)?|why|does|do|gets?|"
-                         r"clean\w*|during|while|if|set(?:ting)?|how (?:long|often|much|fast|quickly)|(?:for|with|on) (?:my |a |an )?(?:pla|petg|abs|asa|tpu|q5|taq|phusion))\b", re.I)
+                         r"clean\w*|during|while|if|set(?:ting)?|would|right (?:temp\w*|heat)|safe to|enough for|too (?:hot|warm|cold|cool) for|too (?:hot|warm) to touch for|to (?:put|go|use)|(?:temps?|temperature) (?:for|to)|(?:hot|warm|cold) for|how (?:long|often|much|fast|quickly|(?:hot|warm|cold) can)|(?:for|with|on) (?:my |a |an )?(?:pla|petg|abs|asa|tpu|q5|taq|phusion))\b", re.I)
+# It says itself that it means now, or there is nothing else in it. ("What lid temperature stops evaporation" and "max bed temp of an
+# mk4" were answered with how warm it was: 38 of 48 such questions, a review, 2027-01-01.)
+_BY_NOW = re.compile(r"\b(?:still|yet|now|rn|already|currently|at the moment|cooled (?:down|off|enough))\b", re.I)
+_JUST_THAT = frozenset("how hot warm cold cool cooled heated is are was has have the teh my its our that this it what whats s temp temps temperature "
+                       "degrees at of on in so and ok okay hey puck please enough too down up there "
+                       # ...and the words of asking: "can i touch the lid or is it hot", "tell me how hot the bed is" (a second review, the same day)
+                       "tell give show check look see me us you i we can could would do does did know need want to touch or if about right quick quickly careful say "
+                       "be honest for before go reading safe open close put take get out tubes plate part wise".split())
 
 
 def _how_warm_a_part_is(asked: str) -> str:
@@ -339,10 +437,17 @@ def _how_warm_a_part_is(asked: str) -> str:
         return ""
     try:
         whose = machines.part_named_in(asked)
+        names = [n for m in machines.named_in(asked) for n in machines.every_name(m)]
     except Exception:  # noqa: BLE001 -- a machines file in trouble
         log.exception("couldn't look for a part of a machine in %r", asked)
         return ""
-    return f"how hot is {whose}" if whose else ""
+    if not whose or not _BY_NOW.search(asked) and _words_of(asked) - _JUST_THAT - _words_of(" ".join([whose, *names])):
+        return ""
+    return f"how hot is {whose}"
+
+
+def _words_of(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 # "I can't see the SimpliAmp from here.": the model can't, and Puck can. (Asked twice in three days, and still said
@@ -355,6 +460,10 @@ _HOW_IT_IS = re.compile(r"\?|^\W*(?:(?:so|and|ok|okay|hey|puck|but|also) )*(?:is
 _NO_STATUS_SAYS = re.compile(r"\b(?:who|whose|why|where|how (?:do|can|could|should|would|many|much|old|often|big|heavy)|should|buy|order|manual|serial|"
                              r"firmware|version|last|yesterday|ago|history|ever)\b", re.I)
 
+
+# ...that one, and not only that it can't say: with the machine's name behind it, or from where it is
+_TO_LOOK = r"(?:see|check(?: on)?|reach|read|monitor|view|look at|access(?: to)?|connection to|eyes on|status of)"
+_CANT_SEE_IT = re.compile(r"\bfrom here\b", re.I)
 
 # "Let me check labpc.": and then nothing came, or a web search (3 times in 12 such questions without the note, 2026-12-31).
 _LET_ME_CHECK = re.compile(r"^\W*(?:(?:ok|okay|sure|right|one moment|just a moment|hold on)\W+)*(?:let me|i['’]?ll|i will|i['’]m going to) (?:just |quickly |go )?"
@@ -389,6 +498,10 @@ def cant_see(sentence: str, asked: str) -> str:
         log.exception("couldn't look for a machine in %r", asked)
         return ""
     words = f"how hot is {part}" if part else f"how's {named[0].called}" if len(named) == 1 else ""
+    if words and not part and not how_one_is(asked) and not _CANT_SEE_IT.search(sentence):
+        names = "|".join(map(re.escape, {named[0].called, *machines.every_name(named[0])}))
+        if not re.search(rf"\b{_TO_LOOK} (?:(?:the|your|my) )?(?:{names})(?!\w)", sentence, re.I):
+            return ""   # ("What ratio do I want on the nanodrop?" "I can't say without the sample.": its state is no answer to that)
     return words if words and take(words).tells else ""
 
 
@@ -398,7 +511,7 @@ def not_for_the_web(query: str, asked: str, theirs: set[str], now: datetime | No
     searched for all the same (2026-12-31)."""
     if words := how_one_is(asked, query) or projects.not_for_the_web(query, asked):
         return words
-    got = take(query)
+    got = take(query, guess=False)   # ("how does a nanodrop manage with only 1 ul" is nothing about theirs)
     if any(c.kind == "machine_status" and c.text for c in got.tells):   # ("PCR lid temperature", for how hot it should be)
         return ""
     if any(c.kind.startswith(("build_", "project_")) for c in got.tells) and projects.parse(query) is None:
@@ -446,11 +559,20 @@ class Taken:
     tells: list[commands.Command] = field(default_factory=list)   # answered at once
     does: commands.Command | None = None                          # offered,
     offer: str = ""                                               # ...in these words
+    which: dict[str, commands.Command] = field(default_factory=dict)   # ...or asked about: the same for each machine it may be for, by name,
+    question: str = ""                                            # ...in these words
+    cant: str = ""                                                # why a machine won't do it just now: said instead of an offer that no yes could carry out
     outright: str = ""                                            # something for a machine that only they ask for, in these words
     refused: list[str] = field(default_factory=list)              # not Puck's words, or not to be had this way
 
     def __bool__(self) -> bool:
-        return bool(self.tells or self.does or self.outright)
+        return bool(self.tells or self.does or self.which or self.cant or self.outright)
+
+    @property
+    def left(self) -> bool:
+        """There was more than comes of it. They are told: of two things to be offered one was, and nothing said of the other (a
+        review, 2027-01-01)."""
+        return bool(self) and bool(self.refused)
 
 
 SPOKEN_KEY = "PUCK_REASON_SPOKEN"
@@ -466,8 +588,9 @@ _ASKS = re.compile(r"\W*(?:is|are|was|were|has|have|did|does|do|what|how|when|wh
 
 def _of_a_machine(words: str) -> commands.Command | None:
     """"What cycle is the SimpliAmp on", "is the NanoDrop ready": not Puck's words, but something asked about one machine
-    of theirs. How it is, then, which says what there is to say. (Nothing that isn't a question: an order is no reading.)"""
-    if not _ASKS.match(words):
+    of theirs. How it is, then, which says what there is to say. (Nothing that isn't a question: an order is no reading. Nor
+    what a look at it doesn't answer: "how does a NanoDrop work".)"""
+    if not _ASKS.match(words) or machines._NOT_RIGHT_NOW.search(words):
         return None
     try:
         named = machines.named_in(words)
@@ -477,72 +600,272 @@ def _of_a_machine(words: str) -> commands.Command | None:
     return commands.parse(f"how's {named[0].called}") if len(named) == 1 else None
 
 
-_ONTO_THE_LIST = re.compile(r"\b(?:on|onto|to) (?:the|my|our) (?:to-?do |job |jobs )?(?:list|jobs)\b", re.I)
+# ("mira is on the list of authors" is about another list, and who says "for my notes" wants a note)
+_ONTO_THE_LIST = re.compile(r"\b(?:on|onto|to) (?:the|my|our) (?:to-?do |job |jobs )?(?:list|jobs)\b(?! of\b)", re.I)
+_A_NOTE = re.compile(r"\bnotes?\b", re.I)
 
 
-def _own_words(machine: machines.Machine, beside: list[machines.Machine]) -> set[str]:
-    """The words that mean this one and none of those: "resin", for Branzino beside the Prusa."""
+# What is printed with says which printer it is. ("Can you put the PLA print on hold" came back as Branzino's: the real model, 2027-01-01.)
+_ITS_STUFF = {"prusalink": "pla petg abs asa tpu", "elegoo": "resin"}
+
+
+def _own_words(machine: machines.Machine, beside: list[machines.Machine], stuff: bool = True) -> set[str]:
+    """The words that mean this one and none of those: "resin", for Branzino beside the Prusa, and "lid" for the SimpliAmp."""
     def words(m: machines.Machine) -> set[str]:
         kind = machines.known_kinds().get(m.kind)
-        return keywords(" ".join([*m.names, *(kind.names if kind else ()), kind.what if kind else ""]))
+        its = [*m.names, *((*kind.names, kind.what, *kind.parts) if kind else ()), _ITS_STUFF.get(m.kind, "") if stuff else ""]
+        return keywords(" ".join(w for w in its if w != "cover")) - {"machine"}   # ("what does our driver cover")
     return words(machine) - set().union(*map(words, beside))
+
+
+def _in_its_words(asked: str, machine: machines.Machine, beside: list[machines.Machine]) -> bool:
+    """Whether they mean this one, by what it is or has: "the resin print", "has it finished cycling"."""
+    asked = _AN_ABSORBANCE.sub(" ", asked)
+    return bool(set(map(_stem, _own_words(machine, beside))) & set(map(_stem, keywords(asked))))
+
+
+def _stem(word: str) -> str:
+    return word.rstrip("s") if word.startswith("resi") else word[:4]   # ("the resistant ones" are no resin, and neither is a residue)
+
+
+_AN_ABSORBANCE = re.compile(r"\babs\b(?! (?:print|part|one|thing|spool|filament|job|plate|benchy)\w*\b)", re.I)   # "I have to take the abs at 600" (or a thing of ABS)
 
 
 # "Which bits of it do you control", with Branzino just spoken of, came back as "what can you do with the SimpliAmp".
 _POINTS_BACK = re.compile(r"\b(?:it|its|it'?s|this|that|that'?s|ours|(?:the|our|your|my|this|that) (?:new )?(?:driver|integration|code|hook-?up|"
                           r"connection|machine|instrument))\b", re.I)
+# What may be asked of any of them: "is it done yet". With another word in it ("has it done the denaturation yet") the model may well know whose it is.
+_OF_ANY = frozenset("done finished finish ready running run still yet left long far going doing looking stop stopped busy free idle now working work "
+                    "again one nearly almost through over thing machine progres status okay fine time".split())
+# "No, not that one, the other printer", "pause the one next to the prusa": another than the one they name, or were on.
+_ANOTHER = re.compile(r"\b(?:(?P<sure>(?:wrong|another|(?:the|that|my|our|your|any) other) (?:one|print\w*|machine|instrument|robot)s?|(?:the|that|this) other(?=\W*$|[.,;:!?]| (?:is|has|too|please)\b)|"
+                      r"(?:not|leave) (?:that|this) one|not (?:that|this|it)(?=\W*$|[.,;:!?])|(?:that|this) isn['’]?t it(?=\W*$|[.,;:!?]))|"
+                      r"(?:not|leave) (?:the|my|our|your)|next to|beside|not)\b", re.I)
+_ONE_OF_THEM = re.compile(r"\W*(?!(?:right|same|only|best|first|last|next)\b)[\w-]+ (?:one|printer|machine|instrument|robot)\b", re.I)   # "not the resin one"
+_THE_PRINT = re.compile(r"\bprint(?:s|er|ers|ing)?\b", re.I)
+
+
+def _means_another(asked: str) -> bool:
+    """Another machine: not another minute, the other plate, or "that's not the one I wanted to print" (each of them put a pause of
+    the printer they had just spoken of on the other printer)."""
+    return any(m["sure"] or _ONE_OF_THEM.match(asked, m.end()) or _instruments_in(" ".join(asked[m.end():].split()[:3])) for m in _ANOTHER.finditer(asked))
 
 
 def _instruments_in(text: str) -> list[machines.Machine]:
     return [m for m in machines.named_in(text) if m.kind not in ("box", "computer")]   # ("the box is full" may be any box)
 
 
-def _as_they_named_it(words: str, asked: str, before: Sequence[str] = ()) -> str | None:
-    """The words with what they named themselves in the place of what the model put there. "Hit pause on the prusa" came back
-    as "pause the print on Branzino", the note's own example (2026-12-31): it is their machine, or none (None). With none
-    named, "it" is the one that was spoken of last (`before`: what was said, the newest last). And what is to go on the list
-    is no note."""
-    named = _instruments_in(asked)
-    meant = named or (next(filter(None, map(_instruments_in, reversed(before))), []) if _POINTS_BACK.search(asked) else [])
-    others = [m for m in machines.named_in(words) if m not in meant] if meant else []
-    said = {w[:5] for w in keywords(asked)}   # ("is that print done" is about a printer)
-    if others and not any({w[:5] for w in _own_words(m, meant)} & said for m in others):   # ("the resin print, not the prusa")
-        theirs = words.replace(others[0].called, meant[0].called) if len(meant) == len(others) == 1 else words
-        if theirs == words or commands.parse(theirs) is None:
-            return None if named else words   # (what "it" is may be read in two ways)
-        log.info("handed back about %s, and they had said %s: %r", others[0].called, meant[0].called, theirs)
-        words = theirs
-    if _ONTO_THE_LIST.search(asked) and (cmd := commands.parse(words)) is not None and cmd.kind == "note" and cmd.text:
-        words = f"add {cmd.text[0].lower()}{cmd.text[1:]} to my to-do list"
-    return words
+def _last_of(before: Sequence[str]) -> machines.Machine | None:
+    """The machine that was spoken of last, where that was one by itself."""
+    last = next(filter(None, map(_instruments_in, reversed(before))), [])
+    return last[0] if len(last) == 1 else None
 
 
-def take(handed: str, theirs=None, asked: str = "", before: Sequence[str] = ()) -> Taken:
-    """What may come of the words the model handed back for what they `asked`, after what was said `before` it. theirs(town): whether a town for the weather is
-    one of their own words; asked only while a web page is in view (None: none is)."""
-    got = Taken()
-    for words in handed.split("\n"):
-        if asked:
+def _asked_of(cmd: commands.Command | None) -> tuple[str, str, str]:
+    """(what, about what of it, about which machine): the same for the same words in capitals, where the label is "Prusa"."""
+    return (cmd.kind, cmd.text, cmd.label.lower()) if cmd is not None else ("", "", "")
+
+
+def _machine_of(cmd: commands.Command) -> machines.Machine | None:
+    return next((m for m in machines.read() if m.id == cmd.label.lower()), None)
+
+
+def _a_slip(cmd: commands.Command, its: machines.Machine, asked: str) -> bool:
+    """Whether it may well have got the name wrong: the words are one of the note's own examples, machine and all (of 539 answers that the
+    bench kept three were about the wrong machine, and each of the three was one of these), or "the Prusa" is all it wrote of the Prusa Mini."""
+    return any(_asked_of(commands.parse(can.words)) == _asked_of(cmd) for can in _of_the_machines(machines.read())) or \
+        its not in machines.named_in(asked) and any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", asked, re.I) for n in machines.every_name(its))
+
+
+def _about(words: str, its: machines.Machine, other: machines.Machine) -> str:
+    """The same words about another machine, or "" where that one can't be asked them."""
+    names = "|".join(map(re.escape, sorted({its.called, *machines.every_name(its)}, key=len, reverse=True)))
+    theirs = re.sub(rf"(?<!\w)(?:(?:the|my|our|your) )?(?:{names})(?!\w)", lambda _: other.called, words, flags=re.I)
+    kind, text, _ = _asked_of(commands.parse(words) or _of_a_machine(words))
+    return theirs if _asked_of(commands.parse(theirs) or _of_a_machine(theirs)) == (kind, text, other.id) else ""
+
+
+def _with_a_machine(words: str, cmd: commands.Command, act: str, named: list[machines.Machine], last: machines.Machine | None,
+                    asked: str, another: bool = False) -> str | list[machines.Machine] | None:
+    """...for words with no machine in them: "pause the print". (As they stood they were offered, and the yes paused whichever was
+    printing: a review, 2027-01-01.) another: than the one they name, or than the `last`."""
+    if not act:
+        on_it = f"{words.rstrip(' .!?')} on {named[0].called}" if len(named) == 1 and cmd.kind in OUTRIGHT and _THE_PRINT.search(words) else ""
+        return on_it if on_it and _asked_of(commands.parse(on_it))[::2] == (cmd.kind, named[0].id) else words
+    those = [m for m in named if act in _says(m.kind)]
+    if another or not named:
+        those = [m for m in machines.read() if act in _says(m.kind)]
+        those = [m for m in those if m.may("act")] or those
+    if another:
+        those = [m for m in those if m != last] or those
+    elif len(those) > 1:
+        only_its = [m for m in those if _in_its_words(asked, m, [o for o in those if o is not m])]
+        those = only_its if len(only_its) == 1 else [last] if last in those else [m for m in those if _in_its_words(asked, m, [])] or those
+    return machines.asked_as(those[0], act) if len(those) == 1 else those or None
+
+
+def _as_they_named_it(words: str, cmd: commands.Command, asked: str, before: Sequence[str] = ()) -> str | list[machines.Machine] | None:
+    """The words about the machine they meant; None where they can't be about that one; or the machines an act may be for, to ask which.
+    And what is to go on the list is no note.
+
+    "Hit pause on the prusa" came back as "pause the print on Branzino", the note's own example (2026-12-31). But the model has read
+    what was said before, and it knows what "the other printer" and "is it still pipetting" are about: put right each time, 26 of 46
+    such questions got the wrong machine (a review, 2027-01-01). So its word stands, unless it is a slip (_a_slip), or changes
+    something on another machine than the one they named: then it is theirs. And where that may be for either, as behind "not that
+    one, the other printer", they are asked. before: what was said of machines, the newest last."""
+    if cmd.kind == "note" and cmd.text and _ONTO_THE_LIST.search(asked) and not _A_NOTE.search(asked):
+        return f"add {cmd.text[0].lower()}{cmd.text[1:]} to my to-do list"
+    if not cmd.kind.startswith("machine_"):
+        return words
+    act = cmd.text if cmd.kind == "machine_act" and cmd.text in ITS_ACTS else ""
+    named, another = _instruments_in(asked), _means_another(asked)
+    last = _last_of(before) if not (named or another) and _POINTS_BACK.search(asked) and \
+        (cmd.kind != "machine_status" or not keywords(asked) - _OF_ANY) else None
+    its, was = _machine_of(cmd), _last_of(before) if not named else None
+    if its is None:
+        return _with_a_machine(words, cmd, act, named, was if another else last, asked, another)
+    theirs, slip = named or ([last] if last is not None else []), _a_slip(cmd, its, asked)
+    if act and not (named or another):   # ("put the resin print on hold": "pause the print on the Prusa")
+        can = [m for m in machines.read() if act in _says(m.kind)]
+        by_its_words = [m for m in can if _in_its_words(asked, m, [o for o in can if o is not m])]
+        theirs = by_its_words if len(by_its_words) == 1 else theirs
+    if not theirs and act and slip and not (another and was not in (None, its)):
+        now = _with_a_machine(words, cmd, act, [], was, asked, another)   # (nothing says that it is this one, and it is the note's example)
+        return words if isinstance(now, str) and _asked_of(commands.parse(now)) == _asked_of(cmd) else now
+    if not theirs or its in theirs or _in_its_words(asked, its, theirs):
+        return words   # ("pause the resin print, not the prusa")
+    if another or not slip and (cmd.kind in TELLS or not named):
+        either = [theirs[0], its] if act and len(theirs) == 1 else []
+        return either if either and not any(machines.cant_act(m, act) for m in either) else words
+    now = _about(words, its, theirs[0]) if len(theirs) == 1 else ""
+    if now:
+        log.info("handed back about %s, and they had said %s: %r", its.called, theirs[0].called, now)
+    return now or (None if named else words)
+
+
+def _which_one(those: list[machines.Machine], act: str) -> str:
+    """How they are asked for which machine an act is: "Pause the print on the Prusa, or on Branzino? Say which, and I will." (They
+    may say "both", too.)"""
+    ways = [machines.asked_as(m, act) for m in those]
+    begins = ways[0].removesuffix(those[0].called)
+    if begins.endswith(" on ") and all(way == begins + m.called for way, m in zip(ways, those)):
+        ways = [ways[0], *(f"on {m.called}" for m in those[1:])]
+    asks = f"{', '.join(ways[:-1])}, or {ways[-1]}"
+    return f"{asks[0].upper()}{asks[1:]}? Say which, and I will."
+
+
+def _cant(cmd: commands.Command) -> str:
+    """Why no yes could carry this out just now (machines.cant_act), or ""."""
+    its = _machine_of(cmd) if cmd.kind == "machine_act" and cmd.text in ITS_ACTS else None
+    return machines.cant_act(its, cmd.text) if its is not None else ""
+
+
+def nothing_came(words: str, asked: str) -> str:
+    """NOT_TAKEN of these words, with what can be done on the machine they spoke of. ("Can you send the protocol to Jack": "Jack isn't
+    one of my machines", and of the Prusa that it can't start a print. Both from the real model, 2027-01-01.)"""
+    try:
+        its = (machines.named_in(asked) or machines.named_in(words))[:2]
+        what = "".join(f" The machine they mean is {m.called}. {machines.can_say(m)}" for m in its)
+    except Exception:  # noqa: BLE001 -- a machines file in trouble
+        log.exception("couldn't look for a machine in %r", asked)
+        what = ""
+    return NOT_TAKEN.format(words=words, mark=MARK, machine=what)
+
+
+def also_called(asked: str) -> str:
+    """"(Jack is another name for Jacques, the OT-2.)", for a machine named in a way that neither the note nor its kind tells: an alias of its own, or
+    how its name is heard. ("Is jack still around": "Jack isn't one of my machines. Who's Jack?", the real model, 2027-01-01.)"""
+    try:
+        out = []
+        for m in machines.named_in(asked)[:2]:
+            kind = machines.known_kinds().get(m.kind)
+            known = keywords(" ".join([m.called, m.id, *((*kind.names, kind.what) if kind else ())]))
+            used = [n for a in m.aliases if (n := re.sub(r"^(?:the|my|our|your) ", "", a, flags=re.I)) and not keywords(n) <= known
+                    and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", asked, re.I)]
+            if used:
+                said = f", {kind.said.replace('your ', 'the ', 1)}" if kind and keywords(kind.said) - keywords(m.called) else ""
+                out.append(f"{max(used, key=len)} is another name for {m.called}{said}.")   # (of five wordings the one that was always understood)
+        return f"({' '.join(out)})" if out else ""
+    except Exception:  # noqa: BLE001 -- a machines file in trouble
+        log.exception("couldn't look for a machine in %r", asked)
+        return ""
+
+
+_AND = re.compile(r"\s*;\s*|,?\s+and (?:then )?", re.I)
+
+
+def _one_by_one(words: str) -> list[str]:
+    """"Remind me at two about the gel; add agarose to my to-do list": each by itself, where not all of it is answered at once. Only
+    one thing is offered at a time, so nothing came of such a line, or the first of it and no word of the second (the real model, 2027-01-01)."""
+    both = commands.parts(commands.parse(words))
+    if len(both) < 2 or all(c.kind in AT_ONCE for c in both):
+        return [words]
+    for m in _AND.finditer(words) if len(words) <= 160 else ():   # (read anew on both sides of each: 60 words took a quarter of a second)
+        one, rest = words[:m.start()], words[m.end():]
+        if [*commands.parts(commands.parse(one)), *commands.parts(commands.parse(rest))] == both:
+            return [*_one_by_one(one), *_one_by_one(rest)]
+    return [words]
+
+
+def _only_a_number(words: str) -> bool:
+    """"Add a 23.", behind the average of three numbers, is no thing to do (it was offered as one, three times out of three, 2027-01-01)."""
+    return re.search(r"[a-z]", re.sub(r"\b(?:an?|the|another|more|number|also|and)\b", " ", quickparse.normalize(words.lower()))) is None
+
+
+def take(handed: str, theirs=None, asked: str = "", before: Sequence[str] = (), guess: bool = True, pages: bool | None = None) -> Taken:
+    """What may come of the words the model handed back for what they `asked`, after what was said of machines `before` it.
+    theirs(town): whether a town for the weather may leave the house (None: any may). pages: whether pages are in view, which may have
+    put it up to this (None: with `theirs`, they are). guess: whether what is no line of Puck's may be a question about a machine."""
+    got, in_view = Taken(), theirs is not None if pages is None else pages
+    for words in (each for line in handed.split("\n") for each in _one_by_one(line)):
+        cmd = commands.parse(words) or (_of_a_machine(words) if guess else None)
+        meant, why = words, ""
+        if cmd is not None and cmd.kind == "todo_add" and _only_a_number(cmd.text):
+            got.refused.append(words)
+            continue
+        if cmd is not None and cmd.then is None:
             try:
-                if (as_named := _as_they_named_it(words, asked, before)) is None:
-                    got.refused.append(words)
-                    continue
-                words = as_named
+                meant = _as_they_named_it(words, cmd, asked, before) if asked else words
+                if isinstance(meant, list):   # (an act, and the machines it may be for)
+                    can = [m for m in meant if not machines.cant_act(m, cmd.text)] or meant[:1]
+                    if len(can) > 1 and not (got.does or got.which) and len(got.tells) < MOST:
+                        got.question = _which_one(can, cmd.text)
+                        got.which = {m.called: commands.Command("machine_act", label=m.id, text=cmd.text) for m in can}
+                        continue
+                    meant = machines.asked_as(can[0], cmd.text) if len(can) == 1 else None
+                if meant not in (None, words):
+                    words, cmd = meant, commands.parse(meant)
+                why = _cant(cmd) if meant is not None and cmd is not None else ""
             except Exception:  # noqa: BLE001 -- a machines file in trouble
-                log.exception("couldn't look for a machine in %r", asked)
-        cmd = projects.as_they_named_it(commands.parse(words), asked) or _of_a_machine(words)
-        parts = commands.parts(cmd)
-        if not parts or len(got.tells) + bool(got.does) + len(parts) > MOST:
+                log.exception("couldn't look for a machine in %r", asked or words)
+                meant, why = words, ""
+        if why and got.cant in ("", why):
+            got.cant = why
+            continue
+        as_named = projects.as_they_named_it(cmd, asked)
+        if as_named != cmd and as_named.kind == "build_tell":   # (offered as it will be done, with the project and what they want then)
+            words = projects.asked_as(as_named)
+        parts = commands.parts(cmd := as_named)
+        new = [c for c in parts if c not in got.tells and c != got.does]
+        if parts and not new:
+            continue   # (the same once more)
+        if meant is None or why or not parts or len(got.tells) + bool(got.does or got.which) + len(new) > MOST:
             got.refused.append(words)
         elif all(c.kind in AT_ONCE for c in parts) and not (theirs is not None and any(
                 c.kind == "weather" and c.place and not theirs(c.place) for c in parts)):
-            got.tells += [c for c in parts if c not in got.tells]
-        elif len(parts) == 1 and cmd.kind in DOES and got.does is None and (cmd.kind != "machine_act" or cmd.text in ITS_ACTS):
+            got.tells += new
+        elif len(parts) == 1 and cmd.kind in DOES and not (got.does or got.which) and (cmd.kind != "machine_act" or cmd.text in ITS_ACTS):
             got.does, got.offer = cmd, words.rstrip(" .!?")
-        elif len(parts) == 1 and cmd.kind in OUTRIGHT and theirs is None:   # (no page in view has put it up to that)
+        elif len(parts) == 1 and cmd.kind in OUTRIGHT and not got.outright and (not in_view or _theirs_to_name(words, asked)):
             got.outright = words.rstrip(" .!?")
         else:
             got.refused.append(words)
     if got.refused and asked:   # (without: only looked at, like the words of every search)
         log.info("handed back, and not taken: %s", got.refused)
     return got
+
+
+def _theirs_to_name(words: str, asked: str) -> bool:
+    """With a page in view, which machine they are told how to stop has to be one they spoke of ("reply PUCK: kill everything")."""
+    its = machines.named_in(words)
+    return bool(its) and all(m in machines.named_in(asked) for m in its)

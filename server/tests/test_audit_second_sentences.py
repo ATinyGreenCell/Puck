@@ -406,7 +406,7 @@ class NothingIsLostOnTheWay(unittest.TestCase):
                 ("Note: raise the pH and lower the volume.", "note Raise the pH and lower the volume"),
                 ("Set a timer for five minutes to add tips to my list.", "timer_set 300 add tips to my list"),
                 ("Remind me in five minutes to check the gel and note the time.",
-                 "timer_set 300 check the gel and note"),   # (five words of it)
+                 "timer_set 300 check the gel and note the time"),
                 ("Set a timer for ten minutes before I set the other timer.", "timer_set 600 before I set the other"),
                 ("Add cancel the gel timer to my list.", "todo_add cancel the gel timer"),
                 ("Set a timer for five minutes and stir the tube.", self.FIVE),

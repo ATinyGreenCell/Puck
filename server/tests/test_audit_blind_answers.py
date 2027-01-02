@@ -933,7 +933,7 @@ class AnAmountMadeWithAStrengthFromMemory(_Puck):
                 ("I put 5 grams into 100 milliliters. How much for 250 milliliters?", "Use [= 5 * 250 / 100] grams.",
                  "Use 12.5 grams."),
                 ("My rotor has a radius of 8.4 cm. What's 12,000 g in rpm?",
-                 "About [= 1000 * (12000 / (11.18 * 8.4)) ** 0.5] rpm.", "About 11,304 rpm.")):
+                 "About [= 1000 * (12000 / (11.18 * 8.4)) ** 0.5] rpm.", "About 11,300 rpm.")):   # (Puck's own by now: formulas.py)
             await self.puck(wrote)
             self.assertEqual(await self.typed(asked), said)
         await self.puck("You need [= 50 * 0.5] milligrams.")
@@ -988,6 +988,26 @@ class ASumOfTheirOwnNumbers(_Puck):
             self.assertFalse(self.held(asked, wrote), (asked, wrote))
         self.assertFalse(self.held("Empty it was 1.02 grams. How much is in it?", "[= 1.37 - 1.02] grams.",
                                    before="My full tube weighs 1.37 grams."))
+
+    BENCH = "We use 10 parts of dye to 50 of sample. Tubes are 50 ml. Plates take 25 ml."
+    KAN, AGAR = "I have 25 milligrams of kanamycin, is that enough for 40 milliliters?", "I have 2 grams of agar and 500 milliliters of medium, how much do I need?"
+
+    def test_a_mass_and_a_volume_of_theirs_come_to_neither_without_a_strength(self):
+        """Any 50 would do for 50 milligrams per liter out of the model's memory: one in the file about their bench stands in front of every question (2027-01-01)."""
+        for asked, wrote, *view in (
+                (self.KAN, "You'll have [= 25 - 40 * 0.05] milligrams left.", self.BENCH), (self.KAN, "You need [= 40 * 0.05] milligrams.", "I put 50 leaves on a plate."),
+                (self.KAN, "You need [= 40 * 0.025] milligrams."), (self.AGAR, "You need [= 500 * 0.015] grams.", "I poured 15 plates."), (self.AGAR, "You need [= 500 * 8 / 1000] grams.", "8 of them died.")):
+            self.assertTrue(self.held(asked, wrote, *view), (asked, wrote, *view))
+
+    def test_and_with_one_they_do(self):
+        for asked, wrote, *view in (
+                (self.KAN, "You'll have [= 25 - 40 * 50 / 1000] milligrams left.", "Kanamycin: 50 mg/L"), (self.KAN + " We use it at 50.", "You'll have [= 25 - 40 * 0.05] milligrams left."),
+                (self.KAN + " It's 50 milligrams per liter.", "You need [= 40 * 0.05] milligrams."), (self.AGAR, "You need [= 500 * 0.015] grams.", "Agar at 1.5 percent"), (self.AGAR, "You need [= 500 * 8 / 1000] grams.", "Agar: 8 g/L"),
+                ("I have 25 milligrams in 40 milliliters and take out 10 milliliters, how much is that?", "[= 25 * 10 / 40] milligrams."), ("I have 12 grams of agar and 2 liters, how much is in each plate?", "[= 12 * 25 / 2000] grams.", self.BENCH),
+                ("Is 5 grams of agarose enough for 300 milliliters at 1.5 percent?", "[= 5 - 300 * 1.5 / 100] grams."), ("I need 300 mL at 20 g/L and I have 5 grams.", "You are [= 300 * 20 / 1000 - 5] grams short."),
+                ("10 mg of DNA in 5 mL, how much is in 3 tubes of 200 microliters?", "[= 10 / 5000 * 200 * 3] milligrams."), ("I have 3 grams in 1.2 liters and lose 10 percent of it, how much is left?", "[= 3 * 0.9] grams."),
+                ("The density is 0.79. I have 50 milliliters and need 30 grams.", "You have [= 50 * 0.79] grams.")):
+            self.assertFalse(self.held(asked, wrote, *view), (asked, wrote, *view))
 
     def test_but_a_strength_from_memory_is_held_also_when_they_gave_the_same_number(self):
         """The 100 of 100 milliliters isn't 100 milligrams per liter, and 500 / 1000 is that volume in liters."""

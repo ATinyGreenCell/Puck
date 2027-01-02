@@ -23,7 +23,7 @@ import quick
 import test_lookup
 from datetime import date
 
-from puck_server import commands, lab, notebook, own, tiiny_brain
+from puck_server import commands, handback, lab, notebook, own, tiiny_brain
 from puck_server.brain import Conversation
 from puck_server.lookup import Page, SearchFailed
 from puck_server.tiiny_brain import LOOKING, LOOKING_HERE, NOT_HERE, NOT_IN_NOTES, OR_ONLINE, TiinyBrain
@@ -674,6 +674,14 @@ Spectinomycin selection on the orchid plates tonight, 50 ug/mL, shortest column,
         self.assertIn("Spectinomycin selection plates: 25 ug/mL.", self.prompt())
         self.assertIn("You have just told them:", self.prompt())
         self.assertIn("Your notes say 50 micrograms per milliliter.", self.prompt())
+
+    async def test_what_their_files_say_comes_without_its_working(self):
+        """Behind the note (handback.briefing) it may mark a line as its working, or as words for Puck: neither is for them."""
+        for wrote, added in (("THINK: the file has 25\nYour files say 25 micrograms per milliliter.", ["Your files say 25 micrograms per milliliter."]),
+                             ("PUCK: what time is it", [])):
+            await self.start_two(["Your notes say 50 micrograms per milliliter."], [wrote])
+            self.convo.briefing = handback.briefing()
+            self.assertEqual(await self.search_own(), [HERE, "Your notes say 50 micrograms per milliliter.", *added])
 
     async def test_pass_two_reads_nothing_but_the_files(self):
         """Its prompt is pass one's with one turn added, so the box reads only what is new: a prompt

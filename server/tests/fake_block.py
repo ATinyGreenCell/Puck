@@ -42,18 +42,36 @@ def speaks(newest: str = "TLSv1", ciphers: str = "ALL:@SECLEVEL=0") -> ssl.SSLCo
     return how
 
 
+def _hung_up(conn: socket.socket) -> bool:
+    """Whether Puck has closed it. Who talks there may see that only later, and beside many other tests two counted as
+    connected at once where one had gone before the other came (2027-01-01)."""
+    try:
+        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except ValueError:      # (an encrypted one can't be looked into like that)
+        return False
+    except OSError:
+        return True
+
+
 class FakeBlock:
     def __init__(self, room: float = 21.0, rate: float = 400.0, tls: ssl.SSLContext | None = None) -> None:
         self.tls = tls
         self.t, self.set, self.at, self.room, self.rate = room, None, time.monotonic(), room, rate
         self.says, self.greets, self.mute = "PRETEND BLOCK 2.1", b"", False
-        self.asked, self.now, self.most_at_once, self.connections = [], 0, 0, []
+        self.asked, self.talking, self.most_at_once, self.connections = [], [], 0, []
         self.lock, self.server = threading.RLock(), socket.create_server(("127.0.0.1", 0))
         self.port = self.server.getsockname()[1]
         self.server.settimeout(0.05)
         self.open = True
         self.thread = threading.Thread(target=self._accept, daemon=True)
         self.thread.start()
+
+    @property
+    def now(self) -> int:
+        """How many are connected to it."""
+        return len(self.talking)
 
     @property
     def address(self) -> str:
@@ -89,8 +107,8 @@ class FakeBlock:
 
     def _talk(self, conn: socket.socket) -> None:
         with self.lock:
-            self.now += 1
-            self.most_at_once = max(self.most_at_once, self.now)
+            self.talking = [c for c in self.talking if not _hung_up(c)] + [conn]
+            self.most_at_once = max(self.most_at_once, len(self.talking))
         have = b""
         try:
             conn.sendall(self.greets)
@@ -104,7 +122,7 @@ class FakeBlock:
             pass
         finally:
             with self.lock:
-                self.now -= 1
+                self.talking = [c for c in self.talking if c is not conn]
             conn.close()
 
     def answer(self, line: str) -> str:

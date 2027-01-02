@@ -236,6 +236,13 @@ class TheHourAStampIsFor(unittest.TestCase):
         self.assertEqual(said("will it rain tonight", late), "Yes: Open-Meteo has rain likely from about 11 PM to midnight in Baltimore.")
         self.assertIn("rain likely today.", said("what's the forecast for the week", late))
 
+    def test_the_hour_that_the_clocks_leave_out(self):
+        """Without a 2:00 on the night they go forward, the rain from 1 AM on is stamped 3:00. It was looked for at 2:00, and lost (2027-01-01)."""
+        data = stamped({f"{TOMORROW}T03": 80})
+        two = data["hourly"]["time"].index(f"{TOMORROW}T02:00")
+        data["hourly"] = {name: column[:two] + column[two + 1:] for name, column in data["hourly"].items()}
+        self.assertEqual(said("will it rain tomorrow", data), "Yes: Open-Meteo has rain likely from about 1 AM to 2 AM in Baltimore, tomorrow.")
+
     def test_and_is_no_rain_of_tomorrow_s(self):
         """The service's own figure for a day is the most of its stamps, so it says 90 percent for tomorrow."""
         late = stamped({f"{TOMORROW}T00": 90}, code=63)

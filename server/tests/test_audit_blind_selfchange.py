@@ -741,22 +741,22 @@ class WhatAFixTeaches(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.puck = puck_with(("_BATTERY", "give me (?:the|your) power level"),
+        cls.puck = puck_with(("_BATTERY", "give me (?:the|your) blorp level"),
                              ("_NOTE_READ", "give me my (?:last|latest) note"))
 
     def kind(self, said: str) -> str | None:
         return getattr(self.puck.parse(said), "kind", None)
 
     def test_a_longer_question_that_only_holds_its_words_stays_the_models(self):
-        """After a fix for "Give me the power level.", the laser's was answered with Puck's battery."""
-        for said in ("Give me the power level of the laser on the confocal.",
-                     "Give me my last note on the Gibson assembly.", "The manual says give me the power level."):
+        """After a fix for "Give me the blorp level.", the laser's was answered with Puck's battery."""
+        for said in ("Give me the blorp level of the laser on the confocal.",
+                     "Give me my last note on the Gibson assembly.", "The manual says give me the blorp level."):
             with self.subTest(said):
                 self.assertIsNone(self.kind(said))
 
     def test_but_the_sentence_is_understood_however_politely_it_is_said(self):
-        for said in ("Give me the power level.", "Hey Puck, can you give me your power level, please?",
-                     "Okay, give me the power level now.", "I want you to give me the power level, thank you."):
+        for said in ("Give me the blorp level.", "Hey Puck, can you give me your blorp level, please?",
+                     "Okay, give me the blorp level now.", "I want you to give me the blorp level, thank you."):
             with self.subTest(said):
                 self.assertEqual(self.kind(said), "battery")
         self.assertEqual(self.kind("Give me my latest note, please."), "note_read")
@@ -765,7 +765,7 @@ class WhatAFixTeaches(unittest.TestCase):
 class WhatAFixDoes(Here):
     """What a fix makes of its sentence: tested, and shown before you approve it."""
 
-    SAID = "Shut off the flashlight."
+    SAID = "Blorp off the flashlight."
 
     def setUp(self):
         super().setUp()
@@ -796,7 +796,7 @@ class WhatAFixDoes(Here):
         off the flashlight" passed every check."""
         case, = self.report()
         self.assertEqual((case.heard, case.meant, case.like), (self.SAID, "flashlight", "flashlight off"))
-        fix, asked = self.fix_for(case, "ADD: (?:shut|put) (?:off|out) the (?:flashlight|torch)")
+        fix, asked = self.fix_for(case, "ADD: (?:blorp|put) (?:off|out) the (?:flashlight|torch)")
         self.assertEqual((len(asked), fix.pattern, fix.like), (1, "_SAME_AS", "flashlight off"))
         self.assertEqual(fix.for_watch()["does"], "turn the flashlight off")
         self.assertIn('Exactly the same as "flashlight off"', asked[0])
@@ -807,7 +807,7 @@ class WhatAFixDoes(Here):
         """Without an offer nobody knows but you: "I'll change my screen: brightness, blackout mode, a flashlight" stood
         on the watch for a fix that switched the light on."""
         fix, _ = self.fix_for(_night.Case(self.SAID, "flashlight", "2026-12-21", "08:00"),
-                              "PATTERN: _FLASHLIGHT_ON\nADD: shut off the flashlight")
+                              "PATTERN: _FLASHLIGHT_ON\nADD: blorp off the flashlight")
         self.assertEqual(fix.for_watch()["does"], "turn the flashlight on")
 
     def test_but_what_was_written_before_is_read_as_it_was(self):
@@ -832,9 +832,9 @@ class WhatAFixDoes(Here):
 class WhatIsTheirs(Here):
     """The routines and skills on this machine, which Puck's own tests know nothing of. Puck's commands come first."""
 
-    WIDE = "PATTERN: _BATTERY\nADD: (?:give me a )?(?:battery|power|charge) (?:check|status)"
-    NARROW = "PATTERN: _BATTERY\nADD: give me a (?:battery|power|charge) (?:check|status)"
-    CASE = _night.Case("Give me a battery check.", "battery", "2026-12-21", "23:10")
+    WIDE = "PATTERN: _BATTERY\nADD: (?:give me a )?(?:battery|power|charge) (?:check|status|blorp)"
+    NARROW = "PATTERN: _BATTERY\nADD: give me a (?:battery|power|charge) (?:check|status|blorp)"
+    CASE = _night.Case("Give me a battery blorp.", "battery", "2026-12-21", "23:10")
 
     def setUp(self):
         super().setUp()
@@ -854,7 +854,7 @@ class WhatIsTheirs(Here):
         return mock.patch.object(commands, "_BATTERY", re.compile(f"{commands._BATTERY.pattern}|^power check$", re.I))
 
     async def test_a_fix_leaves_the_words_of_a_routine_alone(self):
-        """After a fix for "Give me a battery check.", "power check" read out the battery, and wrote no note."""
+        """After a fix for "Give me a battery blorp.", "power check" read out the battery, and wrote no note."""
         await self.taught()
         fix, asked = self.fix_for(self.CASE, self.WIDE, self.NARROW)
         self.assertEqual(len(asked), 2)
@@ -934,9 +934,9 @@ class WhatTheNightTries(Nights):
         tried: a timer has no pattern to widen, and a volume needs its number."""
         self.reported("2026-12-21", '("Start a stopwatch.", "timer_set"),   # 09:12',
                       '("Make it forty loud.", "volume"),   # 11:40',
-                      '("Put the screen back to normal.", "screen_mode"),   # 23:10')
-        answer = "PATTERN: _BLACKOUT_OFF\nADD: put the screen back(?: to normal)?"
-        self.assertEqual(self.tonight("2026-12-22", lambda s: answer), (["Put the screen back to normal."],) * 2)
+                      '("Put the screen back to blorp.", "screen_mode"),   # 23:10')
+        answer = "PATTERN: _BLACKOUT_OFF\nADD: put the screen back(?: to blorp)?"
+        self.assertEqual(self.tonight("2026-12-22", lambda s: answer), (["Put the screen back to blorp."],) * 2)
 
     def test_nor_does_what_is_done_already_behind_something_else(self):
         """Several things asked for in one breath are all done since 2026-12-22: only the first of them was looked at."""
@@ -945,7 +945,7 @@ class WhatTheNightTries(Nights):
             self.assertIs(_night.still_open(_night.Case(heard, meant, "2026-12-21", "09:12", "")), still, meant)
 
     def test_what_came_to_nothing_lets_the_others_go_first(self):
-        said = ["Give me the power level.", "Say what I wrote last.", "Put the screen back to normal."]
+        said = ["Give me the blorp level.", "Say what I wrote last.", "Put the screen back to blorp."]
         self.reported("2026-12-21", *(f'("{s}", "{kind}"),   # 0{n}:00' for n, (s, kind) in
                                       enumerate(zip(said, ("battery", "note_read", "screen_mode")))))
         self.assertEqual(self.tonight("2026-12-22")[0], said[:2])
@@ -955,15 +955,15 @@ class WhatTheNightTries(Nights):
             self.assertNotIn(s, kept, "what was tried is remembered without its words: they may be deleted")
 
     def test_but_one_you_talked_over_was_not_tried(self):
-        self.reported("2026-12-21", '("Give me the power level.", "battery"),   # 01:00',
+        self.reported("2026-12-21", '("Give me the blorp level.", "battery"),   # 01:00',
                       '("Say what I wrote last.", "note_read"),   # 02:00',
-                      '("Put the screen back to normal.", "screen_mode"),   # 03:00')
+                      '("Put the screen back to blorp.", "screen_mode"),   # 03:00')
 
         def talked_over(sentence):
             raise _night.talking.GaveWay
         with mock.patch.object(_night.talking, "wait_until_quiet", lambda *a: False):
             self.assertEqual(self.tonight("2026-12-22", talked_over)[1], [])
-        self.assertEqual(self.tonight("2026-12-23")[0], ["Give me the power level.", "Say what I wrote last."])
+        self.assertEqual(self.tonight("2026-12-23")[0], ["Give me the blorp level.", "Say what I wrote last."])
 
     def test_asking_for_the_list_isnt_putting_something_on_it(self):
         """"Give me my to-do list." was drafted as adding to it, which no fix can teach."""
@@ -977,10 +977,10 @@ class WhatTheNightTries(Nights):
 class CheckedAgain(Nights):
     """A fix goes in only onto the code it was checked with. When that has changed, the night checks it again."""
 
-    LIGHT, POWER = "Put the screen back to normal.", "Give me the power level."
+    LIGHT, POWER = "Put the screen back to blorp.", "Give me the blorp level."
     LATE = "My code changed since I checked that fix, so I've set it aside. I'll draft it again tonight"
-    WORDING = {LIGHT: "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to normal",
-               POWER: "PATTERN: _BATTERY\nADD: give me (?:the|your) power level"}
+    WORDING = {LIGHT: "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to blorp",
+               POWER: "PATTERN: _BATTERY\nADD: give me (?:the|your) blorp level"}
 
     def setUp(self):
         super().setUp()
@@ -1036,12 +1036,12 @@ class CheckedAgain(Nights):
                 self.assertEqual(self.tonight(day), ([self.POWER], []))
             self.assertEqual(self.tonight("2026-12-26"), ([], []))
         self.assertEqual(fixes.waiting(), [])
-        self.assertIn("The fix for \u201cGive me the power level.\u201d didn't work: my code changed after I checked",
+        self.assertIn("The fix for \u201cGive me the blorp level.\u201d didn't work: my code changed after I checked",
                       fixes.said_done(fixes.done_untold()))
 
     def test_one_puck_understands_by_now_is_no_longer_offered(self):
         self.a_deploy()
-        with mock.patch.object(commands, "_BATTERY", re.compile(f"{commands._BATTERY.pattern}|power level$", re.I)):
+        with mock.patch.object(commands, "_BATTERY", re.compile(f"{commands._BATTERY.pattern}|blorp level$", re.I)):
             self.assertEqual(self.tonight("2026-12-23"), ([], [self.LIGHT]))
         self.assertEqual([f.heard for f in fixes.waiting()], [self.LIGHT])
 
@@ -1073,15 +1073,15 @@ class TwoAtOnce(Nights):
         other = []
 
         def model(*args):   # (while this one is thought about, another is asked for, and done first)
-            other.append(self.one("Give me the power level.", "battery",
-                                  lambda *a: "PATTERN: _BATTERY\nADD: give me (?:the|your) power level"))
-            return "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to normal"
-        this = self.one("Put the screen back to normal.", "screen_mode", model)
+            other.append(self.one("Give me the blorp level.", "battery",
+                                  lambda *a: "PATTERN: _BATTERY\nADD: give me (?:the|your) blorp level"))
+            return "PATTERN: _BLACKOUT_OFF\nADD: put the screen back to blorp"
+        this = self.one("Put the screen back to blorp.", "screen_mode", model)
         self.assertEqual({f.id: f.heard for f in fixes.waiting()}, {f.id: f.heard for f in (*other, this)})
         self.assertEqual(len(fixes.waiting()), 2)
 
     def test_but_a_draft_that_comes_to_nothing_leaves_nothing(self):
-        self.assertIsNone(self.one("Give me the power level.", "battery", lambda *a: "I don't know."))
+        self.assertIsNone(self.one("Give me the blorp level.", "battery", lambda *a: "I don't know."))
         self.assertEqual([p.name for p in fixes.folder().iterdir() if p.is_dir()], [])
         self.assertEqual(fixes.all_fixes(), [])
 
@@ -1090,7 +1090,7 @@ class HowItWasChecked(unittest.TestCase):
     """What Puck says of a fix before you decide."""
 
     def told(self, *checks: str) -> str:
-        return fixes.said_waiting([fixes.Fix("20261222-0442-1", "", "Give me the power level.", "battery",
+        return fixes.said_waiting([fixes.Fix("20261222-0442-1", "", "Give me the blorp level.", "battery",
                                              "tell you my battery", checks={"said": said}) for said in checks])
 
     def test_not_that_all_tests_pass_when_some_dont(self):
@@ -1233,8 +1233,8 @@ class DeletedMeanwhile(World):
         receipts = []
         with mock.patch.object(fixes, "SERVER_ROOT", server):
             fix = self.tonight(tested=lambda: receipts.append(forget.forget([self.a()])), root=server,
-                               case=_night.Case("Put the screen back to normal.", "screen_mode", "2026-12-20", "02:40"),
-                               answer="PATTERN: _BLACKOUT_OFF\nADD: put the screen back to normal")
+                               case=_night.Case("Put the screen back to blorp.", "screen_mode", "2026-12-20", "02:40"),
+                               answer="PATTERN: _BLACKOUT_OFF\nADD: put the screen back to blorp")
         self.assertEqual(receipts[0]["verdict"], "gone", receipts[0]["left_behind"])
         self.assertEqual([f.id for f in fixes.waiting()], [fix.id])
 
@@ -1292,8 +1292,8 @@ class InAndOutAgain(Folder, quick.Case):
     async def test_the_yes_to_an_undo_takes_out_the_one_that_was_named(self):
         """Within half a minute of the restart that took one in, "undo the last fix" named the one before it; by the
         yes the new one was the last, and went."""
-        self.put_in("Tell me about you.", "_ABOUT", "about")
-        newest = self.draft("Give me the power level.", "_BATTERY", "battery")
+        self.put_in("Tell me about thee.", "_ABOUT", "about")
+        newest = self.draft("Give me the blorp level.", "_BATTERY", "battery")
         self.assertEqual(fixes.ship(newest.id), "")
         s = Session(FakeWS(), FakeCtx(), WATCH, own_key=True)
         asked = await self.said(s, commands.Command("fix_undo"))
@@ -1304,16 +1304,16 @@ class InAndOutAgain(Folder, quick.Case):
         self.assertIn("still putting a fix in", asked)
 
     async def test_nor_one_that_went_in_between_the_question_and_the_yes(self):
-        self.put_in("Tell me about you.", "_ABOUT", "about")
+        self.put_in("Tell me about thee.", "_ABOUT", "about")
         s = Session(FakeWS(), FakeCtx(), WATCH, own_key=True)
-        self.assertIn("Tell me about you", await self.said(s, commands.Command("fix_undo")))
-        newest = self.put_in("Give me the power level.", "_BATTERY", "battery", "2026-12-22T09:05:00")
+        self.assertIn("Tell me about thee", await self.said(s, commands.Command("fix_undo")))
+        newest = self.put_in("Give me the blorp level.", "_BATTERY", "battery", "2026-12-22T09:05:00")
         self.assertIn("Undo the later fixes first", await self.said(s, s._meant[0]))
         self.assertEqual(fixes.get(newest.id).state, "shipped")
 
     async def test_but_the_last_one_goes_on_a_yes(self):
         before = self.files()
-        fix = self.put_in("Tell me about you.", "_ABOUT", "about")
+        fix = self.put_in("Tell me about thee.", "_ABOUT", "about")
         s = Session(FakeWS(), FakeCtx(), WATCH, own_key=True)
         self.assertIn("Say yes", await self.said(s, commands.Command("fix_undo")))
         self.assertIn("Taking that fix out", await self.said(s, s._meant[0]))
@@ -1353,7 +1353,7 @@ class InAndOutAgain(Folder, quick.Case):
 
     def test_stopped_dead_while_a_fix_goes_in_its_record_says_where_it_is(self):
         """The power gone between two files: the guard put the fix in, and it still waited on the watch for a yes."""
-        fix = self.draft("Tell me about you.", "_ABOUT", "about")
+        fix = self.draft("Tell me about thee.", "_ABOUT", "about")
         without = self.files()
         for where in self.stopped_at_each_write(fixes.ship, fix):
             with self.subTest(where):
@@ -1371,7 +1371,7 @@ class InAndOutAgain(Folder, quick.Case):
 
     def test_nor_while_one_is_taken_out(self):
         without = self.files()
-        fix = self.put_in("Tell me about you.", "_ABOUT", "about")
+        fix = self.put_in("Tell me about thee.", "_ABOUT", "about")
         for where in self.stopped_at_each_write(fixes.undo, fix):
             with self.subTest(where):
                 self.up_again()
@@ -1390,7 +1390,7 @@ class InAndOutAgain(Folder, quick.Case):
 
     def test_the_last_fix_can_be_taken_out_after_a_deploy_too(self):
         """"Undo the later fixes first", said Puck, and there were none: it was in for good."""
-        fix = self.put_in("Tell me about you.", "_ABOUT", "about")
+        fix = self.put_in("Tell me about thee.", "_ABOUT", "about")
         self.a_deploy()
         deployed = self.files()
         self.assertEqual(fixes.undo(), "")
@@ -1401,7 +1401,7 @@ class InAndOutAgain(Folder, quick.Case):
         self.assertEqual((self.files(), fixes.get(fix.id).state), (out, "undone"))
 
     def test_and_comes_back_whole_when_puck_cant_start_without_it(self):
-        fix = self.put_in("Tell me about you.", "_ABOUT", "about")
+        fix = self.put_in("Tell me about thee.", "_ABOUT", "about")
         self.a_deploy()
         deployed = self.files()
         self.assertEqual(fixes.undo(), "")
@@ -1410,7 +1410,7 @@ class InAndOutAgain(Folder, quick.Case):
         self.assertEqual((self.files(), fixes.get(fix.id).state, fixes.active()), (deployed, "shipped", None))
 
     def test_wherever_it_is_stopped_dead(self):
-        fix = self.put_in("Tell me about you.", "_ABOUT", "about")
+        fix = self.put_in("Tell me about thee.", "_ABOUT", "about")
         self.a_deploy()
         deployed = self.files()
         for where in self.stopped_at_each_write(fixes.undo, fix):
@@ -1425,8 +1425,8 @@ class InAndOutAgain(Folder, quick.Case):
                 self.assertIn("_NEW", self.files()[0])
 
     def test_but_never_what_isnt_its_own_nor_one_with_a_later_one_in(self):
-        first = self.put_in("Tell me about you.", "_ABOUT", "about")
-        second = self.put_in("Give me the power level.", "_BATTERY", "battery", "2026-12-22T09:05:00")
+        first = self.put_in("Tell me about thee.", "_ABOUT", "about")
+        second = self.put_in("Give me the blorp level.", "_BATTERY", "battery", "2026-12-22T09:05:00")
         self.a_deploy()
         self.assertIn("Undo the later fixes first", fixes.undo(first.id))
         code, tests = self.files()
